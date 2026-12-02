@@ -174,25 +174,39 @@ impl Compression {
         encoder.encode(&data)
     }
 
-    fn compress(self, data: Vec<u8>, c: &ChunkInfo, p: &CodecParams) -> Result<Vec<u8>> {
+    /// Compresses a borrowed chunk buffer, reusing an LZW encoder when applicable.
+    fn compress_slice(
+        self,
+        data: &[u8],
+        c: &ChunkInfo,
+        p: &CodecParams,
+        scratch: &mut Option<super::tiff_lzw::Encoder>,
+    ) -> Result<Vec<u8>> {
         Ok(match self {
-            Self::None => data,
-            Self::Lzw => super::tiff_lzw::Encoder::new().encode(&data)?,
-            // The chunk's `h` rows, each of the same length: each search also examines the position
-            // one row back.
+            Self::None => data.to_vec(),
+            Self::Lzw => scratch.get_or_insert_with(super::tiff_lzw::Encoder::new).encode(data)?,
             Self::Deflate => {
                 debug_assert_eq!(data.len() % c.h.max(1), 0, "a Deflate chunk of {} bytes is not {} whole rows", data.len(), c.h);
-                crate::deflate_compress::zlib_compress_rows(&data, data.len() / c.h.max(1), p.deflate_level)
+                crate::deflate_compress::zlib_compress_rows(data, data.len() / c.h.max(1), p.deflate_level)
             }
-            Self::PackBits => packbits(&data),
-            Self::Zstd => zstd_compress(&data, p.zstd_level)?,
-            Self::Lerc => lerc_encode(&data, c, p)?,
-            Self::LercDeflate => deflate(&lerc_encode(&data, c, p)?, p.deflate_level)?,
-            Self::LercZstd => zstd_compress(&lerc_encode(&data, c, p)?, p.zstd_level)?,
-            Self::Jxl => jxl_encode(data, c)?,
-            Self::Jpeg => jpeg_encode(&data, c, p.jpeg_quality, p.jpeg_ycbcr)?,
-            Self::WebP => webp_encode(data, c, p)?,
+            Self::PackBits => packbits(data),
+            Self::Zstd => zstd_compress(data, p.zstd_level)?,
+            Self::Lerc => lerc_encode(data, c, p)?,
+            Self::LercDeflate => deflate(&lerc_encode(data, c, p)?, p.deflate_level)?,
+            Self::LercZstd => zstd_compress(&lerc_encode(data, c, p)?, p.zstd_level)?,
+            Self::Jxl => jxl_encode(data.to_vec(), c)?,
+            Self::Jpeg => jpeg_encode(data, c, p.jpeg_quality, p.jpeg_ycbcr)?,
+            Self::WebP => webp_encode(data.to_vec(), c, p)?,
         })
+    }
+
+    fn compress(self, data: Vec<u8>, c: &ChunkInfo, p: &CodecParams) -> Result<Vec<u8>> {
+        match self {
+            Self::None => Ok(data),
+            Self::Jxl => jxl_encode(data, c),
+            Self::WebP => webp_encode(data, c, p),
+            _ => self.compress_slice(&data, c, p, &mut None),
+        }
     }
 }
 
@@ -2541,15 +2555,11 @@ impl<'a> Level<'a> {
         };
         let per_plane = across * down;
         let encoder = ChunkEncoder::new(t, compression, codec, layout, (chunk_w, chunk_h), empty);
-        let chunks = crate::par::map_range_init_coarse(
-            planes * per_plane,
-            || None,
-            |scratch, i| {
-                let (plane, j) = (i / per_plane, i % per_plane);
-                let (x0, y0) = ((j % across) * chunk_w, (j / across) * chunk_h);
-                with_data!(self.data.as_ref(), v => encoder.encode(Samples::whole(v, self.cols, self.rows, self.bands), plane, x0, y0, scratch))
-            },
-        );
+        let chunks = crate::par::map_range_init_coarse(planes * per_plane, ChunkScratch::default, |scratch, i| {
+            let (plane, j) = (i / per_plane, i % per_plane);
+            let (x0, y0) = ((j % across) * chunk_w, (j / across) * chunk_h);
+            with_data!(self.data.as_ref(), v => encoder.encode(Samples::whole(v, self.cols, self.rows, self.bands), plane, x0, y0, scratch))
+        });
 
         let chunks = chunks.into_iter().collect::<Result<Vec<_>>>()?;
         let clipped_bits = encoder.clipped_bits();
@@ -2647,6 +2657,14 @@ impl<'a, T> Samples<'a, T> {
     }
 }
 
+/// Per-worker scratch reused across chunks: the packed little-endian chunk buffer and an optional
+/// LZW encoder. Each chunk remains completely independent.
+#[derive(Default)]
+struct ChunkScratch {
+    lzw: Option<super::tiff_lzw::Encoder>,
+    raw: Vec<u8>,
+}
+
 /// How an image's chunks are cut, predicted, packed and compressed: everything about them but
 /// their pixels, shared by the threads compressing them.
 struct ChunkEncoder<'a> {
@@ -2697,15 +2715,8 @@ impl<'a> ChunkEncoder<'a> {
 
     /// The compressed chunk of plane `plane` (0 for pixel interleaving) whose top-left pixel is
     /// `(x0, y0)` of `src`, padded with zeros past its edges (tiles), or ending at its last row
-    /// (strips); an empty chunk when it is left out. `scratch`: an LZW encoder to reuse.
-    fn encode<T: Pixel>(
-        &self,
-        src: Samples<'_, T>,
-        plane: usize,
-        x0: usize,
-        y0: usize,
-        scratch: &mut Option<super::tiff_lzw::Encoder>,
-    ) -> Result<Vec<u8>> {
+    /// (strips); an empty chunk when it is left out. `scratch`: chunk buffer and LZW encoder to reuse.
+    fn encode<T: Pixel>(&self, src: Samples<'_, T>, plane: usize, x0: usize, y0: usize, scratch: &mut ChunkScratch) -> Result<Vec<u8>> {
         let (layout, chunk_w) = (self.layout, self.chunk_w);
         let parts = layout.parts;
         let size = self.t.size_bytes();
@@ -2721,19 +2732,24 @@ impl<'a> ChunkEncoder<'a> {
         {
             return Ok(Vec::new());
         }
-        let mut buf = chunk_bytes(src, samples, x0, y0, chunk_w, h);
+        chunk_bytes_into(src, samples, x0, y0, chunk_w, h, &mut scratch.raw);
+        let valid = (chunk_w.min(src.cols - x0), h.min(src.rows - y0));
+        let info = ChunkInfo { w: chunk_w, h, spp: chunk_spp, t: self.t, valid };
         if let Some(bits) = self.packed_bits {
-            let (packed, did_clip) = pack_unsigned_rows(&buf, chunk_w * chunk_spp, size, bits);
-            buf = packed;
+            let (packed, did_clip) = pack_unsigned_rows(&scratch.raw, chunk_w * chunk_spp, size, bits);
             // GDAL 3.13.3 silently clamps bilevel samples; wider packed domains warn.
             if did_clip && bits > 1 {
                 self.clipped.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-        } else {
-            apply_predictor(&mut buf, layout.predictor, chunk_w * chunk_spp, chunk_spp, size);
+            return self.compression.compress_reusing(packed, &info, self.codec, &mut scratch.lzw);
         }
-        let valid = (chunk_w.min(src.cols - x0), h.min(src.rows - y0));
-        self.compression.compress_reusing(buf, &ChunkInfo { w: chunk_w, h, spp: chunk_spp, t: self.t, valid }, self.codec, scratch)
+        apply_predictor(&mut scratch.raw, layout.predictor, chunk_w * chunk_spp, chunk_spp, size);
+        if matches!(self.compression, Compression::None | Compression::Jxl | Compression::WebP) {
+            let owned = std::mem::take(&mut scratch.raw);
+            self.compression.compress(owned, &info, self.codec)
+        } else {
+            self.compression.compress_slice(&scratch.raw, &info, self.codec, &mut scratch.lzw)
+        }
     }
 }
 
@@ -2746,6 +2762,7 @@ fn apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: u
     if predictor < 2 || row_len == 0 {
         return;
     }
+    let mut tmp = if predictor == 3 { vec![0u8; row_len] } else { Vec::new() };
     for row in buf.chunks_exact_mut(row_len) {
         if predictor == 2 {
             macro_rules! diff {
@@ -2765,7 +2782,7 @@ fn apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: u
                 _ => diff!(u64),
             }
         } else {
-            let tmp = row.to_vec();
+            tmp.copy_from_slice(row);
             for i in 0..row_samples {
                 for b in 0..size {
                     // Little-endian bytes: byte `b` is the (size - 1 - b)th most significant.
@@ -2929,19 +2946,24 @@ fn all_samples_equal<T: Pixel>(src: Samples<'_, T>, samples: usize, x0: usize, y
     })
 }
 
-/// The pixel-interleaved little-endian bytes of the first `spp` bands of `src` in a chunk of
-/// `chunk_w` x `h` pixels at `(x0, y0)`, padded with zeros past the region's edges.
-fn chunk_bytes<T: Pixel>(src: Samples<'_, T>, spp: usize, x0: usize, y0: usize, chunk_w: usize, h: usize) -> Vec<u8> {
+/// Writes the pixel-interleaved little-endian bytes of the first `spp` bands of `src` in a chunk
+/// of `chunk_w` x `h` pixels at `(x0, y0)` into `buf`, padding with zeros past the region's edges
+/// without re-zeroing interior bytes when `buf` already has the chunk's length.
+fn chunk_bytes_into<T: Pixel>(src: Samples<'_, T>, spp: usize, x0: usize, y0: usize, chunk_w: usize, h: usize, buf: &mut Vec<u8>) {
     let size = T::SIZE;
     let row_len = chunk_w * spp * size;
-    let mut buf = vec![0u8; row_len * h];
+    let total = row_len * h;
+    if buf.len() != total {
+        buf.resize(total, 0);
+    }
     let n = chunk_w.min(src.cols - x0);
-    for row in 0..h.min(src.rows.saturating_sub(y0)) {
-        let dst = &mut buf[row * row_len..][..n * spp * size];
+    let valid_h = h.min(src.rows.saturating_sub(y0));
+    let valid_bytes = n * spp * size;
+    for row in 0..valid_h {
+        let row_dst = &mut buf[row * row_len..(row + 1) * row_len];
+        let dst = &mut row_dst[..valid_bytes];
         if spp == 1 {
-            for (d, v) in dst.chunks_exact_mut(size).zip(src.row(0, y0 + row, x0, n)) {
-                v.put_le(d);
-            }
+            T::put_le_slice(src.row(0, y0 + row, x0, n), dst);
         } else {
             for b in 0..spp {
                 for (c, v) in src.row(b, y0 + row, x0, n).iter().enumerate() {
@@ -2949,8 +2971,13 @@ fn chunk_bytes<T: Pixel>(src: Samples<'_, T>, spp: usize, x0: usize, y0: usize, 
                 }
             }
         }
+        if valid_bytes < row_len {
+            row_dst[valid_bytes..].fill(0);
+        }
     }
-    buf
+    if valid_h < h {
+        buf[valid_h * row_len..total].fill(0);
+    }
 }
 
 fn average_block<T: Pixel>(
@@ -3738,7 +3765,7 @@ impl TileEncoder {
         }
         let encoder = ChunkEncoder::new(self.data_type, self.compression, &self.codec, &self.layout, self.grid.tile_size(), self.empty);
         let src = Samples::whole(data, w, h, self.bands);
-        let mut scratch = None;
+        let mut scratch = ChunkScratch::default();
         let chunks = (0..self.planes).map(|plane| encoder.encode(src, plane, 0, 0, &mut scratch)).collect::<Result<Vec<_>>>()?;
         Ok(CompressedTile { writer: self.writer, col, row, chunks, clipped_bits: encoder.clipped_bits() })
     }
@@ -4375,11 +4402,9 @@ impl TiffRows {
         let (cols, across, h) = (self.cols, self.across, src.rows);
         let encoder =
             ChunkEncoder::new(self.data_type, self.compression, &self.codec, &self.layout, (self.chunk_w, self.block_rows), self.empty);
-        let chunks = crate::par::map_range_init_coarse(
-            self.planes * across,
-            || None,
-            |scratch, i| encoder.encode(src, i / across, (i % across) * self.chunk_w, 0, scratch),
-        );
+        let chunks = crate::par::map_range_init_coarse(self.planes * across, ChunkScratch::default, |scratch, i| {
+            encoder.encode(src, i / across, (i % across) * self.chunk_w, 0, scratch)
+        });
         let clipped_bits = encoder.clipped_bits();
         let chunks = chunks.into_iter().collect::<Result<Vec<_>>>()?;
         if let Some(bits) = clipped_bits {
@@ -4710,7 +4735,7 @@ struct CogLevel {
     /// The rows received so far.
     received: usize,
     /// Rows received but not yet compressed (less than a row of tiles), band after band.
-    pending: RasterData,
+    pending: std::sync::Arc<RasterData>,
     pending_rows: usize,
     /// The compressed chunks of each plane, and their sizes.
     spools: Vec<ChunkSpool>,
@@ -4730,23 +4755,30 @@ struct CogMask {
 
 type CogImages = (Image, Option<Image>);
 
+/// One contiguous slab of rows shared between a [`CogWriter`] level's tile encoder, an overview
+/// build, and any in-flight overview block rows reading from it.
+struct RowSlab {
+    row0: usize,
+    rows: usize,
+    data: std::sync::Arc<RasterData>,
+}
+
+/// Maximum number of retained slabs in a [`CogBuild`] before small slabs are coalesced into one
+/// contiguous buffer so per-row lookup stays O(1) even for one-row-at-a-time callers.
+const MAX_BUILD_SLABS: usize = 8;
+
 /// An overview level of a [`CogWriter`] being computed from the level it is resampled from: the
-/// rows of that level its next blocks need (`buf_rows` rows from `buf_row0`, band after band, and
-/// their mask when the COG has one), and its next row. In-flight block rows share these buffers.
-/// The first `spent` rows, which no later block reads, are left out when rows are next appended.
+/// contiguous slabs of that level its next blocks need (and their mask when the COG has one),
+/// shared without copying with the level's tile encoder and in-flight block rows.
 struct CogBuild {
     level: usize,
     src: usize,
     plan: gdal_overview::Plan,
-    buf: std::sync::Arc<RasterData>,
-    buf_row0: usize,
-    buf_rows: usize,
-    /// The first rows held that no later block reads: left out when rows are next appended
-    /// (a block row being computed may still read them until then).
-    spent: usize,
+    /// Contiguous source slabs held for upcoming block rows, in ascending `row0` order.
+    slabs: std::collections::VecDeque<RowSlab>,
     next_y: usize,
-    /// The mask of the rows (`RasterData::U8`, empty without a mask).
-    mask: std::sync::Arc<RasterData>,
+    /// Contiguous mask slabs (`RasterData::U8`) matching `slabs`, empty without a mask.
+    mask_slabs: std::collections::VecDeque<RowSlab>,
     mask_plan: gdal_overview::Plan,
     /// Block rows being computed on the thread pool, in order.
     #[cfg(not(target_family = "wasm"))]
@@ -4757,21 +4789,142 @@ struct CogBuild {
 type OverviewRows = (RasterData, Option<Vec<u8>>);
 
 /// A block row being computed on the thread pool: its rows, the block row (and its mask) to come,
-/// and the rows and mask it is resampled from, which it holds until it is done, with their bytes.
+/// and the slabs and masks it is resampled from, which it holds until it is done, with their bytes.
 #[cfg(not(target_family = "wasm"))]
 struct BlockRowJob {
     rows: usize,
     result: std::sync::mpsc::Receiver<OverviewRows>,
-    holds: [(std::sync::Weak<RasterData>, usize); 2],
+    holds: Vec<(std::sync::Weak<RasterData>, usize)>,
+}
+
+/// Concatenates the live rows `[first_row..first_row + total)` across `slabs`, band after band.
+fn concat_slabs(
+    slabs: &std::collections::VecDeque<RowSlab>,
+    first_row: usize,
+    total: usize,
+    cols: usize,
+    bands: usize,
+) -> Result<RasterData> {
+    let Some(first) = slabs.front() else {
+        unreachable!("coalescing non-empty slabs");
+    };
+    macro_rules! join {
+        ($($v:ident),*) => {
+            match &*first.data {
+                $(RasterData::$v(_) => {
+                    let mut out = Vec::with_capacity(cols * total * bands);
+                    for b in 0..bands {
+                        for s in slabs {
+                            let RasterData::$v(buf) = &*s.data else {
+                                return Err(Error::InvalidArgument("the rows are not of the raster's data type".into()));
+                            };
+                            let skip = first_row.saturating_sub(s.row0).min(s.rows);
+                            if skip < s.rows {
+                                let start = (b * s.rows + skip) * cols;
+                                let end = (b + 1) * s.rows * cols;
+                                out.extend_from_slice(&buf[start..end]);
+                            }
+                        }
+                    }
+                    Ok(RasterData::$v(out))
+                })*
+            }
+        };
+    }
+    join!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
 }
 
 impl CogBuild {
-    /// The bytes the block rows being computed keep alive besides the build's own rows and mask:
-    /// rows and masks the build has replaced since (appending to them), each counted once.
+    /// Drops any front slabs completely before the first row future block rows need.
+    fn drop_spent(&mut self) {
+        let keep = self.plan.first_row(self.next_y);
+        while self.slabs.front().is_some_and(|s| s.row0 + s.rows <= keep) {
+            self.slabs.pop_front();
+            self.mask_slabs.pop_front();
+        }
+    }
+
+    /// Appends a shared slab (and matching mask slab when masked), coalescing only if many small
+    /// slabs have accumulated.
+    fn push_slab(
+        &mut self,
+        row0: usize,
+        rows: usize,
+        data: std::sync::Arc<RasterData>,
+        mask: Option<std::sync::Arc<RasterData>>,
+        cols: usize,
+        bands: usize,
+    ) -> Result<()> {
+        self.drop_spent();
+        self.slabs.push_back(RowSlab { row0, rows, data });
+        if let Some(mask) = mask {
+            self.mask_slabs.push_back(RowSlab { row0, rows, data: mask });
+        }
+        if self.slabs.len() >= MAX_BUILD_SLABS {
+            self.coalesce(cols, bands)?;
+        }
+        Ok(())
+    }
+
+    /// Compacts retained slabs (starting from the first still-needed row) into a single slab.
+    fn coalesce(&mut self, cols: usize, bands: usize) -> Result<()> {
+        self.drop_spent();
+        let Some(front) = self.slabs.front() else {
+            return Ok(());
+        };
+        let keep = self.plan.first_row(self.next_y);
+        let first_row = front.row0.max(keep);
+        let last_end = self.slabs.back().map_or(first_row, |s| s.row0 + s.rows);
+        let total = last_end.saturating_sub(first_row);
+        if total == 0 {
+            self.slabs.clear();
+            self.mask_slabs.clear();
+            return Ok(());
+        }
+        let combined = concat_slabs(&self.slabs, first_row, total, cols, bands)?;
+        self.slabs.clear();
+        self.slabs.push_back(RowSlab { row0: first_row, rows: total, data: std::sync::Arc::new(combined) });
+        if !self.mask_slabs.is_empty() {
+            let combined_mask = concat_slabs(&self.mask_slabs, first_row, total, cols, 1)?;
+            self.mask_slabs.clear();
+            self.mask_slabs.push_back(RowSlab { row0: first_row, rows: total, data: std::sync::Arc::new(combined_mask) });
+        }
+        Ok(())
+    }
+
+    /// Bytes held by this build's live source and mask slabs.
+    fn held_bytes(&self, sample_bytes: usize) -> usize {
+        let mut counted: Vec<*const RasterData> = Vec::with_capacity(self.slabs.len() + self.mask_slabs.len());
+        let mut bytes = 0usize;
+        for s in &self.slabs {
+            let ptr = std::sync::Arc::as_ptr(&s.data);
+            if !counted.contains(&ptr) {
+                counted.push(ptr);
+                bytes = bytes.saturating_add(s.data.len().saturating_mul(sample_bytes));
+            }
+        }
+        for m in &self.mask_slabs {
+            let ptr = std::sync::Arc::as_ptr(&m.data);
+            if !counted.contains(&ptr) {
+                counted.push(ptr);
+                bytes = bytes.saturating_add(m.data.len());
+            }
+        }
+        bytes
+    }
+
+    /// Bytes held by this build's mask slabs.
+    fn mask_bytes(&self) -> usize {
+        self.mask_slabs.iter().fold(0usize, |total, m| total.saturating_add(m.data.len()))
+    }
+
+    /// The bytes the block rows being computed keep alive besides the build's own slabs:
+    /// slabs the build has dropped as spent or replaced by coalescing, each counted once.
     fn kept(&self) -> usize {
         #[cfg(not(target_family = "wasm"))]
         {
-            let mut counted = vec![std::sync::Arc::as_ptr(&self.buf), std::sync::Arc::as_ptr(&self.mask)];
+            let mut counted: Vec<*const RasterData> =
+                self.slabs.iter().chain(&self.mask_slabs).map(|s| std::sync::Arc::as_ptr(&s.data)).collect();
             let mut bytes = 0usize;
             for (held, size) in self.in_flight.iter().flat_map(|job| &job.holds) {
                 if held.strong_count() > 0 && !counted.contains(&held.as_ptr()) {
@@ -4912,18 +5065,14 @@ impl CogWriter {
                 // As GDAL does, each overview is computed from the previous one when it is larger.
                 let src = if sizes[level - 1].0 > sizes[level].0 { level - 1 } else { 0 };
                 let plan = gdal_overview::Plan::new(method, sizes[src], sizes[level], raster.bands, block, raster.data_type);
-                let buf = std::sync::Arc::new(RasterData::new_filled(raster.data_type, 0, 0.0));
                 let mask_plan = gdal_overview::Plan::new(method, sizes[src], sizes[level], 1, block, DataType::U8);
                 CogBuild {
                     level,
                     src,
                     plan,
-                    buf,
-                    buf_row0: 0,
-                    buf_rows: 0,
-                    spent: 0,
+                    slabs: std::collections::VecDeque::new(),
                     next_y: 0,
-                    mask: std::sync::Arc::new(RasterData::U8(Vec::new())),
+                    mask_slabs: std::collections::VecDeque::new(),
                     mask_plan,
                     #[cfg(not(target_family = "wasm"))]
                     in_flight: Default::default(),
@@ -4938,7 +5087,7 @@ impl CogWriter {
                     cols,
                     rows,
                     received: 0,
-                    pending: RasterData::new_filled(raster.data_type, 0, 0.0),
+                    pending: std::sync::Arc::new(RasterData::new_filled(raster.data_type, 0, 0.0)),
                     pending_rows: 0,
                     spools: (0..planes).map(|_| chunk_spool(&dir)).collect::<Result<_>>()?,
                     sizes: vec![Vec::new(); planes],
@@ -5044,9 +5193,13 @@ impl CogWriter {
 
     /// Takes the rows of a call [`Self::admit`] admitted; a failure is the writer's
     /// ([`Self::failed`]).
-    fn take_admitted(&mut self, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
+    fn take_admitted(&mut self, data: RasterData, rows: usize, mut mask: Option<Vec<u8>>) -> Result<()> {
         // As the whole writer reads a mask: any nonzero value is valid, weighted as 255.
-        let mask: Option<Vec<u8>> = mask.map(|m| m.into_iter().map(|v| if v != 0 { 255 } else { 0 }).collect());
+        if let Some(m) = &mut mask {
+            for v in m {
+                *v = if *v != 0 { 255 } else { 0 };
+            }
+        }
         let taken = self.take_rows(data, rows, mask);
         self.fail_on(taken)
     }
@@ -5078,11 +5231,12 @@ impl CogWriter {
         result
     }
 
-    /// Adds `rows` rows to level `i`: resampled into the levels computed from it as soon as their
-    /// next blocks' rows are in (on the same thread pool as compression on native builds), and
-    /// compressed by rows of tiles. Block rows are added to their level in order.
+    /// Adds `rows` rows to level `i`: compresses completed rows of tiles first so tile encoding
+    /// overlaps with overview resampling on the thread pool, then shares the rows without copying
+    /// with any overview builds reading from level `i`. Block rows are added to their level in order.
     fn push(&mut self, i: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
         let bands = self.bands;
+        let row0 = self.levels[i].received;
         let (cols, done) = {
             let l = &mut self.levels[i];
             l.received += rows;
@@ -5098,25 +5252,73 @@ impl CogWriter {
                 }
             }
         }
+        let data = std::sync::Arc::new(data);
+        let mask = mask.map(|m| std::sync::Arc::new(RasterData::U8(m)));
+        fn mask_bytes(m: &RasterData) -> &[u8] {
+            let RasterData::U8(v) = m else { unreachable!("a Byte mask") };
+            v.as_slice()
+        }
+
+        // Submit whole rows of tiles (and the level's last rows) before blocking on overview
+        // builds so tile compression and overview resampling run concurrently on the thread pool.
+        let compress_job = {
+            let l = &mut self.levels[i];
+            let total = l.pending_rows + rows;
+            let ready = if done { total } else { total / self.tile * self.tile };
+            if l.pending_rows == 0 && ready == rows {
+                Some((std::sync::Arc::clone(&data), ready, mask.clone()))
+            } else if l.pending_rows == 0 && ready == 0 {
+                l.pending = std::sync::Arc::clone(&data);
+                l.pending_rows = rows;
+                if let (Some(pending), Some(m)) = (&mut l.mask, &mask) {
+                    pending.pending.extend_from_slice(mask_bytes(m));
+                }
+                None
+            } else if l.pending_rows == 0 {
+                let slab = std::sync::Arc::new(slice_rows(&data, rows, 0..ready, cols, bands));
+                l.pending = std::sync::Arc::new(slice_rows(&data, rows, ready..rows, cols, bands));
+                l.pending_rows = rows - ready;
+                let mask_slab = match (&mut l.mask, &mask) {
+                    (Some(pending), Some(m)) => {
+                        let bytes = mask_bytes(m);
+                        pending.pending.extend_from_slice(&bytes[ready * cols..]);
+                        Some(std::sync::Arc::new(RasterData::U8(bytes[..ready * cols].to_vec())))
+                    }
+                    _ => None,
+                };
+                Some((slab, ready, mask_slab))
+            } else {
+                let combined = append_rows(&l.pending, l.pending_rows, 0, &data, rows, cols, bands)?;
+                if let (Some(pending), Some(m)) = (&mut l.mask, &mask) {
+                    pending.pending.extend_from_slice(mask_bytes(m));
+                }
+                if ready == 0 {
+                    l.pending = std::sync::Arc::new(combined);
+                    l.pending_rows = total;
+                    None
+                } else if ready == total {
+                    l.pending = std::sync::Arc::new(RasterData::new_filled(self.data_type, 0, 0.0));
+                    l.pending_rows = 0;
+                    let mask_slab = l.mask.as_mut().map(|m| std::sync::Arc::new(RasterData::U8(std::mem::take(&mut m.pending))));
+                    Some((std::sync::Arc::new(combined), ready, mask_slab))
+                } else {
+                    let slab = std::sync::Arc::new(slice_rows(&combined, total, 0..ready, cols, bands));
+                    l.pending = std::sync::Arc::new(slice_rows(&combined, total, ready..total, cols, bands));
+                    l.pending_rows = total - ready;
+                    let mask_slab = l.mask.as_mut().map(|m| std::sync::Arc::new(RasterData::U8(m.pending.drain(..ready * cols).collect())));
+                    Some((slab, ready, mask_slab))
+                }
+            }
+        };
+        if let Some((slab, ready, mask_slab)) = compress_job {
+            self.compress(i, slab, ready, mask_slab)?;
+        }
+
         for b in 0..self.builds.len() {
             if self.builds[b].src != i {
                 continue;
             }
-            let bd = &mut self.builds[b];
-            // The rows later blocks read, then the new ones.
-            let live = bd.buf_rows - bd.spent;
-            let appended = if live == 0 { data.clone() } else { append_rows(&bd.buf, bd.buf_rows, bd.spent, &data, rows, cols, bands)? };
-            bd.buf = std::sync::Arc::new(appended);
-            if let Some(mask) = &mask {
-                let RasterData::U8(held) = &*bd.mask else { unreachable!("a Byte mask") };
-                let mut appended = Vec::with_capacity((live + rows) * cols);
-                appended.extend_from_slice(&held[bd.spent * cols..]);
-                appended.extend_from_slice(mask);
-                bd.mask = std::sync::Arc::new(RasterData::U8(appended));
-            }
-            bd.buf_row0 += bd.spent;
-            bd.buf_rows = live + rows;
-            bd.spent = 0;
+            self.builds[b].push_slab(row0, rows, std::sync::Arc::clone(&data), mask.clone(), cols, bands)?;
             loop {
                 let bd = &self.builds[b];
                 if bd.next_y >= bd.plan.dst.1 {
@@ -5126,14 +5328,9 @@ impl CogWriter {
                 if need.end > received && !done {
                     break;
                 }
-                let compute = self.block_row_job(b, mask.is_some());
+                let (compute, holds) = self.block_row_job(b, mask.is_some());
                 #[cfg(not(target_family = "wasm"))]
                 {
-                    let bd = &self.builds[b];
-                    let holds = [
-                        (std::sync::Arc::downgrade(&bd.buf), bd.buf.len() * self.data_type.size_bytes()),
-                        (std::sync::Arc::downgrade(&bd.mask), bd.mask.len()),
-                    ];
                     let (tx, rx) = std::sync::mpsc::sync_channel(1);
                     #[cfg(test)]
                     let hold = self.hold.clone();
@@ -5144,11 +5341,11 @@ impl CogWriter {
                     });
                     self.builds[b].in_flight.push_back(BlockRowJob { rows: n, result: rx, holds });
                 }
+                #[cfg(target_family = "wasm")]
+                let _ = holds;
                 let bd = &mut self.builds[b];
                 bd.next_y += n;
-                // Queued jobs keep their input. Omit spent rows from the next append in one copy.
-                let keep = bd.plan.first_row(bd.next_y).clamp(bd.buf_row0, bd.buf_row0 + bd.buf_rows);
-                bd.spent = keep - bd.buf_row0;
+                bd.drop_spent();
                 #[cfg(target_family = "wasm")]
                 {
                     let level = bd.level;
@@ -5161,72 +5358,66 @@ impl CogWriter {
                 }
             }
         }
-        // Whole rows of tiles, and the level's last rows.
-        let l = &mut self.levels[i];
-        if l.pending_rows == 0 {
-            l.pending = data;
-        } else {
-            l.pending = append_rows(&l.pending, l.pending_rows, 0, &data, rows, cols, bands)?;
-        }
-        l.pending_rows += rows;
-        if let (Some(pending), Some(mask)) = (&mut l.mask, mask) {
-            if pending.pending.is_empty() {
-                pending.pending = mask;
-            } else {
-                pending.pending.extend(mask);
-            }
-        }
-        let total = l.pending_rows;
-        let ready = if done { total } else { total / self.tile * self.tile };
-        if ready > 0 {
-            let (slab, rest) = if ready == total {
-                (std::mem::replace(&mut l.pending, RasterData::new_filled(self.data_type, 0, 0.0)), None)
-            } else {
-                (slice_rows(&l.pending, total, 0..ready, cols, bands), Some(slice_rows(&l.pending, total, ready..total, cols, bands)))
-            };
-            if let Some(rest) = rest {
-                l.pending = rest;
-            }
-            l.pending_rows = total - ready;
-            let mask = l
-                .mask
-                .as_mut()
-                .map(|m| if ready == total { std::mem::take(&mut m.pending) } else { m.pending.drain(..ready * cols).collect() });
-            self.compress(i, slab, ready, mask)?;
-        }
         Ok(())
     }
 
-    /// The next block row of build `b` as a job, from the rows the build holds and, when `masked`,
-    /// their mask (both shared): it computes the block row and the mask's, side by side, as `push`
-    /// computed them.
-    fn block_row_job(&self, b: usize, masked: bool) -> impl FnOnce() -> OverviewRows + Send + 'static {
+    /// The next block row of build `b` as a job, reading directly from the shared slabs it
+    /// overlaps (and their masks when `masked`), plus weak references to those slabs for memory
+    /// accounting.
+    fn block_row_job(
+        &self,
+        b: usize,
+        masked: bool,
+    ) -> (impl FnOnce() -> OverviewRows + Send + 'static, Vec<(std::sync::Weak<RasterData>, usize)>) {
         let bd = &self.builds[b];
         let (plan, mask_plan) = (bd.plan.clone(), bd.mask_plan.clone());
-        let (buf, row0, rows, y) = (bd.buf.clone(), bd.buf_row0, bd.buf_rows, bd.next_y);
-        let mask = masked.then(|| bd.mask.clone());
+        let y = bd.next_y;
+        let (_, need) = plan.rows(y);
+        let size = self.data_type.size_bytes();
+        let mut job_slabs = Vec::with_capacity(bd.slabs.len());
+        let mut job_masks = Vec::with_capacity(if masked { bd.mask_slabs.len() } else { 0 });
+        let mut holds = Vec::with_capacity(bd.slabs.len() * (1 + usize::from(masked)));
+        for (idx, s) in bd.slabs.iter().enumerate() {
+            if s.row0 + s.rows > need.start && s.row0 < need.end {
+                holds.push((std::sync::Arc::downgrade(&s.data), s.data.len() * size));
+                job_slabs.push((s.row0, s.rows, std::sync::Arc::clone(&s.data)));
+                if masked {
+                    let m = &bd.mask_slabs[idx];
+                    holds.push((std::sync::Arc::downgrade(&m.data), m.data.len()));
+                    job_masks.push((m.row0, m.rows, std::sync::Arc::clone(&m.data)));
+                }
+            }
+        }
         let (bands, nodata, alpha, mask_without_dataset) = (self.bands, self.nodata, self.alpha, self.mask_without_dataset);
         let own = !mask_without_dataset || bd.src == 0;
-        move || {
-            let values = match mask.as_deref() {
-                Some(RasterData::U8(values)) => Some(values.as_slice()),
-                _ => None,
-            };
-            let all_valid = if own { Vec::new() } else { vec![255; values.map_or(0, <[u8]>::len)] };
-            let mut parts = crate::par::map_range(1 + usize::from(values.is_some()), |k| match (k, &mask) {
-                (0, _) => {
-                    let weights = gdal_overview::Weights { alpha: alpha.0, alpha_masks: alpha.1, mask: values };
-                    gdal_overview::block_row(&plan, &buf, row0, rows, bands, nodata, weights, y)
+        let compute = move || {
+            let src_slabs: Vec<gdal_overview::SourceSlab<'_>> =
+                job_slabs.iter().map(|(row0, rows, data)| gdal_overview::SourceSlab { row0: *row0, rows: *rows, data }).collect();
+            let mask_slabs: Option<Vec<gdal_overview::MaskSlab<'_>>> = (!job_masks.is_empty()).then(|| {
+                job_masks
+                    .iter()
+                    .map(|(row0, rows, data)| {
+                        let RasterData::U8(values) = &**data else { unreachable!("a Byte mask") };
+                        gdal_overview::MaskSlab { row0: *row0, rows: *rows, data: values.as_slice() }
+                    })
+                    .collect()
+            });
+            let mask_src_slabs: Vec<gdal_overview::SourceSlab<'_>> =
+                job_masks.iter().map(|(row0, rows, data)| gdal_overview::SourceSlab { row0: *row0, rows: *rows, data }).collect();
+            let all_valid: Vec<Vec<u8>> =
+                if own { Vec::new() } else { job_masks.iter().map(|(_, _, data)| vec![255; data.len()]).collect() };
+            let all_valid_slabs: Vec<gdal_overview::MaskSlab<'_>> = job_masks
+                .iter()
+                .zip(&all_valid)
+                .map(|((row0, rows, _), v)| gdal_overview::MaskSlab { row0: *row0, rows: *rows, data: v.as_slice() })
+                .collect();
+            let mut parts = crate::par::map_range(1 + usize::from(mask_slabs.is_some()), |k| match k {
+                0 => gdal_overview::block_row_slabs(&plan, &src_slabs, bands, nodata, alpha, mask_slabs.as_deref(), y),
+                _ => {
+                    let m_alpha = (own.then_some(0), false);
+                    let m_weights = (!own).then_some(all_valid_slabs.as_slice());
+                    gdal_overview::block_row_slabs(&mask_plan, &mask_src_slabs, 1, None, m_alpha, m_weights, y)
                 }
-                (_, Some(m)) => {
-                    let weights = gdal_overview::Weights {
-                        alpha: own.then_some(0),
-                        alpha_masks: false,
-                        mask: (!own).then_some(all_valid.as_slice()),
-                    };
-                    gdal_overview::block_row(&mask_plan, m, row0, rows, 1, None, weights, y)
-                }
-                (_, None) => unreachable!("a mask's block row without a mask"),
             });
             let next_mask = (parts.len() == 2).then(|| {
                 let Some(RasterData::U8(mut values)) = parts.pop() else { unreachable!("a Byte mask") };
@@ -5237,7 +5428,8 @@ impl CogWriter {
             });
             let Some(out) = parts.pop() else { unreachable!("a block row") };
             (out, next_mask)
-        }
+        };
+        (compute, holds)
     }
 
     /// Adds the oldest block row of build `b` being computed to its level, waiting for it when
@@ -5263,13 +5455,26 @@ impl CogWriter {
 
     /// Compresses rows of tiles of level `i` (in parallel, on the thread pool, while the next rows
     /// are given), to be added to its spools in turn.
-    fn compress(&mut self, i: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
-        let level = Level { cols: self.levels[i].cols, rows, bands: self.bands, data: std::borrow::Cow::Owned(data) };
+    fn compress(
+        &mut self,
+        i: usize,
+        data: std::sync::Arc<RasterData>,
+        rows: usize,
+        mask: Option<std::sync::Arc<RasterData>>,
+    ) -> Result<()> {
+        let (cols, bands) = (self.levels[i].cols, self.bands);
         let (data_type, encoding) = (self.data_type, self.encoding.clone());
         let tile = self.tile;
         let encode = move || -> Result<CogImages> {
+            let level = Level { cols, rows, bands, data: std::borrow::Cow::Borrowed(&data) };
             let (compression, codec, layout) = &*encoding;
-            let mask = mask.map(|mask| mask_image(&mask, level.cols, rows, (tile, tile, true))).transpose()?;
+            let mask = mask
+                .as_deref()
+                .map(|mask| {
+                    let RasterData::U8(values) = mask else { unreachable!("a Byte mask") };
+                    mask_image(values, cols, rows, (tile, tile, true))
+                })
+                .transpose()?;
             Ok((level.image(data_type, *compression, codec, layout)?, mask))
         };
         #[cfg(target_family = "wasm")]
@@ -5376,13 +5581,14 @@ impl CogWriter {
         let sum = |parts: &[usize]| parts.iter().fold(0usize, |total, n| total.saturating_add(*n));
         let size = self.data_type.size_bytes();
         let new = data.saturating_add(mask);
-        let held = |b: &CogBuild| b.buf.len().saturating_mul(size).saturating_add(b.mask.len());
+        let held = |b: &CogBuild| b.held_bytes(size);
         let pending =
             |l: &CogLevel| l.pending.len().saturating_mul(size).saturating_add(l.mask.as_ref().map_or(0, |m| m.pending.capacity()));
         let (built, waiting): (Vec<_>, Vec<_>) = (self.builds.iter().map(held).collect(), self.levels.iter().map(pending).collect());
-        // The rows given, the writer's copy of them when they are lent, and a copy for each overview
-        // build that reads the full resolution (each appends them to the rows it holds).
-        let copies = 1 + usize::from(borrowed) + self.builds.iter().filter(|b| b.src == 0).count();
+        // The rows given, the writer's copy of them when they are lent, and a coalescing copy if
+        // an overview build reading level 0 has accumulated `MAX_BUILD_SLABS` small slabs.
+        let coalescing = self.builds.iter().filter(|b| b.src == 0 && b.slabs.len() + 1 >= MAX_BUILD_SLABS).count();
+        let copies = 1 + usize::from(borrowed) + coalescing;
         let mut terms = vec![new.saturating_mul(copies), sum(&built).saturating_mul(2), sum(&waiting).saturating_mul(2)];
         let l0 = &self.levels[0];
         let masked = l0.mask.is_some();
@@ -5403,7 +5609,7 @@ impl CogWriter {
             let image = b.plan.block_row_bytes(self.bands, self.data_type);
             work.push(if masked {
                 let own = !self.mask_without_dataset || b.src == 0;
-                sum(&[image, b.mask_plan.block_row_bytes(1, DataType::U8), if own { 0 } else { b.mask.len() }])
+                sum(&[image, b.mask_plan.block_row_bytes(1, DataType::U8), if own { 0 } else { b.mask_bytes() }])
             } else {
                 image
             });
@@ -5492,12 +5698,14 @@ impl CogWriter {
             l.tags = img.tags;
         }
         if let (Some(out), Some(mask)) = (&mut l.mask, mask) {
+            let mut spool = std::io::BufWriter::with_capacity(1 << 16, &mut out.spool);
             for chunk in mask.chunks {
-                out.spool.write_all(&chunk_leader(&chunk))?;
-                out.spool.write_all(&chunk)?;
-                out.spool.write_all(&chunk_trailer(&chunk))?;
+                spool.write_all(&chunk_leader(&chunk))?;
+                spool.write_all(&chunk)?;
+                spool.write_all(&chunk_trailer(&chunk))?;
                 out.sizes.push(chunk.len() as u64);
             }
+            spool.into_inner().map_err(std::io::IntoInnerError::into_error)?;
             if out.tags.is_empty() {
                 out.tags = mask.tags;
             }
@@ -5561,22 +5769,40 @@ impl CogWriter {
         let compressed = self.encoding.0 != Compression::None;
         let big = self.bigtiff.bigtiff(self.image_size, compressed, FileSize::Known(data_len))?;
         self.file.write_all(&directories(dirs, big, true))?;
+        // Release the output BufWriter's 1 MiB buffer before allocating the spool copy buffer so
+        // peak heap does not grow during finalization, while avoiding std::io::copy's 8 KiB reads.
+        let mut dst = self.file.into_inner().map_err(|e| Error::Io(e.into_error()))?;
+        let copy_len = usize::try_from(data_len).unwrap_or(1 << 20).clamp(8 << 10, 1 << 20);
+        let mut buf = vec![0u8; copy_len];
         use std::io::{Seek, SeekFrom};
         for i in data_order(self.levels.len(), true) {
             if let Some(mask) = &mut self.levels[i].mask {
                 mask.spool.seek(SeekFrom::Start(0))?;
-                std::io::copy(&mut mask.spool, &mut self.file)?;
+                copy_buffered(&mut mask.spool, &mut dst, &mut buf)?;
             }
             for spool in &mut self.levels[i].spools {
                 spool.seek(SeekFrom::Start(0))?;
-                std::io::copy(spool, &mut self.file)?;
+                copy_buffered(spool, &mut dst, &mut buf)?;
             }
             // The level's temporary files are closed as soon as they are copied.
             self.levels[i].spools.clear();
+            self.levels[i].mask = None;
         }
-        self.file.flush()?;
-        self.file.get_mut().finish()?;
+        dst.finish()?;
         Ok(())
+    }
+}
+
+/// Copies all remaining bytes from `src` to `dst` using the caller's reusable buffer.
+fn copy_buffered(src: &mut (impl std::io::Read + ?Sized), dst: &mut (impl Write + ?Sized), buf: &mut [u8]) -> std::io::Result<()> {
+    loop {
+        let n = match src.read(buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        dst.write_all(&buf[..n])?;
     }
 }
 
@@ -6535,20 +6761,25 @@ mod tests {
             }
             let before = cog.call_bytes(65 * 19, 65 * 19, 19, true);
             let bd = &cog.builds[0];
-            let shared = [(std::sync::Arc::downgrade(&bd.buf), bd.buf.len()), (std::sync::Arc::downgrade(&bd.mask), bd.mask.len())];
+            let shared: Vec<_> = bd
+                .slabs
+                .iter()
+                .map(|s| (std::sync::Arc::downgrade(&s.data), s.data.len()))
+                .chain(bd.mask_slabs.iter().map(|m| (std::sync::Arc::downgrade(&m.data), m.data.len())))
+                .collect();
             cog.builds[0].in_flight.push_back(job(shared));
             assert_eq!(cog.call_bytes(65 * 19, 65 * 19, 19, true), before, "the build's own rows and mask counted again");
-            // Rows the build has replaced, kept by two block rows: counted once, until they are done.
+            // Rows the build has dropped or coalesced, kept by two block rows: counted once, until they are done.
             let old = std::sync::Arc::new(RasterData::U8(vec![0; 1000]));
             let kept = || (std::sync::Arc::downgrade(&old), 1000);
-            cog.builds[0].in_flight.push_back(job([kept(), kept()]));
-            cog.builds[0].in_flight.push_back(job([kept(), kept()]));
+            cog.builds[0].in_flight.push_back(job(vec![kept(), kept()]));
+            cog.builds[0].in_flight.push_back(job(vec![kept(), kept()]));
             assert_eq!(cog.call_bytes(65 * 19, 65 * 19, 19, true), before.map(|b| b + 1000));
             drop(old);
             assert_eq!(cog.call_bytes(65 * 19, 65 * 19, 19, true), before);
             // Kept rows more than the address space holds refuse the call.
             let weak = std::sync::Arc::downgrade(&huge);
-            cog.builds[0].in_flight.push_back(job([(weak.clone(), usize::MAX), (weak, 0)]));
+            cog.builds[0].in_flight.push_back(job(vec![(weak.clone(), usize::MAX), (weak, 0)]));
         }
         assert!(matches!(w.write_rows(&rest, 19, Some(&valid[65 * 16..])), Err(Error::ResourceLimit(_))));
         drop(huge);
@@ -6604,12 +6835,15 @@ mod tests {
             matches!(released.recv_timeout(std::time::Duration::from_secs(60)), Err(std::sync::mpsc::RecvTimeoutError::Timeout))
         });
         is_locked.recv().unwrap();
-        // The first block row starts, reading the level's rows, then the level appends the next ones
-        // to the rows later blocks read, in a new buffer: the block row keeps the first rows alone.
-        give(&mut cog, 0..first.end);
+        // Split the first block row's input across `second.start`: once block row 0 spawns and
+        // `next_y` advances, the prefix slab `0..second.start` is dropped as spent from `slabs`
+        // and kept alive solely by the in-flight job, while `second.start..first.end` remains
+        // shared with `slabs` (and is not double-counted).
+        give(&mut cog, 0..second.start);
+        give(&mut cog, second.start..first.end);
         give(&mut cog, first.end..second.end - 1);
         assert_eq!(cog.builds[0].in_flight.len(), 1);
-        let kept = first.end * cols * (2 + usize::from(masked));
+        let kept = second.start * cols * (2 + usize::from(masked));
         let next = rows - (second.end - 1);
         let check = |cog: &CogWriter| cog.call_bytes(next * cols * 2, next * cols * usize::from(masked), next, false);
         let with = check(&cog);
@@ -6619,7 +6853,7 @@ mod tests {
         // Released, unless the thread holding the block rows already let them go.
         let _ = release.send(());
         assert!(!holder.join().unwrap(), "a call waited for the block row held, let go after 60 s");
-        assert_eq!(with, without.map(|bytes| bytes + kept), "{} rows kept, masked: {masked}", first.end);
+        assert_eq!(with, without.map(|bytes| bytes + kept), "{} rows kept, masked: {masked}", second.start);
         give(&mut cog, second.end - 1..rows);
         cog.finish().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), encode(&raster, &opts).unwrap());
@@ -6663,7 +6897,7 @@ mod tests {
         // Refused for kept rows of more than the address space holds: no row taken.
         let huge = std::sync::Arc::new(RasterData::F32(Vec::new()));
         let weak = std::sync::Arc::downgrade(&huge);
-        let job = BlockRowJob { rows: 0, result: std::sync::mpsc::sync_channel(1).1, holds: [(weak.clone(), usize::MAX), (weak, 0)] };
+        let job = BlockRowJob { rows: 0, result: std::sync::mpsc::sync_channel(1).1, holds: vec![(weak.clone(), usize::MAX), (weak, 0)] };
         cog(&mut w).builds[0].in_flight.push_back(job);
         assert!(matches!(w.write_rows(&slab(), 16, Some(&valid)), Err(Error::ResourceLimit(_))));
         assert_eq!(w.rows_written(), 0);
@@ -6696,7 +6930,7 @@ mod tests {
         // Refused as failed before it is checked for memory, on every target: not for the kept rows
         // of more than the address space holds.
         let weak = std::sync::Arc::downgrade(&huge);
-        let job = BlockRowJob { rows: 0, result: std::sync::mpsc::sync_channel(1).1, holds: [(weak.clone(), usize::MAX), (weak, 0)] };
+        let job = BlockRowJob { rows: 0, result: std::sync::mpsc::sync_channel(1).1, holds: vec![(weak.clone(), usize::MAX), (weak, 0)] };
         cog(&mut w).builds[0].in_flight.push_back(job);
         assert!(refused(cog(&mut w).write_rows_masked(slab(), 16, Some(valid.clone()))));
         assert!(refused(w.finish()));
@@ -6748,13 +6982,12 @@ mod tests {
         let (values, masks) = (65 * 19, 65 * 19);
         let given = cog.call_bytes(values, masks, 19, false).unwrap();
         assert_eq!(cog.call_bytes(values, masks, 19, true), Some(given + values + masks));
-        // Each byte of the rows given counts for the rows and for the copy the overview build reading
-        // them makes.
-        assert_eq!(cog.call_bytes(2 * values, 2 * masks, 19, false), Some(given + 2 * (values + masks)));
+        // Overview builds share the given slab via Arc without copying until coalescing.
+        assert_eq!(cog.call_bytes(2 * values, 2 * masks, 19, false), Some(given + values + masks));
         // Kept rows of more than the address space holds refuse the next call.
         let huge = std::sync::Arc::new(RasterData::U8(Vec::new()));
         let weak = std::sync::Arc::downgrade(&huge);
-        let job = BlockRowJob { rows: 0, result: std::sync::mpsc::sync_channel(1).1, holds: [(weak.clone(), usize::MAX), (weak, 0)] };
+        let job = BlockRowJob { rows: 0, result: std::sync::mpsc::sync_channel(1).1, holds: vec![(weak.clone(), usize::MAX), (weak, 0)] };
         cog.builds[0].in_flight.push_back(job);
         let (rest, rest_mask) = give(16..35);
         assert!(matches!(cog.write_rows_masked(rest.clone(), 19, Some(rest_mask.clone())), Err(Error::ResourceLimit(_))));
@@ -6763,6 +6996,62 @@ mod tests {
         cog.write_rows_masked(rest, 19, Some(rest_mask)).unwrap();
         cog.finish().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), encode(&raster, &opts).unwrap());
+    }
+
+    /// Zero-copy slab sharing and small-slab coalescing in `CogWriter` match whole-raster `encode`
+    /// byte for byte across aligned, unaligned, one-row coalesced, multi-band, and masked writes.
+    #[test]
+    fn cog_writer_zero_copy_slabs_and_coalescing_match_encode() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (130, 145);
+        // Float32 with nodata (exercises try_cubic_f32_block + LZW + ChunkScratch reuse).
+        let nodata = -9999.0f64;
+        let f32_vals: Vec<f32> = (0..cols * rows)
+            .map(|i| {
+                let (r, c) = (i / cols, i % cols);
+                if (r + c) % 11 == 0 || r < 3 || (60..66).contains(&r) { nodata as f32 } else { (r as f32 * 1.25) + (c as f32 * 0.375) }
+            })
+            .collect();
+        let f32_cfg = wbraster::RasterConfig { cols, rows, bands: 1, nodata, data_type: DataType::F32, ..Default::default() };
+        let f32_raster = Raster::from_data_native(f32_cfg, RasterData::F32(f32_vals)).unwrap();
+        let f32_opts =
+            TiffOptions { cog: true, compression: Compression::Lzw, tile_size: Some(64), nodata: Some(nodata), ..Default::default() };
+        let expected_f32 = encode(&f32_raster, &f32_opts).unwrap();
+        for step in [64usize, 37, 5, 1] {
+            let path = dir.path().join(format!("f32_step_{step}.tif"));
+            let mut w = CogWriter::create(path.to_str().unwrap(), &f32_raster, &f32_opts).unwrap();
+            let mut y = 0;
+            while y < rows {
+                let n = step.min(rows - y);
+                w.write_rows(slice_rows(&f32_raster.data, rows, y..y + n, cols, 1), n).unwrap();
+                y += n;
+            }
+            w.finish().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), expected_f32, "f32 step {step}");
+        }
+
+        // Multi-band masked Float32 with coalescing small slabs (step = 1 and step = 19).
+        let mb_vals: Vec<f32> = (0..2 * cols * rows).map(|i| ((i * 17) % 503) as f32 * 0.5).collect();
+        let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 9 == 0 { 0 } else { 255 }).collect();
+        let mb_cfg = wbraster::RasterConfig { cols, rows, bands: 2, data_type: DataType::F32, ..Default::default() };
+        let mb_raster = Raster::from_data_native(mb_cfg, RasterData::F32(mb_vals)).unwrap();
+        let mb_opts =
+            TiffOptions { cog: true, compression: Compression::Lzw, tile_size: Some(64), mask: Some(mask.clone()), ..Default::default() };
+        let expected_mb = encode(&mb_raster, &mb_opts).unwrap();
+        for step in [64usize, 19, 1] {
+            let path = dir.path().join(format!("mb_step_{step}.tif"));
+            let mut w = CogWriter::create(path.to_str().unwrap(), &mb_raster, &mb_opts).unwrap();
+            let mut y = 0;
+            while y < rows {
+                let n = step.min(rows - y);
+                let slab = slice_rows(&mb_raster.data, rows, y..y + n, cols, 2);
+                let m = mask[y * cols..(y + n) * cols].to_vec();
+                w.write_rows_masked(slab, n, Some(m)).unwrap();
+                y += n;
+            }
+            w.finish().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), expected_mb, "masked multiband step {step}");
+        }
     }
 
     /// A call giving the writer its rows is checked once the rows of tiles compressed since the last
