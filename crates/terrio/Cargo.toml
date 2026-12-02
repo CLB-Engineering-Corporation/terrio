@@ -510,3 +510,7 @@ path = "tests/zonal_scoped_options.rs"
 name = "lzw_write_reuse"
 path = "tests/lzw_write_reuse.rs"
 required-features = ["geotiff"]
+
+[[example]]
+name = "streaming_cog_benchmark"
+required-features = ["geotiff"]
