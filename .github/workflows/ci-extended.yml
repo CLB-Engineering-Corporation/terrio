@@ -1,5 +1,7 @@
 name: CI (npm and conformance)
 
+# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
+
 # The slowest Linux jobs: the npm package as the release builds it and the comparison scripts with
 # GDAL, laspy and PDAL (about half an hour each), and the HEC-RAS files of a public corpus compared
 # with h5py. They run on every push to main and, for pull requests, on demand only, by hand
@@ -31,7 +33,8 @@ env:
 jobs:
   # The jobs the labels or the manual run ask for.
   pick:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     outputs:
       npm: ${{ steps.pick.outputs.npm }}
       conformance: ${{ steps.pick.outputs.conformance }}
@@ -70,7 +73,7 @@ jobs:
     concurrency:
       group: ci-extended-npm-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@v7
       # The threaded and memory64 modules rebuild the standard library (with atomics; for wasm64):
@@ -151,13 +154,14 @@ jobs:
     concurrency:
       group: ci-extended-conformance-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: mamba-org/setup-micromamba@v3
         with:
+          micromamba-binary-path: ${{ runner.temp }}/micromamba-bin/micromamba
           environment-name: gdal
           # As in ci.yml's real-data job: the two share the cached environment.
           create-args: gdal=3.12.2 libgdal-core=3.12.2 proj=9.8.1 libgdal-arrow-parquet libgdal-jp2openjpeg libgdal-netcdf libgdal-hdf5 libgdal-grib numpy pip pytest maturin pyproj pdal laspy lazrs-python pyarrow geopandas shapely
@@ -225,7 +229,7 @@ jobs:
     concurrency:
       group: ci-extended-hecras-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     env:
       CORPUS_REPO: gpt-cmdr/ras-hdf-test-corpus
       CORPUS_TAG: v1.0.1

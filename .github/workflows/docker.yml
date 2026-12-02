@@ -35,6 +35,8 @@ env:
 
 jobs:
   build:
+    # The CLB Slurm image has no Docker daemon.
+    if: github.repository == 'opengeos/terrio'
     name: build (${{ matrix.platform.arch }})
     runs-on: ${{ matrix.platform.os }}
     strategy:
@@ -99,7 +101,7 @@ jobs:
 
   merge:
     needs: [build]
-    if: github.event_name != 'pull_request' && inputs.push
+    if: github.repository == 'opengeos/terrio' && github.event_name != 'pull_request' && inputs.push
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -1,5 +1,7 @@
 name: Claude Code Review
 
+# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
+
 # Uses pull_request_target so the workflow has access to repository secrets
 # (CLAUDE_CODE_OAUTH_TOKEN) even for PRs opened from forks. This is safe here
 # because the job only reads the diff and posts comments. It never installs
@@ -192,7 +194,7 @@ jobs:
          github.event.label.name == 'perf-regression')) ||
       github.event_name == 'workflow_dispatch'
 
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     timeout-minutes: 30
     permissions:
       contents: read

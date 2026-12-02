@@ -1,5 +1,7 @@
 name: docs
 
+# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
+
 on:
   push:
     branches: [main]
@@ -20,7 +22,8 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7

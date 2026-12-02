@@ -30,6 +30,8 @@ jobs:
   # Only Rust sources, build scripts, manifests and build settings change instruction counts. When the file list is
   # unavailable, it runs.
   files:
+    # The CLB Slurm image has no Valgrind or privileged apt.
+    if: github.repository == 'opengeos/terrio'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
@@ -63,7 +65,7 @@ jobs:
   # commit runs only its own side; the same run saves the dependency build for pull requests.
   bench:
     needs: files
-    if: needs.files.outputs.run == 'true'
+    if: github.repository == 'opengeos/terrio' && needs.files.outputs.run == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -142,7 +144,7 @@ jobs:
 
   comment:
     needs: bench
-    if: github.event_name == 'pull_request'
+    if: github.repository == 'opengeos/terrio' && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

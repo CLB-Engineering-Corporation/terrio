@@ -1,5 +1,7 @@
 name: Claude autofix
 
+# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
+
 # A maintainer labels a pull request `claude-autofix` and Claude brings it up to date:
 #   1. If the pull request conflicts with its base branch, the base is merged in and Claude
 #      resolves the conflicts, as a merge commit.
@@ -74,7 +76,7 @@ jobs:
       github.event.label.name == 'claude-autofix' &&
       github.event.sender.type != 'Bot' &&
       github.event.pull_request.state == 'open'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     outputs:
       login: ${{ steps.who.outputs.login }}
       id: ${{ steps.who.outputs.id }}
@@ -133,7 +135,7 @@ jobs:
   fix:
     name: Merge the base and fix review comments
     needs: gate
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     timeout-minutes: 90
     permissions:
       contents: read
@@ -643,7 +645,7 @@ jobs:
     name: Push and reply
     needs: fix
     if: needs.fix.outputs.work == 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     permissions:
       contents: read
       pull-requests: write
@@ -791,7 +793,7 @@ jobs:
     name: Remove the label
     needs: [gate, fix, push]
     if: always() && github.event.label.name == 'claude-autofix'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     permissions:
       issues: write
       pull-requests: write

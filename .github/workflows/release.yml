@@ -1,5 +1,7 @@
 name: Release
 
+# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
+
 # On version tags, publishes Python wheels and a source distribution to PyPI and WebAssembly to
 # npm, and attaches the Pyodide wheel and command-line binaries to the GitHub release. Both
 # registries use trusted publishing: no API tokens are stored, each registry trusts this workflow
@@ -24,7 +26,7 @@ jobs:
   github-release:
     # Once the packages are on PyPI, so that a release never announces a version that is not.
     needs: [build, publish]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
@@ -61,8 +63,8 @@ jobs:
   homebrew:
     # The cask, once the release's binaries and checksums are on GitHub.
     needs: [github-release]
-    # Final releases only: the cask's renderer refuses a pre-release, which the tap must not offer.
-    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    # Final releases only. The full cask matrix requires upstream's runners.
+    if: github.repository == 'opengeos/terrio' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     uses: ./.github/workflows/homebrew.yml
     with:
       version: ${{ github.ref_name }}
@@ -79,9 +81,10 @@ jobs:
     uses: ./.github/workflows/docker.yml
 
   publish:
+    # The PyPI publisher runs as a Docker action.
     needs: [build]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.repository == 'opengeos/terrio' && startsWith(github.ref, 'refs/tags/v')
     environment: pypi
     permissions:
       id-token: write
@@ -107,7 +110,7 @@ jobs:
   # release-dry-run.yml does, so a tag fails here only for a real packaging or build error. The
   # wheels, the npm package and the command-line binaries are unaffected.
   crates:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
@@ -126,7 +129,7 @@ jobs:
           cargo build --locked -p terrio-crs -p terrio -p terrio-cli
 
   npm:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     if: startsWith(github.ref, 'refs/tags/v')
     environment: npm
     permissions:

@@ -38,6 +38,8 @@ permissions:
 
 jobs:
   render:
+    # Cask installation and publication are upstream release checks.
+    if: github.repository == 'opengeos/terrio'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.render.outputs.version }}
@@ -66,14 +68,14 @@ jobs:
           path: tap/Casks/terrio.rb
 
   test:
+    if: github.repository == 'opengeos/terrio'
     name: test (${{ matrix.os }})
     needs: [render]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # CLB fork: no macOS runners outside opengeos/terrio (the fork's CI never runs macOS).
-        os: ${{ github.repository == 'opengeos/terrio' && fromJSON('["macos-latest", "macos-15-intel", "ubuntu-latest", "ubuntu-24.04-arm"]') || fromJSON('["ubuntu-latest", "ubuntu-24.04-arm"]') }}
+        os: [macos-latest, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm]
     steps:
       # Pinned to a commit, as this job gates the one that publishes.
       - uses: Homebrew/actions/setup-homebrew@61b401267256bb9c047d6d1481b176d5772a0ba7 # 2026.11.23.1
@@ -113,7 +115,7 @@ jobs:
     name: Push to the tap
     needs: [render, test]
     # Only from trusted refs, as this job holds the tap's key.
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.repository == 'opengeos/terrio' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     concurrency:
       group: homebrew-tap

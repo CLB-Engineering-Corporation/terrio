@@ -48,6 +48,8 @@ permissions:
 
 jobs:
   aur:
+    # AUR publication uses a Docker action; the CLB runner image has no Docker daemon.
+    if: github.repository == 'opengeos/terrio'
     name: AUR (${{ matrix.package }})
     runs-on: ubuntu-latest
     strategy:
@@ -100,6 +102,8 @@ jobs:
           allow_empty_commits: false
 
   copr:
+    # The CLB runner image cannot install the RPM tooling with privileged apt.
+    if: github.repository == 'opengeos/terrio'
     name: Fedora COPR
     runs-on: ubuntu-latest
     concurrency:

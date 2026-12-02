@@ -1,5 +1,7 @@
 name: Claude fix main CI
 
+# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
+
 # When a CI workflow fails on a push to main, Claude diagnoses the failure and either:
 #   - fix:   writes a fix with a regression test, opened as a pull request labelled `ci-fix`
 #            (plus the ci:* labels that make the pull request rerun the label-gated jobs that
@@ -58,7 +60,7 @@ jobs:
       github.event.workflow_run.conclusion == 'failure'
       && github.event.workflow_run.event == 'push'
       && github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     timeout-minutes: 10
     permissions: {}
     outputs:
@@ -121,7 +123,7 @@ jobs:
     name: File an issue
     needs: gate
     if: needs.gate.outputs.action == 'issue'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     timeout-minutes: 10
     permissions: {}
     steps:
@@ -140,7 +142,7 @@ jobs:
     name: Diagnose and fix
     needs: gate
     if: needs.gate.outputs.action == 'fix'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     timeout-minutes: 150
     permissions:
       contents: read
@@ -335,7 +337,7 @@ jobs:
   publish:
     name: Publish the result
     needs: fix
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     timeout-minutes: 15
     permissions: {}
     # The push token is given only to the steps that call GitHub, not to those that read Claude's
@@ -451,7 +453,7 @@ jobs:
     name: Report a failed attempt
     needs: [gate, fix, publish]
     if: always() && needs.gate.outputs.action == 'fix' && (needs.fix.result != 'success' || needs.publish.result != 'success')
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     timeout-minutes: 10
     permissions: {}
     steps:

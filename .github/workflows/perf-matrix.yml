@@ -1,5 +1,7 @@
 name: perf matrix
 
+# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
+
 # The performance matrix of scripts/perf_matrix.py on one GitHub runner: a pull request's terrio,
 # its base branch's terrio and GDAL read every case in turn, so the comment gives the pull
 # request's time against the base and against GDAL, measured on the same machine. Started by a
@@ -40,7 +42,7 @@ jobs:
         (github.event.comment.author_association == 'OWNER' ||
          github.event.comment.author_association == 'MEMBER' ||
          github.event.comment.author_association == 'COLLABORATOR'))
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     cache-mode: none
     permissions:
       contents: read
@@ -68,7 +70,7 @@ jobs:
       base: ${{ steps.req.outputs.base }}
       fixture_key: ${{ steps.fixtures.outputs.cache-primary-key }}
       base_key: ${{ steps.basebuild.outputs.cache-primary-key }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     timeout-minutes: 340
     permissions:
       contents: read
@@ -104,6 +106,7 @@ jobs:
           { echo "formats=$formats"; echo "formats_json=[${json%,}]"; echo "args=${rest[*]}"; echo "head=$head"; echo "base=$base"; } >> "$GITHUB_OUTPUT"
           echo "pull request #$PR at $head against $base_ref at $base: $formats ${rest[*]}"
       - name: Reclaim runner disk
+        if: github.repository == 'opengeos/terrio'
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v7
         with:
@@ -113,6 +116,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: mamba-org/setup-micromamba@v3
         with:
+          micromamba-binary-path: ${{ runner.temp }}/micromamba-bin/micromamba
           environment-name: perf
           # The GDAL of the matrix's published runs; pyogrio and PyArrow for GeoParquet and FlatGeobuf,
           # zarr-python for the Zarr fixtures.
@@ -166,7 +170,7 @@ jobs:
     concurrency:
       group: perf-matrix-run-${{ github.event.issue.number || inputs.pr }}-${{ matrix.format }}
       cancel-in-progress: true
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     timeout-minutes: 340
     cache-mode: read
     permissions:
@@ -178,6 +182,7 @@ jobs:
       CARGO_INCREMENTAL: 0
     steps:
       - name: Reclaim runner disk
+        if: github.repository == 'opengeos/terrio'
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v7
         with:
@@ -192,6 +197,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: mamba-org/setup-micromamba@v3
         with:
+          micromamba-binary-path: ${{ runner.temp }}/micromamba-bin/micromamba
           environment-name: perf
           # The GDAL of the matrix's published runs; pyogrio and PyArrow for GeoParquet and FlatGeobuf,
           # zarr-python for the Zarr fixtures.
@@ -253,7 +259,7 @@ jobs:
     cache-mode: none
     needs: [prepare, run]
     if: always() && needs.prepare.result == 'success' && needs.run.result != 'cancelled'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     permissions:
       actions: read
       issues: write

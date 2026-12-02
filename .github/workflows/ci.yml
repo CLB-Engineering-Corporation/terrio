@@ -1,5 +1,7 @@
 name: CI
 
+# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
+
 on:
   push:
     branches: [main]
@@ -26,7 +28,8 @@ jobs:
   # requests unless they change only documentation, the npm package's JavaScript (js/, tested by
   # the wasm job) or other workflows. When the file list is unavailable, it runs.
   changes:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     permissions:
       pull-requests: read
     outputs:
@@ -43,7 +46,7 @@ jobs:
             exit 0
           fi
           # The paths a file was renamed from count too.
-          if ! files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" -q '.[] | .filename, (.previous_filename // empty)'); then
+          if ! command -v gh >/dev/null || ! files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" -q '.[] | .filename, (.previous_filename // empty)'); then
             echo "real-data=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -67,10 +70,15 @@ jobs:
   # REUSE (https://reuse.software): every file states its copyright and licence, in an SPDX
   # header (files derived from other projects) or in REUSE.toml.
   reuse:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@v7
       - uses: fsfe/reuse-action@v6
+        if: github.repository == 'opengeos/terrio'
+      - name: Check REUSE without Docker
+        if: github.repository != 'opengeos/terrio'
+        run: uvx --from 'reuse[charset-normalizer]==6.2.0' reuse lint
 
   # Known vulnerabilities (RustSec advisories) in the crates Cargo.lock and fuzz/Cargo.lock (the
   # lockfile of the fuzz targets, a workspace of their own) pin, on every pull request and push:
@@ -78,8 +86,9 @@ jobs:
   # without failing it. It compiles nothing and fetches the advisory database on each run, so it has
   # no cache.
   audit:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: RustSec advisories
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -118,8 +127,9 @@ jobs:
   # versions of the root one: cp Cargo.lock fuzz/Cargo.lock, then
   # cargo update --manifest-path fuzz/Cargo.toml --workspace.
   fuzz:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Fuzz targets
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -133,8 +143,9 @@ jobs:
   # The npm package and the conformance report run in ci-extended.yml, on the same terms (labels
   # ci:npm, ci:conformance or ci:all).
   check:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     strategy:
       fail-fast: false
       matrix:
@@ -145,6 +156,7 @@ jobs:
       # start with less free space than Azure-hosted runners), losing their logs: a notice records
       # the space they started with. The toolchains removed are ones these jobs do not use.
       - name: Reclaim runner disk
+        if: github.repository == 'opengeos/terrio'
         run: |
           echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
@@ -169,14 +181,16 @@ jobs:
           if [ -d target ]; then du -sh target; else echo "no target directory"; fi
 
   gdal:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: GDAL backend (feature build)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@v7
       # Jobs have died of a full disk while compiling (especially on AWS-hosted runners, which
       # start with less free space than Azure-hosted runners), losing their logs: a notice records
       # the space they started with. The toolchains removed are ones these jobs do not use.
       - name: Reclaim runner disk
+        if: github.repository == 'opengeos/terrio'
         run: |
           echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
@@ -187,6 +201,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: mamba-org/setup-micromamba@v3
         with:
+          micromamba-binary-path: ${{ runner.temp }}/micromamba-bin/micromamba
           environment-name: gdal-backend
           # The GDAL the real-data job compares with, and the drivers the tests use.
           create-args: libgdal-core=${{ env.GDAL_REFERENCE_VERSION }} proj=9.8.1 libgdal-hdf4 libgdal-hdf5 libgdal-netcdf libgdal-kea
@@ -209,8 +224,9 @@ jobs:
       - run: cargo test -p terrio -p terrio-cli --features gdal
 
   msrv:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: MSRV (Rust 1.90)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@v7
       # The `rust-version` of Cargo.toml: keep the two in step. It is an input, not the action's ref,
@@ -233,8 +249,9 @@ jobs:
       - run: cargo test -p terrio-crs --locked --test projjson_key_order --test projjson_export --test projjson
 
   api-docs:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: API docs and packaging
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@v7
       - name: Catalog changes bump the version relative to the protected base
@@ -302,7 +319,8 @@ jobs:
           grep -qx data/esri.tsv.zst terrio-crs.list
 
   wasm:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -363,8 +381,9 @@ jobs:
   # The cargo features (see crates/terrio/Cargo.toml): each builds on its own, and so does the
   # core without them, natively and for WebAssembly.
   features:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Cargo features
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -479,8 +498,9 @@ jobs:
           echo "$(echo "$crates" | wc -l) crates"
 
   python:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: python (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     strategy:
       fail-fast: false
       matrix:
@@ -495,7 +515,8 @@ jobs:
         with:
           working-directory: python
           args: --release --out dist
-          manylinux: auto
+          # The CLB CI wheel is native because the Slurm image has no Docker daemon.
+          manylinux: ${{ github.repository == 'opengeos/terrio' && 'auto' || 'off' }}
           sccache: true
       - name: Install the wheel
         shell: bash
@@ -520,7 +541,7 @@ jobs:
   cog-sidecar-parity:
     name: external COG overview parity
     needs: python
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -546,13 +567,14 @@ jobs:
     name: real data vs GDAL
     needs: changes
     if: needs.changes.outputs.real-data == 'true'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@v7
       # This job builds the full workspace in debug mode, builds the Python wheel in release mode,
       # and installs a micromamba GDAL environment plus test data (~38 GB total). Reclaim unused
       # pre-installed toolchains so AWS-hosted runners do not run out of disk space.
       - name: Reclaim runner disk
+        if: github.repository == 'opengeos/terrio'
         run: |
           echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
@@ -561,6 +583,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: mamba-org/setup-micromamba@v3
         with:
+          micromamba-binary-path: ${{ runner.temp }}/micromamba-bin/micromamba
           environment-name: gdal
           # The reference for the raster and vector comparisons: GDAL 3.12.2 and PROJ 9.8.1 (the
           # EPSG points come from GDAL 3.13.3 and PROJ 9.9.0, below). rasterio comes from pip (with
