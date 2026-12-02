@@ -17,7 +17,7 @@ pub trait Pixel: Copy + Default + Send + Sync + PartialEq + 'static {
     #[inline]
     #[allow(clippy::chunks_exact_to_as_chunks)]
     fn put_le_slice(src: &[Self], out: &mut [u8]) {
-        debug_assert_eq!(out.len(), src.len() * Self::SIZE);
+        assert_eq!(out.len(), src.len() * Self::SIZE);
         for (d, v) in out.chunks_exact_mut(Self::SIZE).zip(src) {
             v.put_le(d);
         }
@@ -27,9 +27,11 @@ pub trait Pixel: Copy + Default + Send + Sync + PartialEq + 'static {
 #[cfg(target_endian = "little")]
 #[inline]
 unsafe fn copy_native_bytes<T: Copy>(src: &[T], out: &mut [u8]) {
-    debug_assert_eq!(out.len(), std::mem::size_of_val(src));
-    // SAFETY: Caller guarantees `T` has no padding bytes and host is little-endian.
-    let bytes = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), out.len()) };
+    let n = std::mem::size_of_val(src);
+    assert_eq!(out.len(), n);
+    // SAFETY: Caller guarantees `T` has no padding bytes and host is little-endian;
+    // `n == size_of_val(src)` bounds the slice to `src`'s valid initialized bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), n) };
     out.copy_from_slice(bytes);
 }
 
