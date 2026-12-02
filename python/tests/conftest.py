@@ -113,6 +113,7 @@ NEEDS_LINUX_MEMORY_LIMITS = {
 BIT_EXACT_ON_LINUX = {
     "test_alpha_reproject_parity.py::test_float32_bilinear_alpha_matches_rasterio",
     "test_cog_overview_scenarios.py::test_cog_overview_scenarios_are_gdals",
+    "test_cog_overview_scenarios.py::test_streamed_cog_overviews_match_gdal_across_block_rows",
     "test_cog_overviews.py::test_masked_build_overviews_are_gdals",
     "test_cog_overviews.py::test_masked_overviews_are_gdals",
     "test_cog_overviews.py::test_overviews_are_gdals",

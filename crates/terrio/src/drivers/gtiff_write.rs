@@ -3888,6 +3888,18 @@ impl GeoTiffWriter {
         }
     }
 
+    /// Appends rows in the layout of [`Self::write_rows`], transferring ownership of their
+    /// storage. A streaming COG can pass it to tile compression without first copying it.
+    ///
+    /// # Errors
+    /// The same validation and failure rules as [`Self::write_rows`] apply.
+    pub fn write_rows_owned(&mut self, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
+        match &mut self.inner {
+            RowWriter::Tiff(t) => t.write_rows(&data, rows, mask.as_deref()),
+            RowWriter::Cog(c) => c.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).write_rows_masked(data, rows, mask),
+        }
+    }
+
     /// The tiles of a tiled GeoTIFF, which [`Self::write_tile`] writes in any order; `None` for
     /// strips and COGs.
     pub fn tile_grid(&self) -> Option<TileGrid> {
@@ -4720,9 +4732,8 @@ type CogImages = (Image, Option<Image>);
 
 /// An overview level of a [`CogWriter`] being computed from the level it is resampled from: the
 /// rows of that level its next blocks need (`buf_rows` rows from `buf_row0`, band after band, and
-/// their mask when the COG has one), and its next row. With a mask, the rows and the mask are
-/// shared with the block rows being computed from them, and the first `spent` rows, which no later
-/// block reads, are left out when rows are next appended.
+/// their mask when the COG has one), and its next row. In-flight block rows share these buffers.
+/// The first `spent` rows, which no later block reads, are left out when rows are next appended.
 struct CogBuild {
     level: usize,
     src: usize,
@@ -4730,14 +4741,14 @@ struct CogBuild {
     buf: std::sync::Arc<RasterData>,
     buf_row0: usize,
     buf_rows: usize,
-    /// With a mask, the first rows held that no later block reads: left out when rows are next
-    /// appended (a block row being computed may still read them until then).
+    /// The first rows held that no later block reads: left out when rows are next appended
+    /// (a block row being computed may still read them until then).
     spent: usize,
     next_y: usize,
     /// The mask of the rows (`RasterData::U8`, empty without a mask).
     mask: std::sync::Arc<RasterData>,
     mask_plan: gdal_overview::Plan,
-    /// Block rows being computed on the thread pool (a COG with a mask's), in order.
+    /// Block rows being computed on the thread pool, in order.
     #[cfg(not(target_family = "wasm"))]
     in_flight: std::collections::VecDeque<BlockRowJob>,
 }
@@ -4819,10 +4830,8 @@ pub(crate) struct CogWriter {
 #[cfg(not(target_family = "wasm"))]
 const COG_IN_FLIGHT: usize = 3;
 
-/// The most block rows of one overview level a [`CogWriter`] with a mask computes at once on the
-/// thread pool, while the calling thread gives the next rows and the other levels compute theirs.
-/// Each holds the rows it is resampled from and its working buffers, which more at once would
-/// multiply for little time saved.
+/// The most block rows of one overview level a [`CogWriter`] leaves in flight between submissions.
+/// Submitting another waits for the oldest, so input slabs and working buffers stay bounded.
 #[cfg(not(target_family = "wasm"))]
 const COG_BLOCK_ROWS_IN_FLIGHT: usize = 1;
 
@@ -5070,8 +5079,8 @@ impl CogWriter {
     }
 
     /// Adds `rows` rows to level `i`: resampled into the levels computed from it as soon as their
-    /// next blocks' rows are in (with a mask, on the thread pool, alongside the next rows and the
-    /// other levels' block rows, each added to its level in turn), and compressed by rows of tiles.
+    /// next blocks' rows are in (on the same thread pool as compression on native builds), and
+    /// compressed by rows of tiles. Block rows are added to their level in order.
     fn push(&mut self, i: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
         let bands = self.bands;
         let (cols, done) = {
@@ -5094,7 +5103,7 @@ impl CogWriter {
                 continue;
             }
             let bd = &mut self.builds[b];
-            // The rows held that later blocks read, then the new ones (without a mask, every row held).
+            // The rows later blocks read, then the new ones.
             let live = bd.buf_rows - bd.spent;
             let appended = if live == 0 { data.clone() } else { append_rows(&bd.buf, bd.buf_rows, bd.spent, &data, rows, cols, bands)? };
             bd.buf = std::sync::Arc::new(appended);
@@ -5118,11 +5127,8 @@ impl CogWriter {
                     break;
                 }
                 let compute = self.block_row_job(b, mask.is_some());
-                // With a mask, a block row is about three times the work (the image's weighted by the
-                // mask, and the mask's own): on the thread pool, while the next rows are given. Without
-                // one, the calling thread keeps up with it here, before its rows are dropped, as before.
                 #[cfg(not(target_family = "wasm"))]
-                let here = if mask.is_some() {
+                {
                     let bd = &self.builds[b];
                     let holds = [
                         (std::sync::Arc::downgrade(&bd.buf), bd.buf.len() * self.data_type.size_bytes()),
@@ -5137,27 +5143,16 @@ impl CogWriter {
                         let _ = tx.send(compute());
                     });
                     self.builds[b].in_flight.push_back(BlockRowJob { rows: n, result: rx, holds });
-                    None
-                } else {
-                    Some(compute())
-                };
-                #[cfg(target_family = "wasm")]
-                let here = Some(compute());
+                }
                 let bd = &mut self.builds[b];
                 bd.next_y += n;
-                // The rows no later block reads: with a mask, left out when rows are next appended (a
-                // block row being computed may still read the rows held); without, dropped now.
+                // Queued jobs keep their input. Omit spent rows from the next append in one copy.
                 let keep = bd.plan.first_row(bd.next_y).clamp(bd.buf_row0, bd.buf_row0 + bd.buf_rows);
-                if mask.is_some() {
-                    bd.spent = keep - bd.buf_row0;
-                } else if keep > bd.buf_row0 {
-                    let drop = keep - bd.buf_row0;
-                    bd.buf = std::sync::Arc::new(slice_rows(&bd.buf, bd.buf_rows, drop..bd.buf_rows, cols, bands));
-                    bd.buf_rows -= drop;
-                    bd.buf_row0 = keep;
-                }
-                if let Some((out, next_mask)) = here {
-                    let level = self.builds[b].level;
+                bd.spent = keep - bd.buf_row0;
+                #[cfg(target_family = "wasm")]
+                {
+                    let level = bd.level;
+                    let (out, next_mask) = compute();
                     self.push(level, out, n, next_mask)?;
                 }
                 #[cfg(not(target_family = "wasm"))]
@@ -5375,10 +5370,7 @@ impl CogWriter {
     /// rows of tiles; the overview block rows computed meanwhile, with their working buffers, and
     /// added to the next levels; and the rows of tiles being compressed: their compressed chunks, the
     /// chunks being compressed with their encoders' memory, and the scratch each thread that deflates
-    /// keeps. With a mask, the block rows are computed on the thread pool while the next rows are
-    /// given, and the rows they keep that the builds no longer do count too. Without one, the calling
-    /// thread computes them one at a time, and each build copies the rows later blocks read after
-    /// each block row.
+    /// keeps. Count input buffers still held by queued block rows after a build replaces them.
     fn call_bytes(&self, data: usize, mask: usize, rows: usize, borrowed: bool) -> Option<usize> {
         // Saturating: a term at `usize::MAX` is more than the address space holds.
         let sum = |parts: &[usize]| parts.iter().fold(0usize, |total, n| total.saturating_add(*n));
@@ -5401,9 +5393,6 @@ impl CogWriter {
         // A block row of a level: its rows of every band, and of the mask when the COG has one.
         let output = |b: &CogBuild| b.plan.rows(0).0.saturating_mul(b.plan.dst.0).saturating_mul(self.bands * size + usize::from(masked));
         let mut work = Vec::new();
-        // Without a mask, the most rows a build appends in the call: copied again after a block row,
-        // with the rows later blocks read (the build's own rows count above).
-        let mut appended = 0;
         for b in &self.builds {
             terms.push(b.kept());
             // The block rows of the level the build reads, added to it: copied, joined and cut.
@@ -5411,7 +5400,6 @@ impl CogWriter {
             if let Some(from) = from {
                 terms.push(output(from).saturating_mul(3));
             }
-            appended = appended.max(from.map_or(new, output));
             let image = b.plan.block_row_bytes(self.bands, self.data_type);
             work.push(if masked {
                 let own = !self.mask_without_dataset || b.src == 0;
@@ -5421,9 +5409,12 @@ impl CogWriter {
             });
         }
         let largest_work = work.iter().copied().max().unwrap_or(0);
-        // With a mask, a block row of each level being computed, and a second of the level waiting for
-        // one; without, the block row the calling thread computes, and the rows a build copies after it.
-        terms.extend(if masked { [sum(&work), largest_work] } else { [largest_work, appended] });
+        // One block row per level, plus the second of the level submitting before it waits.
+        #[cfg(not(target_family = "wasm"))]
+        terms.extend([sum(&work), largest_work]);
+        // A synchronous block row releases its work buffers before passing its output onward.
+        #[cfg(target_family = "wasm")]
+        terms.push(largest_work);
         // The rows of tiles being compressed (`COG_IN_FLIGHT` + 1 at most at once; on WebAssembly,
         // one), each with its rows and its tiles: those still compressed at the call, those of the
         // rows given that `push` compresses (whole rows of tiles, or all of them with the last rows;
@@ -6578,18 +6569,26 @@ mod tests {
     #[test]
     #[cfg(not(target_family = "wasm"))]
     fn a_block_row_being_computed_counts_the_rows_it_keeps_in_the_next_call() {
+        for masked in [false, true] {
+            check_kept_overview_input(masked);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn check_kept_overview_input(masked: bool) {
         let (cols, rows) = (50, 600);
         let data = RasterData::U16((0..cols * rows).map(|i| (i % 1000) as u16).collect());
         let config = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
         let raster = Raster::from_data_native(config, data.clone()).unwrap();
-        let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 7 == 0 { 0 } else { 255 }).collect();
-        let opts = TiffOptions { cog: true, tile_size: Some(64), mask: Some(mask.clone()), ..Default::default() };
+        let mask = masked.then(|| (0..cols * rows).map(|i| if i % 7 == 0 { 0 } else { 255 }).collect::<Vec<u8>>());
+        let opts = TiffOptions { cog: true, tile_size: Some(64), mask: mask.clone(), ..Default::default() };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("held.tif");
         let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
         let give = |cog: &mut CogWriter, r: std::ops::Range<usize>| {
             let values = slice_rows(&data, rows, r.clone(), cols, 1);
-            cog.write_rows_masked(values, r.len(), Some(mask[r.start * cols..r.end * cols].to_vec())).unwrap();
+            let flags = mask.as_ref().map(|m| m[r.start * cols..r.end * cols].to_vec());
+            cog.write_rows_masked(values, r.len(), flags).unwrap();
         };
         // The source rows of the first overview's first two block rows.
         let plan = cog.builds[0].plan.clone();
@@ -6610,9 +6609,9 @@ mod tests {
         give(&mut cog, 0..first.end);
         give(&mut cog, first.end..second.end - 1);
         assert_eq!(cog.builds[0].in_flight.len(), 1);
-        let kept = first.end * cols * (2 + 1);
+        let kept = first.end * cols * (2 + usize::from(masked));
         let next = rows - (second.end - 1);
-        let check = |cog: &CogWriter| cog.call_bytes(next * cols * 2, next * cols, next, false);
+        let check = |cog: &CogWriter| cog.call_bytes(next * cols * 2, next * cols * usize::from(masked), next, false);
         let with = check(&cog);
         let jobs = std::mem::take(&mut cog.builds[0].in_flight);
         let without = check(&cog);
@@ -6620,7 +6619,7 @@ mod tests {
         // Released, unless the thread holding the block rows already let them go.
         let _ = release.send(());
         assert!(!holder.join().unwrap(), "a call waited for the block row held, let go after 60 s");
-        assert_eq!(with, without.map(|bytes| bytes + kept), "{} rows of values and mask kept", first.end);
+        assert_eq!(with, without.map(|bytes| bytes + kept), "{} rows kept, masked: {masked}", first.end);
         give(&mut cog, second.end - 1..rows);
         cog.finish().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), encode(&raster, &opts).unwrap());
@@ -7065,6 +7064,66 @@ mod tests {
                     std::fs::read(&p).unwrap() == whole,
                     "{cols}x{rows}x{bands} {t:?} planar {planar}, {method:?}, alpha {alpha}, rows by {step}"
                 );
+            }
+        }
+    }
+
+    /// The block-row scheduler preserves the GDAL overview kernels' bytes across edge blocks
+    /// and slabs for every sample type and resampler.
+    #[test]
+    fn streamed_cog_overviews_preserve_bytes_for_every_sample_type_and_resampler() {
+        let (cols, rows, bands) = (133, 281, 2);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streamed.tif");
+        for data_type in [
+            DataType::U8,
+            DataType::I8,
+            DataType::U16,
+            DataType::I16,
+            DataType::U32,
+            DataType::I32,
+            DataType::U64,
+            DataType::I64,
+            DataType::F32,
+            DataType::F64,
+        ] {
+            let n = cols * rows * bands;
+            let values = |i: usize| if i.is_multiple_of(7) { 0.0 } else { (i * 7 % 113 + 1) as f64 };
+            let data = match data_type {
+                DataType::U64 => RasterData::U64((0..n).map(|i| values(i) as u64 + (1 << 55)).collect()),
+                DataType::I64 => RasterData::I64((0..n).map(|i| values(i) as i64 - (1 << 55)).collect()),
+                _ => RasterData::from_f64_vec(data_type, (0..n).map(values).collect()),
+            };
+            let raster =
+                Raster::from_data_native(wbraster::RasterConfig { cols, rows, bands, data_type, ..Default::default() }, data.clone())
+                    .unwrap();
+            for method in [
+                Method::Nearest,
+                Method::Average,
+                Method::Rms,
+                Method::Bilinear,
+                Method::Cubic,
+                Method::CubicSpline,
+                Method::Lanczos,
+                Method::Mode,
+                Method::Gauss,
+            ] {
+                let opts = TiffOptions {
+                    compression: Compression::None,
+                    cog: true,
+                    tile_size: Some(64),
+                    source_block: Some((64, 64)),
+                    nodata: Some(0.0),
+                    cog_resampling: Some(method),
+                    ..Default::default()
+                };
+                let whole = encode(&raster, &opts).unwrap();
+                let mut writer = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
+                for (start, end) in [(0, 37), (37, 141), (141, rows)] {
+                    writer.write_rows(slice_rows(&data, rows, start..end, cols, bands), end - start).unwrap();
+                }
+                writer.finish().unwrap();
+                assert!(std::fs::read(&path).unwrap() == whole, "{data_type:?}, {method:?}");
             }
         }
     }
@@ -9596,6 +9655,46 @@ following conditions:
             check(&floats, 2, &with(&[("PREDICTOR", "3"), ("INTERLEAVE", "BAND")]), false);
             check(&ints, 1, &with(&[("PREDICTOR", "2")]), true);
             check(&bytes, 3, &with(&[("INTERLEAVE", "BAND")]), true);
+        }
+    }
+
+    #[test]
+    fn owned_rows_write_the_same_lzw_cog_as_borrowed_rows() {
+        let (cols, rows) = (69, 155);
+        let data = RasterData::F32((0..cols * rows).map(|i| if i % 19 == 0 { -9999.0 } else { (i % 113) as f32 / 7.0 }).collect());
+        let raster = Raster::from_data_native(
+            wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, nodata: -9999.0, ..Default::default() },
+            data.clone(),
+        )
+        .unwrap();
+        let mut header = crate::RasterDataset::new(raster, true);
+        header.raster.data = RasterData::F32(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owned.tif");
+        let validity: Vec<u8> = (0..cols * rows).map(|i| u8::from(i % 17 != 0)).collect();
+        for masked in [false, true] {
+            let options = crate::RasterWriteOptions {
+                driver: Some(crate::formats::RasterDriver::Cog),
+                compression: Some("LZW".into()),
+                creation_options: vec![("BLOCKSIZE".into(), "64".into())],
+                mask: masked.then(Vec::new),
+                ..Default::default()
+            };
+            let bytes = |owned: bool| {
+                let mut writer = GeoTiffWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
+                for (start, end) in [(0, 64), (64, 73), (73, rows)] {
+                    let slab = slice_rows(&data, rows, start..end, cols, 1);
+                    let mask = masked.then(|| &validity[start * cols..end * cols]);
+                    if owned {
+                        writer.write_rows_owned(slab, end - start, mask.map(<[u8]>::to_vec)).unwrap();
+                    } else {
+                        writer.write_rows(&slab, end - start, mask).unwrap();
+                    }
+                }
+                writer.finish().unwrap();
+                std::fs::read(&path).unwrap()
+            };
+            assert_eq!(bytes(true), bytes(false), "dataset mask: {masked}");
         }
     }
 

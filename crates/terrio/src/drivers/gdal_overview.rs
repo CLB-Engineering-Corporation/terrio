@@ -280,8 +280,8 @@ impl Plan {
             let (window, columns) = ((s.qn as usize).saturating_mul(ny), s.dst_n);
             // The window, its weights and work-type copy, and its row ranges (two `usize` a row); the
             // horizontal pass (`f64`) with its weights (`u8`); the columns' weights and spans
-            // (`convolution`'s `taps` weights and 16-byte span, or `average`'s 40-byte span, a
-            // column); the vertical pass (`f64`) and the values.
+            // (`convolution`'s `taps` weights, 16-byte span and 8-byte weight sum, or
+            // `average`'s 40-byte span, a column); the vertical pass (`f64`) and the values.
             let bytes = [
                 window.saturating_mul(size + 1 + work),
                 ny.saturating_mul(16),
@@ -1058,10 +1058,21 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
     let y_sw = if y_scale >= 1.0 { 1.0 } else { y_scale };
     let y_rad = radius / y_sw;
     let (xn, ny) = (a.cxn as usize, a.cyn as usize);
+    if a.mask.is_some_and(|mask| mask.iter().all(|&v| v == 0)) {
+        return vec![twork(nodata, T::SINGLE); dst_w * dst_h];
+    }
+    // Uniform full weights still need the masked arithmetic and its rounding.
+    // Work in Float64 with finite Float32 samples, so vectorizing the vertical
+    // pass keeps the same arithmetic, including exceptional-value handling.
+    let full_mask = T::FLOAT
+        && T::SINGLE
+        && method == Method::Cubic
+        && a.sdx == 0.0
+        && a.sdy == 0.0
+        && a.mask.is_some_and(|mask| mask.iter().all(|&v| v == 255))
+        && chunk.iter().all(|v| v.d().is_finite());
     // GDAL 3.13 skips NaN values of a masked floating-point chunk holding any.
-    let nan = a.nan_aware && T::FLOAT && a.mask.is_some() && chunk.iter().any(|v| v.d().is_nan());
-    let mut hf = vec![0.0f64; ny * dst_w];
-    let mut hm = if a.mask.is_some() { vec![0u8; ny * dst_w] } else { Vec::new() };
+    let nan = !full_mask && a.nan_aware && T::FLOAT && a.mask.is_some() && chunk.iter().any(|v| v.d().is_nan());
     let taps = (4.0 + 2.0 * x_rad.max(y_rad)) as usize + 8;
 
     // First pass: horizontal filter. The weights of each destination column are computed as
@@ -1071,6 +1082,7 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
     let less8 = x_rad < 4.0;
     let mut cols: Vec<(usize, usize)> = Vec::with_capacity(dst_w);
     let mut weights = vec![0.0f64; dst_w * taps];
+    let mut full_sums = if full_mask { Vec::with_capacity(dst_w) } else { Vec::new() };
     for xd in a.dx0..a.dx1 {
         let c = (xd as f64 + 0.5) * a.rx + a.sdx;
         let mut s0 = (c - x_rad + 0.5).floor() as i64;
@@ -1111,13 +1123,44 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
                 *v *= inv;
             }
         }
+        if full_mask {
+            // Same groups of four as the generic masked horizontal filter.
+            let (groups, tail) = w[..n].as_chunks::<4>();
+            let sum =
+                groups.iter().fold(0.0, |sum, group| sum + (group[0] * 255.0 + group[1] * 255.0 + group[2] * 255.0 + group[3] * 255.0));
+            full_sums.push(tail.iter().fold(sum, |sum, v| sum + v * 255.0));
+        }
         cols.push(((s0 - a.cx0) as usize, n));
     }
+    let full_mask = full_mask && full_sums.iter().all(|&sum| sum > 0.0);
+    if full_mask {
+        weights.iter_mut().for_each(|v| *v *= 255.0);
+    }
+    // A constant source block only needs one horizontal row. Vertical filtering
+    // still applies the original weights and rounds the result pixel by pixel.
+    let constant = full_mask
+        && chunk.first().is_some_and(|v| {
+            let bits = v.d().to_bits();
+            chunk.iter().all(|v| v.d().to_bits() == bits)
+        });
+    let horizontal_rows = if constant { 1 } else { ny };
+    let mut hf = vec![0.0f64; horizontal_rows * dst_w];
+    let mut hm = if a.mask.is_some() && !full_mask { vec![0u8; ny * dst_w] } else { Vec::new() };
     // GDAL's SSE2 code filters rows three at a time, then the last ones alone.
     let triples = ny / 3 * 3;
     // Each source row `r` filtered into `out` and, with a mask, its validity into `hrow`.
-    rows_in_pieces(&mut hf, a.mask.map(|_| hm.as_mut_slice()), dst_w, a.pieces, (), move |_, r, out, hrow| {
+    let mixed_mask = a.mask.is_some() && !full_mask;
+    rows_in_pieces(&mut hf, mixed_mask.then_some(hm.as_mut_slice()), dst_w, a.pieces, (), move |_, r, out, hrow| {
         let row = &chunk[r * xn..(r + 1) * xn];
+        if full_mask {
+            for (col, (o, &(off, n))) in out.iter_mut().zip(&cols).enumerate() {
+                let p = &row[off..off + n];
+                let w = &weights[col * taps..][..n];
+                let v = p.iter().zip(w).fold(0.0, |v, (p, w)| v + p.d() * w);
+                *o = v / full_sums[col];
+            }
+            return;
+        }
         match a.mask.zip(hrow) {
             None => {
                 for (col, (o, &(off, n))) in out.iter_mut().zip(&cols).enumerate() {
@@ -1196,7 +1239,24 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
             y += y_sw;
         }
         let base = (s0 - a.cy0) as usize * dst_w;
-        if a.mask.is_none() {
+        if full_mask {
+            let w = &w[..n];
+            let ws = w.iter().fold(0.0, |sum, v| sum + v);
+            if ws > 0.0 {
+                // Accumulate in tap order for each column, with contiguous source
+                // and destination accesses so the compiler can vectorize the row.
+                let (start, stride) = if constant { (0, 0) } else { (base, dst_w) };
+                for (tap, &weight) in w.iter().enumerate() {
+                    let src = &hf[start + tap * stride..][..dst_w];
+                    for (o, &v) in row.iter_mut().zip(src) {
+                        *o += v * weight;
+                    }
+                }
+                row.iter_mut().for_each(|v| *v = replace.apply(twork(*v / ws, T::SINGLE)));
+            } else {
+                row.fill(twork(nodata, T::SINGLE));
+            }
+        } else if a.mask.is_none() {
             if sum != 0.0 {
                 let inv = 1.0 / (mul * sum);
                 for v in w.iter_mut().take(n) {
@@ -2348,6 +2408,54 @@ mod tests {
         assert_eq!(nodata_mask(&RasterData::F64(vec![f64::NAN, 0.0]), f64::NAN), Some(vec![0, 255]));
         // About 0, only 0 is the nodata value.
         assert_eq!(nodata_mask(&RasterData::F64(vec![0.0, 1e-300, -0.0]), 0.0), Some(vec![0, 255, 0]));
+    }
+
+    #[test]
+    fn cubic_full_weights_keep_the_masked_convolution_rounding() {
+        let (sw, sh, dw, dh) = (65, 51, 33, 26);
+        let mut data: Vec<f32> = (0..sw * sh).map(|i| ((17 * i % 1009) as f32 - 505.0) / 9.0).collect();
+        data[sw * sh / 2 - 1] = f32::MAX;
+        data[sw * sh / 2] = -f32::MAX;
+        let mask = vec![255; data.len()];
+        let args = Args {
+            rx: sw as f64 / dw as f64,
+            ry: sh as f64 / dh as f64,
+            sdx: 0.0,
+            sdy: 0.0,
+            cx0: 0,
+            cxn: sw as i64,
+            cy0: 0,
+            cyn: sh as i64,
+            dx0: 0,
+            dx1: dw as i64,
+            dy0: 0,
+            dy1: dh as i64,
+            mask: Some(&mask),
+            nodata: Some(-9999.0),
+            dt: DataType::F32,
+            max: None,
+            nan_aware: true,
+            ovr: (dw as i64, dh as i64),
+            pieces: 1,
+        };
+        let full = convolution(Method::Cubic, &args, &data);
+        let mut partial = mask.clone();
+        // Force the general convolution. Only pixels whose support reaches the upper
+        // left corner can observe the different weight.
+        partial[0] = 128;
+        let general = convolution(Method::Cubic, &Args { mask: Some(&partial), ..args }, &data);
+        for (i, (&full, &general)) in full.iter().zip(&general).enumerate() {
+            if i % dw >= 3 || i / dw >= 3 {
+                assert_eq!(full.to_bits(), general.to_bits(), "pixel {i}");
+            }
+        }
+        let constant = vec![13.0f32; data.len()];
+        let full = convolution(Method::Cubic, &args, &constant);
+        let general = convolution(Method::Cubic, &Args { mask: Some(&partial), ..args }, &constant);
+        assert_eq!(full, general);
+        let empty = vec![0; mask.len()];
+        let invalid = convolution(Method::Cubic, &Args { mask: Some(&empty), ..args }, &data);
+        assert!(invalid.iter().all(|&v| v == -9999.0));
     }
 
     /// A row of blocks computed in pieces of its rows on the thread pool is the one computed in
