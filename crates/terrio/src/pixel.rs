@@ -13,6 +13,26 @@ pub trait Pixel: Copy + Default + Send + Sync + PartialEq + 'static {
     fn from_f64(v: f64) -> Self;
     /// Writes the sample's little-endian bytes into `out` (`SIZE` bytes).
     fn put_le(self, out: &mut [u8]);
+    /// Writes a slice of samples' little-endian bytes into `out` (`src.len() * SIZE` bytes).
+    #[inline]
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    fn put_le_slice(src: &[Self], out: &mut [u8]) {
+        assert_eq!(out.len(), src.len() * Self::SIZE);
+        for (d, v) in out.chunks_exact_mut(Self::SIZE).zip(src) {
+            v.put_le(d);
+        }
+    }
+}
+
+#[cfg(target_endian = "little")]
+#[inline]
+unsafe fn copy_native_bytes<T: Copy>(src: &[T], out: &mut [u8]) {
+    let n = std::mem::size_of_val(src);
+    assert_eq!(out.len(), n);
+    // SAFETY: Caller guarantees `T` has no padding bytes and host is little-endian;
+    // `n == size_of_val(src)` bounds the slice to `src`'s valid initialized bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), n) };
+    out.copy_from_slice(bytes);
 }
 
 macro_rules! int_pixel {
@@ -30,6 +50,12 @@ macro_rules! int_pixel {
             #[inline]
             fn put_le(self, out: &mut [u8]) {
                 out.copy_from_slice(&self.to_le_bytes());
+            }
+            #[cfg(target_endian = "little")]
+            #[inline]
+            fn put_le_slice(src: &[Self], out: &mut [u8]) {
+                // SAFETY: primitive integer types have no padding bytes.
+                unsafe { copy_native_bytes(src, out) };
             }
         }
     )*};
@@ -50,6 +76,12 @@ impl Pixel for f32 {
     fn put_le(self, out: &mut [u8]) {
         out.copy_from_slice(&self.to_le_bytes());
     }
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn put_le_slice(src: &[Self], out: &mut [u8]) {
+        // SAFETY: `f32` has no padding bytes.
+        unsafe { copy_native_bytes(src, out) };
+    }
 }
 
 impl Pixel for f64 {
@@ -65,6 +97,12 @@ impl Pixel for f64 {
     #[inline]
     fn put_le(self, out: &mut [u8]) {
         out.copy_from_slice(&self.to_le_bytes());
+    }
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn put_le_slice(src: &[Self], out: &mut [u8]) {
+        // SAFETY: `f64` has no padding bytes.
+        unsafe { copy_native_bytes(src, out) };
     }
 }
 

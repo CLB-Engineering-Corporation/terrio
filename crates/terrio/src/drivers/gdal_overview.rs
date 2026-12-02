@@ -451,6 +451,16 @@ pub(crate) trait Sample: Pixel {
     fn same(self, other: Self) -> bool {
         self == other
     }
+    /// Views a slice of `Self` as `&[f32]` when `Self` is `f32`, enabling zero-copy Float32 paths.
+    #[inline]
+    fn as_f32_slice(_slice: &[Self]) -> Option<&[f32]> {
+        None
+    }
+    /// Converts a `Vec<f32>` to `Vec<Self>` when `Self` is `f32`.
+    #[inline]
+    fn from_f32_vec(_v: Vec<f32>) -> Option<Vec<Self>> {
+        None
+    }
 }
 
 macro_rules! unsigned_sample {
@@ -582,6 +592,14 @@ impl Sample for f32 {
     }
     fn same(self, other: Self) -> bool {
         self == other || (self.is_nan() && other.is_nan())
+    }
+    #[inline]
+    fn as_f32_slice(slice: &[Self]) -> Option<&[f32]> {
+        Some(slice)
+    }
+    #[inline]
+    fn from_f32_vec(v: Vec<f32>) -> Option<Vec<Self>> {
+        Some(v)
     }
 }
 
@@ -1934,12 +1952,29 @@ fn rescaled_alpha<T: Sample>(v: T) -> u8 {
     }
 }
 
+/// A contiguous slice of full-width rows of every band of a level, starting at `row0`.
+#[derive(Clone, Copy)]
+pub(crate) struct SourceSlab<'a> {
+    pub(crate) row0: usize,
+    pub(crate) rows: usize,
+    pub(crate) data: &'a RasterData,
+}
+
+/// A contiguous slice of full-width rows of a per-dataset mask, starting at `row0`.
+#[derive(Clone, Copy)]
+pub(crate) struct MaskSlab<'a> {
+    pub(crate) row0: usize,
+    pub(crate) rows: usize,
+    pub(crate) data: &'a [u8],
+}
+
 /// Computes one row of destination blocks of `plan.dst`, from `y0`: its rows, band after band.
 /// `src` holds `rows` rows of every band of the level before it (band after band, all its
 /// columns) from row `row0`, which must include [`Plan::rows`]; `weights.mask`, when given, the
 /// same rows. The blocks are computed in parallel on the thread pool; a row of a single block (a
 /// band one block wide) in two pieces of its rows ([`row_pieces`]), so that it is computed there
 /// too. Each value is computed alone, so it does not depend on the pieces.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn block_row(
     plan: &Plan,
@@ -1951,7 +1986,45 @@ pub(crate) fn block_row(
     weights: Weights,
     y0: usize,
 ) -> RasterData {
-    crate::pixel::map_data!(src, v => block_row_t(plan, v, row0, rows, bands, nodata, weights, y0, Pieces::Pool))
+    let slabs = [SourceSlab { row0, rows, data: src }];
+    let mask_slab = weights.mask.map(|data| [MaskSlab { row0, rows, data }]);
+    block_row_slabs(plan, &slabs, bands, nodata, (weights.alpha, weights.alpha_masks), mask_slab.as_ref().map(|s| s.as_slice()), y0)
+}
+
+/// As [`block_row`], reading source rows directly from one or more contiguous slabs without
+/// concatenating them into a single buffer first.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn block_row_slabs(
+    plan: &Plan,
+    slabs: &[SourceSlab<'_>],
+    bands: usize,
+    nodata: Option<f64>,
+    alpha: (Option<usize>, bool),
+    mask_slabs: Option<&[MaskSlab<'_>]>,
+    y0: usize,
+) -> RasterData {
+    let Some(first) = slabs.first() else {
+        unreachable!("a block row needs at least one source slab");
+    };
+    macro_rules! dispatch {
+        ($($v:ident),*) => {
+            match first.data {
+                $(RasterData::$v(_) => {
+                    let typed: Vec<(usize, usize, &[_])> = slabs
+                        .iter()
+                        .map(|s| {
+                            let RasterData::$v(buf) = s.data else {
+                                unreachable!("every slab of a level has the same data type")
+                            };
+                            (s.row0, s.rows, buf.as_slice())
+                        })
+                        .collect();
+                    RasterData::$v(block_row_slabs_t(plan, &typed, bands, nodata, alpha, mask_slabs, y0, Pieces::Pool))
+                })*
+            }
+        };
+    }
+    dispatch!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
 }
 
 /// The pieces of work each block of a row of blocks is computed in.
@@ -1982,6 +2055,816 @@ fn row_pieces(blocks: usize, pixels: usize, threads: usize) -> usize {
     if blocks == 1 && threads > 1 && pixels >= 2 * PIECE_PIXELS { 2 } else { 1 }
 }
 
+#[inline]
+fn slab_band_row<'a, T>(slabs: &[(usize, usize, &'a [T])], sw: usize, b: usize, r: usize) -> &'a [T] {
+    for &(row0, rows, data) in slabs {
+        if r >= row0 && r < row0 + rows {
+            let start = (b * rows + (r - row0)) * sw;
+            return &data[start..start + sw];
+        }
+    }
+    unreachable!("row {r} outside source slabs")
+}
+
+#[inline]
+fn mask_slab_row<'a>(slabs: &[MaskSlab<'a>], sw: usize, r: usize) -> &'a [u8] {
+    for s in slabs {
+        if r >= s.row0 && r < s.row0 + s.rows {
+            let start = (r - s.row0) * sw;
+            return &s.data[start..start + sw];
+        }
+    }
+    unreachable!("row {r} outside mask slabs")
+}
+
+/// Per-row validity classification for the Float32 CUBIC fast path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CubicRowKind {
+    AllZero,
+    AllValid,
+    Mixed,
+}
+
+/// Exact closed `[lo, hi]` interval of `f32` values matching `GDALNoDataMaskBand`'s
+/// `ARE_REAL_EQUAL` (`f32::is_nodata`) for a finite nodata value away from overflow.
+fn nodata_range_f32(nd: f32) -> Option<(f32, f32)> {
+    if !nd.is_finite() || nd.abs() >= f32::MAX / 4.0 {
+        return None;
+    }
+    let nd64 = f64::from(nd);
+    let mut lo = nd;
+    for _ in 0..32 {
+        let prev = next_after_f32(lo, f32::NEG_INFINITY);
+        if prev.is_nodata(nd64) {
+            lo = prev;
+        } else {
+            break;
+        }
+    }
+    let mut hi = nd;
+    for _ in 0..32 {
+        let next = next_after_f32(hi, f32::INFINITY);
+        if next.is_nodata(nd64) {
+            hi = next;
+        } else {
+            break;
+        }
+    }
+    Some((lo, hi))
+}
+
+#[inline]
+fn f32_slices_same_bits(a: &[f32], b: &[f32]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let (ac, at) = a.as_chunks::<4>();
+    let (bc, bt) = b.as_chunks::<4>();
+    for (x, y) in ac.iter().zip(bc) {
+        if x[0].to_bits() != y[0].to_bits()
+            || x[1].to_bits() != y[1].to_bits()
+            || x[2].to_bits() != y[2].to_bits()
+            || x[3].to_bits() != y[3].to_bits()
+        {
+            return false;
+        }
+    }
+    at.iter().zip(bt).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+crate::ops::window::avx2_rows! {
+    /// Classifies one source row against `[nd_lo, nd_hi]`, writing its 0/255 mask into `mrow`
+    /// and recording `(or_mask, and_mask, any_nonfinite)` in `stats`.
+    fn scan_f32_nodata_row[](
+        srow: &[f32],
+        mrow: &mut [u8],
+        nd_lo: f32,
+        nd_hi: f32,
+        stats: &mut (u8, u8, bool),
+    ) {
+        let mut or_m = 0u8;
+        let mut and_m = 255u8;
+        let mut nonfin = 0u32;
+        for (m, &v) in mrow.iter_mut().zip(srow) {
+            let b = v.to_bits();
+            nonfin |= u32::from((b & 0x7f80_0000) == 0x7f80_0000);
+            let valid = if v >= nd_lo && v <= nd_hi { 0u8 } else { 255u8 };
+            *m = valid;
+            or_m |= valid;
+            and_m &= valid;
+        }
+        *stats = (or_m, and_m, nonfin != 0);
+    }
+}
+
+crate::ops::window::avx2_rows! {
+    /// Horizontal CUBIC pass over a piece of `hrows` rows for finite Float32 inputs with a binary
+    /// 0/255 mask (or all-valid rows when `full_mask`), preserving GDAL's exact tap order and
+    /// weight-sum rounding.
+    #[allow(clippy::too_many_arguments)]
+    fn cubic_f32_horiz_piece[](
+        first: usize,
+        src_rows: &[&[f32]],
+        mask_buf: &[u8],
+        xn: usize,
+        row_kinds: &[CubicRowKind],
+        same_as_prev: &[bool],
+        cols: &[(usize, usize)],
+        weights: &[f64],
+        weights255: &[f64],
+        full_sums: &[f64],
+        taps: usize,
+        dst_w: usize,
+        full_mask: bool,
+        all_sums_pos: bool,
+        hf: &mut [f64],
+        hm: Option<&mut [u8]>,
+    ) {
+        let piece_rows = hf.len() / dst_w.max(1);
+        let mut hm = hm;
+        let mut lr = 0usize;
+        let mut batch = [0usize; 4];
+        while lr < piece_rows {
+            let r = first + lr;
+            if lr > 0 && same_as_prev[r] {
+                let prev = (lr - 1) * dst_w;
+                let cur = lr * dst_w;
+                hf.copy_within(prev..prev + dst_w, cur);
+                if let Some(hm) = hm.as_deref_mut() {
+                    hm.copy_within(prev..prev + dst_w, cur);
+                }
+                lr += 1;
+                continue;
+            }
+            if row_kinds[r] == CubicRowKind::AllZero {
+                hf[lr * dst_w..(lr + 1) * dst_w].fill(0.0);
+                if let Some(hm) = hm.as_deref_mut() {
+                    hm[lr * dst_w..(lr + 1) * dst_w].fill(0);
+                }
+                lr += 1;
+                continue;
+            }
+            if row_kinds[r] == CubicRowKind::AllValid && all_sums_pos {
+                let mut nb = 0usize;
+                let mut lrr = lr;
+                while nb < 4
+                    && lrr < piece_rows
+                    && row_kinds[first + lrr] == CubicRowKind::AllValid
+                    && (lrr == 0 || !same_as_prev[first + lrr])
+                {
+                    batch[nb] = lrr;
+                    nb += 1;
+                    lrr += 1;
+                }
+                if nb == 4 {
+                    let s0 = src_rows[first + batch[0]];
+                    let s1 = src_rows[first + batch[1]];
+                    let s2 = src_rows[first + batch[2]];
+                    let s3 = src_rows[first + batch[3]];
+                    let (o0, rest) = hf[batch[0] * dst_w..].split_at_mut(dst_w);
+                    let (o1, rest) = rest.split_at_mut(dst_w);
+                    let (o2, rest) = rest.split_at_mut(dst_w);
+                    let o3 = &mut rest[..dst_w];
+                    for (col, &(off, n)) in cols.iter().enumerate() {
+                        let w = &weights255[col * taps..];
+                        let fs = full_sums[col];
+                        if n == 8 {
+                            let p0 = &s0[off..off + 8];
+                            let p1 = &s1[off..off + 8];
+                            let p2 = &s2[off..off + 8];
+                            let p3 = &s3[off..off + 8];
+                            let mut v = [0.0f64; 4];
+                            for k in 0..8 {
+                                let wk = w[k];
+                                v[0] += f64::from(p0[k]) * wk;
+                                v[1] += f64::from(p1[k]) * wk;
+                                v[2] += f64::from(p2[k]) * wk;
+                                v[3] += f64::from(p3[k]) * wk;
+                            }
+                            o0[col] = v[0] / fs;
+                            o1[col] = v[1] / fs;
+                            o2[col] = v[2] / fs;
+                            o3[col] = v[3] / fs;
+                        } else {
+                            let mut v = [0.0f64; 4];
+                            for k in 0..n {
+                                let wk = w[k];
+                                v[0] += f64::from(s0[off + k]) * wk;
+                                v[1] += f64::from(s1[off + k]) * wk;
+                                v[2] += f64::from(s2[off + k]) * wk;
+                                v[3] += f64::from(s3[off + k]) * wk;
+                            }
+                            o0[col] = v[0] / fs;
+                            o1[col] = v[1] / fs;
+                            o2[col] = v[2] / fs;
+                            o3[col] = v[3] / fs;
+                        }
+                    }
+                    if let Some(hm) = hm.as_deref_mut() {
+                        hm[batch[0] * dst_w..(batch[3] + 1) * dst_w].fill(1);
+                    }
+                    lr = lrr;
+                    continue;
+                }
+                for &li in &batch[..nb] {
+                    let srow = src_rows[first + li];
+                    let orow = &mut hf[li * dst_w..(li + 1) * dst_w];
+                    for (col, (o, &(off, n))) in orow.iter_mut().zip(cols).enumerate() {
+                        let p = &srow[off..off + n];
+                        let w = &weights255[col * taps..][..n];
+                        let v = p.iter().zip(w).fold(0.0, |v, (&p, &w)| v + f64::from(p) * w);
+                        *o = v / full_sums[col];
+                    }
+                    if let Some(hm) = hm.as_deref_mut() {
+                        hm[li * dst_w..(li + 1) * dst_w].fill(1);
+                    }
+                }
+                lr = lrr;
+                continue;
+            }
+            // Mixed rows (or `AllValid` when `!all_sums_pos`): batch four non-duplicate rows so
+            // all-valid and all-invalid eight-tap interior windows still run four rows wide.
+            debug_assert!(!full_mask);
+            let hm_slice = hm.as_deref_mut().expect("mixed horizontal pass needs hm");
+            if all_sums_pos {
+                let mut nb = 0usize;
+                let mut lrr = lr;
+                while nb < 4
+                    && lrr < piece_rows
+                    && row_kinds[first + lrr] != CubicRowKind::AllZero
+                    && (lrr == 0 || !same_as_prev[first + lrr])
+                {
+                    batch[nb] = lrr;
+                    nb += 1;
+                    lrr += 1;
+                }
+                if nb == 4 {
+                    let s0 = src_rows[first + batch[0]];
+                    let s1 = src_rows[first + batch[1]];
+                    let s2 = src_rows[first + batch[2]];
+                    let s3 = src_rows[first + batch[3]];
+                    let m0_row = &mask_buf[(first + batch[0]) * xn..(first + batch[0] + 1) * xn];
+                    let m1_row = &mask_buf[(first + batch[1]) * xn..(first + batch[1] + 1) * xn];
+                    let m2_row = &mask_buf[(first + batch[2]) * xn..(first + batch[2] + 1) * xn];
+                    let m3_row = &mask_buf[(first + batch[3]) * xn..(first + batch[3] + 1) * xn];
+                    let (o0, rest) = hf[batch[0] * dst_w..].split_at_mut(dst_w);
+                    let (o1, rest) = rest.split_at_mut(dst_w);
+                    let (o2, rest) = rest.split_at_mut(dst_w);
+                    let o3 = &mut rest[..dst_w];
+                    let (h0, hrest) = hm_slice[batch[0] * dst_w..].split_at_mut(dst_w);
+                    let (h1, hrest) = hrest.split_at_mut(dst_w);
+                    let (h2, hrest) = hrest.split_at_mut(dst_w);
+                    let h3 = &mut hrest[..dst_w];
+                    for (col, &(off, n)) in cols.iter().enumerate() {
+                        if n == 8 {
+                            let m0 = u64::from_ne_bytes(m0_row[off..off + 8].try_into().unwrap());
+                            let m1 = u64::from_ne_bytes(m1_row[off..off + 8].try_into().unwrap());
+                            let m2 = u64::from_ne_bytes(m2_row[off..off + 8].try_into().unwrap());
+                            let m3 = u64::from_ne_bytes(m3_row[off..off + 8].try_into().unwrap());
+                            if (m0 | m1 | m2 | m3) == 0 {
+                                o0[col] = 0.0;
+                                o1[col] = 0.0;
+                                o2[col] = 0.0;
+                                o3[col] = 0.0;
+                                h0[col] = 0;
+                                h1[col] = 0;
+                                h2[col] = 0;
+                                h3[col] = 0;
+                                continue;
+                            }
+                            if (m0 & m1 & m2 & m3) == u64::MAX {
+                                let p0 = &s0[off..off + 8];
+                                let p1 = &s1[off..off + 8];
+                                let p2 = &s2[off..off + 8];
+                                let p3 = &s3[off..off + 8];
+                                let w = &weights255[col * taps..];
+                                let fs = full_sums[col];
+                                let mut v = [0.0f64; 4];
+                                for k in 0..8 {
+                                    let wk = w[k];
+                                    v[0] += f64::from(p0[k]) * wk;
+                                    v[1] += f64::from(p1[k]) * wk;
+                                    v[2] += f64::from(p2[k]) * wk;
+                                    v[3] += f64::from(p3[k]) * wk;
+                                }
+                                o0[col] = v[0] / fs;
+                                o1[col] = v[1] / fs;
+                                o2[col] = v[2] / fs;
+                                o3[col] = v[3] / fs;
+                                h0[col] = 1;
+                                h1[col] = 1;
+                                h2[col] = 1;
+                                h3[col] = 1;
+                                continue;
+                            }
+                        }
+                        let w = &weights[col * taps..][..taps];
+                        let w255 = &weights255[col * taps..];
+                        let fs = full_sums[col];
+                        for ((sr, mr), (or, hr)) in [
+                            ((s0, m0_row), (&mut o0[col], &mut h0[col])),
+                            ((s1, m1_row), (&mut o1[col], &mut h1[col])),
+                            ((s2, m2_row), (&mut o2[col], &mut h2[col])),
+                            ((s3, m3_row), (&mut o3[col], &mut h3[col])),
+                        ] {
+                            let m = &mr[off..off + n];
+                            if n == 8 {
+                                let m8 = u64::from_ne_bytes(m.try_into().unwrap());
+                                if m8 == 0 {
+                                    *or = 0.0;
+                                    *hr = 0;
+                                    continue;
+                                }
+                                if m8 == u64::MAX {
+                                    let p = &sr[off..off + 8];
+                                    let mut v = 0.0;
+                                    for k in 0..8 {
+                                        v += f64::from(p[k]) * w255[k];
+                                    }
+                                    *or = v / fs;
+                                    *hr = 1;
+                                    continue;
+                                }
+                            }
+                            if longest_valid(m.iter().map(|v| *v != 0)) < n as i64 / 2 {
+                                *or = 0.0;
+                                *hr = 0;
+                                continue;
+                            }
+                            let (v, ws) = h_masked(&sr[off..], m, w, n, false);
+                            if ws > 0.0 {
+                                *or = v / ws;
+                                *hr = 1;
+                            } else {
+                                *or = 0.0;
+                                *hr = 0;
+                            }
+                        }
+                    }
+                    lr = lrr;
+                    continue;
+                }
+            }
+            // Single mixed row tail.
+            let srow = src_rows[r];
+            let mrow = &mask_buf[r * xn..(r + 1) * xn];
+            let orow = &mut hf[lr * dst_w..(lr + 1) * dst_w];
+            let hrow = &mut hm_slice[lr * dst_w..(lr + 1) * dst_w];
+            for (col, ((o, valid), &(off, n))) in orow.iter_mut().zip(hrow.iter_mut()).zip(cols).enumerate() {
+                let m = &mrow[off..off + n];
+                if n == 8 {
+                    let m8 = u64::from_ne_bytes(m.try_into().unwrap());
+                    if m8 == 0 {
+                        *o = 0.0;
+                        *valid = 0;
+                        continue;
+                    }
+                    if m8 == u64::MAX {
+                        let fs = full_sums[col];
+                        if fs > 0.0 {
+                            let p = &srow[off..off + 8];
+                            let w = &weights255[col * taps..];
+                            let mut v = 0.0;
+                            for k in 0..8 {
+                                v += f64::from(p[k]) * w[k];
+                            }
+                            *o = v / fs;
+                            *valid = 1;
+                        } else {
+                            *o = 0.0;
+                            *valid = 0;
+                        }
+                        continue;
+                    }
+                }
+                if longest_valid(m.iter().map(|v| *v != 0)) < n as i64 / 2 {
+                    *o = 0.0;
+                    *valid = 0;
+                    continue;
+                }
+                let (v, ws) = h_masked(&srow[off..], m, &weights[col * taps..][..taps], n, false);
+                if ws > 0.0 {
+                    *o = v / ws;
+                    *valid = 1;
+                } else {
+                    *o = 0.0;
+                    *valid = 0;
+                }
+            }
+            lr += 1;
+        }
+    }
+}
+
+crate::ops::window::avx2_rows! {
+    /// Vertical CUBIC pass over a piece of destination rows, writing Float32 outputs directly
+    /// while preserving GDAL's tap order, validity-run rule, and nodata replacement.
+    #[allow(clippy::too_many_arguments)]
+    fn cubic_f32_vert_piece[](
+        first: usize,
+        dy0: i64,
+        cy0: i64,
+        bottom: i64,
+        ry: f64,
+        y_sw: f64,
+        y_rad: f64,
+        dst_w: usize,
+        taps: usize,
+        full_mask: bool,
+        constant: bool,
+        nodata_f32: f32,
+        replace: Replace,
+        hf: &[f64],
+        hm: &[u8],
+        out: &mut [f32],
+    ) {
+        let mut w = vec![0.0f64; taps];
+        let piece_rows = out.len() / dst_w.max(1);
+        for li in 0..piece_rows {
+            let i = first + li;
+            let yd = dy0 + i as i64;
+            let c = (yd as f64 + 0.5) * ry;
+            let mut s0 = (c - y_rad + 0.5).floor() as i64;
+            let mut s1 = (c + y_rad + 0.5) as i64;
+            if s0 < cy0 {
+                s0 = cy0;
+            }
+            if s1 > bottom {
+                s1 = bottom;
+            }
+            let n = (s1 - s0).max(0) as usize;
+            let mut k = 0usize;
+            let mut y = y_sw * ((s0 as f64 - c) + 0.5);
+            while (k as i64) < n as i64 - 3 {
+                w[k] = y;
+                w[k + 1] = y + y_sw;
+                w[k + 2] = y + 2.0 * y_sw;
+                w[k + 3] = y + 3.0 * y_sw;
+                filter4(Method::Cubic, &mut w[k..k + 4]);
+                k += 4;
+                y += 4.0 * y_sw;
+            }
+            while k < n {
+                w[k] = cubic(y);
+                k += 1;
+                y += y_sw;
+            }
+            let base = (s0 - cy0) as usize * dst_w;
+            let dst_row = &mut out[li * dst_w..(li + 1) * dst_w];
+            let ws = w[..n].iter().fold(0.0, |sum, &v| sum + v);
+            if full_mask {
+                if ws > 0.0 {
+                    let (start, stride) = if constant { (0, 0) } else { (base, dst_w) };
+                    let mut col = 0usize;
+                    while col + 8 <= dst_w {
+                        let mut acc = [0.0f64; 8];
+                        for (tap, &wt) in w[..n].iter().enumerate() {
+                            let src = &hf[start + tap * stride + col..][..8];
+                            for j in 0..8 {
+                                acc[j] += src[j] * wt;
+                            }
+                        }
+                        for j in 0..8 {
+                            dst_row[col + j] = replace.apply(twork(acc[j] / ws, true)) as f32;
+                        }
+                        col += 8;
+                    }
+                    while col < dst_w {
+                        let mut acc = 0.0;
+                        for (tap, &wt) in w[..n].iter().enumerate() {
+                            acc += hf[start + tap * stride + col] * wt;
+                        }
+                        dst_row[col] = replace.apply(twork(acc / ws, true)) as f32;
+                        col += 1;
+                    }
+                } else {
+                    dst_row.fill(nodata_f32);
+                }
+            } else {
+                let mut col = 0usize;
+                while col + 8 <= dst_w {
+                    let mut and_m = 0x0101_0101_0101_0101u64;
+                    let mut or_m = 0u64;
+                    for tap in 0..n {
+                        let m8 = u64::from_ne_bytes(hm[base + tap * dst_w + col..][..8].try_into().unwrap());
+                        and_m &= m8;
+                        or_m |= m8;
+                    }
+                    if or_m == 0 {
+                        dst_row[col..col + 8].fill(nodata_f32);
+                    } else if and_m == 0x0101_0101_0101_0101 && ws > 0.0 {
+                        let mut acc = [0.0f64; 8];
+                        for (tap, &wt) in w[..n].iter().enumerate() {
+                            let src = &hf[base + tap * dst_w + col..][..8];
+                            for j in 0..8 {
+                                acc[j] += src[j] * wt;
+                            }
+                        }
+                        for j in 0..8 {
+                            dst_row[col + j] = replace.apply(twork(acc[j] / ws, true)) as f32;
+                        }
+                    } else {
+                        for j in 0..8 {
+                            let (mut v, mut lws) = (0.0, 0.0);
+                            let mut idx = base + col + j;
+                            let (mut run, mut best) = (0i64, 0i64);
+                            for &wi in &w[..n] {
+                                let m = hm[idx];
+                                let dw = wi * f64::from(m);
+                                if m != 0 {
+                                    run += 1;
+                                } else if run > 0 {
+                                    best = best.max(run);
+                                    run = 0;
+                                }
+                                v += hf[idx] * dw;
+                                lws += dw;
+                                idx += dst_w;
+                            }
+                            dst_row[col + j] = if best.max(run) >= n as i64 / 2 && lws > 0.0 {
+                                replace.apply(twork(v / lws, true)) as f32
+                            } else {
+                                nodata_f32
+                            };
+                        }
+                    }
+                    col += 8;
+                }
+                while col < dst_w {
+                    let (mut v, mut lws) = (0.0, 0.0);
+                    let mut idx = base + col;
+                    let (mut run, mut best) = (0i64, 0i64);
+                    for &wi in &w[..n] {
+                        let m = hm[idx];
+                        let dw = wi * f64::from(m);
+                        if m != 0 {
+                            run += 1;
+                        } else if run > 0 {
+                            best = best.max(run);
+                            run = 0;
+                        }
+                        v += hf[idx] * dw;
+                        lws += dw;
+                        idx += dst_w;
+                    }
+                    dst_row[col] = if best.max(run) >= n as i64 / 2 && lws > 0.0 {
+                        replace.apply(twork(v / lws, true)) as f32
+                    } else {
+                        nodata_f32
+                    };
+                    col += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Splits `out` (and optional `flags`) of `width`-element rows into `pieces` runs of consecutive
+/// rows, calling `f(first_row, out_piece, flags_piece)` on each run.
+fn chunks_in_pieces<V: Send, F: Fn(usize, &mut [V], Option<&mut [u8]>) + Sync + Send>(
+    out: &mut [V],
+    flags: Option<&mut [u8]>,
+    width: usize,
+    pieces: usize,
+    f: F,
+) {
+    assert!(flags.as_deref().is_none_or(|m| m.len() == out.len()), "the mask flags must be one per value");
+    let width = width.max(1);
+    let rows = out.len() / width;
+    let per = rows.div_ceil(pieces.max(1)).max(1);
+    if per >= rows {
+        f(0, out, flags);
+    } else {
+        let mut flags = flags.map(|m| m.chunks_mut(per * width));
+        let runs: Vec<_> = out.chunks_mut(per * width).map(|v| (v, flags.as_mut().and_then(Iterator::next))).collect();
+        #[cfg(test)]
+        RUNS.set(RUNS.get() + runs.len());
+        crate::par::for_each_owned(runs, |k, (values, flags)| f(k * per, values, flags));
+    }
+}
+
+/// Zero-copy Float32 CUBIC fast path for masked/nodata overview blocks whose source pixels are
+/// all finite and whose mask is binary (0 or 255). Returns `None` when a block contains non-finite
+/// values or non-binary mask weights, letting the caller use the generic `resample_block` path.
+#[allow(clippy::too_many_arguments)]
+fn try_cubic_f32_block(
+    plan: &Plan,
+    xsp: Span,
+    ys: Span,
+    src_rows: &[&[f32]],
+    kind: &BandWeight,
+    mask_slabs: Option<&[MaskSlab<'_>]>,
+    nodata: Option<f64>,
+    pieces: usize,
+) -> Option<Vec<f32>> {
+    let nd_range = match kind {
+        BandWeight::Nodata => Some(nodata_range_f32(nodata? as f32)?),
+        BandWeight::Dataset | BandWeight::AllValid => None,
+        BandWeight::Own | BandWeight::Alpha(_) => return None,
+    };
+    let (xn, ny) = (xsp.qn as usize, ys.qn as usize);
+    let (dst_w, dst_h) = (xsp.dst_n, ys.dst_n);
+    let sw = plan.src.0;
+    let qx0 = xsp.q0 as usize;
+
+    let mut mask_buf = if matches!(kind, BandWeight::AllValid) { Vec::new() } else { vec![0u8; ny * xn] };
+    let mut row_kinds = vec![CubicRowKind::AllZero; ny];
+    let mut same_as_prev = vec![false; ny];
+    let mut all_zero = true;
+    let mut all_valid = true;
+
+    match kind {
+        BandWeight::Nodata => {
+            let (nd_lo, nd_hi) = nd_range?;
+            for r in 0..ny {
+                if r > 0 && f32_slices_same_bits(src_rows[r], src_rows[r - 1]) {
+                    same_as_prev[r] = true;
+                    row_kinds[r] = row_kinds[r - 1];
+                    if row_kinds[r] == CubicRowKind::Mixed {
+                        let prev = (r - 1) * xn;
+                        let cur = r * xn;
+                        mask_buf.copy_within(prev..prev + xn, cur);
+                    }
+                    continue;
+                }
+                let mut stats = (0u8, 255u8, false);
+                scan_f32_nodata_row(src_rows[r], &mut mask_buf[r * xn..(r + 1) * xn], nd_lo, nd_hi, &mut stats);
+                if stats.2 {
+                    return None;
+                }
+                row_kinds[r] = if stats.0 == 0 {
+                    all_valid = false;
+                    CubicRowKind::AllZero
+                } else if stats.1 == 255 {
+                    all_zero = false;
+                    CubicRowKind::AllValid
+                } else {
+                    all_zero = false;
+                    all_valid = false;
+                    CubicRowKind::Mixed
+                };
+            }
+        }
+        BandWeight::Dataset => {
+            let mslabs = mask_slabs?;
+            for r in 0..ny {
+                let msrc = &mask_slab_row(mslabs, sw, ys.q0 as usize + r)[qx0..qx0 + xn];
+                if r > 0 && f32_slices_same_bits(src_rows[r], src_rows[r - 1]) && msrc == &mask_buf[(r - 1) * xn..r * xn] {
+                    same_as_prev[r] = true;
+                    row_kinds[r] = row_kinds[r - 1];
+                    let prev = (r - 1) * xn;
+                    let cur = r * xn;
+                    mask_buf.copy_within(prev..prev + xn, cur);
+                    continue;
+                }
+                if !src_rows[r].iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                let mrow = &mut mask_buf[r * xn..(r + 1) * xn];
+                mrow.copy_from_slice(msrc);
+                let mut or_m = 0u8;
+                let mut and_m = 255u8;
+                for &v in mrow.iter() {
+                    if v != 0 && v != 255 {
+                        return None;
+                    }
+                    or_m |= v;
+                    and_m &= v;
+                }
+                row_kinds[r] = if or_m == 0 {
+                    all_valid = false;
+                    CubicRowKind::AllZero
+                } else if and_m == 255 {
+                    all_zero = false;
+                    CubicRowKind::AllValid
+                } else {
+                    all_zero = false;
+                    all_valid = false;
+                    CubicRowKind::Mixed
+                };
+            }
+        }
+        BandWeight::AllValid => {
+            all_zero = false;
+            for r in 0..ny {
+                if r > 0 && f32_slices_same_bits(src_rows[r], src_rows[r - 1]) {
+                    same_as_prev[r] = true;
+                } else if !src_rows[r].iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                row_kinds[r] = CubicRowKind::AllValid;
+            }
+        }
+        BandWeight::Own | BandWeight::Alpha(_) => return None,
+    }
+
+    let nodata_f64 = nodata.unwrap_or(0.0);
+    let nodata_f32 = nodata_f64 as f32;
+    if all_zero {
+        return Some(vec![nodata_f32; dst_w * dst_h]);
+    }
+
+    let radius = Method::Cubic.radius() as f64;
+    let x_scale = 1.0 / plan.rx;
+    let x_sw = if x_scale >= 1.0 { 1.0 } else { x_scale };
+    let x_rad = radius / x_sw;
+    let y_scale = 1.0 / plan.ry;
+    let y_sw = if y_scale >= 1.0 { 1.0 } else { y_scale };
+    let y_rad = radius / y_sw;
+    let taps = (4.0 + 2.0 * x_rad.max(y_rad)) as usize + 8;
+
+    let right = xsp.q0 + xsp.qn;
+    let mut cols = Vec::with_capacity(dst_w);
+    let mut weights = vec![0.0f64; dst_w * taps];
+    let mut weights255 = vec![0.0f64; dst_w * taps];
+    let mut full_sums = Vec::with_capacity(dst_w);
+    let mut all_sums_pos = true;
+    for xd in xsp.dst0 as i64..(xsp.dst0 + dst_w) as i64 {
+        let col = (xd - xsp.dst0 as i64) as usize;
+        let c = (xd as f64 + 0.5) * plan.rx;
+        let s0 = ((c - x_rad + 0.5).floor() as i64).max(xsp.q0);
+        let s1 = ((c + x_rad + 0.5) as i64).min(right);
+        let n = (s1 - s0).max(0) as usize;
+        let w = &mut weights[col * taps..][..taps];
+        let w255 = &mut weights255[col * taps..][..taps];
+        let mut k = 0usize;
+        let mut x = x_sw * ((s0 as f64 - c) + 0.5);
+        while (k as i64) < n as i64 - 3 {
+            w[k] = x;
+            x += x_sw;
+            w[k + 1] = x;
+            x += x_sw;
+            w[k + 2] = x;
+            x += x_sw;
+            w[k + 3] = x;
+            x += x_sw;
+            filter4(Method::Cubic, &mut w[k..k + 4]);
+            k += 4;
+        }
+        while k < n {
+            w[k] = cubic(x);
+            k += 1;
+            x += x_sw;
+        }
+        for j in 0..n {
+            w255[j] = w[j] * 255.0;
+        }
+        let (groups, tail) = w255[..n].as_chunks::<4>();
+        let sum = groups.iter().fold(0.0, |s, g| s + (g[0] + g[1] + g[2] + g[3]));
+        let fs = tail.iter().fold(sum, |s, &v| s + v);
+        all_sums_pos &= fs > 0.0;
+        full_sums.push(fs);
+        cols.push(((s0 - xsp.q0) as usize, n));
+    }
+
+    let full_mask = all_valid && all_sums_pos;
+    let constant = full_mask && same_as_prev[1..].iter().all(|&s| s);
+    let hrows = if constant { 1 } else { ny };
+    let mut hf = vec![0.0f64; hrows * dst_w];
+    let mut hm = if !full_mask { vec![0u8; ny * dst_w] } else { Vec::new() };
+
+    let mask_ref = mask_buf.as_slice();
+    let row_kinds_ref = row_kinds.as_slice();
+    let same_ref = same_as_prev.as_slice();
+    let cols_ref = cols.as_slice();
+    let w_ref = weights.as_slice();
+    let w255_ref = weights255.as_slice();
+    let fs_ref = full_sums.as_slice();
+    chunks_in_pieces(&mut hf, (!full_mask).then_some(hm.as_mut_slice()), dst_w, pieces, move |first, hf_p, hm_p| {
+        cubic_f32_horiz_piece(
+            first,
+            src_rows,
+            mask_ref,
+            xn,
+            row_kinds_ref,
+            same_ref,
+            cols_ref,
+            w_ref,
+            w255_ref,
+            fs_ref,
+            taps,
+            dst_w,
+            full_mask,
+            all_sums_pos,
+            hf_p,
+            hm_p,
+        );
+    });
+
+    let replace = Replace::new(DataType::F32, nodata, true);
+    let mut out = vec![0.0f32; dst_h * dst_w];
+    let bottom = ys.q0 + ys.qn;
+    let (dy0, cy0, ry) = (ys.dst0 as i64, ys.q0, plan.ry);
+    let hf_ref = hf.as_slice();
+    let hm_ref = hm.as_slice();
+    chunks_in_pieces(&mut out, None, dst_w, pieces, move |first, out_p, _| {
+        cubic_f32_vert_piece(
+            first, dy0, cy0, bottom, ry, y_sw, y_rad, dst_w, taps, full_mask, constant, nodata_f32, replace, hf_ref, hm_ref, out_p,
+        );
+    });
+    Some(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn block_row_t<T: Sample>(
     plan: &Plan,
@@ -1994,41 +2877,87 @@ fn block_row_t<T: Sample>(
     y0: usize,
     pieces: Pieces,
 ) -> Vec<T> {
+    let slabs = [(row0, rows, src)];
+    let mask_slab = weights.mask.map(|data| [MaskSlab { row0, rows, data }]);
+    block_row_slabs_t(
+        plan,
+        &slabs,
+        bands,
+        nodata,
+        (weights.alpha, weights.alpha_masks),
+        mask_slab.as_ref().map(|s| s.as_slice()),
+        y0,
+        pieces,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn block_row_slabs_t<T: Sample>(
+    plan: &Plan,
+    slabs: &[(usize, usize, &[T])],
+    bands: usize,
+    nodata: Option<f64>,
+    alpha: (Option<usize>, bool),
+    mask_slabs: Option<&[MaskSlab<'_>]>,
+    y0: usize,
+    pieces: Pieces,
+) -> Vec<T> {
     let ys = plan.y_span(y0);
     let (sw, dw) = (plan.src.0, plan.dst.0);
     let xs: Vec<Span> =
         (0..dw).step_by(plan.chunk.0).map(|x0| plan.span(x0, plan.chunk.0.min(dw - x0), plan.rx, plan.src.0, plan.dst.0)).collect();
-    let kinds = weights.kinds::<T>(plan.method, bands, nodata);
+    let weights_probe = Weights { alpha: alpha.0, alpha_masks: alpha.1, mask: mask_slabs.map(|_| &[][..]) };
+    let kinds = weights_probe.kinds::<T>(plan.method, bands, nodata);
     let blocks = bands * xs.len();
     let threads = if matches!(pieces, Pieces::Pool) { crate::par::threads() } else { 1 };
     let parts = crate::par::map_range(blocks, |j| {
         let (b, xsp) = (j / xs.len(), xs[j % xs.len()]);
-        let band_rows = |b: usize| &src[b * sw * rows..(b + 1) * sw * rows];
-        let band = band_rows(b);
         let (qx0, qxn) = (xsp.q0 as usize, xsp.qn as usize);
-        let ranges: Vec<std::ops::Range<usize>> = (ys.q0 as usize..(ys.q0 + ys.qn) as usize)
-            .map(|r| {
-                let s = (r - row0) * sw + qx0;
-                s..s + qxn
-            })
-            .collect();
+        let piece_count = match pieces {
+            Pieces::One => 1,
+            Pieces::Pool => row_pieces(blocks, xsp.dst_n * ys.dst_n, threads),
+            #[cfg(test)]
+            Pieces::Exactly(n) => n,
+        };
+        // Zero-copy fast path for finite Float32 CUBIC blocks with nodata or binary masks.
+        if T::DT == DataType::F32
+            && plan.method == Method::Cubic
+            && let Some(kind) = kinds.as_ref().map(|k| &k[b])
+        {
+            let src_rows: Option<Vec<&[f32]>> = (ys.q0 as usize..(ys.q0 + ys.qn) as usize)
+                .map(|r| T::as_f32_slice(&slab_band_row(slabs, sw, b, r)[qx0..qx0 + qxn]))
+                .collect();
+            if let Some(src_rows) = src_rows
+                && let Some(fast) = try_cubic_f32_block(plan, xsp, ys, &src_rows, kind, mask_slabs, nodata, piece_count)
+                && let Some(typed) = T::from_f32_vec(fast)
+            {
+                return typed;
+            }
+        }
         let mut win: Vec<T> = Vec::with_capacity(qxn * ys.qn as usize);
-        for r in &ranges {
-            win.extend_from_slice(&band[r.clone()]);
+        for r in ys.q0 as usize..(ys.q0 + ys.qn) as usize {
+            win.extend_from_slice(&slab_band_row(slabs, sw, b, r)[qx0..qx0 + qxn]);
         }
         let mask: Option<Vec<u8>> = kinds.as_ref().map(|k| match k[b] {
             BandWeight::Own => win.iter().map(|v| mask_value(*v)).collect(),
             BandWeight::Dataset => {
-                let m = weights.mask.unwrap_or(&[]);
-                ranges.iter().flat_map(|r| m[r.clone()].iter().copied()).collect()
+                let mslabs = mask_slabs.unwrap_or(&[]);
+                let mut out = Vec::with_capacity(qxn * ys.qn as usize);
+                for r in ys.q0 as usize..(ys.q0 + ys.qn) as usize {
+                    out.extend_from_slice(&mask_slab_row(mslabs, sw, r)[qx0..qx0 + qxn]);
+                }
+                out
             }
             BandWeight::Nodata => {
                 let nd = nodata.unwrap_or(0.0);
                 win.iter().map(|v| if v.is_nodata(nd) { 0 } else { 255 }).collect()
             }
             BandWeight::Alpha(a) => {
-                let alpha = band_rows(a);
-                ranges.iter().flat_map(|r| alpha[r.clone()].iter().map(|v| rescaled_alpha(*v))).collect()
+                let mut out = Vec::with_capacity(qxn * ys.qn as usize);
+                for r in ys.q0 as usize..(ys.q0 + ys.qn) as usize {
+                    out.extend(slab_band_row(slabs, sw, a, r)[qx0..qx0 + qxn].iter().map(|v| rescaled_alpha(*v)));
+                }
+                out
             }
             BandWeight::AllValid => vec![255; win.len()],
         });
@@ -2051,12 +2980,7 @@ fn block_row_t<T: Sample>(
             max: None,
             nan_aware: plan.nan_aware,
             ovr: (plan.dst.0 as i64, plan.dst.1 as i64),
-            pieces: match pieces {
-                Pieces::One => 1,
-                Pieces::Pool => row_pieces(blocks, xsp.dst_n * ys.dst_n, threads),
-                #[cfg(test)]
-                Pieces::Exactly(n) => n,
-            },
+            pieces: piece_count,
         };
         resample_block(plan.method, &args, &win)
     });
@@ -2563,6 +3487,206 @@ mod tests {
             });
             let message = refused.err().and_then(|p| p.downcast_ref::<&str>().map(|m| m.to_string()));
             assert_eq!(message.as_deref(), Some("the mask flags must be one per value"), "{flags} flags for 12 values in {pieces} pieces");
+        }
+    }
+
+    /// The Float32 CUBIC fast path (`try_cubic_f32_block`) is bit-for-bit identical to generic
+    /// `resample_block` across all-valid, all-nodata, mixed, duplicate-row, near-nodata, dataset
+    /// mask, and multi-piece cases, and falls back (`None`) on non-finite values or non-binary masks.
+    #[test]
+    fn cubic_f32_fast_path_matches_generic_bit_for_bit() {
+        let nodata = -9999.0f64;
+        let nd_f32 = nodata as f32;
+        for (src, dst) in [((130, 52), (65, 26)), ((131, 53), (43, 17)), ((64, 48), (32, 24))] {
+            let plan = Plan::new(Method::Cubic, src, dst, 1, 16, DataType::F32);
+            let ys = plan.y_span(0);
+            let xsp = plan.span(0, plan.chunk.0.min(dst.0), plan.rx, src.0, dst.0);
+            let (qx0, qxn, qy0, qyn) = (xsp.q0 as usize, xsp.qn as usize, ys.q0 as usize, ys.qn as usize);
+            let near_nd = next_after_f32(nd_f32, f32::MAX);
+
+            let patterns: Vec<(&str, Vec<f32>)> = vec![
+                (
+                    "mixed_with_dups_and_near_nodata",
+                    (0..src.0 * src.1)
+                        .map(|i| {
+                            let (r, c) = (i / src.0, i % src.0);
+                            if r == 4 || r == 5 {
+                                // Identical consecutive mixed rows
+                                if c % 5 == 0 { nd_f32 } else { (c as f32) * 0.25 }
+                            } else if (8..11).contains(&r) {
+                                // All-nodata band
+                                nd_f32
+                            } else if r == 14 && c == 7 {
+                                near_nd
+                            } else if r == 15 && c == 9 {
+                                -0.0f32
+                            } else if (r * 7 + c * 3) % 13 == 0 {
+                                nd_f32
+                            } else {
+                                ((r * 31 + c * 17) % 1009) as f32 * 0.125 - 40.0
+                            }
+                        })
+                        .collect(),
+                ),
+                ("all_nodata", vec![nd_f32; src.0 * src.1]),
+                ("all_valid_constant_rows", (0..src.0 * src.1).map(|i| ((i % src.0) as f32) * 0.5).collect()),
+                ("all_valid_varied", (0..src.0 * src.1).map(|i| (((i * 29) % 733) as f32) * 0.37 - 100.0).collect()),
+            ];
+
+            for (label, data) in &patterns {
+                let src_rows: Vec<&[f32]> = (qy0..qy0 + qyn).map(|r| &data[r * src.0 + qx0..r * src.0 + qx0 + qxn]).collect();
+                let mut win = Vec::with_capacity(qxn * qyn);
+                for row in &src_rows {
+                    win.extend_from_slice(row);
+                }
+                for pieces in [1usize, 3] {
+                    // BandWeight::Nodata
+                    let fast = try_cubic_f32_block(&plan, xsp, ys, &src_rows, &BandWeight::Nodata, None, Some(nodata), pieces)
+                        .unwrap_or_else(|| panic!("expected fast path for {label} ({src:?}->{dst:?})"));
+                    let mask: Vec<u8> = win.iter().map(|v| if v.is_nodata(nodata) { 0 } else { 255 }).collect();
+                    let args = Args {
+                        rx: plan.rx,
+                        ry: plan.ry,
+                        sdx: 0.0,
+                        sdy: 0.0,
+                        cx0: xsp.q0,
+                        cxn: xsp.qn,
+                        cy0: ys.q0,
+                        cyn: ys.qn,
+                        dx0: xsp.dst0 as i64,
+                        dx1: (xsp.dst0 + xsp.dst_n) as i64,
+                        dy0: ys.dst0 as i64,
+                        dy1: (ys.dst0 + ys.dst_n) as i64,
+                        mask: Some(&mask),
+                        nodata: Some(nodata),
+                        dt: DataType::F32,
+                        max: None,
+                        nan_aware: plan.nan_aware,
+                        ovr: (plan.dst.0 as i64, plan.dst.1 as i64),
+                        pieces,
+                    };
+                    let generic = resample_block(Method::Cubic, &args, &win);
+                    assert_eq!(
+                        fast.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        generic.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "nodata mismatch for {label} ({src:?}->{dst:?}, pieces={pieces})"
+                    );
+
+                    // BandWeight::AllValid
+                    let fast_valid = try_cubic_f32_block(&plan, xsp, ys, &src_rows, &BandWeight::AllValid, None, None, pieces)
+                        .expect("expected AllValid fast path");
+                    let args_valid = Args { mask: None, nodata: None, ..args };
+                    let generic_valid = resample_block(Method::Cubic, &args_valid, &win);
+                    assert_eq!(
+                        fast_valid.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        generic_valid.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "AllValid mismatch for {label} ({src:?}->{dst:?}, pieces={pieces})"
+                    );
+                }
+
+                // BandWeight::Dataset with binary 0/255 mask
+                let dmask: Vec<u8> = (0..src.0 * src.1).map(|i| if (i % src.0 + i / src.0) % 7 == 0 { 0 } else { 255 }).collect();
+                let mslabs = [MaskSlab { row0: 0, rows: src.1, data: &dmask }];
+                let fast_ds = try_cubic_f32_block(&plan, xsp, ys, &src_rows, &BandWeight::Dataset, Some(&mslabs), Some(nodata), 2)
+                    .expect("expected Dataset fast path");
+                let mut mwin = Vec::with_capacity(qxn * qyn);
+                for r in qy0..qy0 + qyn {
+                    mwin.extend_from_slice(&dmask[r * src.0 + qx0..r * src.0 + qx0 + qxn]);
+                }
+                let args_ds = Args {
+                    rx: plan.rx,
+                    ry: plan.ry,
+                    sdx: 0.0,
+                    sdy: 0.0,
+                    cx0: xsp.q0,
+                    cxn: xsp.qn,
+                    cy0: ys.q0,
+                    cyn: ys.qn,
+                    dx0: xsp.dst0 as i64,
+                    dx1: (xsp.dst0 + xsp.dst_n) as i64,
+                    dy0: ys.dst0 as i64,
+                    dy1: (ys.dst0 + ys.dst_n) as i64,
+                    mask: Some(&mwin),
+                    nodata: Some(nodata),
+                    dt: DataType::F32,
+                    max: None,
+                    nan_aware: plan.nan_aware,
+                    ovr: (plan.dst.0 as i64, plan.dst.1 as i64),
+                    pieces: 2,
+                };
+                let generic_ds = resample_block(Method::Cubic, &args_ds, &win);
+                assert_eq!(
+                    fast_ds.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    generic_ds.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "Dataset mismatch for {label} ({src:?}->{dst:?})"
+                );
+            }
+
+            // Fallbacks: NaN, +Inf, -Inf, and non-binary dataset mask must return None.
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut data = vec![1.0f32; src.0 * src.1];
+                data[qy0 * src.0 + qx0 + 3] = bad;
+                let src_rows: Vec<&[f32]> = (qy0..qy0 + qyn).map(|r| &data[r * src.0 + qx0..r * src.0 + qx0 + qxn]).collect();
+                assert!(try_cubic_f32_block(&plan, xsp, ys, &src_rows, &BandWeight::Nodata, None, Some(nodata), 1).is_none());
+                assert!(try_cubic_f32_block(&plan, xsp, ys, &src_rows, &BandWeight::AllValid, None, None, 1).is_none());
+            }
+            let data = vec![1.0f32; src.0 * src.1];
+            let src_rows: Vec<&[f32]> = (qy0..qy0 + qyn).map(|r| &data[r * src.0 + qx0..r * src.0 + qx0 + qxn]).collect();
+            let mut non_binary = vec![255u8; src.0 * src.1];
+            non_binary[qy0 * src.0 + qx0 + 2] = 128;
+            let mslabs = [MaskSlab { row0: 0, rows: src.1, data: &non_binary }];
+            assert!(try_cubic_f32_block(&plan, xsp, ys, &src_rows, &BandWeight::Dataset, Some(&mslabs), Some(nodata), 1).is_none());
+        }
+    }
+
+    /// `block_row_slabs` spanning multiple non-contiguous slab buffers matches contiguous `block_row`
+    /// bit for bit across single-band Float32, multi-band Float32 with dataset masks, and UInt16.
+    #[test]
+    fn block_row_slabs_matches_contiguous_block_row() {
+        let (src, dst) = ((96, 64), (48, 32));
+        let splits: &[usize] = &[0, 11, 29, 41, 64];
+        let nodata = -9999.0f64;
+
+        // Float32 single-band with nodata
+        let f32_all: Vec<f32> = (0..src.0 * src.1).map(|i| if i % 13 == 0 { nodata as f32 } else { (i % 389) as f32 * 0.5 }).collect();
+        let f32_rd = RasterData::F32(f32_all.clone());
+        let f32_parts: Vec<(usize, usize, RasterData)> =
+            splits.windows(2).map(|w| (w[0], w[1] - w[0], RasterData::F32(f32_all[w[0] * src.0..w[1] * src.0].to_vec()))).collect();
+        let f32_slabs: Vec<SourceSlab<'_>> = f32_parts.iter().map(|(r0, n, d)| SourceSlab { row0: *r0, rows: *n, data: d }).collect();
+        let plan = Plan::new(Method::Cubic, src, dst, 1, 16, DataType::F32);
+        for y0 in (0..dst.1).step_by(16) {
+            let expected = block_row(&plan, &f32_rd, 0, src.1, 1, Some(nodata), Weights::default(), y0);
+            let actual = block_row_slabs(&plan, &f32_slabs, 1, Some(nodata), (None, false), None, y0);
+            let (RasterData::F32(e), RasterData::F32(a)) = (&expected, &actual) else { panic!("expected F32") };
+            assert_eq!(a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), e.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "f32 y0={y0}");
+        }
+
+        // Two-band Float32 with dataset mask
+        let bands = 2usize;
+        let mb_all: Vec<f32> = (0..bands * src.0 * src.1).map(|i| ((i * 19) % 401) as f32 * 0.25).collect();
+        let mask_all: Vec<u8> = (0..src.0 * src.1).map(|i| if i % 5 == 0 { 0 } else { 255 }).collect();
+        let mb_rd = RasterData::F32(mb_all.clone());
+        let mb_parts: Vec<(usize, usize, RasterData)> = splits
+            .windows(2)
+            .map(|w| {
+                let n = w[1] - w[0];
+                let mut v = Vec::with_capacity(bands * n * src.0);
+                for b in 0..bands {
+                    let base = b * src.0 * src.1;
+                    v.extend_from_slice(&mb_all[base + w[0] * src.0..base + w[1] * src.0]);
+                }
+                (w[0], n, RasterData::F32(v))
+            })
+            .collect();
+        let mb_slabs: Vec<SourceSlab<'_>> = mb_parts.iter().map(|(r0, n, d)| SourceSlab { row0: *r0, rows: *n, data: d }).collect();
+        let mask_slabs: Vec<MaskSlab<'_>> =
+            splits.windows(2).map(|w| MaskSlab { row0: w[0], rows: w[1] - w[0], data: &mask_all[w[0] * src.0..w[1] * src.0] }).collect();
+        let plan_mb = Plan::new(Method::Cubic, src, dst, bands, 16, DataType::F32);
+        for y0 in (0..dst.1).step_by(16) {
+            let expected = block_row(&plan_mb, &mb_rd, 0, src.1, bands, None, Weights { mask: Some(&mask_all), ..Weights::default() }, y0);
+            let actual = block_row_slabs(&plan_mb, &mb_slabs, bands, None, (None, false), Some(&mask_slabs), y0);
+            let (RasterData::F32(e), RasterData::F32(a)) = (&expected, &actual) else { panic!("expected F32") };
+            assert_eq!(a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), e.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "mb y0={y0}");
         }
     }
 }
