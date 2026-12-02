@@ -129,7 +129,7 @@ jobs:
       - run: cargo check --manifest-path fuzz/Cargo.toml --locked --bins
 
   # Linux only: Windows runs in ci-platforms.yml, on every push to main and, for pull requests, by
-  # hand or with the label ci:windows or ci:all. macOS runs there only by hand or with ci:macos.
+  # hand or with the label ci:windows or ci:all. macOS runs there only by hand.
   # The npm package and the conformance report run in ci-extended.yml, on the same terms (labels
   # ci:npm, ci:conformance or ci:all).
   check:
