@@ -352,6 +352,22 @@ LZW. LERC levels must lie within `MAX_Z_ERROR` plus one Float32 spacing of the s
 values (the decoded sample's rounding; GDAL's own levels need the same allowance), with nodata
 pixels exact; the two LERC encoders' bytes are not compared.
 
+## Streaming COG overview scheduling
+
+The Rust writer tests compare complete COG bytes from uneven input slabs with the whole-raster
+writer for every scalar type and GDAL resampling method. They also hold overview jobs in flight
+to check that source slabs they still reference are included in the next call's memory estimate
+with and without a dataset mask. The Python COG overview scenarios compare the streamed output
+with GDAL, including a Float32 cubic pyramid with odd edges, nodata and multiple overview block
+rows. The comparison checks the base and every overview's sample bits and masks, and the base
+type, nodata, geotransform, CRS and block layout.
+
+Also compare borrowed and owned row submission for streamed LZW COGs, including an internal
+mask. The cubic regression checks that fully valid weighted blocks match the general masked
+convolution and that fully invalid blocks return nodata. For performance comparisons, use
+the same GeoTIFF source, row splits, and worker count on each revision and hash the complete
+outputs after timing.
+
 ## BigTIFF creation options
 
 `python scripts/conformance.py DATA --only bigtiff --strict` runs

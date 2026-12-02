@@ -225,6 +225,32 @@ def test_cog_overview_scenarios_are_gdals(tmp_path, name):
         np.testing.assert_array_equal(am, em, err_msg=f"level {i} masks")
 
 
+def test_streamed_cog_overviews_match_gdal_across_block_rows(tmp_path):
+    """GDAL 3.12.2 reference: odd edges and nodata in a streamed Float32 cubic pyramid."""
+    rows, cols = 519, 1031
+    y, x = np.ogrid[:rows, :cols]
+    nodata = -9999.0
+    data = np.where((x + y // 5) % 67 < 11, nodata, ((x * 13 + y * 7) % 8192) / 16)
+    data = data[None].astype("float32")
+    src = _source(tmp_path / "src.tif", data, "float32", nodata, {})
+    gdal_path = _convert(rasterio, src, tmp_path / "gdal.tif", "cubic")
+    terrio_path = _convert(trio, src, tmp_path / "terrio.tif", "cubic")
+
+    with rasterio.open(gdal_path) as expected, rasterio.open(terrio_path) as actual:
+        assert actual.dtypes == expected.dtypes
+        assert actual.nodatavals == expected.nodatavals
+        assert actual.transform == expected.transform
+        assert actual.crs == expected.crs
+        assert actual.block_shapes == expected.block_shapes
+    expected, actual = _levels(gdal_path), _levels(terrio_path)
+    assert len(expected) == len(actual) > 2
+    for level, ((ex, em), (ac, am)) in enumerate(zip(expected, actual, strict=True)):
+        np.testing.assert_array_equal(
+            ac.view("uint32"), ex.view("uint32"), err_msg=f"level {level}"
+        )
+        np.testing.assert_array_equal(am, em, err_msg=f"level {level} masks")
+
+
 @pytest.mark.parametrize("name", sorted(REFUSED) + ["not-a-resampler"])
 def test_resamplings_gdal_refuses_are_refused(tmp_path, name):
     if name == "not-a-resampler":
