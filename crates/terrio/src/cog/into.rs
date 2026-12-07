@@ -124,6 +124,42 @@ impl LazyRaster {
         overview: Option<usize>,
         dst: &mut [T],
     ) -> Result<()> {
+        self.read_geotiff_samples_into_bounded(window, band, overview, None, dst)
+    }
+
+    /// Like [`Self::read_geotiff_samples_into`], capping per-call block-row parallelism to
+    /// `max_threads` (minimum 1).
+    ///
+    /// With `max_threads == 1`, all intersecting blocks decode serially on the calling thread with
+    /// one cursor and one reusable scratch buffer, without entering Terrio's Rayon pool. Larger
+    /// values bound both concurrent threads and scratch allocations to at most `max_threads`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] when `max_threads == 0`, or the same errors as
+    /// [`Self::read_geotiff_samples_into`].
+    pub fn read_geotiff_samples_into_with_threads<T: RasterElement>(
+        &self,
+        window: Window,
+        band: usize,
+        overview: Option<usize>,
+        max_threads: usize,
+        dst: &mut [T],
+    ) -> Result<()> {
+        if max_threads == 0 {
+            return Err(Error::InvalidArgument("max_threads must be at least 1".into()));
+        }
+        self.read_geotiff_samples_into_bounded(window, band, overview, Some(max_threads), dst)
+    }
+
+    fn read_geotiff_samples_into_bounded<T: RasterElement>(
+        &self,
+        window: Window,
+        band: usize,
+        overview: Option<usize>,
+        max_threads: Option<usize>,
+        dst: &mut [T],
+    ) -> Result<()> {
         let _scope = self.enter_asset_read()?;
         let (width, height) = self.level_size(overview)?;
         window.check(width, height)?;
@@ -147,7 +183,7 @@ impl LazyRaster {
             )));
         }
         let super::Inner::Tiff(tiff) = &self.inner else { return Err(unsupported()) };
-        tiff.read_into(window, band, overview.map_or(0, |i| i + 1), dst)
+        tiff.read_into_with_threads(window, band, overview.map_or(0, |i| i + 1), max_threads, dst)
     }
 }
 
@@ -169,12 +205,19 @@ impl TiffRaster {
         image.direct.get().and_then(Option::as_ref).ok_or_else(unsupported)
     }
 
-    fn read_into<T: RasterElement>(&self, w: Window, band: usize, level: usize, dst: &mut [T]) -> Result<()> {
+    fn read_into_with_threads<T: RasterElement>(
+        &self,
+        w: Window,
+        band: usize,
+        level: usize,
+        max_threads: Option<usize>,
+        dst: &mut [T],
+    ) -> Result<()> {
         let image = &self.levels[level];
         if let Some(i) = image.external
             && let Some(ovr) = &self.ovr
         {
-            return ovr.read_into(w, band, i, dst);
+            return ovr.read_into_with_threads(w, band, i, max_threads, dst);
         }
         let Some(source) = &self.direct_source else { return Err(unsupported()) };
         if self.cmyk || self.complex {
@@ -278,7 +321,30 @@ impl TiffRaster {
             }
             Ok(())
         };
-        crate::par::try_for_each_owned_init(jobs, || (source.cursor(), ChunkScratch::default()), read)
+        match max_threads {
+            Some(1) => {
+                let mut state = (source.cursor(), ChunkScratch::default());
+                jobs.into_iter().enumerate().try_for_each(|(job, slice)| read(&mut state, job, slice))
+            }
+            Some(limit) if jobs.len() > limit => {
+                let per_bucket = jobs.len().div_ceil(limit);
+                let mut indexed = jobs.into_iter().enumerate();
+                let mut buckets = Vec::with_capacity(limit);
+                while buckets.len() < limit {
+                    let bucket: Vec<(usize, &mut [T])> = indexed.by_ref().take(per_bucket).collect();
+                    if bucket.is_empty() {
+                        break;
+                    }
+                    buckets.push(bucket);
+                }
+                crate::par::try_for_each_owned_init(
+                    buckets,
+                    || (source.cursor(), ChunkScratch::default()),
+                    |state, _, bucket| bucket.into_iter().try_for_each(|(job, slice)| read(state, job, slice)),
+                )
+            }
+            _ => crate::par::try_for_each_owned_init(jobs, || (source.cursor(), ChunkScratch::default()), read),
+        }
     }
 }
 
@@ -391,5 +457,24 @@ mod tests {
         raster.read_geotiff_samples_into(win, 1, Some(0), &mut dst).unwrap();
         let want = raster.read_geotiff_samples(win, &crate::WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
         assert_eq!(dst, want.as_f32_slice().unwrap());
+    }
+
+    #[test]
+    fn destination_read_with_threads_matches_unbounded_and_rejects_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.tif");
+        write_cog(&path);
+        let raster = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        let win = Window::full(raster.width(), raster.height());
+        let mut expected = vec![f32::NAN; win.width * win.height];
+        raster.read_geotiff_samples_into(win, 1, None, &mut expected).unwrap();
+
+        let mut dst = vec![f32::NAN; win.width * win.height];
+        assert!(matches!(raster.read_geotiff_samples_into_with_threads(win, 1, None, 0, &mut dst), Err(Error::InvalidArgument(_))));
+        for threads in [1usize, 2, 4] {
+            dst.fill(f32::NAN);
+            raster.read_geotiff_samples_into_with_threads(win, 1, None, threads, &mut dst).unwrap();
+            assert_eq!(dst, expected, "max_threads={threads}");
+        }
     }
 }

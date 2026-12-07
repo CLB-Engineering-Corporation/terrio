@@ -6,9 +6,9 @@ Any acceleration design for `terrio-clb` must start from physical roofline limit
 
 | Hardware Class | Representative CLB Hardware | CPU Compute & SIMD | GPU / iGPU Spec | Memory Bus | Native GPU FP64 |
 |---|---|---|---|---|---|
-| **CLB Server / Desktop (Rocket Lake)** | `CLB01/03/04` (`i7-11700K`), `CLB09/13/14/15` (`Xeon W-1370P`) | 8 cores @ 4.6–4.8 GHz, **AVX-512** (~1.18 TFLOPS FP32 / 0.59 FP64) | **Intel UHD 750 / P750** (Gen12 Xe-LP, 32 EUs / 256 ALUs @ 1.30 GHz, **0.665 TFLOPS FP32**) | Shared DDR4-3200 (~44–51 GB/s) | **None** (`shaderFloat64` absent) |
+| **CLB Server / Desktop (Rocket Lake)** | `CLB02` (`CT101 gpu-bench`, verified `/dev/dri/renderD128` ANV Mesa 22.3.6), `CLB03/04` (`i7-11700K`), `CLB09/13/14/15` (`Xeon W-1370P`); *`CLB01` VM153 is `cpu: host` AVX-512 (`VEN_1234` VGA / no GPU; GVT-g/SR-IOV dead on Gen12 UHD 750)* | 8 cores @ 4.6–4.8 GHz, **AVX-512** (~1.18 TFLOPS FP32 / 0.59 FP64) | **Intel UHD 750 / P750** (Gen12 Xe-LP, `0x8086:0x4c8a`, 32 EUs / 256 ALUs @ 1.30 GHz, **0.665 TFLOPS FP32**) on bare-metal / `/dev/dri` LXCs | Shared DDR4-3200 (~44–51 GB/s) | **None** (`shaderFloat64` absent) |
 | **CLB Engineer Laptops (11th Gen Tiger Lake)** | `i7-1165G7` / `i7-1185G7` | 4 cores @ 2.8–4.2 GHz, **AVX-512**, 15–28W TDP | **Intel Iris Xe** (Gen12 Xe-LP, **80–96 EUs / 640–768 ALUs**, **1.7–2.1 TFLOPS FP32**) | Shared LPDDR4x-4266 (~68 GB/s) | **None** |
-| **CLB Discrete GPU Workstations / Nodes** | `CLB08` (`i9-11900KF` + Quadro P2200), `CLB07` (`GTX 1660 Ti`) | 8 cores, **AVX-512** (`-KF` has no iGPU) | **P2200**: 1280 cores, 3.8 TFLOPS FP32, 5 GB · **1660 Ti**: 1536 cores, 5.4 TFLOPS FP32, 6 GB | Dedicated **200–288 GB/s** (PCIe 3.0 x16 ~12 GB/s host link) | 1:32 (throttled) |
+| **CLB Discrete GPU Workstations / Nodes** | `CLB-08` (bare-metal Dell XPS 8940: `i9-11900KF` [no iGPU] + `Quadro P2200`), `CLB04` (`Quadro P2200`), `CLB07` (`GTX 1660 Ti`), `CLB03` (`RTX 3060`) | 8 cores, **AVX-512** (`-KF` has no iGPU) | **P2200**: 1280 cores, 3.8 TFLOPS FP32, 5 GB · **1660 Ti**: 1536 cores, 5.4 TFLOPS FP32, 6 GB | Dedicated **200–288 GB/s** (PCIe 3.0 x16 ~12 GB/s host link) | 1:32 (throttled) |
 | **Future / External Fleet** | AMD Strix Halo, Apple M4 Pro/Max, Slurm A100/H100, Browser WebGPU | Modern ARM64 / x86-64 | 4–60+ TFLOPS FP32 | **256–1,555 GB/s** | None (Apple) / Throttled (AMD) / Fast (A100) |
 
 ### Three Non-Negotiable Roofline Laws
@@ -151,15 +151,27 @@ Because `terrio-clb` tracks upstream `opengeos/terrio`:
 - **Keep GPU cleanly modularized**: Put all `wgpu` code inside `crates/terrio/src/gpu/` behind `#[cfg(feature = "gpu")]`, with minimal 3–5 line dispatch hooks at the top of `ops/dem.rs`, `ops/warp.rs`, `ops/proximity.rs`, `ops/neighbors.rs`, `ops/fill_nodata.rs`, `ops/calc/`, and `pointcloud/grid.rs`. This makes rebasing/merging upstream `opengeos/terrio` painless!
 - **Upstream candidacy**: Once `gpu` feature + `dem`/`warp`/`proximity` pass conformance and benchmarks on Intel iGPU, NVIDIA, AMD, and Apple Metal, it is a strong candidate to propose upstream to `opengeos/terrio` (preserving MIT license and zero-C-dep ethos).
 - **CLB-specific extensions**: Specialized hydraulic mesh-cell rasterization kernels and HEC-RAS `fast-map` / `fast-preprocess` shaders should live in those downstream crates, merely **reusing `terrio::gpu::GpuContext` and `tile_stream`** rather than polluting `terrio` with HEC-RAS-specific rules.
+- **Downstream `ras-commander-fast-mesh` (Phase 3+ / Milestone 4+ consumer contract, synced 2026-12-07)**:
+  - `fast-mesh` will consume `terrio-clb`'s opt-in `gpu` (`wgpu`) feature rather than growing separate `wgpu` plumbing, gated on Phase 0 kill-tests. DEM/proximity sizing is adaptive/greenfield-only (does not affect `legacy_701` HEC parity), so `fast-mesh` is explicitly a Phase 3+ consumer and does not pull GPU `dem`/`proximity` ahead of P0–P2.
+  - Recorded API wishes for `terrio::gpu` when Phase 2/3 kernels are designed:
+    1. **In-memory `f32` outputs (no file round-trip)** for `slope`, `TPI`, `TRI`, and `roughness` on a caller-supplied grid.
+    2. **Distance-to-target (breakline SDF) in georeferenced units** (`ops::proximity`).
+    3. **Composable smoothing / Lipschitz-limit pass in the same GPU residency** as the distance field (avoiding an intermediate host readback between SDF and sizing-field smoothing).
+    4. **Per-call backend + thread selection** (`ComputeBackend` + `max_threads`, matching P0/Step 2C) and **byte-budgeted tiling** (`gpu_budget_bytes` accounted inside host memory limits on UMA).
+    5. **Explicit per-kernel numerical contract** (`0 ULP` bitwise vs. documented bounded-ULP), because sizing fields directly drive mesh seed placement where silent FP32 drift alters generated meshes.
 
 ---
 
 ## 5. CLB Fleet Deployment Note: Proxmox LXC Intel iGPU Access
 
-On CLB Windows workstations (`CLB01`, `CLB09`, engineer laptops), `wgpu` works immediately over **DirectX 12** with existing Intel graphics drivers.
+On bare-metal CLB Windows workstations (`CLB-08`, `CLB09`, engineer laptops), `wgpu` works immediately over **DirectX 12** and **Vulkan**. Per the 2026-12-07 Proxmox assessments (`H:\Backups\proxmox\working\clb01-igpu-assessment-20261207\ASSESSMENT.md`, `H:\Backups\proxmox\working\gpu-bench-node-pick-20261207\CLOSURE.md`, and `H:\Backups\proxmox\working\gpu-bench-clb13-clb07-20261207\CLOSURE.md`), **`CLB01` VM153 stays CPU-only** (`cpu: host` AVX-512, `VEN_1234` VGA; GVT-g/SR-IOV dead on Gen12 UHD 750; full passthrough not recommended), and three verified Linux Vulkan benchmark LXCs (all 4 vCPU / 4 GiB, `onboot=0`, stop when idle and always before Slurm GPU jobs or a `CLB07` Windows burst) are now live:
+- **`CLB02` CT101 `gpu-bench`**: `ssh bench@192.168.3.230` — UHD 750 (`0x8086:0x4c8a`, ANV Mesa 22.3.6).
+- **`CLB13` CT100 `gpu-bench-clb13`**: `ssh bench@192.168.3.243` — UHD P750 (`0x8086:0x4c90`, ANV; quietest host, load ~0.2–0.4).
+- **`CLB07` CT100 `gpu-bench-clb07`**: `ssh bench@192.168.3.249` — GPU0 UHD 750 (`0x4c8a` ANV), GPU1 NVIDIA GTX 1660 Ti (`0x10de:0x2182`, driver `610.43.02`), GPU2 `llvmpipe` (single-CT Intel vs. NVIDIA A/B; sits outside `CLB07`'s admission hook under scoped dedication override, `CT213` untouched).
+These sit alongside bare-metal `CLB-08` (`i9-11900KF` + `Quadro P2200`), `CLB04` (`Quadro P2200`), and bare-metal `CLB09`/Tiger Lake Iris Xe laptops.
 
 On CLB Proxmox Slurm LXC nodes (`clb03`, `clb04`, `clb13`, `clb14`, `clb15` — Rocket Lake `i7-11700K` / `Xeon W-1370P`), `clb-slurm` currently marks `GPU not admitted`. To expose the host's Intel UHD 750 / P750 to Linux LXC jobs **without** exclusive PCIe passthrough:
 1. Verify `/dev/dri/renderD128` exists on the Proxmox host (`i915` kernel module loaded).
 2. Bind-mount `/dev/dri/renderD128` into the LXC container (`dev0: /dev/dri/renderD128,gid=render` in Proxmox 8/9) and install `mesa-vulkan-drivers` (Intel ANV Vulkan driver) inside the Apptainer image.
 3. Multiple containers/jobs on the same host can share `/dev/dri/renderD128` concurrently via the kernel DRM scheduler; Slurm can optionally track `gres/igpu` to prevent oversubscription of the 32 EUs.
-4. Keep CPU fallback seamless so CI nodes (`clb16`, `clb17`, `clb18`) and headless `-KF` hosts (`CLB08` without iGPU, or if P2200 is busy) continue working identically.
+4. Keep CPU fallback seamless so CI nodes (`clb16`, `clb17`, `clb18`), `CLB01` VM153, and headless `-KF` hosts (`CLB08` without iGPU, or `CLB04` if P2200 is busy) continue working identically.

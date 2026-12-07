@@ -11,9 +11,13 @@ All phases are **kill-test gated**: no multi-week kernel rewrite proceeds unless
 1. **Prototype `crates/terrio/src/gpu/` scaffold (`--features gpu`)**:
    - Adapter discovery (`terrio gpu-info` diagnostic subcommand reporting vendor, DX12/Vulkan backend, `IntegratedGpu` vs `DiscreteGpu`, max buffer size, limits, and workgroup sizes).
    - Benchmark raw host↔device transfer vs host-visible mapped buffers on:
-     - **Rocket Lake desktop/server** (`i7-11700K` UHD 750 / `Xeon W-1370P` P750, Windows DX12 + Linux LXC `/dev/dri/renderD128` Mesa ANV Vulkan).
+     - **Rocket Lake desktop/server (Linux Vulkan bench LXCs, all 4 vCPU / 4 GiB, `onboot=0`, stop when idle & before Slurm GPU / CLB07 Windows bursts)**:
+       - `CLB02` CT101 `gpu-bench` (`ssh bench@192.168.3.230` — UHD 750 `0x8086:0x4c8a`, ANV Mesa 22.3.6)
+       - `CLB13` CT100 `gpu-bench-clb13` (`ssh bench@192.168.3.243` — UHD P750 `0x8086:0x4c90`, ANV; quietest host)
+       - `CLB07` CT100 `gpu-bench-clb07` (`ssh bench@192.168.3.249` — GPU0 UHD 750 `0x4c8a` ANV + GPU1 GTX 1660 Ti `0x10de:0x2182` driver `610.43.02` + GPU2 `llvmpipe`, single-CT Intel vs. NVIDIA A/B; `CT213` untouched)
+       - Plus bare-metal `CLB09` `Xeon W-1370P` P750 Windows DX12 (*`CLB01` VM153 stays AVX-512 CPU-only*).
      - **11th Gen Tiger Lake laptop** (`Iris Xe` 80–96 EU, Windows DX12).
-     - **CLB08** (`i9-11900KF` + Quadro P2200) and **CLB07** (`GTX 1660 Ti`).
+     - **CLB-08** (bare-metal Windows: `i9-11900KF` + `Quadro P2200`, DX12 & Vulkan) and **CLB04** (`Quadro P2200`).
 2. **Two Falsification Micro-Benchmarks** (on a real 10,000 × 10,000 and 20,000 × 20,000 1-m USGS 3DEP Float32 GeoTIFF DEM):
    - **Kill-Test 0A (`dem` multidirectional hillshade + slope)**: Compare 1-thread CPU, 8-thread Rayon CPU, 8-thread AVX-512 CPU, standalone `wgpu`, and **pipelined CPU-decode + `wgpu`-compute + CPU-encode**.
    - **Kill-Test 0B (`warp` bilinear/cubic reprojection + `proximity` JFA)**: Compare against current `terrio` CPU on 2-core (Slurm slot), 4-core (laptop), and 8-core (workstation) budgets.

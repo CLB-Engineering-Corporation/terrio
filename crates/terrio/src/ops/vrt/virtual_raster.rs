@@ -3486,4 +3486,29 @@ mod inventory_tests {
         let paths = source_input_paths(&format!("{}.zip!tile.tif", dir.path().join("unopened").display())).unwrap();
         assert_eq!(paths, vec![archive.to_string_lossy().into_owned()]);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_vrt_reads_back_through_mixed_separator_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("unit");
+        let library = unit.join("library");
+        let out = unit.join("out");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let tif = library.join("a.tif");
+        let expected: Vec<f64> = (0..25).map(f64::from).collect();
+        let cfg = wbraster::RasterConfig { cols: 5, rows: 5, bands: 1, data_type: wbraster::DataType::F64, ..Default::default() };
+        let ds = crate::RasterDataset::new(wbraster::Raster::from_data(cfg, expected.clone()).unwrap(), false);
+        crate::write_raster_dataset(&ds, tif.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+        let vrt_path = out.join("c.vrt");
+        let xml = "<VRTDataset rasterXSize=\"5\" rasterYSize=\"5\"><GeoTransform>0,1,0,5,0,-1</GeoTransform>\
+            <VRTRasterBand dataType=\"Float64\"><SimpleSource><SourceFilename relativeToVRT=\"1\">../library/a.tif</SourceFilename>\
+            <SourceBand>1</SourceBand><SrcRect xOff=\"0\" yOff=\"0\" xSize=\"5\" ySize=\"5\"/>\
+            <DstRect xOff=\"0\" yOff=\"0\" xSize=\"5\" ySize=\"5\"/></SimpleSource></VRTRasterBand></VRTDataset>";
+        std::fs::write(&vrt_path, xml).unwrap();
+        let mixed = format!(r"{}\out\c.vrt", unit.to_string_lossy().replace('\\', "/"));
+        let mut lazy = LazyRaster::open(&mixed).unwrap();
+        assert_eq!(lazy.read().unwrap().raster.data.to_f64_vec(), expected);
+    }
 }
