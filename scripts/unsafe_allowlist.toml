@@ -131,3 +131,8 @@ reason = "The extension's global allocator: forwards every call to System, and m
 count = 1
 origin = "added"
 reason = "avx2_rows!: a row loop's AVX2 copy called after is_x86_feature_detected!; the macro gives four row loops of ops/dem.rs and ops/neighbors.rs"
+
+[files."crates/terrio/src/ops/overview_kernel.rs"]
+count = 12
+origin = "added"
+reason = "Runtime-dispatched x86-64 AVX2/AVX-512F 2x2 AVERAGE reduction: 4 fixed-array unaligned load/store helpers ([f64; 4] and [f64; 8]) and 8 runtime feature-checked dispatch calls guarded by is_x86_feature_detected!"
