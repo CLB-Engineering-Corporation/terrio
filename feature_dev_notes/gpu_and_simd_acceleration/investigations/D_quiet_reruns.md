@@ -7,11 +7,37 @@ inflated by 2–7×. This rerun repeats the same code on hosts that were otherwi
 
 ## 0. Headline and verdict changes
 
+**Final (2026-12-08 evening): the same-host quiet CLB-08 P2200 run (section 9) settles the GPU
+ratios.** On a quiet host the P2200 path is 2.0–3.9× faster than in the loaded runs, so the
+downgrades below were too pessimistic. Ratios are GPU end to end (transfers included) against the
+same-host CPU, and in brackets against the faster quiet clb03 CPU. CLB-08's CPU is 1.4–2.5× slower
+than clb03 multi-threaded because its RAM runs at DDR4-2133 (section 9.5), so verdicts use the
+clb03 ratio where the two disagree.
+
+| Op | Final verdict | Key numbers (16k² unless noted) | Change from provisional |
+|---|---|---|---|
+| A warp bilinear | **GO** (opt-in) | CPU 4.62 s vs GPU 0.59 s (kernel 0.09 s): **7.9×** [5.7×]; 24k² 10.5 vs 1.45 s: 7.3× [5.1×] | confirmed, ratio up from 2.2–2.8× |
+| A warp cubic | **GO** | 5.47 vs 0.69 s: **7.9×** [5.5×]; 24k² 7.4× [5.0×] | ↑ from CONDITIONAL |
+| A fused hs→3857 | **GO** | 4.93 vs 0.93 s: **5.3×** [3.7×]; 24k² 5.4× [3.7×] | ↑ from CONDITIONAL |
+| A hillshade / slope f32 | **CONDITIONAL** (only when already on GPU / fused) | hs 0.55 vs 0.22 s 2.5× [1.8×]; slope 0.65 vs 0.32 s 2.0× [1.8×]; f64 ≈ 1.0–1.15× | ↑ from NO-GO |
+| B `fill_nodata` | **GO, highest ROI** | parallel CPU port 10.38 s vs GPU f64 **1.17 s, bit-exact: 8.9×** [6.0× vs 7.02 s] | ↑ from ~2.5× |
+| B focal median | **GO for k ≥ 5** | k=5/9/15/31: **3.2/3.4/3.1/2.8×** [2.3/2.3/2.0/1.8×]; k=31 252 s vs 89.6 s; bit-exact | confirmed, ratio up |
+| B focal min/max | **NO-GO** (opt-in k ≥ 31 at most) | ≤ 1.0× to k=9, 1.3× k=15, 1.9–2.0× k=31 [1.5×]; bit-exact | unchanged |
+| B focal mean/Gaussian | **NO-GO** | conformant ds ≤ 1.0× at k=31 [0.78×]; f64 36 s; f32 1.8–1.9× but 93% of px differ | unchanged |
+| B proximity | **CONDITIONAL** (opt-in approximate mode) | exact CPU EDT 6.21 s vs JFA+2 2.35 s: 2.6× [1.9×]; 0.003% px vs exact | ↑ (GPU JFA now beats the CPU EDT) |
+| B calc | **NO-GO on GPU; GO CPU fusion** | native add 0.25 s vs GPU 1.29 s (0.19×); fused chain 0.13 vs 0.78 s | unchanged |
+| fast-map killtest | **NO-GO** | horizontal 0.057 vs 0.087 s (0.66×); whole sim 1.12 vs 0.71 s (1.58×) [0.86× vs clb03 0.61 s] | unchanged |
+| A iGPU, B iGPU ds | NO-GO | see sections 2.3 / 3.2 (not rerun) | unchanged |
+| C SIMD | unchanged | see section 5 (not rerun) | unchanged |
+
+### Provisional verdicts (quiet clb03 CPU vs loaded CLB-08 GPU; kept for the record)
+
 **The quiet CPU is 2.3–7× faster than the loaded CLB-08 CPU,** with the gap widest on the
 heaviest jobs. Every GPU speedup in A and B therefore shrinks a lot. The GPU numbers below come
 from the CLB-08 P2200 runs, which were taken while that host was also loaded. That load slowed
 the host-side drain/memcpy, so the GPU numbers will improve somewhat too. **The pending P2200 jobs
 (section 6) settle the final ratios.** The verdicts below are provisional until then.
+*(Superseded by section 9 and the final table above.)*
 
 | Op | Earlier verdict (loaded CLB-08) | Quiet evidence (16k² unless noted) | **Updated verdict** |
 |---|---|---|---|
@@ -302,6 +328,9 @@ Scalar / AVX2 / AVX-512 speedup over upstream.
 
 ## 6. Pending: P2200 on CLB15 (submitted, not run yet)
 
+*Update: the same-host quiet CLB-08 P2200 run (section 9) answered the questions below. These jobs
+were left in place, untouched, and would add a Linux data point.*
+
 - The jobs are held until the Windows-CI burst reservation on clb15-slurm ends. That reservation
   ends 2026-12-09 ~13:12 EST, and CT220 is in the clb15-winci profile until then.
 
@@ -356,3 +385,200 @@ Scalar / AVX2 / AVX-512 speedup over upstream.
 - **clb03 job IDs:** 83372 (build), 83472 / 83473 (A), 83363 (B), 83361 (fast-map), 83360 (C
   e2e), 83471 (C micro).
 - **CT101 logs:** `~/qb/results/ct101-run.log` and `ct101-retry.log`.
+
+## 9. Quiet CLB-08 P2200 (same-host)
+
+**Run:** 2026-12-08 16:31–18:05 EST on CLB-08 (i9-11900KF, **8C/8T: Hyper-Threading is now off**;
+4 × 16 GiB **DDR4-2133**; Quadro P2200, driver 582.67, PCIe 3.0 x16). The CPU and GPU sides of
+every pair ran in the same process on the same host. wgpu used Vulkan (`WGPU_BACKEND=vulkan`,
+`SELECTED Vulkan Quadro P2200`), with the existing release builds of `terrio-gpu-a`,
+`terrio-gpu-b` and the fast-map `gpu-killtest` (no rebuild). Raw logs, the run script and the
+parsers are in `C:\Users\bill\src\quiet-clb08-20261208\` (`A_vulkan_*.log`, `FM_*.log`, `B.log`,
+`progress.log`, `cpu_util.csv`, `gpu_util.csv`).
+
+### 9.1 Quiet gate
+
+Before each set the script took a 60 s median of `% Processor Time`, an `nvidia-smi` snapshot, and
+a process scan for cargo/rustc/link/cl/msbuild/clang/ninja/cmake/nvcc. Heavy processes were never
+present. The idle desktop floor (T3 Code, Task Manager, Edge) was **16–24%**, so the gate used a
+20% median threshold. When a reading was above it, the script waited and re-measured; every set
+then started at 17–20%.
+
+| Set | CPU median 60 s (start) | GPU at start | Waited |
+|---|---|---|---|
+| A 16k² | 18.7% | 8%, P8 | 0 |
+| A 24k² | 20.6 → 21.4 → 17.0% | 6–36% (desktop) | 4 min |
+| A 4k² | 23.1 → 19.8% | 2–4% | 2 min |
+| fast-map | 20.2 → 16.9% | 9–13% | 2 min |
+| B fill/prox/calc | 23.8 → 17.3% | 2–30% | 2 min |
+| B focal mean…max | 19.1% | 18% | 0 |
+| B focal median | 17.4% | 5% | 0 |
+
+- The 1 s GPU sampler (`gpu_util.csv`) shows the GPU below 15% in 50% of samples over the whole run;
+  outside the benchmarks, desktop use was 2–13%, with occasional spikes to ~36%.
+- **One disturbed cell:** B gauss k=15 (17:19–17:22). Its CPU time (4.16 s) and its GPU
+  upload/download (0.65/0.93 s against ~0.38 s in every other 16k² cell) both doubled, which
+  points to host interference. It is shown but not used for verdicts.
+
+### 9.2 A: warp / DEM, median ms of 5 (+1 excluded warm-up), [min–max, spread]
+
+**16k²** (268 Mpx, 8 threads)
+
+| Op | CPU | GPU e2e | GPU kernel | up / down | **CPU/GPU e2e** | vs clb03 CPU | loaded-host GPU (§2.2) |
+|---|---|---|---|---|---|---|---|
+| hillshade | 545 [486–587, 18%] | 215 [203–231, 13%] | 116 | 14 / 27 | **2.5×** | 1.8× | 562 |
+| hillshade f64 | 526 [454–632, 34%] | 461 [454–473, 4%] | 412 | 13 / 26 | 1.14× | — | — |
+| slope | 651 [613–669, 9%] | 322 [317–329, 4%] | 99 | 12 / 115 | **2.0×** | 1.8× | 633 |
+| slope f64 | 691 [632–772, 20%] | 618 [608–631, 4%] | 491 | 13 / 105 | 1.12× | — | — |
+| warp bilinear | 4 615 [4 548–5 133, 13%] | 588 [576–621, 8%] | 94 | 227 / 125 | **7.9×** | 5.7× | 1 200 |
+| warp cubic | 5 468 [5 207–5 705, 9%] | 689 [656–857, 29%] | 183 | 234 / 123 | **7.9×** | 5.5× | 2 026 |
+| fused hs→3857 | 4 931 [4 826–5 016, 4%] | 934 [927–955, 3%] | 567 | 191 / 36 | **5.3×** | 3.7× | 1 619 |
+
+**24k²** (604 Mpx)
+
+| Op | CPU | GPU e2e | GPU kernel | up / down | **CPU/GPU e2e** | vs clb03 CPU | loaded-host GPU |
+|---|---|---|---|---|---|---|---|
+| hillshade | 1 130 [1 041–1 190, 13%] | 485 [473–494, 4%] | 224 | 29 / 58 | **2.3×** | 1.8× | 1 962 |
+| hillshade f64 | 1 051 [1 043–1 501, 44%] | 1 029 [1 011–1 038, 3%] | 926 | 29 / 61 | 1.02× | — | — |
+| slope | 1 614 [1 394–1 902, 31%] | 759 [690–796, 14%] | 221 | 28 / 278 | **2.1×** | 1.7× | 2 989 |
+| slope f64 | 1 599 [1 535–1 669, 8%] | 1 391 [1 349–1 418, 5%] | 1 093 | 29 / 251 | 1.15× | — | — |
+| warp bilinear | 10 513 [10 150–11 314, 11%] | 1 446 [1 374–1 566, 13%] | 214 | 629 / 306 | **7.3×** | 5.1× | 3 336 |
+| warp cubic | 12 502 [11 724–14 651, 23%] | 1 685 [1 642–2 641, 59%] | 409 | 618 / 303 | **7.4×** | 5.0× | 6 566 |
+| fused hs→3857 | 11 643 [11 202–12 124, 8%] | 2 166 [2 134–2 422, 13%] | 1 282 | 487 / 93 | **5.4×** | 3.7× | 6 462 |
+
+**4k²:** CPU / GPU e2e (kernel): hs 38 / 23 (10) 1.7×; slope 66 / 26 (6) 2.6×; warp 310 / 49 (5)
+6.3×; cubic 381 / 57 (11) 6.7×; fused 332 / 64 (34) 5.2×; the f64 hs/slope are 0.85×/0.99×.
+
+- GPU e2e includes plan, encode, upload, kernel and download. Warp e2e is now **transfer-bound**:
+  at 16k² the kernel is 94 ms of 588 ms; upload is 227 ms (1.16 GiB in) and download 125 ms.
+- **The quiet GPU host is 2.0–3.9× faster than the loaded one.** The loaded runs lost most of
+  their time in the host-side fill/drain, not in the kernels (the kernel times barely moved).
+- Host memcpy: 8.3 GB/s single-thread, 9.6 GB/s pool (1 GiB).
+- **Parity** (identical to the loaded run and to the iGPU pattern):
+
+  | Op | 4k² | 16k² | 24k² |
+  |---|---|---|---|
+  | hillshade (u8) | ±1 on 0.00091% | ±1 on 0.00092% | ±1 on 0.00096% |
+  | hillshade f64, slope f64 | 0 diff | 0 diff | 0 diff |
+  | slope f32 | 42.20%, max_rel 3.3e-7 | 42.22%, max_abs 9.5e-6, max_rel 3.4e-7 | 42.22%, max_rel 3.4e-7 |
+  | warp | 31.11%, max_rel 2.4e-7 | 31.15%, max_abs 1.2e-4, max_rel 3.0e-7, ≤ 3–4 ULP | 31.11%, max_rel 3.1e-7 |
+  | cubic | 55.97%, max_rel 4.6e-7 | 56.03%, max_abs 1.5e-4, max_rel 4.7e-7, ≤ 5–16 ULP on 0.0013% | 56.02%, max_rel 4.8e-7 |
+  | fused (u8) | ±1 on 0.00179% | ±1 on 0.00177% | ±1 on 0.00178% |
+
+  Warp coordinates: pieces vs `transform_row` are bit-identical. Nodata mismatches are 15 / 35 / 46
+  px at the destination edge, as before.
+
+### 9.3 fast-map killtest (5000×5000, 150 000 cells, 24 profiles)
+
+Five invocations at 8 threads and three at 1 thread. Each invocation reports min-over-profiles for
+horizontal and one whole-simulation pass; cells are median [min–max] across invocations, in s.
+
+| Bench | 8 threads | 1 thread |
+|---|---|---|
+| horizontal CPU per profile | 0.0572 [0.0540–0.0855] | 0.1283 [0.1263–0.1285] |
+| horizontal GPU kernel | 0.0031 [0.0028–0.0034] | 0.0029 |
+| horizontal GPU with values up + depth/WSE down | 0.0870 [0.0849–0.0888] | 0.0870 |
+| **horizontal CPU / GPU with transfers** | **0.66×** | 1.47× |
+| whole simulation CPU (prepare 0.40 s excluded) | 1.117 [1.043–1.303] | 3.185 [3.150–3.223] |
+| whole simulation GPU incl. values up + state down | 0.347 [0.313–0.511] (kernels 0.235) | 0.365 |
+| whole simulation one-time upload | 0.361 [0.349–0.699] | 0.391 |
+| **whole simulation CPU / (GPU + upload)** | **1.58×** | 4.2× |
+| same, against clb03 8-thread CPU 0.607 s | **0.86×** | — |
+
+Parity on every run: depth and WSE bit differences 0, state differences 0, ties 0, overflow 0.
+
+### 9.4 B: focal / fill / proximity / calc at 16k², median s (5 GPU reps; CPU reps 5, or 3 where marked ³)
+
+GPU cells are e2e (prep + upload + compute + download); "kernel" is the compute phase.
+
+**Fill, proximity, calc**
+
+| Op | CPU terrio | best CPU (same host) | GPU e2e (kernel) | **GPU vs best CPU** | vs clb03 best CPU | Parity of GPU |
+|---|---|---|---|---|---|---|
+| fill_nodata it2 | 12.97 [12.96–13.78] | 10.38 [9.72–10.98] parallel port, bit-exact | **f64 1.170** [1.151–1.227] (0.381); ds 1.229; f32 1.254 | **8.9×** | **6.0×** (7.02 s) | f64 **0 diff**; ds 0.0005% at ≤ 3 ULP, max_abs 6.1e-5; f32 1.84% ≤ 6 ULP |
+| fill_nodata it2 4k² | 0.728 | 0.532 | f64 0.057 (0.025) | 9.3× | 7.4× | f64 0 diff; fill-nearest 0 diff; it0 f64 0 diff |
+| proximity | 10.15 [9.95–10.87] | 6.21 [6.09–6.87] exact EDT | JFA 2.216 (1.247); JFA+2 2.345 (1.431) | **2.8× / 2.6×** | 2.0× / 1.9× (4.42 s) | vs exact: JFA 0.034%, JFA+2 **0.0030%**, JFA+1 0.0087%; GDAL-terrio vs exact 0.30% |
+| proximity, maxdist 1024 | 10.40 | 6.42 | JFA 3.516 (2.185) | 1.8× | 1.3× | as above |
+| calc A+B | 2.774 [2.00–2.97] | 0.248 native loop | 1.292 (0.024) | **0.19×** | 0.08× | 0 diff |
+| calc 3-step chain | 22.59 (1 expression: 14.84) | 0.130 native fused | 0.777 (0.017) | **0.17×** | 0.09× | 0 diff |
+
+- Transfer probe (256 MiB): upload 3.10 GB/s naive / 4.96 reused; download 2.79 / 3.53 GB/s.
+  `bw` (host) 16.6 GB/s.
+- At 16k² every focal and fill cell pays ~0.75 s of upload + download (1 GiB each way), so the
+  GPU cannot win on any op whose CPU time is under ~1 s.
+
+**Focal** (CPU / GPU e2e, GPU kernel in parentheses, then the same-host ratio)
+
+| Method | k=3 | k=5 | k=9 | k=15 | k=31 |
+|---|---|---|---|---|---|
+| mean CPU | 0.568 | 0.677 | 1.145 | 2.122 | 7.658³ |
+| mean GPU f32 | 0.869 (0.075) 0.65× | 0.941 (0.137) 0.72× | 1.131 (0.358) 1.01× | 1.665 (0.910) 1.27× | 4.355 (3.647) **1.76×** |
+| mean GPU ds (conformant) | 0.901 0.63× | 0.989 0.68× | 1.431 0.80× | 2.467 0.86× | 8.010 0.96× |
+| mean GPU f64 | 1.164 | 1.721 | 3.843 | 9.125 | 36.51 |
+| gauss CPU | 0.557 | 0.887 | 1.090 | 4.164 ⚠ | 9.026³ |
+| gauss GPU f32 | 0.895 0.62× | 0.970 0.91× | 1.167 0.93× | 2.608 ⚠ | 4.678 **1.93×** |
+| gauss GPU ds (conformant) | 0.940 0.59× | 1.070 0.83× | 1.459 0.75× | 3.410 ⚠ | 8.868 1.02× |
+| gauss GPU f64 | 1.183 | 1.786 | 4.176 | 10.19 | 36.53 |
+| min CPU / GPU | 0.635 / 0.897 0.71× | 0.691 / 0.950 0.73× | 1.208 / 1.261 0.96× | 2.482 / 1.974 1.26× | 10.157³ / 5.497 (4.791) **1.85×** |
+| max CPU / GPU | 0.676 / 0.881 0.77× | 0.710 / 0.942 0.75× | 1.266 / 1.223 1.04× | 2.632 / 1.941 1.36× | 10.939³ / 5.517 (4.807) **1.98×** |
+| **median CPU / GPU** | 2.479 / 2.026 1.22× | 11.60 / 3.583 **3.24×** | 30.07 / 8.911 **3.37×** | 69.47³ / 22.15 **3.14×** | 252.0³ / 89.60 **2.81×** |
+| median vs clb03 CPU | 0.84× | 2.30× | 2.28× | 2.03× | 1.82× |
+
+- Spreads: CPU ≤ 10% except the k=3 cells (up to 50%, sub-second ops) and gauss k=15 (23%); GPU
+  ≤ 14% everywhere, and ≤ 3% at k ≥ 9. The median k=31 CPU range is 245.0–255.7 s.
+- ⚠ gauss k=15 is disturbed (§9.1).
+- **Parity at 16k²:** min, max and median are **0 diff at every k**.
+  - mean ds: 1 ULP on 0.0004–0.018% of pixels (max_abs 3.1e-5); mean f64: 0 diff at every k.
+  - gauss ds: 1 ULP on ≤ 0.00002%; gauss f64: 0 diff or 1 ULP on ≤ 0.0000019%.
+  - f32: 39–93% of pixels differ, up to 92 ULP (mean k=31, max_abs 1.4e-3).
+
+### 9.5 Cross-host check: quiet CLB-08 CPU vs quiet clb03 CPU (both 8 threads)
+
+| Workload | CLB-08 / clb03 time | Kind |
+|---|---|---|
+| fast-map horizontal, 1 thread / 8 threads | 1.03× / 0.99× | latency-bound, cache-resident |
+| fast-map whole simulation, 1 thread | 1.16× | single-thread |
+| fill terrio (serial-heavy) | 1.03× | single-thread |
+| proximity terrio | 1.12× | mostly serial |
+| A slope / hillshade 16k² | 1.12× / 1.40× | streaming |
+| focal mean, min k=31 | 1.23× / 1.25× | compute |
+| A warp / cubic / fused 16k² | 1.39× / 1.43× / 1.41× | gather + stream |
+| A warp / cubic / fused 24k² | 1.44× / 1.49× / 1.45× | gather + stream |
+| fill parallel port, exact EDT | 1.48× / 1.40× | parallel, bandwidth |
+| focal median k=15 / 31 | 1.54× / 1.54× | parallel compute |
+| fast-map whole simulation, 8 threads | 1.84× | parallel, bandwidth |
+| calc native add / native fused chain | 2.5× / 1.9× | pure bandwidth |
+| calc terrio add / 3-step chain | 2.8× / 3.1× | bandwidth + allocation |
+| host bandwidth (`bw`) | 16.6 vs 32.4 GB/s (0.51×) | — |
+
+- **Single-thread speed matches** (1.0–1.16×), as expected for the same Rocket Lake core.
+- **The multi-thread gap is 1.4–1.5× on compute and 2–3× on bandwidth-bound work.** The main cause
+  is the memory: CLB-08 runs 4 DIMMs at DDR4-2133 (JEDEC default, XMP off), giving half of clb03's
+  measured bandwidth. Secondary causes are Windows vs Linux (thread pool, allocator, page-fault
+  cost on fresh 1 GiB buffers) and the 16–24% desktop load, about 1.5 of 8 cores.
+- So the same-host ratios above flatter the GPU against a well-configured 8-core CPU by about
+  1.4×. **The verdicts use the more conservative of the two ratios** (GPU vs the quiet clb03 CPU)
+  wherever they disagree.
+- Cheap side-finding: enabling XMP on CLB-08 would likely give its CPU paths 1.4–2.5× on these
+  workloads.
+
+### 9.6 Final go / no-go per op (P2200 class dGPU)
+
+| Op | Same-host CPU/GPU e2e | vs clb03 CPU | Exactness | **Final verdict** |
+|---|---|---|---|---|
+| A warp bilinear | 7.9× (16k²), 7.3× (24k²) | 5.7× / 5.1× | f32, ≤ 4 ULP, max_rel 3e-7 | **GO** (opt-in GPU path). Transfer-bound now (kernel 16% of e2e). |
+| A warp cubic | 7.9× / 7.4× | 5.5× / 5.0× | ≤ 16 ULP on 0.001%, max_rel 4.8e-7 | **GO** (upgraded from CONDITIONAL) |
+| A fused hs→3857 | 5.3× / 5.4× | 3.7× / 3.7× | ±1 on 0.0018% | **GO** (upgraded). The per-tap hillshade recompute (kernel 567 ms vs warp 94 ms) is now an optimisation, not a prerequisite. |
+| A hillshade / slope f32 standalone | 2.5× / 2.0× (16k²), 2.3× / 2.1× (24k²) | 1.8× / 1.7–1.8× | hs ±1 on 0.001%; slope max_rel 3.4e-7 | **CONDITIONAL** (upgraded from NO-GO): ~0.3–0.9 s saved at 16–24k²; use only when the DEM is already on the GPU or in a fused pipeline. The f64 variants are ~1.0–1.15×: NO-GO. |
+| B fill_nodata (it2) | **8.9×** over the parallel port | **6.0×** | f64 **bit-exact** | **GO, highest ROI** (restored). Ship the parallel CPU port too as the no-GPU path. |
+| B focal median | 1.2× (k=3), **2.8–3.4×** (k ≥ 5) | 0.84×, 1.8–2.3× | **bit-exact** | **GO for k ≥ 5** (2–3×) |
+| B focal min / max | 0.7–1.0× (k ≤ 9), 1.3× (k=15), 1.9–2.0× (k=31) | 1.1× (k=15), 1.5× (k=31) | bit-exact | **NO-GO** as a default; at most an opt-in for k ≥ 31 |
+| B focal mean / Gaussian (conformant ds or f64) | ds ≤ 1.0× at k=31; f64 5× slower | ds 0.78× | ds 1 ULP on ≤ 0.018%; f64 exact | **NO-GO** (unchanged) |
+| B focal mean / Gaussian, f32 fast mode | 1.3–1.9× at k ≥ 15 | 1.4× at k=31 | 85–93% of px differ, up to 92 ULP | **NO-GO** (not worth a non-conformant mode) |
+| B proximity (JFA+2, opt-in approximate) | 2.6× over exact CPU EDT (4.3× over terrio) | 1.9× | 0.003% of px vs exact | **CONDITIONAL** (upgraded): opt-in fast mode only; conformant stays the CPU exact EDT. |
+| B calc | 0.17–0.19× vs native CPU | 0.08–0.09× | bit-exact | **NO-GO on GPU; GO for CPU fusion** (native fused chain is 174× terrio's 3-step on CLB-08) |
+| fast-map horizontal | 0.66× (8 threads) | 0.66× | bit-exact | **NO-GO** (transfer-bound: kernel 3 ms of 87 ms) |
+| fast-map whole simulation | 1.58× (8 threads) | **0.86×** | bit-exact | **NO-GO** (unchanged); only a kernel-resident design wins (CPU/kernels 4.8×) |
+
+- **The CLB15 P2200 jobs 83369–83371 (§6) are no longer needed to settle these verdicts.** They
+  were left untouched and would add a Linux/clb15 data point.
