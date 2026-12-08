@@ -3721,8 +3721,8 @@ pub(crate) fn nodata_for_data_type(value: f64, dt: DataType) -> Option<f64> {
         DataType::I16 => (f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&value).then_some(value),
         DataType::U32 => (0.0..=f64::from(u32::MAX)).contains(&value).then_some(value),
         DataType::I32 => (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value).then_some(value),
-        DataType::U64 => (value >= 0.0 && value < 18_446_744_073_709_551_616.0).then_some(value),
-        DataType::I64 => ((-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value)).then_some(value),
+        DataType::U64 => (0.0..18_446_744_073_709_551_616.0).contains(&value).then_some(value),
+        DataType::I64 => (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value).then_some(value),
     }
 }
 
