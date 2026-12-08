@@ -58,6 +58,78 @@ impl Grid {
     }
 }
 
+/// A polygon defined directly by exterior and interior coordinate rings and a `u32` burn value,
+/// for direct rasterization via [`burn_polygons_u32`] and [`rasterize_polygons_u32`].
+///
+/// Rings are `[x, y]` vertex slices in the target grid's CRS. Each ring may be open or closed
+/// (its closing vertex equal to its first) and may have either winding order; winding is
+/// normalized to clockwise in world coordinates before transforming to pixel coordinates,
+/// matching [`rasterize`] and GDAL 3.13.3 (`GDALCollectRingsFromGeometry`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PolygonRing<'a> {
+    /// Exterior ring vertices `[x, y]` (at least 3 points).
+    pub exterior: &'a [[f64; 2]],
+    /// Zero or more interior hole rings, each with at least 3 `[x, y]` vertices.
+    pub interiors: &'a [&'a [[f64; 2]]],
+    /// The `u32` value burned into covered pixels.
+    pub value: u32,
+}
+
+/// Default height of each horizontal parallel scanline band in rows.
+const ROW_BAND_HEIGHT: usize = 64;
+/// Upper bound on the number of row-band buckets for very tall rasters.
+const MAX_ROW_BANDS: usize = 4096;
+/// Minimum pixel count or polygon count to enable parallel row-band execution.
+const PAR_MIN_PIXELS: usize = 16_384;
+const PAR_MIN_POLYGONS: usize = 64;
+
+/// Burns `polygons` directly into `out` (`grid.cols * grid.rows`, row-major), first filling `out`
+/// with `init`.
+///
+/// Uses the same GDAL 3.13.3 (`alg/llrasterize.cpp`) scanline polygon fill and `all_touched` edge
+/// walker as [`rasterize`] in [`MergeAlg::Replace`] mode, without allocating `wbvector::Layer`,
+/// `Feature`, `Geometry` or WKB buffers. Polygons are burned in input order (last polygon wins on
+/// overlapping pixels) using deterministic horizontal row-band parallelism via `crate::par`.
+///
+/// Supports north-up, south-up, non-square and rotated affine geotransforms.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidArgument`] when:
+/// - `grid.cols == 0`, `grid.rows == 0`, or either exceeds `i32::MAX`,
+/// - `grid.cols * grid.rows` overflows or does not equal `out.len()`,
+/// - `grid.geo_transform` contains non-finite values or is singular (not invertible), or
+/// - any polygon exterior or interior ring has fewer than 3 vertices.
+pub fn burn_polygons_u32(polygons: &[PolygonRing<'_>], grid: &Grid, init: u32, all_touched: bool, out: &mut [u32]) -> Result<()> {
+    let (n, inv) = validate_direct_inputs(polygons, grid)?;
+    if out.len() != n {
+        return Err(Error::InvalidArgument(format!(
+            "output buffer length {} does not match grid size {}x{} ({n})",
+            out.len(),
+            grid.cols,
+            grid.rows
+        )));
+    }
+    burn_polygons_u32_impl(polygons, grid.cols, grid.rows, inv, init, all_touched, out, None);
+    Ok(())
+}
+
+/// Convenience wrapper around [`burn_polygons_u32`] that allocates and returns the `Vec<u32>`
+/// raster buffer (`grid.cols * grid.rows`, row-major).
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidArgument`] under the same conditions as [`burn_polygons_u32`].
+pub fn rasterize_polygons_u32(polygons: &[PolygonRing<'_>], grid: &Grid, init: u32, all_touched: bool) -> Result<Vec<u32>> {
+    let (n, inv) = validate_direct_inputs(polygons, grid)?;
+    if polygons.is_empty() {
+        return Ok(vec![init; n]);
+    }
+    let mut out = vec![0u32; n];
+    burn_polygons_u32_impl(polygons, grid.cols, grid.rows, inv, init, all_touched, &mut out, None);
+    Ok(out)
+}
+
 /// Options for [`rasterize`], named after `gdal_rasterize`'s.
 #[derive(Debug, Clone, Default)]
 pub struct RasterizeOptions {
@@ -339,6 +411,242 @@ pub(crate) fn burn_geometries<'a>(
     bufs.pop().unwrap_or_default()
 }
 
+/// Inverse affine geotransform for world-to-pixel coordinate conversion.
+#[derive(Clone, Copy)]
+enum InvGeoTransform {
+    /// Axis-aligned (`gt[2] == 0 && gt[4] == 0`): north-up, south-up, flipped X, or non-square.
+    /// Stores `[-g0 / g1, 1.0 / g1, -g3 / g5, 1.0 / g5]`, matching `burn_into` bit-for-bit.
+    AxisAligned([f64; 4]),
+    /// General rotated/sheared affine geotransform (`gt[2] != 0 || gt[4] != 0`).
+    Affine([f64; 6]),
+}
+
+impl InvGeoTransform {
+    fn from_geo_transform(gt: &[f64; 6]) -> Result<Self> {
+        if !gt.iter().all(|v| v.is_finite()) {
+            return Err(Error::InvalidArgument("the output grid geotransform must be finite".into()));
+        }
+        let [g0, g1, g2, g3, g4, g5] = *gt;
+        if g2 == 0.0 && g4 == 0.0 {
+            if g1 == 0.0 || g5 == 0.0 {
+                return Err(Error::InvalidArgument("the output grid geotransform is not invertible".into()));
+            }
+            let inv = [-g0 / g1, 1.0 / g1, -g3 / g5, 1.0 / g5];
+            if !inv.iter().all(|v| v.is_finite()) {
+                return Err(Error::InvalidArgument("the output grid geotransform is not invertible".into()));
+            }
+            return Ok(Self::AxisAligned(inv));
+        }
+        // Matches GDAL's `GDALInvGeoTransform` relative determinant check.
+        let det = g1 * g5 - g2 * g4;
+        let mag = g1.abs().max(g2.abs()).max(g4.abs()).max(g5.abs());
+        if !det.is_finite() || det.abs() <= 1e-15 * mag * mag {
+            return Err(Error::InvalidArgument("the output grid geotransform is not invertible".into()));
+        }
+        let inv_det = 1.0 / det;
+        let inv = [(g2 * g3 - g0 * g5) * inv_det, g5 * inv_det, -g2 * inv_det, (-g1 * g3 + g0 * g4) * inv_det, -g4 * inv_det, g1 * inv_det];
+        if !inv.iter().all(|v| v.is_finite()) {
+            return Err(Error::InvalidArgument("the output grid geotransform is not invertible".into()));
+        }
+        Ok(Self::Affine(inv))
+    }
+
+    #[inline]
+    fn transform(&self, wx: f64, wy: f64) -> (f64, f64) {
+        match self {
+            Self::AxisAligned(inv) => (inv[0] + wx * inv[1], inv[2] + wy * inv[3]),
+            Self::Affine(inv) => (inv[0] + wx * inv[1] + wy * inv[2], inv[3] + wx * inv[4] + wy * inv[5]),
+        }
+    }
+
+    #[inline]
+    fn transform_y(&self, wx: f64, wy: f64) -> f64 {
+        match self {
+            Self::AxisAligned(inv) => inv[2] + wy * inv[3],
+            Self::Affine(inv) => inv[3] + wx * inv[4] + wy * inv[5],
+        }
+    }
+}
+
+fn validate_direct_inputs(polygons: &[PolygonRing<'_>], grid: &Grid) -> Result<(usize, InvGeoTransform)> {
+    if grid.cols == 0 || grid.rows == 0 {
+        return Err(Error::InvalidArgument("the output grid must have positive width and height".into()));
+    }
+    if grid.cols > i32::MAX as usize || grid.rows > i32::MAX as usize {
+        return Err(Error::InvalidArgument("the output grid dimensions exceed i32::MAX".into()));
+    }
+    let n = grid.cols.checked_mul(grid.rows).ok_or_else(|| Error::InvalidArgument("the output grid pixel count overflows usize".into()))?;
+    let inv = InvGeoTransform::from_geo_transform(&grid.geo_transform)?;
+    for (idx, poly) in polygons.iter().enumerate() {
+        if poly.exterior.len() < 3 {
+            return Err(Error::InvalidArgument(format!(
+                "polygon {idx} exterior ring has {} vertices; at least 3 are required",
+                poly.exterior.len()
+            )));
+        }
+        for (h_idx, hole) in poly.interiors.iter().enumerate() {
+            if hole.len() < 3 {
+                return Err(Error::InvalidArgument(format!(
+                    "polygon {idx} interior ring {h_idx} has {} vertices; at least 3 are required",
+                    hole.len()
+                )));
+            }
+        }
+    }
+    Ok((n, inv))
+}
+
+#[inline]
+fn row_band_height(rows: usize) -> usize {
+    ROW_BAND_HEIGHT.max(rows.div_ceil(MAX_ROW_BANDS))
+}
+
+fn polygon_y_range(poly: &PolygonRing<'_>, inv: &InvGeoTransform) -> (f64, f64) {
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    for ring in std::iter::once(poly.exterior).chain(poly.interiors.iter().copied()) {
+        for &[wx, wy] in ring {
+            let py = inv.transform_y(wx, wy);
+            if py.is_nan() {
+                return (f64::NAN, f64::NAN);
+            }
+            if py < y_min {
+                y_min = py;
+            }
+            if py > y_max {
+                y_max = py;
+            }
+        }
+    }
+    (y_min, y_max)
+}
+
+/// Returns the inclusive range of horizontal row bands that a shape with pixel-space Y bounds
+/// `[y_min, y_max]` may touch, using the same `±2` row pad and non-finite fallback as
+/// [`Shape::touches`].
+fn band_range_padded(y_min: f64, y_max: f64, rows: usize, band_rows: usize, num_bands: usize) -> Option<std::ops::RangeInclusive<usize>> {
+    if !y_min.is_finite() || !y_max.is_finite() {
+        return Some(0..=num_bands - 1);
+    }
+    let lo_f = y_min.floor() - 2.0;
+    let hi_f = y_max.floor() + 2.0;
+    if hi_f < 0.0 || lo_f >= rows as f64 {
+        return None;
+    }
+    let last_row = (rows - 1) as f64;
+    let row_lo = lo_f.clamp(0.0, last_row) as usize;
+    let row_hi = hi_f.clamp(0.0, last_row) as usize;
+    Some((row_lo / band_rows)..=(row_hi / band_rows))
+}
+
+/// Tight row-band range for pixel-center polygon fill (`all_touched == false`), matching
+/// [`filled_polygon`]'s `[dminy.max(0.0) as i32 ..= dmaxy.min((ny - 1) as f64) as i32]` bounds.
+fn band_range_exact(y_min: f64, y_max: f64, rows: usize, band_rows: usize, num_bands: usize) -> Option<std::ops::RangeInclusive<usize>> {
+    if !y_min.is_finite() || !y_max.is_finite() {
+        return Some(0..=num_bands - 1);
+    }
+    if y_max < 0.0 || y_min >= rows as f64 {
+        return None;
+    }
+    let last_row = (rows - 1) as f64;
+    let row_lo = y_min.clamp(0.0, last_row) as usize;
+    let row_hi = y_max.clamp(0.0, last_row) as usize;
+    Some((row_lo / band_rows)..=(row_hi / band_rows))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn burn_polygons_u32_impl(
+    polygons: &[PolygonRing<'_>],
+    cols: usize,
+    rows: usize,
+    inv: InvGeoTransform,
+    init: u32,
+    all_touched: bool,
+    out: &mut [u32],
+    band_rows_override: Option<usize>,
+) {
+    if polygons.is_empty() {
+        out.fill(init);
+        return;
+    }
+    let nx = cols as i32;
+    let ny = rows as i32;
+    let band_rows = band_rows_override.unwrap_or_else(|| row_band_height(rows)).max(1);
+    let run_serial = band_rows_override.is_none()
+        && (rows <= band_rows || crate::par::threads() <= 1 || (out.len() < PAR_MIN_PIXELS && polygons.len() < PAR_MIN_POLYGONS));
+
+    if run_serial {
+        out.fill(init);
+        let mut burner = U32BandBurner { buf: out, row0: 0, rows, cols, value: 0 };
+        let mut parts = Parts::default();
+        let mut scratch = ScanlineScratch::default();
+        for poly in polygons {
+            let (y_min, y_max) = polygon_y_range(poly, &inv);
+            let touches = if all_touched {
+                band_range_padded(y_min, y_max, rows, rows, 1).is_some()
+            } else {
+                band_range_exact(y_min, y_max, rows, rows, 1).is_some()
+            };
+            if !touches {
+                continue;
+            }
+            parts.clear();
+            parts.push_ring_transformed(poly.exterior, &inv);
+            for hole in poly.interiors {
+                parts.push_ring_transformed(hole, &inv);
+            }
+            burner.value = poly.value;
+            if all_touched {
+                image_line_all_touched(&mut burner, nx, ny, &parts, false, true);
+            }
+            filled_polygon(&mut burner, nx, ny, &parts, false, &mut scratch);
+        }
+        return;
+    }
+
+    let num_bands = rows.div_ceil(band_rows);
+    let mut bins: Vec<Vec<usize>> = vec![Vec::new(); num_bands];
+    for (idx, poly) in polygons.iter().enumerate() {
+        let (y_min, y_max) = polygon_y_range(poly, &inv);
+        let range = if all_touched {
+            band_range_padded(y_min, y_max, rows, band_rows, num_bands)
+        } else {
+            band_range_exact(y_min, y_max, rows, band_rows, num_bands)
+        };
+        if let Some(range) = range {
+            for b in range {
+                bins[b].push(idx);
+            }
+        }
+    }
+
+    crate::par::chunks_mut_coarse(out, band_rows * cols, |band_idx, band_buf| {
+        band_buf.fill(init);
+        let indices = &bins[band_idx];
+        if indices.is_empty() {
+            return;
+        }
+        let row0 = band_idx * band_rows;
+        let nrows = band_buf.len() / cols;
+        let mut burner = U32BandBurner { buf: band_buf, row0, rows: nrows, cols, value: 0 };
+        let mut parts = Parts::default();
+        let mut scratch = ScanlineScratch::default();
+        for &idx in indices {
+            let poly = &polygons[idx];
+            parts.clear();
+            parts.push_ring_transformed(poly.exterior, &inv);
+            for hole in poly.interiors {
+                parts.push_ring_transformed(hole, &inv);
+            }
+            burner.value = poly.value;
+            if all_touched {
+                image_line_all_touched(&mut burner, nx, ny, &parts, false, true);
+            }
+            filled_polygon(&mut burner, nx, ny, &parts, false, &mut scratch);
+        }
+    });
+}
+
 /// Draws `shapes` with their `values` into `bufs`, a buffer a band.
 fn draw_shapes<T: Pixel>(
     bufs: &mut [Vec<T>],
@@ -349,9 +657,47 @@ fn draw_shapes<T: Pixel>(
     merge: MergeAlg,
     all_touched: bool,
 ) {
+    if rows == 0 || cols == 0 || shapes.is_empty() {
+        return;
+    }
     let bands = bufs.len();
-    // Bands of rows are burned in parallel, each by every shape in turn: each pixel sees the same
-    // burns in the same order as in a single pass.
+    // Bands of rows are burned in parallel, each by its intersecting shapes in exact input order:
+    // every pixel sees the same burns in the same order as in a single sequential pass.
+    if rows > ROW_BAND_HEIGHT && shapes.len() >= PAR_MIN_POLYGONS && crate::par::threads() > 1 {
+        let band_rows = row_band_height(rows);
+        let num_bands = rows.div_ceil(band_rows);
+        let mut bins: Vec<Vec<usize>> = vec![Vec::new(); num_bands];
+        for (idx, (_, shape)) in shapes.iter().enumerate() {
+            if let Some(range) = band_range_padded(shape.y_range.0, shape.y_range.1, rows, band_rows, num_bands) {
+                for b in range {
+                    bins[b].push(idx);
+                }
+            }
+        }
+        let mut stripes: Vec<Vec<&mut [T]>> = (0..num_bands).map(|_| Vec::with_capacity(bands)).collect();
+        for buf in bufs.iter_mut() {
+            for (stripe, part) in stripes.iter_mut().zip(buf.chunks_mut(band_rows * cols)) {
+                stripe.push(part);
+            }
+        }
+        crate::par::for_each_owned_coarse(stripes, |i, parts| {
+            let indices = &bins[i];
+            if indices.is_empty() {
+                return;
+            }
+            let row0 = i * band_rows;
+            let nrows = parts.first().map_or(0, |p| p.len() / cols);
+            let mut b = Burner { bufs: parts, row0, rows: nrows, values: &[], cols, dtype, merge, visited: None, fill_visited: false };
+            let mut scratch = ScanlineScratch::default();
+            for &idx in indices {
+                let (v, shape) = &shapes[idx];
+                b.values = &values[*v];
+                draw_shape(&mut b, shape, cols as i32, rows as i32, all_touched, &mut scratch);
+            }
+        });
+        return;
+    }
+
     let stripe_rows = rows.div_ceil(crate::par::threads()).max(1);
     let mut stripes: Vec<Vec<&mut [T]>> = (0..rows.div_ceil(stripe_rows)).map(|_| Vec::with_capacity(bands)).collect();
     for buf in bufs.iter_mut() {
@@ -363,10 +709,11 @@ fn draw_shapes<T: Pixel>(
         let row0 = i * stripe_rows;
         let nrows = parts.first().map_or(0, |p| p.len() / cols.max(1));
         let mut b = Burner { bufs: parts, row0, rows: nrows, values: &[], cols, dtype, merge, visited: None, fill_visited: false };
+        let mut scratch = ScanlineScratch::default();
         for (v, shape) in shapes {
             if shape.touches(row0, nrows) {
                 b.values = &values[*v];
-                draw_shape(&mut b, shape, cols as i32, rows as i32, all_touched);
+                draw_shape(&mut b, shape, cols as i32, rows as i32, all_touched, &mut scratch);
             }
         }
     });
@@ -457,6 +804,72 @@ fn cast(v: f64, dtype: DataType) -> f64 {
     super::convert_value(v, dtype)
 }
 
+/// Reusable scanline intersection buffers for [`filled_polygon`], avoiding per-polygon
+/// heap allocations across a row band.
+#[derive(Default)]
+struct ScanlineScratch {
+    ints: Vec<i32>,
+    ints2: Vec<i32>,
+}
+
+/// Sink receiving rasterized points and horizontal scanlines within rows `[row0..row0 + rows)`.
+trait ScanlineSink {
+    fn row0(&self) -> usize;
+    fn rows(&self) -> usize;
+    fn point(&mut self, y: i32, x: i32);
+    fn scanline(&mut self, y: i32, x_start: i32, x_end: i32);
+}
+
+/// Fast single-band `u32` replace-mode sink for [`burn_polygons_u32`].
+struct U32BandBurner<'a> {
+    /// Rows `row0..row0 + rows` (`rows * cols` elements).
+    buf: &'a mut [u32],
+    row0: usize,
+    rows: usize,
+    cols: usize,
+    value: u32,
+}
+
+impl ScanlineSink for U32BandBurner<'_> {
+    #[inline]
+    fn row0(&self) -> usize {
+        self.row0
+    }
+
+    #[inline]
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[inline]
+    fn point(&mut self, y: i32, x: i32) {
+        let Some(row) = usize::try_from(y).ok().and_then(|y| y.checked_sub(self.row0)).filter(|r| *r < self.rows) else {
+            return;
+        };
+        if let Ok(col) = usize::try_from(x)
+            && col < self.cols
+        {
+            self.buf[row * self.cols + col] = self.value;
+        }
+    }
+
+    #[inline]
+    fn scanline(&mut self, y: i32, x_start: i32, x_end: i32) {
+        if x_start > x_end {
+            return;
+        }
+        let Some(row) = usize::try_from(y).ok().and_then(|y| y.checked_sub(self.row0)).filter(|r| *r < self.rows) else {
+            return;
+        };
+        let x_start = x_start.max(0);
+        let x_end = x_end.min(self.cols as i32 - 1);
+        if x_start <= x_end {
+            let offset = row * self.cols;
+            self.buf[offset + x_start as usize..=offset + x_end as usize].fill(self.value);
+        }
+    }
+}
+
 /// Writes burn values into the band buffers (GDAL's `gvBurnPoint` and `gvBurnScanline`).
 struct Burner<'a, T> {
     /// Rows `row0..row0 + rows` of each band: pixels outside them are left alone.
@@ -470,6 +883,28 @@ struct Burner<'a, T> {
     /// In add mode, the pixels a geometry already burned, so that it adds once to each.
     visited: Option<HashSet<u64>>,
     fill_visited: bool,
+}
+
+impl<T: Pixel> ScanlineSink for Burner<'_, T> {
+    #[inline]
+    fn row0(&self) -> usize {
+        self.row0
+    }
+
+    #[inline]
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[inline]
+    fn point(&mut self, y: i32, x: i32) {
+        Burner::point(self, y, x);
+    }
+
+    #[inline]
+    fn scanline(&mut self, y: i32, x_start: i32, x_end: i32) {
+        Burner::scanline(self, y, x_start, x_end);
+    }
 }
 
 impl<T: Pixel> Burner<'_, T> {
@@ -536,6 +971,12 @@ struct Parts {
 }
 
 impl Parts {
+    fn clear(&mut self) {
+        self.x.clear();
+        self.y.clear();
+        self.sizes.clear();
+    }
+
     fn push(&mut self, coords: impl Iterator<Item = (f64, f64)>) {
         let before = self.x.len();
         for (x, y) in coords {
@@ -557,6 +998,43 @@ impl Parts {
             coords.reverse();
         }
         self.push(coords.into_iter());
+    }
+
+    /// Adds an `[x, y]` ring normalized clockwise in world coordinates, closed, and transformed
+    /// into pixel coordinates without intermediate heap allocations.
+    fn push_ring_transformed(&mut self, r: &[[f64; 2]], inv: &InvGeoTransform) {
+        if r.is_empty() {
+            return;
+        }
+        let first = r[0];
+        let last = r[r.len() - 1];
+        let open = first[0] != last[0] || first[1] != last[1];
+        let cw = is_clockwise_xy(r);
+        let before = self.x.len();
+        if cw {
+            for &[wx, wy] in r {
+                let (px, py) = inv.transform(wx, wy);
+                self.x.push(px);
+                self.y.push(py);
+            }
+            if open {
+                let (px, py) = inv.transform(first[0], first[1]);
+                self.x.push(px);
+                self.y.push(py);
+            }
+        } else {
+            if open {
+                let (px, py) = inv.transform(first[0], first[1]);
+                self.x.push(px);
+                self.y.push(py);
+            }
+            for &[wx, wy] in r.iter().rev() {
+                let (px, py) = inv.transform(wx, wy);
+                self.x.push(px);
+                self.y.push(py);
+            }
+        }
+        self.sizes.push(self.x.len() - before);
     }
 }
 
@@ -592,6 +1070,21 @@ fn is_clockwise(r: &[wbvector::Coord]) -> bool {
     for i in 0..n {
         let (a, b) = (&r[i], &r[(i + 1) % n]);
         sum += (b.x - a.x) * (b.y + a.y);
+    }
+    sum > 0.0
+}
+
+/// Whether an `[x, y]` ring turns clockwise in world coordinates, by its signed area.
+fn is_clockwise_xy(r: &[[f64; 2]]) -> bool {
+    let n = r.len();
+    if n < 3 {
+        return false;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        let a = r[i];
+        let b = r[(i + 1) % n];
+        sum += (b[0] - a[0]) * (b[1] + a[1]);
     }
     sum > 0.0
 }
@@ -651,7 +1144,7 @@ fn prepare_shape(g: &Geometry, merge: MergeAlg, inv: &[f64; 4], values: usize, o
 }
 
 /// Burns a shape.
-fn draw_shape<T: Pixel>(b: &mut Burner<T>, s: &Shape, nx: i32, ny: i32, all_touched: bool) {
+fn draw_shape<T: Pixel>(b: &mut Burner<T>, s: &Shape, nx: i32, ny: i32, all_touched: bool, scratch: &mut ScanlineScratch) {
     let p = &s.parts;
     let add = b.merge == MergeAlg::Add;
     match s.geom_type {
@@ -676,7 +1169,7 @@ fn draw_shape<T: Pixel>(b: &mut Burner<T>, s: &Shape, nx: i32, ny: i32, all_touc
                 image_line_all_touched(b, nx, ny, p, add, true);
             }
             b.fill_visited = false;
-            filled_polygon(b, nx, ny, p, add);
+            filled_polygon(b, nx, ny, p, add, scratch);
         }
     }
     b.visited = None;
@@ -829,14 +1322,17 @@ fn advance_bresenham(skip: i64, minor_delta: i64, major_delta: i64) -> (i64, i64
 }
 
 /// GDAL's `GDALdllImageLineAllTouched`: every pixel a segment passes through.
-fn image_line_all_touched<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts, avoid_same: bool, intersect_only: bool) {
+fn image_line_all_touched<B: ScanlineSink>(b: &mut B, nx: i32, ny: i32, p: &Parts, avoid_same: bool, intersect_only: bool) {
     const EPSILON_INTERSECT_ONLY: f64 = 1e-4;
     let (nxf, nyf) = (nx as f64, ny as f64);
+    let band_y0 = b.row0() as i32;
+    let band_y1 = (b.row0() + b.rows()) as i32;
+    let (band_y0_f, band_y1_f) = (band_y0 as f64, band_y1 as f64);
     let mut n = 0;
     for &size in &p.sizes {
         let mut last_burnt: HashSet<(i32, i32)>;
         let mut new_burnt: HashSet<(i32, i32)> = HashSet::new();
-        let burn = |b: &mut Burner<T>, last: &HashSet<(i32, i32)>, new: &mut HashSet<(i32, i32)>, iy: i32, ix: i32, check_new: bool| {
+        let burn = |b: &mut B, last: &HashSet<(i32, i32)>, new: &mut HashSet<(i32, i32)>, iy: i32, ix: i32, check_new: bool| {
             if avoid_same {
                 let yx = (iy, ix);
                 if last.contains(&yx) || (check_new && new.contains(&yx)) {
@@ -850,6 +1346,9 @@ fn image_line_all_touched<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Par
             last_burnt = std::mem::take(&mut new_burnt);
             let (mut x, mut y, mut x_end, mut y_end) = (p.x[n + j - 1], p.y[n + j - 1], p.x[n + j], p.y[n + j]);
             if off_target(x, y, x_end, y_end, nx, ny) || ![x, y, x_end, y_end].into_iter().all(in_int_range) {
+                continue;
+            }
+            if !avoid_same && ((y < band_y0_f - 2.0 && y_end < band_y0_f - 2.0) || (y > band_y1_f + 2.0 && y_end > band_y1_f + 2.0)) {
                 continue;
             }
             if x > x_end {
@@ -873,9 +1372,10 @@ fn image_line_all_touched<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Par
                 if ix < 0 || ix >= nx {
                     continue;
                 }
-                iy = iy.max(0);
-                if iy_end >= ny {
-                    iy_end = ny - 1;
+                iy = iy.max(if avoid_same { 0 } else { band_y0 });
+                let iy_max = if avoid_same { ny - 1 } else { band_y1 - 1 };
+                if iy_end > iy_max {
+                    iy_end = iy_max;
                 }
                 while iy <= iy_end {
                     burn(b, &last_burnt, &mut new_burnt, iy, ix, false);
@@ -897,7 +1397,7 @@ fn image_line_all_touched<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Par
                 let mut ix = x.floor() as i32;
                 let iy = y.floor() as i32;
                 let mut ix_end = (x_end - EPSILON_INTERSECT_ONLY).floor() as i32;
-                if iy < 0 || iy >= ny {
+                if iy < 0 || iy >= ny || (!avoid_same && (iy < band_y0 || iy >= band_y1)) {
                     continue;
                 }
                 ix = ix.max(0);
@@ -975,7 +1475,7 @@ fn image_line_all_touched<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Par
 }
 
 /// GDAL's `GDALdllImageFilledPolygon`: even-odd scanline filling, pixel centres inside.
-fn filled_polygon<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts, avoid_same: bool) {
+fn filled_polygon(b: &mut impl ScanlineSink, nx: i32, ny: i32, p: &Parts, avoid_same: bool, scratch: &mut ScanlineScratch) {
     let n = p.x.len();
     if n == 0 {
         return;
@@ -991,10 +1491,13 @@ fn filled_polygon<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts, avoi
     let miny = dminy.max(0.0) as i32;
     let maxy = dmaxy.min((ny - 1) as f64) as i32;
     // Rows outside the burner's are not burned.
-    let (miny, maxy) = (miny.max(b.row0 as i32), maxy.min((b.row0 + b.rows) as i32 - 1));
+    let (miny, maxy) = (miny.max(b.row0() as i32), maxy.min((b.row0() + b.rows()) as i32 - 1));
+    if miny > maxy {
+        return;
+    }
     let (minx, maxx) = (0, nx - 1);
-    let mut ints: Vec<i32> = Vec::with_capacity(n);
-    let mut ints2: Vec<i32> = Vec::new();
+    let ints = &mut scratch.ints;
+    let ints2 = &mut scratch.ints2;
     for y in miny..=maxy {
         ints.clear();
         ints2.clear();
@@ -1308,5 +1811,346 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn rasterize_u32_reference(polygons: &[PolygonRing<'_>], grid: &Grid, init: u32, all_touched: bool) -> Vec<u32> {
+        let mut l = Layer::new("direct_ref");
+        l.schema.add_field(FieldDef::new("id", FieldType::Integer));
+        for (i, poly) in polygons.iter().enumerate() {
+            let ext: Vec<Coord> = poly.exterior.iter().map(|&[x, y]| Coord::xy(x, y)).collect();
+            let holes: Vec<Vec<Coord>> = poly.interiors.iter().map(|h| h.iter().map(|&[x, y]| Coord::xy(x, y)).collect()).collect();
+            l.features.push(Feature {
+                fid: i as u64,
+                geometry: Some(Geometry::polygon(ext, holes)),
+                attributes: vec![FieldValue::Integer(i64::from(poly.value))],
+            });
+        }
+        let options = RasterizeOptions {
+            attribute: Some("id".into()),
+            grid: Some(grid.clone()),
+            data_type: Some(DataType::U32),
+            init: vec![f64::from(init)],
+            all_touched,
+            ..Default::default()
+        };
+        let ds = rasterize(&[l], &options).unwrap();
+        let RasterData::U32(values) = ds.raster.data else {
+            panic!("expected DataType::U32 output");
+        };
+        values
+    }
+
+    fn assert_direct_matches_reference_and_bands(polygons: &[PolygonRing<'_>], grid: &Grid, init: u32, all_touched: bool) {
+        let expected = rasterize_u32_reference(polygons, grid, init, all_touched);
+        let direct = rasterize_polygons_u32(polygons, grid, init, all_touched).unwrap();
+        assert_eq!(direct, expected, "rasterize_polygons_u32 differed (all_touched={all_touched})");
+
+        let mut dirty = vec![0xDEAD_BEEF_u32; grid.cols * grid.rows];
+        burn_polygons_u32(polygons, grid, init, all_touched, &mut dirty).unwrap();
+        assert_eq!(dirty, expected, "burn_polygons_u32 differed (all_touched={all_touched})");
+
+        let inv = InvGeoTransform::from_geo_transform(&grid.geo_transform).unwrap();
+        for band_rows in [1, 7, 64, grid.rows] {
+            let mut banded = vec![0xCAFE_BABE_u32; grid.cols * grid.rows];
+            burn_polygons_u32_impl(polygons, grid.cols, grid.rows, inv, init, all_touched, &mut banded, Some(band_rows));
+            assert_eq!(banded, expected, "banded direct burn differed for band_rows={band_rows} (all_touched={all_touched})");
+        }
+    }
+
+    #[test]
+    fn direct_dense_quad_triangle_and_hex_mesh_matches_rasterize() {
+        // 1. Dense 100x100 = 10,000 adjacent quads on a 200x200 grid.
+        //    First with edges on pixel boundaries, then shifted by 0.5 so edges hit pixel centers.
+        let quad_grid = Grid { geo_transform: [0.0, 1.0, 0.0, 200.0, 0.0, -1.0], cols: 200, rows: 200, crs: SpatialRef::default() };
+        for offset in [0.0, 0.5] {
+            let mut rings: Vec<Vec<[f64; 2]>> = Vec::with_capacity(10_000);
+            for r in 0..100 {
+                for c in 0..100 {
+                    let x0 = (c as f64) * 2.0 + offset;
+                    let y0 = (r as f64) * 2.0 + offset;
+                    let x1 = x0 + 2.0;
+                    let y1 = y0 + 2.0;
+                    // Alternate CW / CCW and open / closed rings to stress normalization.
+                    let ring = match (r + c) % 4 {
+                        0 => vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]],
+                        1 => vec![[x0, y0], [x0, y1], [x1, y1], [x1, y0], [x0, y0]],
+                        2 => vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+                        _ => vec![[x0, y0], [x0, y1], [x1, y1], [x1, y0]],
+                    };
+                    rings.push(ring);
+                }
+            }
+            let polys: Vec<PolygonRing<'_>> =
+                rings.iter().enumerate().map(|(i, r)| PolygonRing { exterior: r, interiors: &[], value: i as u32 + 1 }).collect();
+            assert_direct_matches_reference_and_bands(&polys, &quad_grid, 0, false);
+            assert_direct_matches_reference_and_bands(&polys, &quad_grid, 0, true);
+        }
+
+        // 2. Dense 60x60x2 = 7,200 adjacent triangles with shared diagonal edges on a 180x180 grid.
+        let tri_grid = Grid { geo_transform: [0.0, 1.0, 0.0, 180.0, 0.0, -1.0], cols: 180, rows: 180, crs: SpatialRef::default() };
+        let mut tri_rings: Vec<Vec<[f64; 2]>> = Vec::with_capacity(7_200);
+        for r in 0..60 {
+            for c in 0..60 {
+                let x0 = (c as f64) * 3.0;
+                let y0 = (r as f64) * 3.0;
+                let x1 = x0 + 3.0;
+                let y1 = y0 + 3.0;
+                tri_rings.push(vec![[x0, y0], [x1, y0], [x1, y1]]);
+                tri_rings.push(vec![[x0, y0], [x1, y1], [x0, y1]]);
+            }
+        }
+        let tri_polys: Vec<PolygonRing<'_>> =
+            tri_rings.iter().enumerate().map(|(i, r)| PolygonRing { exterior: r, interiors: &[], value: i as u32 + 1 }).collect();
+        assert_direct_matches_reference_and_bands(&tri_polys, &tri_grid, 0, false);
+        assert_direct_matches_reference_and_bands(&tri_polys, &tri_grid, 0, true);
+
+        // 3. Dense honeycomb hexagonal tessellation (shared horizontal & sloped edges) on 192x192.
+        let hex_grid = Grid { geo_transform: [0.0, 0.5, 0.0, 96.0, 0.0, -0.5], cols: 192, rows: 192, crs: SpatialRef::default() };
+        let r_hex = 2.0_f64;
+        let dx = 1.5 * r_hex;
+        let dy = 3.0_f64.sqrt() * r_hex;
+        let mut hex_rings: Vec<Vec<[f64; 2]>> = Vec::new();
+        for col in 0..32 {
+            for row in 0..28 {
+                let cx = col as f64 * dx + 1.0;
+                let cy = row as f64 * dy + if col % 2 == 1 { dy * 0.5 } else { 0.0 } + 1.0;
+                let mut ring = Vec::with_capacity(6);
+                for k in 0..6 {
+                    let angle = (k as f64) * std::f64::consts::FRAC_PI_3;
+                    ring.push([cx + r_hex * angle.cos(), cy + r_hex * angle.sin()]);
+                }
+                hex_rings.push(ring);
+            }
+        }
+        let hex_polys: Vec<PolygonRing<'_>> =
+            hex_rings.iter().enumerate().map(|(i, r)| PolygonRing { exterior: r, interiors: &[], value: i as u32 + 1 }).collect();
+        assert_direct_matches_reference_and_bands(&hex_polys, &hex_grid, 0, false);
+        assert_direct_matches_reference_and_bands(&hex_polys, &hex_grid, 0, true);
+    }
+
+    #[test]
+    fn direct_concave_and_holed_polygons_match_rasterize() {
+        let g = Grid { geo_transform: [0.0, 1.0, 0.0, 160.0, 0.0, -1.0], cols: 160, rows: 160, crs: SpatialRef::default() };
+
+        // Concave comb spanning multiple 64-row bands.
+        let mut comb = vec![[10.0, 5.0], [10.0, 150.0]];
+        for i in 0..10 {
+            let y_top = 150.0 - (i as f64) * 14.0;
+            let y_mid = y_top - 7.0;
+            comb.push([65.0, y_top]);
+            comb.push([65.0, y_mid]);
+            comb.push([25.0, y_mid]);
+            comb.push([25.0, y_mid - 7.0]);
+        }
+        comb.push([10.0, 5.0]);
+
+        // Polygon with two interior holes + nested island (even-odd) spanning band boundary y=64.
+        let outer = vec![[75.0, 20.0], [150.0, 20.0], [150.0, 145.0], [75.0, 145.0]];
+        let hole_a = vec![[85.0, 30.0], [85.0, 80.0], [115.0, 80.0], [115.0, 30.0]];
+        let hole_b = vec![[120.0, 50.0], [142.0, 50.0], [142.0, 130.0], [120.0, 130.0]];
+        let island_in_b = vec![[126.0, 60.0], [136.0, 60.0], [136.0, 120.0], [126.0, 120.0]];
+        let holes_slice: [&[[f64; 2]]; 3] = [&hole_a, &hole_b, &island_in_b];
+
+        // Concave 5-point star crossing band boundary.
+        let mut star = Vec::with_capacity(10);
+        for k in 0..10 {
+            let radius = if k % 2 == 0 { 30.0 } else { 11.0 };
+            let angle = (k as f64) * std::f64::consts::PI / 5.0;
+            star.push([80.0 + radius * angle.cos(), 96.0 + radius * angle.sin()]);
+        }
+
+        let polys = [
+            PolygonRing { exterior: &comb, interiors: &[], value: 11 },
+            PolygonRing { exterior: &outer, interiors: &holes_slice, value: 22 },
+            PolygonRing { exterior: &star, interiors: &[], value: 33 },
+        ];
+        assert_direct_matches_reference_and_bands(&polys, &g, 7, false);
+        assert_direct_matches_reference_and_bands(&polys, &g, 7, true);
+    }
+
+    #[test]
+    fn direct_overlapping_polygons_preserve_last_feature_wins_across_bands() {
+        let g = Grid { geo_transform: [0.0, 1.0, 0.0, 256.0, 0.0, -1.0], cols: 192, rows: 256, crs: SpatialRef::default() };
+        let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
+        let mut values: Vec<u32> = Vec::new();
+        // 300 overlapping rectangles and diamonds straddling band boundaries (64, 128, 192),
+        // including high u32 values (> 2^24) and u32::MAX.
+        for i in 0..300u32 {
+            let x0 = ((i * 13) % 160) as f64 + 0.25;
+            let y0 = ((i * 19) % 210) as f64 + 0.25;
+            let w = 28.0 + (i % 15) as f64;
+            let h = 42.0 + (i % 25) as f64;
+            if i % 2 == 0 {
+                rings.push(vec![[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]]);
+            } else {
+                let cx = x0 + w * 0.5;
+                let cy = y0 + h * 0.5;
+                rings.push(vec![[cx, y0], [x0 + w, cy], [cx, y0 + h], [x0, cy]]);
+            }
+            let v = match i {
+                297 => 16_777_217,
+                298 => 3_000_000_001,
+                299 => u32::MAX,
+                _ => i + 1,
+            };
+            values.push(v);
+        }
+        let polys: Vec<PolygonRing<'_>> =
+            rings.iter().zip(values).map(|(r, value)| PolygonRing { exterior: r, interiors: &[], value }).collect();
+        assert_direct_matches_reference_and_bands(&polys, &g, 999, false);
+        assert_direct_matches_reference_and_bands(&polys, &g, 999, true);
+    }
+
+    #[test]
+    fn direct_nontrivial_geotransforms_south_up_nonsquare_and_rotated() {
+        // 1. South-up geotransform (gt[5] > 0).
+        let south_up = Grid { geo_transform: [100.0, 2.0, 0.0, 50.0, 0.0, 2.0], cols: 140, rows: 140, crs: SpatialRef::default() };
+        // 2. Non-square pixels.
+        let nonsquare = Grid { geo_transform: [-500.0, 3.5, 0.0, 1200.0, 0.0, -1.25], cols: 140, rows: 140, crs: SpatialRef::default() };
+        // 3. Flipped X (gt[1] < 0).
+        let flipped_x = Grid { geo_transform: [500.0, -2.0, 0.0, 300.0, 0.0, -2.0], cols: 140, rows: 140, crs: SpatialRef::default() };
+
+        for g in [&south_up, &nonsquare, &flipped_x] {
+            let [g0, g1, _, g3, _, g5] = g.geo_transform;
+            let mut rings = Vec::new();
+            for i in 0..80 {
+                let c0 = ((i * 7) % 110) as f64 + 1.25;
+                let r0 = ((i * 11) % 110) as f64 + 1.25;
+                let p = |c: f64, r: f64| [g0 + c * g1, g3 + r * g5];
+                rings.push(vec![p(c0, r0), p(c0 + 22.5, r0 + 3.0), p(c0 + 18.0, r0 + 27.5), p(c0 - 2.0, r0 + 19.0)]);
+            }
+            let polys: Vec<PolygonRing<'_>> =
+                rings.iter().enumerate().map(|(i, r)| PolygonRing { exterior: r, interiors: &[], value: i as u32 + 10 }).collect();
+            assert_direct_matches_reference_and_bands(&polys, g, 0, false);
+            assert_direct_matches_reference_and_bands(&polys, g, 0, true);
+        }
+
+        // 4. Rotated geotransform (30 degrees, non-square scale).
+        let theta = std::f64::consts::FRAC_PI_6;
+        let (c, s) = (theta.cos(), theta.sin());
+        let rotated =
+            Grid { geo_transform: [1000.0, c * 2.5, -s * 1.5, 2000.0, s * 2.5, c * 1.5], cols: 160, rows: 160, crs: SpatialRef::default() };
+        let inv = InvGeoTransform::from_geo_transform(&rotated.geo_transform).unwrap();
+        let to_world = |px: f64, py: f64| {
+            let (wx, wy) = crate::ops::apply_gt(&rotated.geo_transform, px, py);
+            [wx, wy]
+        };
+        // Build overlapping world-space polygons (including concave & holed) whose pixel edges
+        // are non-horizontal so winding is unambiguous against identity-grid `rasterize`.
+        let poly_a = vec![to_world(12.3, 15.7), to_world(140.2, 24.1), to_world(132.8, 138.4), to_world(18.6, 129.9)];
+        let hole_a = vec![to_world(45.1, 48.2), to_world(95.4, 53.6), to_world(91.7, 102.3), to_world(49.2, 97.8)];
+        let hole_a_slice: [&[[f64; 2]]; 1] = [&hole_a];
+        let poly_b = vec![to_world(60.4, 30.2), to_world(125.7, 65.8), to_world(98.1, 145.3), to_world(72.5, 88.4), to_world(35.9, 112.6)];
+        let world_polys = [
+            PolygonRing { exterior: &poly_a, interiors: &hole_a_slice, value: 101 },
+            PolygonRing { exterior: &poly_b, interiors: &[], value: 202 },
+        ];
+
+        // Reference via pixel-space identity grid `[0, 1, 0, 0, 0, 1]`.
+        let id_grid = Grid { geo_transform: [0.0, 1.0, 0.0, 0.0, 0.0, 1.0], cols: 160, rows: 160, crs: SpatialRef::default() };
+        let px_a: Vec<[f64; 2]> = poly_a
+            .iter()
+            .map(|&[x, y]| {
+                let (px, py) = inv.transform(x, y);
+                [px, py]
+            })
+            .collect();
+        let px_hole: Vec<[f64; 2]> = hole_a
+            .iter()
+            .map(|&[x, y]| {
+                let (px, py) = inv.transform(x, y);
+                [px, py]
+            })
+            .collect();
+        let px_hole_slice: [&[[f64; 2]]; 1] = [&px_hole];
+        let px_b: Vec<[f64; 2]> = poly_b
+            .iter()
+            .map(|&[x, y]| {
+                let (px, py) = inv.transform(x, y);
+                [px, py]
+            })
+            .collect();
+        let px_polys = [
+            PolygonRing { exterior: &px_a, interiors: &px_hole_slice, value: 101 },
+            PolygonRing { exterior: &px_b, interiors: &[], value: 202 },
+        ];
+
+        for all_touched in [false, true] {
+            let expected = rasterize_u32_reference(&px_polys, &id_grid, 5, all_touched);
+            let actual = rasterize_polygons_u32(&world_polys, &rotated, 5, all_touched).unwrap();
+            assert_eq!(actual, expected, "rotated geotransform mismatch (all_touched={all_touched})");
+            assert!(actual.contains(&101) && actual.contains(&202) && actual.contains(&5));
+            for band_rows in [1, 7, 64, 160] {
+                let mut banded = vec![0u32; 160 * 160];
+                burn_polygons_u32_impl(&world_polys, 160, 160, inv, 5, all_touched, &mut banded, Some(band_rows));
+                assert_eq!(banded, expected, "rotated banded mismatch for band_rows={band_rows}");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_invalid_inputs_and_edge_cases() {
+        let g = grid(8, 8);
+        let tri = [[1.0, 1.0], [6.0, 1.0], [3.5, 6.0]];
+        let valid = [PolygonRing { exterior: &tri, interiors: &[], value: 1 }];
+
+        // Output buffer length mismatches (must not mutate buffer).
+        let mut short = vec![77u32; 63];
+        assert!(matches!(burn_polygons_u32(&valid, &g, 0, false, &mut short), Err(Error::InvalidArgument(_))));
+        assert!(short.iter().all(|&v| v == 77));
+        let mut long = vec![77u32; 65];
+        assert!(matches!(burn_polygons_u32(&valid, &g, 0, false, &mut long), Err(Error::InvalidArgument(_))));
+        assert!(long.iter().all(|&v| v == 77));
+
+        // Zero dimensions & overflow.
+        for bad_grid in [
+            Grid { cols: 0, ..g.clone() },
+            Grid { rows: 0, ..g.clone() },
+            Grid { cols: usize::MAX, rows: 2, ..g.clone() },
+            Grid { geo_transform: [f64::NAN, 1.0, 0.0, 8.0, 0.0, -1.0], ..g.clone() },
+            Grid { geo_transform: [0.0, f64::INFINITY, 0.0, 8.0, 0.0, -1.0], ..g.clone() },
+            Grid { geo_transform: [0.0, 0.0, 0.0, 8.0, 0.0, -1.0], ..g.clone() },
+            Grid { geo_transform: [0.0, 1.0, 0.0, 8.0, 0.0, 0.0], ..g.clone() },
+            Grid { geo_transform: [0.0, 1.0, 2.0, 8.0, 2.0, 4.0], ..g.clone() },
+        ] {
+            assert!(matches!(rasterize_polygons_u32(&valid, &bad_grid, 0, false), Err(Error::InvalidArgument(_))));
+        }
+
+        // Degenerate exterior rings (< 3 vertices) must error without touching `out`.
+        for bad_ext in [&[][..], &[[0.0, 0.0]][..], &[[0.0, 0.0], [1.0, 1.0]][..]] {
+            let bad = [PolygonRing { exterior: bad_ext, interiors: &[], value: 1 }];
+            let mut out = vec![55u32; 64];
+            assert!(matches!(burn_polygons_u32(&bad, &g, 0, false, &mut out), Err(Error::InvalidArgument(_))));
+            assert!(out.iter().all(|&v| v == 55));
+            assert!(matches!(rasterize_polygons_u32(&bad, &g, 0, false), Err(Error::InvalidArgument(_))));
+        }
+
+        // Degenerate interior hole rings (< 3 vertices) must error without touching `out`.
+        for bad_hole in [&[][..], &[[2.0, 2.0]][..], &[[2.0, 2.0], [3.0, 3.0]][..]] {
+            let holes = [bad_hole];
+            let bad = [PolygonRing { exterior: &tri, interiors: &holes, value: 1 }];
+            let mut out = vec![66u32; 64];
+            assert!(matches!(burn_polygons_u32(&bad, &g, 0, false, &mut out), Err(Error::InvalidArgument(_))));
+            assert!(out.iter().all(|&v| v == 66));
+        }
+
+        // Empty polygon slice succeeds and fills with `init`.
+        let empty_out = rasterize_polygons_u32(&[], &g, 42, false).unwrap();
+        assert_eq!(empty_out, vec![42u32; 64]);
+        let mut buf = vec![99u32; 64];
+        burn_polygons_u32(&[], &g, 123, true, &mut buf).unwrap();
+        assert_eq!(buf, vec![123u32; 64]);
+
+        // Off-grid & partially clipped polygons match `rasterize`.
+        let off_left = [[-10.0, 1.0], [-2.0, 1.0], [-2.0, 6.0], [-10.0, 6.0]];
+        let off_top = [[1.0, 10.0], [6.0, 10.0], [6.0, 15.0], [1.0, 15.0]];
+        let clipped = [[-3.0, -3.0], [4.2, -3.0], [4.2, 4.2], [-3.0, 4.2]];
+        let edge_polys = [
+            PolygonRing { exterior: &off_left, interiors: &[], value: 1 },
+            PolygonRing { exterior: &off_top, interiors: &[], value: 2 },
+            PolygonRing { exterior: &clipped, interiors: &[], value: 3 },
+        ];
+        assert_direct_matches_reference_and_bands(&edge_polys, &g, 0, false);
+        assert_direct_matches_reference_and_bands(&edge_polys, &g, 0, true);
     }
 }

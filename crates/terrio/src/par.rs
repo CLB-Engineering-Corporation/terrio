@@ -537,11 +537,46 @@ pub fn set_thread_pool(pool: rayon::ThreadPool) -> Result<(), rayon::ThreadPool>
     POOL.set(pool)
 }
 
+thread_local! {
+    /// Optional per-call upper bound on worker threads for this thread's `par::` calls.
+    static MAX_THREADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+struct MaxThreadsGuard(Option<usize>);
+
+impl Drop for MaxThreadsGuard {
+    fn drop(&mut self) {
+        MAX_THREADS.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Runs `f` with this thread's `par::` calls bounded to at most `max_threads` worker threads
+/// without altering terrio's shared thread pool. `Some(1)` guarantees strictly serial execution on
+/// the calling thread; `None` keeps the enclosing bound (or the pool's default).
+pub(crate) fn with_max_threads<R>(max_threads: Option<usize>, f: impl FnOnce() -> R) -> R {
+    let prev = MAX_THREADS.with(|cell| cell.get());
+    let next = match (prev, max_threads.map(|n| n.max(1))) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    MAX_THREADS.with(|cell| cell.set(next));
+    let _guard = MaxThreadsGuard(prev);
+    f()
+}
+
+#[inline]
+fn thread_cap() -> Option<usize> {
+    MAX_THREADS.with(|cell| cell.get())
+}
+
 /// The pool to run `pieces` pieces of work on, if any: for `coarse` work, or any work natively.
 /// Natively, work that rayon would not split, fewer than `split` pieces, runs on the calling
 /// thread, as it did on rayon's global pool: in the same thread as the code around it.
 #[cfg(threads)]
 fn pool_for(coarse: bool, pieces: usize, split: usize) -> Option<Pool> {
+    if thread_cap() == Some(1) {
+        return None;
+    }
     #[cfg(not(target_family = "wasm"))]
     {
         let _ = coarse;
@@ -556,18 +591,24 @@ fn pool_for(coarse: bool, pieces: usize, split: usize) -> Option<Pool> {
 
 /// The number of threads parallel work runs on.
 pub(crate) fn threads() -> usize {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        native::pool().current_num_threads()
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        #[cfg(threads)]
-        if let Some(p) = POOL.get() {
-            return p.current_num_threads();
+    let available = {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            native::pool().current_num_threads()
         }
-        1
-    }
+        #[cfg(target_family = "wasm")]
+        {
+            #[cfg(threads)]
+            {
+                POOL.get().map_or(1, |p| p.current_num_threads())
+            }
+            #[cfg(not(threads))]
+            {
+                1
+            }
+        }
+    };
+    thread_cap().map_or(available, |cap| cap.max(1).min(available))
 }
 
 /// Runs `f` on terrio's thread pool natively, and returns its result; in WebAssembly, on the
@@ -576,6 +617,9 @@ pub(crate) fn threads() -> usize {
 /// never on rayon's global pool (see the module's documentation). `f` runs on a thread of the
 /// pool, so it does not see the calling thread's thread-local state (`config`, `warnings`).
 pub(crate) fn install<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if thread_cap() == Some(1) {
+        return f();
+    }
     #[cfg(not(target_family = "wasm"))]
     {
         native::pool().install(f)
@@ -599,7 +643,28 @@ pub(crate) fn spawn(f: impl FnOnce() + Send + 'static) {
 fn map_range_on<const COARSE: bool, R: Send>(n: usize, f: impl Fn(usize) -> R + Sync + Send) -> Vec<R> {
     #[cfg(threads)]
     if let Some(p) = pool_for(COARSE, n, 2) {
-        return p.run(|parallel| if parallel { (0..n).into_par_iter().map(f).collect() } else { (0..n).map(f).collect() });
+        let cap = thread_cap();
+        return p.run(|parallel| {
+            if !parallel {
+                (0..n).map(&f).collect()
+            } else if let Some(limit) = cap {
+                let per = n.div_ceil(limit).max(1);
+                let groups = n.div_ceil(per);
+                let parts: Vec<Vec<R>> = (0..groups)
+                    .into_par_iter()
+                    .map(|g| {
+                        with_max_threads(Some(1), || {
+                            let start = g * per;
+                            let end = (start + per).min(n);
+                            (start..end).map(&f).collect()
+                        })
+                    })
+                    .collect();
+                parts.into_iter().flatten().collect()
+            } else {
+                (0..n).into_par_iter().map(f).collect()
+            }
+        });
     }
     (0..n).map(f).collect()
 }
@@ -614,12 +679,25 @@ pub(crate) fn map_init<T: Sync, S, R: Send>(
 ) -> Vec<R> {
     #[cfg(threads)]
     if let Some(p) = pool_for(true, items.len(), 4) {
+        let cap = thread_cap();
         return p.run(|parallel| {
-            if parallel {
-                items.par_iter().with_min_len(2).map_init(init, |s, t| f(s, t)).collect()
-            } else {
+            if !parallel {
                 let mut s = init();
                 items.iter().map(|t| f(&mut s, t)).collect()
+            } else if let Some(limit) = cap {
+                let per = items.len().div_ceil(limit).max(1);
+                let parts: Vec<Vec<R>> = items
+                    .par_chunks(per)
+                    .map(|chunk| {
+                        with_max_threads(Some(1), || {
+                            let mut s = init();
+                            chunk.iter().map(|t| f(&mut s, t)).collect()
+                        })
+                    })
+                    .collect();
+                parts.into_iter().flatten().collect()
+            } else {
+                items.par_iter().with_min_len(2).map_init(init, |s, t| f(s, t)).collect()
             }
         });
     }
@@ -644,13 +722,17 @@ pub(crate) fn try_for_each_owned_init<T: Send, S, E: Send>(
         && let Some(pool) = pool_for(true, items.len(), 2)
         && pool.0.current_num_threads() > 1
     {
+        let cap = thread_cap();
+        let workers = cap.map_or(pool.0.current_num_threads(), |limit| limit.min(pool.0.current_num_threads()));
         return pool.run(|parallel| {
-            if parallel {
+            if parallel && workers > 1 {
                 // Bound scratch allocations to one per group, at most the worker count.
-                let per_group = items.len().div_ceil(pool.0.current_num_threads());
+                let per_group = items.len().div_ceil(workers);
                 items.into_par_iter().enumerate().chunks(per_group).try_for_each(|group| {
-                    let mut scratch = init();
-                    group.into_iter().try_for_each(|(i, item)| f(&mut scratch, i, item))
+                    with_max_threads(cap.map(|_| 1), || {
+                        let mut scratch = init();
+                        group.into_iter().try_for_each(|(i, item)| f(&mut scratch, i, item))
+                    })
                 })
             } else {
                 serial(items)
@@ -664,11 +746,19 @@ pub(crate) fn try_for_each_owned_init<T: Send, S, E: Send>(
 fn for_each_owned_on<const COARSE: bool, T: Send>(items: Vec<T>, f: impl Fn(usize, T) + Sync + Send) {
     #[cfg(threads)]
     if let Some(p) = pool_for(COARSE, items.len(), 2) {
+        let cap = thread_cap();
         return p.run(|parallel| {
-            if parallel {
-                items.into_par_iter().enumerate().for_each(|(i, t)| f(i, t));
-            } else {
+            if !parallel {
                 items.into_iter().enumerate().for_each(|(i, t)| f(i, t));
+            } else if let Some(limit) = cap {
+                let per = items.len().div_ceil(limit).max(1);
+                items.into_par_iter().enumerate().chunks(per).for_each(|group| {
+                    with_max_threads(Some(1), || {
+                        group.into_iter().for_each(|(i, t)| f(i, t));
+                    });
+                });
+            } else {
+                items.into_par_iter().enumerate().for_each(|(i, t)| f(i, t));
             }
         });
     }
@@ -681,11 +771,22 @@ fn chunks_mut_on<const COARSE: bool, T: Send>(data: &mut [T], size: usize, f: im
     let size = size.max(1);
     #[cfg(threads)]
     if let Some(p) = pool_for(COARSE, data.len().div_ceil(size), 2) {
+        let cap = thread_cap();
         return p.run(|parallel| {
-            if parallel {
-                data.par_chunks_mut(size).enumerate().for_each(|(i, c)| f(i, c));
-            } else {
+            if !parallel {
                 data.chunks_mut(size).enumerate().for_each(|(i, c)| f(i, c));
+            } else if let Some(limit) = cap {
+                let total = data.len().div_ceil(size);
+                let per = total.div_ceil(limit).max(1);
+                data.par_chunks_mut(per * size).enumerate().for_each(|(g, group)| {
+                    with_max_threads(Some(1), || {
+                        for (k, c) in group.chunks_mut(size).enumerate() {
+                            f(g * per + k, c);
+                        }
+                    });
+                });
+            } else {
+                data.par_chunks_mut(size).enumerate().for_each(|(i, c)| f(i, c));
             }
         });
     }
@@ -804,12 +905,28 @@ pub(crate) fn map_range_init_coarse<S, R: Send>(
 ) -> Vec<R> {
     #[cfg(threads)]
     if let Some(p) = pool_for(true, n, 2) {
+        let cap = thread_cap();
         return p.run(|parallel| {
-            if parallel {
-                (0..n).into_par_iter().map_init(init, f).collect()
-            } else {
+            if !parallel {
                 let mut scratch = init();
                 (0..n).map(|i| f(&mut scratch, i)).collect()
+            } else if let Some(limit) = cap {
+                let per = n.div_ceil(limit).max(1);
+                let groups = n.div_ceil(per);
+                let parts: Vec<Vec<R>> = (0..groups)
+                    .into_par_iter()
+                    .map(|g| {
+                        with_max_threads(Some(1), || {
+                            let mut scratch = init();
+                            let start = g * per;
+                            let end = (start + per).min(n);
+                            (start..end).map(|i| f(&mut scratch, i)).collect()
+                        })
+                    })
+                    .collect();
+                parts.into_iter().flatten().collect()
+            } else {
+                (0..n).into_par_iter().map_init(init, f).collect()
             }
         });
     }
@@ -1714,5 +1831,44 @@ mod tests {
                 }) == Some(0)
             })
         });
+    }
+
+    #[test]
+    fn with_max_threads_one_runs_strictly_on_calling_thread_and_preserves_order() {
+        let caller = std::thread::current().id();
+        with_max_threads(Some(1), || {
+            assert_eq!(threads(), 1);
+            let mapped = map_range_coarse(64, |i| {
+                assert_eq!(std::thread::current().id(), caller);
+                i * 3
+            });
+            assert_eq!(mapped, (0..64).map(|i| i * 3).collect::<Vec<_>>());
+            let inited = map_range_init_coarse(
+                64,
+                || 0usize,
+                |s, i| {
+                    assert_eq!(std::thread::current().id(), caller);
+                    *s += 1;
+                    (i, *s)
+                },
+            );
+            assert_eq!(inited, (0..64).map(|i| (i, i + 1)).collect::<Vec<_>>());
+            let mut buf = vec![0usize; 64];
+            chunks_mut_coarse(&mut buf, 4, |idx, chunk| {
+                assert_eq!(std::thread::current().id(), caller);
+                chunk.fill(idx + 1);
+            });
+            assert_eq!(buf, (0..64).map(|i| i / 4 + 1).collect::<Vec<_>>());
+        });
+        // Bounded parallelism (> 1) keeps exact input order and restores the cap afterwards.
+        with_max_threads(Some(2), || {
+            assert!(threads() <= 2);
+            let mapped = map_range_init_coarse(100, || 7usize, |s, i| i + *s);
+            assert_eq!(mapped, (0..100).map(|i| i + 7).collect::<Vec<_>>());
+            let mut buf = vec![0usize; 37];
+            chunks_mut_coarse(&mut buf, 5, |idx, chunk| chunk.fill(idx));
+            assert_eq!(buf, (0..37).map(|i| i / 5).collect::<Vec<_>>());
+        });
+        assert_eq!(thread_cap(), None);
     }
 }

@@ -52,7 +52,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use wbraster::DataType;
 use wbraster::raster::RasterData;
 
+mod lookup;
 pub mod window;
+
+pub use lookup::{NearestWarpOptions, NearestWarpPlan};
 
 /// Nodata handling for an input or the output.
 #[derive(Debug, Clone, Default, PartialEq)]

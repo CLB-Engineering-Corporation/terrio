@@ -187,13 +187,12 @@ pub(crate) fn resample(
         _ => {
             let xs: Vec<XWindow> = (0..t.width).map(|i| XWindow::new(i, rx, cx0, cx1)).collect();
             let spacing_two = xs.windows(2).all(|w| w[0].x1 == w[1].x0) && xs.iter().all(|w| w.x1 - w.x0 == 2);
+            let unit_x_weights = spacing_two && xs.iter().all(|w| w.left == 1.0 && w.right == 1.0);
             let average = Average::new(t);
             for i in out_rows {
                 let (y0, y1, fy0, fy1) = window(i, ry, cy0, cy1);
                 match t.method {
-                    Method::Average => {
-                        average.row(&mut out, &xs, (y0, y1, fy0, fy1), &at, &ok, band.valid.is_some(), spacing_two, group_origin)
-                    }
+                    Method::Average => average.row(&mut out, band, &xs, (y0, y1, fy0, fy1), spacing_two, unit_x_weights, group_origin),
                     Method::Mode => unreachable!(),
                     Method::Min | Method::Max => {
                         for w in &xs {
@@ -393,14 +392,108 @@ impl Average {
     fn row(
         &self,
         out: &mut Vec<f64>,
+        band: &Band,
         xs: &[XWindow],
         (y0, y1, bottom, top): (usize, usize, f64, f64),
-        at: &impl Fn(usize, usize) -> f64,
-        ok: &impl Fn(usize, usize) -> bool,
-        masked: bool,
+        spacing_two: bool,
+        unit_x_weights: bool,
+        group_origin: usize,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if spacing_two && y1 == y0 + 2 && !xs.is_empty() {
+            let n = xs.len();
+            let x0 = xs[0].x0;
+            let row0_start = (y0 - band.rows.start) * band.width + x0;
+            let row1_start = (y0 + 1 - band.rows.start) * band.width + x0;
+            let r0 = &band.values[row0_start..row0_start + 2 * n];
+            let r1 = &band.values[row1_start..row1_start + 2 * n];
+            match band.valid {
+                None => {
+                    if self.work == Work::F32 {
+                        let g0 = group_origin.min(n);
+                        let grouped_end = g0 + (n - g0) / 4 * 4;
+                        let q = 0.25f32;
+                        for i in 0..g0 {
+                            let (a, b, c, d) = (r0[2 * i] as f32, r0[2 * i + 1] as f32, r1[2 * i] as f32, r1[2 * i + 1] as f32);
+                            out.push(self.store((q * a + q * b + q * c + q * d) as f64));
+                        }
+                        if grouped_end > g0 {
+                            let count = grouped_end - g0;
+                            let start = out.len();
+                            out.resize(start + count, 0.0);
+                            let dst = &mut out[start..start + count];
+                            simd::avg2x2_f32_unmasked(&r0[2 * g0..2 * grouped_end], &r1[2 * g0..2 * grouped_end], dst);
+                            if self.data_type != DataType::F32 {
+                                for v in dst {
+                                    *v = self.store(*v);
+                                }
+                            }
+                        }
+                        for i in grouped_end..n {
+                            let (a, b, c, d) = (r0[2 * i] as f32, r0[2 * i + 1] as f32, r1[2 * i] as f32, r1[2 * i + 1] as f32);
+                            out.push(self.store((q * a + q * b + q * c + q * d) as f64));
+                        }
+                        return;
+                    }
+                    if matches!(self.work, Work::U8 | Work::U16) {
+                        let start = out.len();
+                        out.resize(start + n, 0.0);
+                        simd::avg2x2_u8_u16_unmasked(r0, r1, &mut out[start..start + n]);
+                        return;
+                    }
+                }
+                Some(valid) if unit_x_weights && bottom == 1.0 && top == 1.0 => {
+                    let v0 = &valid[row0_start..row0_start + 2 * n];
+                    let v1 = &valid[row1_start..row1_start + 2 * n];
+                    if self.work == Work::F32 {
+                        let start = out.len();
+                        out.resize(start + n, 0.0);
+                        let dst = &mut out[start..start + n];
+                        simd::avg2x2_f32_masked(r0, r1, v0, v1, self.nodata.is_some(), self.work_nodata, self.replacement, dst);
+                        if self.data_type != DataType::F32 {
+                            for v in dst {
+                                *v = self.store(*v);
+                            }
+                        }
+                        return;
+                    }
+                    if matches!(self.work, Work::U8 | Work::U16) {
+                        let start = out.len();
+                        out.resize(start + n, 0.0);
+                        simd::avg2x2_u8_u16_masked(
+                            r0,
+                            r1,
+                            v0,
+                            v1,
+                            self.nodata.is_some(),
+                            self.work_nodata,
+                            self.replacement,
+                            &mut out[start..start + n],
+                        );
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = unit_x_weights;
+        self.row_scalar(out, band, xs, (y0, y1, bottom, top), spacing_two, group_origin);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn row_scalar(
+        &self,
+        out: &mut Vec<f64>,
+        band: &Band,
+        xs: &[XWindow],
+        (y0, y1, bottom, top): (usize, usize, f64, f64),
         spacing_two: bool,
         group_origin: usize,
     ) {
+        let at = |x: usize, y: usize| band.values[(y - band.rows.start) * band.width + x];
+        let ok = |x: usize, y: usize| band.valid.is_none_or(|v| v[(y - band.rows.start) * band.width + x]);
+        let masked = band.valid.is_some();
         let integer = matches!(self.work, Work::U8 | Work::U16);
         if spacing_two && y1 == y0 + 2 && !masked {
             // Factor-of-two windows without a nodata mask: GDAL's optimized paths.
@@ -514,6 +607,526 @@ impl Average {
             let v = if integer { (total / weight + 0.5).floor() } else { total / weight };
             out.push(self.finish(v));
         }
+    }
+}
+
+/// Runtime-dispatched x86-64 AVX2 / AVX-512F 2x2 AVERAGE reduction kernels.
+///
+/// Every path preserves 0 ULP bitwise equality with [`Average::row_scalar`]:
+/// - Unmasked `f32` (`in_group`) uses exact IEEE-754 mul/add in GDAL's order
+///   `((0.25f32 * a + 0.25f32 * c) + (0.25f32 * b + 0.25f32 * d))` without FMA contraction.
+/// - Masked 2x2 paths use exact `(+0.0 + (a_m + b_m)) + (c_m + d_m)` in `f64`, then exact
+///   division, work-type rounding, nodata-collision replacement, and empty-window fill.
+/// - Unmasked `u8`/`u16` uses exact `((a + b) + c) + d` and integer `(sum + 2) >> 2` when in
+///   the exact `i32` range, falling back to scalar otherwise.
+#[cfg(target_arch = "x86_64")]
+mod simd {
+    use std::arch::x86_64::*;
+
+    const MAX_I32_SAFE: f64 = 2_147_483_645.0;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load4_pd(src: &[f64; 4]) -> __m256d {
+        // SAFETY: `src` is a valid reference to 4 contiguous `f64` values (32 bytes); unaligned load.
+        unsafe { _mm256_loadu_pd(src.as_ptr()) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn store4_pd(dst: &mut [f64; 4], v: __m256d) {
+        // SAFETY: `dst` is a valid mutable reference to 4 contiguous `f64` values (32 bytes); unaligned store.
+        unsafe { _mm256_storeu_pd(dst.as_mut_ptr(), v) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn load8_pd(src: &[f64; 8]) -> __m512d {
+        // SAFETY: `src` is a valid reference to 8 contiguous `f64` values (64 bytes); unaligned load.
+        unsafe { _mm512_loadu_pd(src.as_ptr()) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn store8_pd(dst: &mut [f64; 8], v: __m512d) {
+        // SAFETY: `dst` is a valid mutable reference to 8 contiguous `f64` values (64 bytes); unaligned store.
+        unsafe { _mm512_storeu_pd(dst.as_mut_ptr(), v) }
+    }
+
+    #[inline]
+    fn scalar_f32_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
+        let q = 0.25f32;
+        for (i, dst) in out.iter_mut().enumerate() {
+            let (a, b, c, d) = (r0[2 * i] as f32, r0[2 * i + 1] as f32, r1[2 * i] as f32, r1[2 * i + 1] as f32);
+            *dst = ((q * a + q * c) + (q * b + q * d)) as f64;
+        }
+    }
+
+    #[inline]
+    fn scalar_u8_u16_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
+        for (i, dst) in out.iter_mut().enumerate() {
+            let (a, b, c, d) = (r0[2 * i], r0[2 * i + 1], r1[2 * i], r1[2 * i + 1]);
+            *dst = (((a + b + c + d) as u64 + 2) as f64 / 4.0).floor();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn scalar_f32_masked(
+        r0: &[f64],
+        r1: &[f64],
+        v0: &[bool],
+        v1: &[bool],
+        has_nodata: bool,
+        work_nodata: f64,
+        replacement: f64,
+        out: &mut [f64],
+    ) {
+        for (i, dst) in out.iter_mut().enumerate() {
+            let (a, b, c, d) = (r0[2 * i], r0[2 * i + 1], r1[2 * i], r1[2 * i + 1]);
+            let (va, vb, vc, vd) = (v0[2 * i], v0[2 * i + 1], v1[2 * i], v1[2 * i + 1]);
+            let mut count = 0usize;
+            let (mut l0, mut w0) = (0.0, 0.0);
+            if va {
+                count += 1;
+                w0 = 1.0;
+                l0 = a;
+            }
+            if vb {
+                count += 1;
+                w0 += 1.0;
+                l0 += b;
+            }
+            let (mut l1, mut w1) = (0.0, 0.0);
+            if vc {
+                count += 1;
+                w1 = 1.0;
+                l1 = c;
+            }
+            if vd {
+                count += 1;
+                w1 += 1.0;
+                l1 += d;
+            }
+            if count == 0 {
+                *dst = work_nodata;
+                continue;
+            }
+            let total = (0.0 + l0) + l1;
+            let weight = w0 + w1;
+            let v = (total / weight) as f32 as f64;
+            *dst = if has_nodata && v == work_nodata { replacement } else { v };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn scalar_u8_u16_masked(
+        r0: &[f64],
+        r1: &[f64],
+        v0: &[bool],
+        v1: &[bool],
+        has_nodata: bool,
+        work_nodata: f64,
+        replacement: f64,
+        out: &mut [f64],
+    ) {
+        for (i, dst) in out.iter_mut().enumerate() {
+            let (a, b, c, d) = (r0[2 * i], r0[2 * i + 1], r1[2 * i], r1[2 * i + 1]);
+            let (va, vb, vc, vd) = (v0[2 * i], v0[2 * i + 1], v1[2 * i], v1[2 * i + 1]);
+            let mut count = 0usize;
+            let (mut l0, mut w0) = (0.0, 0.0);
+            if va {
+                count += 1;
+                w0 = 1.0;
+                l0 = a;
+            }
+            if vb {
+                count += 1;
+                w0 += 1.0;
+                l0 += b;
+            }
+            let (mut l1, mut w1) = (0.0, 0.0);
+            if vc {
+                count += 1;
+                w1 = 1.0;
+                l1 = c;
+            }
+            if vd {
+                count += 1;
+                w1 += 1.0;
+                l1 += d;
+            }
+            if count == 0 {
+                *dst = work_nodata;
+                continue;
+            }
+            let total = (0.0 + l0) + l1;
+            let weight = w0 + w1;
+            let v = (total / weight + 0.5).floor();
+            *dst = if has_nodata && v == work_nodata { replacement } else { v };
+        }
+    }
+
+    /// AVX2 2x2 unmasked `f32` average (`((0.25*a + 0.25*c) + (0.25*b + 0.25*d))`), 4 pixels/iter.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn avx2_avg2x2_f32_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
+        let q = _mm256_set1_ps(0.25f32);
+        let n4 = out.len() / 4;
+        for g in 0..n4 {
+            let s = g * 8;
+            let f0_lo = _mm256_cvtpd_ps(load4_pd(r0[s..s + 4].try_into().expect("4 f64")));
+            let f0_hi = _mm256_cvtpd_ps(load4_pd(r0[s + 4..s + 8].try_into().expect("4 f64")));
+            let v0 = _mm256_set_m128(f0_hi, f0_lo);
+            let f1_lo = _mm256_cvtpd_ps(load4_pd(r1[s..s + 4].try_into().expect("4 f64")));
+            let f1_hi = _mm256_cvtpd_ps(load4_pd(r1[s + 4..s + 8].try_into().expect("4 f64")));
+            let v1 = _mm256_set_m128(f1_hi, f1_lo);
+            let vsum = _mm256_add_ps(_mm256_mul_ps(q, v0), _mm256_mul_ps(q, v1));
+            let h = _mm256_hadd_ps(vsum, vsum);
+            let px = _mm_movelh_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps::<1>(h));
+            let d = g * 4;
+            store4_pd((&mut out[d..d + 4]).try_into().expect("4 f64"), _mm256_cvtps_pd(px));
+        }
+        let done = n4 * 4;
+        if done < out.len() {
+            scalar_f32_unmasked(&r0[2 * done..], &r1[2 * done..], &mut out[done..]);
+        }
+    }
+
+    /// AVX-512F+DQ 2x2 unmasked `f32` average, 8 pixels/iter with AVX2 remainder.
+    #[target_feature(enable = "avx512f,avx512dq,avx2")]
+    pub(super) fn avx512f_avg2x2_f32_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
+        let q = _mm512_set1_ps(0.25f32);
+        let idx_even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0);
+        let idx_odd = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0);
+        let n8 = out.len() / 8;
+        for g in 0..n8 {
+            let s = g * 16;
+            let f0_lo = _mm512_cvtpd_ps(load8_pd(r0[s..s + 8].try_into().expect("8 f64")));
+            let f0_hi = _mm512_cvtpd_ps(load8_pd(r0[s + 8..s + 16].try_into().expect("8 f64")));
+            let v0 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(f0_lo), f0_hi);
+            let f1_lo = _mm512_cvtpd_ps(load8_pd(r1[s..s + 8].try_into().expect("8 f64")));
+            let f1_hi = _mm512_cvtpd_ps(load8_pd(r1[s + 8..s + 16].try_into().expect("8 f64")));
+            let v1 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(f1_lo), f1_hi);
+            let vsum = _mm512_add_ps(_mm512_mul_ps(q, v0), _mm512_mul_ps(q, v1));
+            let evens = _mm512_castps512_ps256(_mm512_permutexvar_ps(idx_even, vsum));
+            let odds = _mm512_castps512_ps256(_mm512_permutexvar_ps(idx_odd, vsum));
+            let px = _mm256_add_ps(evens, odds);
+            let d = g * 8;
+            store8_pd((&mut out[d..d + 8]).try_into().expect("8 f64"), _mm512_cvtps_pd(px));
+        }
+        let done = n8 * 8;
+        if done < out.len() {
+            avx2_avg2x2_f32_unmasked(&r0[2 * done..], &r1[2 * done..], &mut out[done..]);
+        }
+    }
+
+    /// AVX2 2x2 unmasked `u8`/`u16` average, 4 pixels/iter.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn avx2_avg2x2_u8_u16_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
+        let zero = _mm256_setzero_pd();
+        let max_safe = _mm256_set1_pd(MAX_I32_SAFE);
+        let two = _mm_set1_epi32(2);
+        let n4 = out.len() / 4;
+        for g in 0..n4 {
+            let s = g * 8;
+            let r0_lo = load4_pd(r0[s..s + 4].try_into().expect("4 f64"));
+            let r0_hi = load4_pd(r0[s + 4..s + 8].try_into().expect("4 f64"));
+            let r1_lo = load4_pd(r1[s..s + 4].try_into().expect("4 f64"));
+            let r1_hi = load4_pd(r1[s + 4..s + 8].try_into().expect("4 f64"));
+            let ab = _mm256_permute4x64_pd::<0xD8>(_mm256_hadd_pd(r0_lo, r0_hi));
+            let c = _mm256_permute4x64_pd::<0xD8>(_mm256_unpacklo_pd(r1_lo, r1_hi));
+            let d = _mm256_permute4x64_pd::<0xD8>(_mm256_unpackhi_pd(r1_lo, r1_hi));
+            let abcd = _mm256_add_pd(_mm256_add_pd(ab, c), d);
+            let in_range = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(abcd, zero), _mm256_cmp_pd::<_CMP_LE_OQ>(abcd, max_safe));
+            let dst_off = g * 4;
+            if _mm256_movemask_pd(in_range) == 0b1111 {
+                let sum_i32 = _mm256_cvttpd_epi32(abcd);
+                let avg_i32 = _mm_srli_epi32::<2>(_mm_add_epi32(sum_i32, two));
+                store4_pd((&mut out[dst_off..dst_off + 4]).try_into().expect("4 f64"), _mm256_cvtepi32_pd(avg_i32));
+            } else {
+                scalar_u8_u16_unmasked(&r0[s..s + 8], &r1[s..s + 8], &mut out[dst_off..dst_off + 4]);
+            }
+        }
+        let done = n4 * 4;
+        if done < out.len() {
+            scalar_u8_u16_unmasked(&r0[2 * done..], &r1[2 * done..], &mut out[done..]);
+        }
+    }
+
+    /// AVX-512F 2x2 unmasked `u8`/`u16` average, 8 pixels/iter with AVX2 remainder.
+    #[target_feature(enable = "avx512f,avx2")]
+    pub(super) fn avx512f_avg2x2_u8_u16_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
+        let zero = _mm512_setzero_pd();
+        let max_safe = _mm512_set1_pd(MAX_I32_SAFE);
+        let two = _mm256_set1_epi32(2);
+        let idx_even = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        let idx_odd = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        let n8 = out.len() / 8;
+        for g in 0..n8 {
+            let s = g * 16;
+            let r0_lo = load8_pd(r0[s..s + 8].try_into().expect("8 f64"));
+            let r0_hi = load8_pd(r0[s + 8..s + 16].try_into().expect("8 f64"));
+            let r1_lo = load8_pd(r1[s..s + 8].try_into().expect("8 f64"));
+            let r1_hi = load8_pd(r1[s + 8..s + 16].try_into().expect("8 f64"));
+            let a = _mm512_permutex2var_pd(r0_lo, idx_even, r0_hi);
+            let b = _mm512_permutex2var_pd(r0_lo, idx_odd, r0_hi);
+            let c = _mm512_permutex2var_pd(r1_lo, idx_even, r1_hi);
+            let d = _mm512_permutex2var_pd(r1_lo, idx_odd, r1_hi);
+            let abcd = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(a, b), c), d);
+            let in_range = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(abcd, zero) & _mm512_cmp_pd_mask::<_CMP_LE_OQ>(abcd, max_safe);
+            let dst_off = g * 8;
+            if in_range == 0xFF {
+                let sum_i32 = _mm512_cvttpd_epi32(abcd);
+                let avg_i32 = _mm256_srli_epi32::<2>(_mm256_add_epi32(sum_i32, two));
+                store8_pd((&mut out[dst_off..dst_off + 8]).try_into().expect("8 f64"), _mm512_cvtepi32_pd(avg_i32));
+            } else {
+                scalar_u8_u16_unmasked(&r0[s..s + 16], &r1[s..s + 16], &mut out[dst_off..dst_off + 8]);
+            }
+        }
+        let done = n8 * 8;
+        if done < out.len() {
+            avx2_avg2x2_u8_u16_unmasked(&r0[2 * done..], &r1[2 * done..], &mut out[done..]);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn bool4_mask_pd(b0: bool, b1: bool, b2: bool, b3: bool) -> __m256d {
+        let m = |b: bool| if b { f64::from_bits(!0u64) } else { 0.0 };
+        _mm256_setr_pd(m(b0), m(b1), m(b2), m(b3))
+    }
+
+    #[inline]
+    fn bool8_kmask(v: &[bool], offset: usize) -> __mmask8 {
+        let mut k = 0u8;
+        for lane in 0..8 {
+            if v[lane * 2 + offset] {
+                k |= 1u8 << lane;
+            }
+        }
+        k
+    }
+
+    /// AVX2 2x2 masked `f32` or `u8`/`u16` average, 4 pixels/iter.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn avx2_avg2x2_masked<const INTEGER: bool>(
+        r0: &[f64],
+        r1: &[f64],
+        v0: &[bool],
+        v1: &[bool],
+        has_nodata: bool,
+        work_nodata: f64,
+        replacement: f64,
+        out: &mut [f64],
+    ) {
+        let zero = _mm256_setzero_pd();
+        let one = _mm256_set1_pd(1.0);
+        let half = _mm256_set1_pd(0.5);
+        let v_nd = _mm256_set1_pd(work_nodata);
+        let v_rep = _mm256_set1_pd(replacement);
+        let n4 = out.len() / 4;
+        for g in 0..n4 {
+            let s = g * 8;
+            let r0_lo = load4_pd(r0[s..s + 4].try_into().expect("4 f64"));
+            let r0_hi = load4_pd(r0[s + 4..s + 8].try_into().expect("4 f64"));
+            let r1_lo = load4_pd(r1[s..s + 4].try_into().expect("4 f64"));
+            let r1_hi = load4_pd(r1[s + 4..s + 8].try_into().expect("4 f64"));
+            let a = _mm256_permute4x64_pd::<0xD8>(_mm256_unpacklo_pd(r0_lo, r0_hi));
+            let b = _mm256_permute4x64_pd::<0xD8>(_mm256_unpackhi_pd(r0_lo, r0_hi));
+            let c = _mm256_permute4x64_pd::<0xD8>(_mm256_unpacklo_pd(r1_lo, r1_hi));
+            let d = _mm256_permute4x64_pd::<0xD8>(_mm256_unpackhi_pd(r1_lo, r1_hi));
+            let ma = bool4_mask_pd(v0[s], v0[s + 2], v0[s + 4], v0[s + 6]);
+            let mb = bool4_mask_pd(v0[s + 1], v0[s + 3], v0[s + 5], v0[s + 7]);
+            let mc = bool4_mask_pd(v1[s], v1[s + 2], v1[s + 4], v1[s + 6]);
+            let md = bool4_mask_pd(v1[s + 1], v1[s + 3], v1[s + 5], v1[s + 7]);
+            let line0 = _mm256_add_pd(_mm256_and_pd(a, ma), _mm256_and_pd(b, mb));
+            let line1 = _mm256_add_pd(_mm256_and_pd(c, mc), _mm256_and_pd(d, md));
+            let total = _mm256_add_pd(_mm256_add_pd(zero, line0), line1);
+            let w0 = _mm256_add_pd(_mm256_and_pd(one, ma), _mm256_and_pd(one, mb));
+            let w1 = _mm256_add_pd(_mm256_and_pd(one, mc), _mm256_and_pd(one, md));
+            let weight = _mm256_add_pd(w0, w1);
+            let empty = _mm256_cmp_pd::<_CMP_EQ_OQ>(weight, zero);
+            let mean = _mm256_div_pd(total, weight);
+            let mut val = if INTEGER { _mm256_floor_pd(_mm256_add_pd(mean, half)) } else { _mm256_cvtps_pd(_mm256_cvtpd_ps(mean)) };
+            if has_nodata {
+                let eq_nd = _mm256_cmp_pd::<_CMP_EQ_OQ>(val, v_nd);
+                val = _mm256_blendv_pd(val, v_rep, eq_nd);
+            }
+            val = _mm256_blendv_pd(val, v_nd, empty);
+            let dst_off = g * 4;
+            store4_pd((&mut out[dst_off..dst_off + 4]).try_into().expect("4 f64"), val);
+        }
+        let done = n4 * 4;
+        if done < out.len() {
+            if INTEGER {
+                scalar_u8_u16_masked(
+                    &r0[2 * done..],
+                    &r1[2 * done..],
+                    &v0[2 * done..],
+                    &v1[2 * done..],
+                    has_nodata,
+                    work_nodata,
+                    replacement,
+                    &mut out[done..],
+                );
+            } else {
+                scalar_f32_masked(
+                    &r0[2 * done..],
+                    &r1[2 * done..],
+                    &v0[2 * done..],
+                    &v1[2 * done..],
+                    has_nodata,
+                    work_nodata,
+                    replacement,
+                    &mut out[done..],
+                );
+            }
+        }
+    }
+
+    /// AVX-512F 2x2 masked `f32` or `u8`/`u16` average, 8 pixels/iter with AVX2 remainder.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx2")]
+    pub(super) fn avx512f_avg2x2_masked<const INTEGER: bool>(
+        r0: &[f64],
+        r1: &[f64],
+        v0: &[bool],
+        v1: &[bool],
+        has_nodata: bool,
+        work_nodata: f64,
+        replacement: f64,
+        out: &mut [f64],
+    ) {
+        let zero = _mm512_setzero_pd();
+        let one = _mm512_set1_pd(1.0);
+        let half = _mm512_set1_pd(0.5);
+        let v_nd = _mm512_set1_pd(work_nodata);
+        let v_rep = _mm512_set1_pd(replacement);
+        let idx_even = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        let idx_odd = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        let n8 = out.len() / 8;
+        for g in 0..n8 {
+            let s = g * 16;
+            let r0_lo = load8_pd(r0[s..s + 8].try_into().expect("8 f64"));
+            let r0_hi = load8_pd(r0[s + 8..s + 16].try_into().expect("8 f64"));
+            let r1_lo = load8_pd(r1[s..s + 8].try_into().expect("8 f64"));
+            let r1_hi = load8_pd(r1[s + 8..s + 16].try_into().expect("8 f64"));
+            let a = _mm512_permutex2var_pd(r0_lo, idx_even, r0_hi);
+            let b = _mm512_permutex2var_pd(r0_lo, idx_odd, r0_hi);
+            let c = _mm512_permutex2var_pd(r1_lo, idx_even, r1_hi);
+            let d = _mm512_permutex2var_pd(r1_lo, idx_odd, r1_hi);
+            let ka = bool8_kmask(&v0[s..s + 16], 0);
+            let kb = bool8_kmask(&v0[s..s + 16], 1);
+            let kc = bool8_kmask(&v1[s..s + 16], 0);
+            let kd = bool8_kmask(&v1[s..s + 16], 1);
+            let line0 = _mm512_add_pd(_mm512_maskz_mov_pd(ka, a), _mm512_maskz_mov_pd(kb, b));
+            let line1 = _mm512_add_pd(_mm512_maskz_mov_pd(kc, c), _mm512_maskz_mov_pd(kd, d));
+            let total = _mm512_add_pd(_mm512_add_pd(zero, line0), line1);
+            let w0 = _mm512_add_pd(_mm512_maskz_mov_pd(ka, one), _mm512_maskz_mov_pd(kb, one));
+            let w1 = _mm512_add_pd(_mm512_maskz_mov_pd(kc, one), _mm512_maskz_mov_pd(kd, one));
+            let weight = _mm512_add_pd(w0, w1);
+            let empty_k = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(weight, zero);
+            let mean = _mm512_div_pd(total, weight);
+            let mut val = if INTEGER {
+                _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(_mm512_add_pd(mean, half))
+            } else {
+                _mm512_cvtps_pd(_mm512_cvtpd_ps(mean))
+            };
+            if has_nodata {
+                let eq_k = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(val, v_nd);
+                val = _mm512_mask_blend_pd(eq_k, val, v_rep);
+            }
+            val = _mm512_mask_blend_pd(empty_k, val, v_nd);
+            let dst_off = g * 8;
+            store8_pd((&mut out[dst_off..dst_off + 8]).try_into().expect("8 f64"), val);
+        }
+        let done = n8 * 8;
+        if done < out.len() {
+            avx2_avg2x2_masked::<INTEGER>(
+                &r0[2 * done..],
+                &r1[2 * done..],
+                &v0[2 * done..],
+                &v1[2 * done..],
+                has_nodata,
+                work_nodata,
+                replacement,
+                &mut out[done..],
+            );
+        }
+    }
+
+    pub(super) fn avg2x2_f32_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
+        if out.len() >= 8
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: CPU feature detection above confirmed AVX-512F, AVX-512DQ, and AVX2.
+            return unsafe { avx512f_avg2x2_f32_unmasked(r0, r1, out) };
+        }
+        if out.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection above confirmed AVX2.
+            return unsafe { avx2_avg2x2_f32_unmasked(r0, r1, out) };
+        }
+        scalar_f32_unmasked(r0, r1, out);
+    }
+
+    pub(super) fn avg2x2_u8_u16_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
+        if out.len() >= 8 && std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection above confirmed AVX-512F and AVX2.
+            return unsafe { avx512f_avg2x2_u8_u16_unmasked(r0, r1, out) };
+        }
+        if out.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection above confirmed AVX2.
+            return unsafe { avx2_avg2x2_u8_u16_unmasked(r0, r1, out) };
+        }
+        scalar_u8_u16_unmasked(r0, r1, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn avg2x2_f32_masked(
+        r0: &[f64],
+        r1: &[f64],
+        v0: &[bool],
+        v1: &[bool],
+        has_nodata: bool,
+        work_nodata: f64,
+        replacement: f64,
+        out: &mut [f64],
+    ) {
+        if out.len() >= 8 && std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection above confirmed AVX-512F and AVX2.
+            return unsafe { avx512f_avg2x2_masked::<false>(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out) };
+        }
+        if out.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection above confirmed AVX2.
+            return unsafe { avx2_avg2x2_masked::<false>(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out) };
+        }
+        scalar_f32_masked(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn avg2x2_u8_u16_masked(
+        r0: &[f64],
+        r1: &[f64],
+        v0: &[bool],
+        v1: &[bool],
+        has_nodata: bool,
+        work_nodata: f64,
+        replacement: f64,
+        out: &mut [f64],
+    ) {
+        if out.len() >= 8 && std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection above confirmed AVX-512F and AVX2.
+            return unsafe { avx512f_avg2x2_masked::<true>(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out) };
+        }
+        if out.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection above confirmed AVX2.
+            return unsafe { avx2_avg2x2_masked::<true>(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out) };
+        }
+        scalar_u8_u16_masked(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out);
     }
 }
 
@@ -749,5 +1362,295 @@ mod tests {
         assert_eq!(store_cfloat32(-2.5, DataType::I32), -3.0);
         assert_eq!(store_cfloat32(8_388_609.0, DataType::I32), 8_388_610.0);
         assert_eq!(store_cfloat32(-8_388_609.0, DataType::I32), -8_388_610.0);
+    }
+
+    fn resample_scalar_reference(
+        band: &Band,
+        t: &Target,
+        out_rows: std::ops::Range<usize>,
+        chunk: std::ops::Range<usize>,
+        group_origin: usize,
+    ) -> Vec<f64> {
+        let rx = band.width as f64 / t.width as f64;
+        let ry = band.height as f64 / t.height as f64;
+        let (cy0, cy1) = (chunk.start.max(band.rows.start), chunk.end.min(band.rows.end));
+        let xs: Vec<XWindow> = (0..t.width).map(|i| XWindow::new(i, rx, 0, band.width)).collect();
+        let spacing_two = xs.windows(2).all(|w| w[0].x1 == w[1].x0) && xs.iter().all(|w| w.x1 - w.x0 == 2);
+        let average = Average::new(t);
+        let mut out = Vec::with_capacity(out_rows.len() * t.width);
+        for i in out_rows {
+            let (y0, y1, fy0, fy1) = window(i, ry, cy0, cy1);
+            average.row_scalar(&mut out, band, &xs, (y0, y1, fy0, fy1), spacing_two, group_origin);
+        }
+        out
+    }
+
+    fn assert_bits_eq(actual: &[f64], expected: &[f64], context: &str) {
+        assert_eq!(actual.len(), expected.len(), "{context}: length mismatch");
+        for (i, (&a, &b)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{context}: bit mismatch at index {i}: actual={a:?} ({:#018x}) != expected={b:?} ({:#018x})",
+                a.to_bits(),
+                b.to_bits()
+            );
+        }
+    }
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn edge_f32_pool() -> Vec<f64> {
+        vec![
+            0.0f32 as f64,
+            (-0.0f32) as f64,
+            1.0,
+            -1.0,
+            -9999.0,
+            -9999.0f32.next_up() as f64,
+            -9999.0f32.next_down() as f64,
+            f32::from_bits(1) as f64,
+            (-f32::from_bits(1)) as f64,
+            (f32::MIN_POSITIVE / 16.0) as f64,
+            (-f32::MIN_POSITIVE / 16.0) as f64,
+            f32::MIN_POSITIVE as f64,
+            f32::MAX as f64,
+            f32::MIN as f64,
+            f32::INFINITY as f64,
+            f32::NEG_INFINITY as f64,
+            f32::NAN as f64,
+            (-f32::NAN) as f64,
+            f32::from_bits(0x7fc0_1234) as f64,
+            f32::from_bits(0xffc0_5678) as f64,
+            0.1f32 as f64,
+            0.3f32 as f64,
+            1e-30f32 as f64,
+            1e30f32 as f64,
+        ]
+    }
+
+    #[test]
+    fn simd_average_2x2_f32_bitwise_parity_unmasked_and_masked() {
+        let pool = edge_f32_pool();
+        let mut rng = 0x5EED_CAFE_1234_ABCDu64;
+        let nodatas = [None, Some(-9999.0), Some(0.0), Some(f64::NAN), Some(f32::MAX as f64)];
+
+        // Test even widths (exact 2x2 factor), odd widths (non-factor-of-2 fallback),
+        // multiples of 4/8/16 and remainders, plus varied group_origin values.
+        for &(src_w, src_h) in &[(2usize, 2usize), (4, 2), (6, 4), (8, 4), (10, 4), (16, 4), (18, 4), (34, 6), (66, 4), (65, 5), (17, 3)] {
+            let dst_w = src_w.div_ceil(2);
+            let dst_h = src_h.div_ceil(2);
+            let mut values = Vec::with_capacity(src_w * src_h);
+            for i in 0..src_w * src_h {
+                let r = xorshift64(&mut rng);
+                let v = if i % 3 == 0 {
+                    pool[(r as usize) % pool.len()]
+                } else {
+                    let f = ((r as i32) as f32) * 1e-6;
+                    f as f64
+                };
+                values.push(v);
+            }
+
+            // Unmasked parity across DataType::F32 and DataType::I16 with varied group_origin
+            for dt in [DataType::F32, DataType::I16] {
+                for group_origin in 0..=7 {
+                    let band = Band { values: &values, valid: None, width: src_w, height: src_h, rows: 0..src_h };
+                    let t = target(dst_w, dst_h, dt, None, Method::Average);
+                    let got = resample(&band, &t, 0..dst_h, 0..src_h, group_origin);
+                    let expected = resample_scalar_reference(&band, &t, 0..dst_h, 0..src_h, group_origin);
+                    assert_bits_eq(&got, &expected, &format!("unmasked {dt:?} {src_w}x{src_h} g0={group_origin}"));
+                }
+            }
+
+            // Masked parity across all nodata configurations, covering all 16 2x2 validity bit patterns
+            let mut valid = Vec::with_capacity(src_w * src_h);
+            for y in 0..src_h {
+                for x in 0..src_w {
+                    let cell = (y / 2) * dst_w + (x / 2);
+                    let pat = cell % 16;
+                    let bit = (y % 2) * 2 + (x % 2);
+                    let ok = if cell < 16 { ((pat >> bit) & 1) != 0 } else { (xorshift64(&mut rng) & 3) != 0 };
+                    valid.push(ok);
+                }
+            }
+            for &nd in &nodatas {
+                let band = Band { values: &values, valid: Some(&valid), width: src_w, height: src_h, rows: 0..src_h };
+                let t = target(dst_w, dst_h, DataType::F32, nd, Method::Average);
+                let got = resample(&band, &t, 0..dst_h, 0..src_h, 0);
+                let expected = resample_scalar_reference(&band, &t, 0..dst_h, 0..src_h, 0);
+                assert_bits_eq(&got, &expected, &format!("masked f32 {src_w}x{src_h} nd={nd:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn simd_average_2x2_f32_nodata_collision_and_signed_zero_edges() {
+        // Construct 20 output columns (40 source columns) exercising:
+        // - exact nodata collision (-9999.0 from averaging -10000.0, -9998.0, -10000.0, -9998.0) -> next_up(-9999.0f32)
+        // - all four -0.0 valid -> +0.0 (not -0.0, matching scalar total = +0.0 + line0 + line1)
+        // - single -0.0 valid -> +0.0
+        // - all invalid -> work_nodata (-9999.0)
+        // - invalid Inf/NaN ignored cleanly without poisoning finite valid siblings
+        // - subnormal average + finite nodata = 0.0 collision
+        let dst_w = 20usize;
+        let src_w = dst_w * 2;
+        let mut r0 = vec![0.0f64; src_w];
+        let mut r1 = vec![0.0f64; src_w];
+        let mut v0 = vec![true; src_w];
+        let mut v1 = vec![true; src_w];
+
+        let set = |r0: &mut [f64], r1: &mut [f64], v0: &mut [bool], v1: &mut [bool], col: usize, vals: [f64; 4], mask: [bool; 4]| {
+            r0[2 * col] = vals[0];
+            r0[2 * col + 1] = vals[1];
+            r1[2 * col] = vals[2];
+            r1[2 * col + 1] = vals[3];
+            v0[2 * col] = mask[0];
+            v0[2 * col + 1] = mask[1];
+            v1[2 * col] = mask[2];
+            v1[2 * col + 1] = mask[3];
+        };
+
+        // Exact nodata collision with -9999.0
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 0, [-10000.0, -9998.0, -10000.0, -9998.0], [true, true, true, true]);
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 1, [-9999.0, 123.0, -9999.0, 456.0], [true, false, true, false]);
+        // All -0.0 valid
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 2, [-0.0, -0.0, -0.0, -0.0], [true, true, true, true]);
+        // Single -0.0 valid in each slot
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 3, [-0.0, 1.0, 2.0, 3.0], [true, false, false, false]);
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 4, [1.0, -0.0, 2.0, 3.0], [false, true, false, false]);
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 5, [1.0, 2.0, -0.0, 3.0], [false, false, true, false]);
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 6, [1.0, 2.0, 3.0, -0.0], [false, false, false, true]);
+        // All invalid
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 7, [1.0, 2.0, 3.0, 4.0], [false, false, false, false]);
+        // Invalid Inf / NaN must not poison valid finite siblings
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 8, [f64::INFINITY, 10.0, f64::NAN, 20.0], [false, true, false, true]);
+        // Subnormals
+        let sub = f32::from_bits(1) as f64;
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 9, [sub, sub, -sub, sub], [true, true, true, true]);
+        // Valid NaN propagation
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 10, [f32::NAN as f64, 1.0, 2.0, 3.0], [true, true, true, true]);
+        // Exact nodata collision at lane > 8 (tests AVX-512F second chunk & AVX2 tail)
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 15, [-9999.0, -9999.0, -9999.0, -9999.0], [true, true, true, true]);
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 19, [-10000.0, -9998.0, 0.0, 0.0], [true, true, false, false]);
+
+        let mut values = r0.clone();
+        values.extend_from_slice(&r1);
+        let mut valid = v0.clone();
+        valid.extend_from_slice(&v1);
+
+        let band = Band { values: &values, valid: Some(&valid), width: src_w, height: 2, rows: 0..2 };
+        let t = target(dst_w, 1, DataType::F32, Some(-9999.0), Method::Average);
+        let got = resample(&band, &t, 0..1, 0..2, 0);
+        let expected = resample_scalar_reference(&band, &t, 0..1, 0..2, 0);
+        assert_bits_eq(&got, &expected, "f32 nodata collision and signed-zero edges");
+        // Verify collision columns really got replaced by next_up(-9999.0f32)
+        let rep = (-9999.0f32).next_up() as f64;
+        assert_eq!(got[0].to_bits(), rep.to_bits());
+        assert_eq!(got[1].to_bits(), rep.to_bits());
+        assert_eq!(got[7].to_bits(), (-9999.0f64).to_bits());
+        assert_eq!(got[8].to_bits(), 15.0f64.to_bits());
+        assert_eq!(got[15].to_bits(), rep.to_bits());
+        assert_eq!(got[19].to_bits(), rep.to_bits());
+    }
+
+    #[test]
+    fn simd_average_2x2_u8_u16_bitwise_parity() {
+        let mut rng = 0xDEAD_BEEF_CAFE_0001u64;
+        for dt in [DataType::U8, DataType::U16] {
+            let max_val = if dt == DataType::U8 { 255u64 } else { 65535u64 };
+            for &(src_w, src_h) in &[(2usize, 2usize), (8, 4), (18, 4), (34, 4), (66, 6), (33, 5)] {
+                let dst_w = src_w.div_ceil(2);
+                let dst_h = src_h.div_ceil(2);
+                let values: Vec<f64> = (0..src_w * src_h).map(|_| (xorshift64(&mut rng) % (max_val + 1)) as f64).collect();
+                let valid: Vec<bool> = (0..src_w * src_h).map(|_| !xorshift64(&mut rng).is_multiple_of(5)).collect();
+
+                let band_u = Band { values: &values, valid: None, width: src_w, height: src_h, rows: 0..src_h };
+                let t_u = target(dst_w, dst_h, dt, None, Method::Average);
+                let got_u = resample(&band_u, &t_u, 0..dst_h, 0..src_h, 0);
+                let exp_u = resample_scalar_reference(&band_u, &t_u, 0..dst_h, 0..src_h, 0);
+                assert_bits_eq(&got_u, &exp_u, &format!("unmasked {dt:?} {src_w}x{src_h}"));
+
+                for nd in [None, Some(0.0), Some(1.0), Some(max_val as f64)] {
+                    let band_m = Band { values: &values, valid: Some(&valid), width: src_w, height: src_h, rows: 0..src_h };
+                    let t_m = target(dst_w, dst_h, dt, nd, Method::Average);
+                    let got_m = resample(&band_m, &t_m, 0..dst_h, 0..src_h, 0);
+                    let exp_m = resample_scalar_reference(&band_m, &t_m, 0..dst_h, 0..src_h, 0);
+                    assert_bits_eq(&got_m, &exp_m, &format!("masked {dt:?} {src_w}x{src_h} nd={nd:?}"));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn simd_direct_avx2_and_avx512f_match_scalar_bit_for_bit() {
+        let pool = edge_f32_pool();
+        let mut rng = 0x1357_2468_9ACE_BDF0u64;
+        for dst_w in [4usize, 7, 8, 12, 15, 16, 19, 32, 37] {
+            let src_w = dst_w * 2;
+            let r0: Vec<f64> = (0..src_w)
+                .map(|i| {
+                    if i % 4 == 0 {
+                        pool[(xorshift64(&mut rng) as usize) % pool.len()]
+                    } else {
+                        ((xorshift64(&mut rng) as i32) as f32 * 1e-5) as f64
+                    }
+                })
+                .collect();
+            let r1: Vec<f64> = (0..src_w)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        pool[(xorshift64(&mut rng) as usize) % pool.len()]
+                    } else {
+                        ((xorshift64(&mut rng) as i32) as f32 * 1e-5) as f64
+                    }
+                })
+                .collect();
+            let v0: Vec<bool> = (0..src_w).map(|_| (xorshift64(&mut rng) & 3) != 0).collect();
+            let v1: Vec<bool> = (0..src_w).map(|_| (xorshift64(&mut rng) & 3) != 0).collect();
+
+            let mut values = r0.clone();
+            values.extend_from_slice(&r1);
+            let mut valid = v0.clone();
+            valid.extend_from_slice(&v1);
+            let band_u = Band { values: &values, valid: None, width: src_w, height: 2, rows: 0..2 };
+            let band_m = Band { values: &values, valid: Some(&valid), width: src_w, height: 2, rows: 0..2 };
+
+            let t_u = target(dst_w, 1, DataType::F32, None, Method::Average);
+            let exp_u = resample_scalar_reference(&band_u, &t_u, 0..1, 0..2, 0);
+            let grouped = dst_w / 4 * 4;
+
+            let nd = -9999.0;
+            let rep = (-9999.0f32).next_up() as f64;
+            let t_m = target(dst_w, 1, DataType::F32, Some(nd), Method::Average);
+            let exp_m = resample_scalar_reference(&band_m, &t_m, 0..1, 0..2, 0);
+
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut got_u = vec![0.0; grouped];
+                unsafe { simd::avx2_avg2x2_f32_unmasked(&r0[..grouped * 2], &r1[..grouped * 2], &mut got_u) };
+                assert_bits_eq(&got_u, &exp_u[..grouped], &format!("direct avx2 f32 unmasked w={dst_w}"));
+
+                let mut got_m = vec![0.0; dst_w];
+                unsafe { simd::avx2_avg2x2_masked::<false>(&r0, &r1, &v0, &v1, true, nd, rep, &mut got_m) };
+                assert_bits_eq(&got_m, &exp_m, &format!("direct avx2 f32 masked w={dst_w}"));
+            }
+            if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx2") {
+                let mut got_u = vec![0.0; grouped];
+                unsafe { simd::avx512f_avg2x2_f32_unmasked(&r0[..grouped * 2], &r1[..grouped * 2], &mut got_u) };
+                assert_bits_eq(&got_u, &exp_u[..grouped], &format!("direct avx512f f32 unmasked w={dst_w}"));
+
+                let mut got_m = vec![0.0; dst_w];
+                unsafe { simd::avx512f_avg2x2_masked::<false>(&r0, &r1, &v0, &v1, true, nd, rep, &mut got_m) };
+                assert_bits_eq(&got_m, &exp_m, &format!("direct avx512f f32 masked w={dst_w}"));
+            }
+        }
     }
 }

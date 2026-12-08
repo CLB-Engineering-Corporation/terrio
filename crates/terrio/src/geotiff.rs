@@ -1355,25 +1355,30 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     chunks: &[u32],
     codec: Option<&crate::tiff_codecs::ChunkCodec>,
     limit: usize,
+    max_threads: Option<usize>,
     err: &(dyn Fn(tiff::TiffError) -> crate::Error + Sync),
     mut place: impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<()> {
     // Chunks `..first` were decoded by other threads.
     #[cfg(threads)]
-    let first = match reopen {
-        Some(reopen) => match decode_in_threads(reopen, pool, ifd, chunks, codec, limit, err, &mut place) {
-            // Quiet worker reads can discover bytes beyond the prefetched ranges. Replay
-            // through the primary decoder so its nonquiet source records the missing blocks.
-            // Placement overwrites output samples; resource refusals remain terminal.
-            // Without the decoded cache, each retry repeats already decoded chunks.
-            Err(crate::Error::Io(e)) if e.get_ref().is_some_and(|e| e.is::<crate::sparse::NotFetched>()) => 0,
-            result => result?,
-        },
-        None => 0,
+    let first = if max_threads == Some(1) {
+        0
+    } else {
+        match reopen {
+            Some(reopen) => match decode_in_threads(reopen, pool, ifd, chunks, codec, limit, max_threads, err, &mut place) {
+                // Quiet worker reads can discover bytes beyond the prefetched ranges. Replay
+                // through the primary decoder so its nonquiet source records the missing blocks.
+                // Placement overwrites output samples; resource refusals remain terminal.
+                // Without the decoded cache, each retry repeats already decoded chunks.
+                Err(crate::Error::Io(e)) if e.get_ref().is_some_and(|e| e.is::<crate::sparse::NotFetched>()) => 0,
+                result => result?,
+            },
+            None => 0,
+        }
     };
     #[cfg(not(threads))]
     let first = {
-        let _ = (reopen, pool, ifd);
+        let _ = (reopen, pool, ifd, max_threads);
         0
     };
     for &idx in &chunks[first..] {
@@ -1383,10 +1388,10 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
 }
 
 /// Decodes chunks on several threads, each with its own decoder over the file, handing them to
-/// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`],
-/// within those left free in the budget that all reads share ([`DECODE_WORKERS`]). Returns how
-/// many of the first chunks were decoded: a thread that cannot open the file leaves its share to
-/// the caller.
+/// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`]
+/// (and `max_threads`, when set), within those left free in the budget that all reads share
+/// ([`DECODE_WORKERS`]). Returns how many of the first chunks were decoded: a thread that cannot
+/// open the file leaves its share to the caller.
 #[cfg(not(target_family = "wasm"))]
 #[allow(clippy::too_many_arguments)]
 fn decode_in_threads<D: Read + Seek + Send + 'static>(
@@ -1396,6 +1401,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     chunks: &[u32],
     codec: Option<&crate::tiff_codecs::ChunkCodec>,
     limit: usize,
+    max_threads: Option<usize>,
     err: &(dyn Fn(tiff::TiffError) -> crate::Error + Sync),
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
@@ -1403,7 +1409,8 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     // Given back once the threads below are done. A read that cannot reserve two workers
     // stays serial for its entire window: it does not wait for or acquire later releases,
     // which can increase latency for a small read concurrent with a larger one.
-    let Some(reserved) = DecodeWorkers::reserve(chunks.len().min(crate::par::threads())) else { return Ok(0) };
+    let cap = max_threads.map_or_else(crate::par::threads, |n| crate::par::threads().min(n));
+    let Some(reserved) = DecodeWorkers::reserve(chunks.len().min(cap)) else { return Ok(0) };
     let workers = reserved.0;
     // The next chunk to decode, and whether to stop.
     let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
@@ -1558,10 +1565,12 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     chunks: &[u32],
     codec: Option<&crate::tiff_codecs::ChunkCodec>,
     limit: usize,
+    max_threads: Option<usize>,
     err: &(dyn Fn(tiff::TiffError) -> crate::Error + Sync),
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
-    let workers = crate::par::threads().min(chunks.len());
+    let cap = max_threads.map_or_else(crate::par::threads, |n| crate::par::threads().min(n));
+    let workers = cap.min(chunks.len());
     if workers <= 1 {
         return Ok(0);
     }
@@ -1698,12 +1707,22 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
     let reopen = || file_decoder(file.clone(), &tags, limits, path);
     // The compressions the `tiff` crate does not decode (alone), with the same limit.
     let codec = crate::tiff_codecs::ChunkCodec::new(&mut dec, limits.chunk_bytes, codec_tables).map_err(tiff_err)?;
-    decode_chunks(&mut dec, Some(&reopen), None, 0, &chunks, codec.as_ref(), limits.chunk_bytes, &tiff_err, |(idx, chunk, (dw, dh))| {
-        let idx = idx as usize;
-        let (plane, rest) = (idx / per_plane, idx % per_plane);
-        let geom = ChunkGeom { x0: (rest % across) * cw, y0: (rest / across) * ch, dw, dh, spp };
-        let map = &maps[if planar { plane } else { 0 }];
-        macro_rules! place {
+    decode_chunks(
+        &mut dec,
+        Some(&reopen),
+        None,
+        0,
+        &chunks,
+        codec.as_ref(),
+        limits.chunk_bytes,
+        None,
+        &tiff_err,
+        |(idx, chunk, (dw, dh))| {
+            let idx = idx as usize;
+            let (plane, rest) = (idx / per_plane, idx % per_plane);
+            let geom = ChunkGeom { x0: (rest % across) * cw, y0: (rest / across) * ch, dw, dh, spp };
+            let map = &maps[if planar { plane } else { 0 }];
+            macro_rules! place {
             ($($out:ident <- $res:ident),*) => {
                 match chunk {
                     $(DecodingResult::$res(v) => {
@@ -1733,9 +1752,10 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
                 }
             };
         }
-        place!(U8 <- U8, U16 <- U16, U32 <- U32, U64 <- U64, I8 <- I8, I16 <- I16, I32 <- I32, I64 <- I64, F32 <- F32, F64 <- F64);
-        Ok(())
-    })?;
+            place!(U8 <- U8, U16 <- U16, U32 <- U32, U64 <- U64, I8 <- I8, I16 <- I16, I32 <- I32, I64 <- I64, F32 <- F32, F64 <- F64);
+            Ok(())
+        },
+    )?;
     let data = data.ok_or_else(|| Error::InvalidData(format!("{}: no image data", path.display())))?;
     // CMYK as GDAL reads it, as RGBA (as the lazy reader does).
     // Its bands' colour interpretations are the tags' (`GeoTags::band_properties`), which apply

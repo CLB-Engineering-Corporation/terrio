@@ -1756,6 +1756,28 @@ impl LazyRaster {
     /// cannot hold (more than [`crate::usable_memory`]) is refused with [`Error::ResourceLimit`]
     /// before it is allocated.
     pub fn read_window(&mut self, window: Window, options: &WindowOptions) -> Result<RasterDataset> {
+        self.read_window_bounded(window, options, None)
+    }
+
+    /// Reads a window of pixels like [`Self::read_window`], capping per-call chunk decode
+    /// parallelism to `max_threads` (minimum 1).
+    ///
+    /// With `max_threads == 1`, chunks decode strictly serially on the calling thread without
+    /// spawning worker threads or opening spare decoders. Larger values cap concurrent chunk
+    /// decoders to `max_threads` without modifying Terrio's global thread pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] when `max_threads == 0`, or the same errors as
+    /// [`Self::read_window`].
+    pub fn read_window_with_threads(&mut self, window: Window, options: &WindowOptions, max_threads: usize) -> Result<RasterDataset> {
+        if max_threads == 0 {
+            return Err(Error::InvalidArgument("max_threads must be at least 1".into()));
+        }
+        self.read_window_bounded(window, options, Some(max_threads))
+    }
+
+    fn read_window_bounded(&mut self, window: Window, options: &WindowOptions, max_threads: Option<usize>) -> Result<RasterDataset> {
         let _scope = self.asset_policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
         let (lw, lh) = self.level_size(options.overview)?;
         window.check(lw, lh)?;
@@ -1766,7 +1788,7 @@ impl LazyRaster {
         let band_nodata = self.level_band_nodata(&bands, options.overview);
         let gt = self.level_geo_transform(options.overview)?;
         let data = match &mut self.inner {
-            Inner::Tiff(t) => t.read(options.overview.map_or(0, |i| i + 1), window, &bands)?,
+            Inner::Tiff(t) => t.read_with_threads(options.overview.map_or(0, |i| i + 1), window, &bands, max_threads)?,
             Inner::Memory(ds) => {
                 let r = &ds.raster;
                 if r.cols.checked_mul(r.rows).and_then(|n| n.checked_mul(r.bands)) != Some(r.data.len()) {
@@ -1817,13 +1839,31 @@ impl LazyRaster {
     /// [`Error::InvalidArgument`] for a raster that is not a GeoTIFF, a window outside the image or
     /// overview, or a band that does not exist; the read's own errors otherwise.
     pub fn read_geotiff_samples(&mut self, window: Window, options: &WindowOptions) -> Result<RasterData> {
+        self.read_geotiff_samples_bounded(window, options, None)
+    }
+
+    /// Like [`Self::read_geotiff_samples`], capping per-call chunk decode parallelism to
+    /// `max_threads` (minimum 1; `1` decodes serially on the calling thread).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] when `max_threads == 0`, or the same errors as
+    /// [`Self::read_geotiff_samples`].
+    pub fn read_geotiff_samples_with_threads(&mut self, window: Window, options: &WindowOptions, max_threads: usize) -> Result<RasterData> {
+        if max_threads == 0 {
+            return Err(Error::InvalidArgument("max_threads must be at least 1".into()));
+        }
+        self.read_geotiff_samples_bounded(window, options, Some(max_threads))
+    }
+
+    fn read_geotiff_samples_bounded(&mut self, window: Window, options: &WindowOptions, max_threads: Option<usize>) -> Result<RasterData> {
         let _scope = self.enter_asset_read()?;
         let (lw, lh) = self.level_size(options.overview)?;
         window.check(lw, lh)?;
         let bands = read_bands(&options.bands, self.band_count())?;
         crate::dataset::fallible::check_raster_buffer("a window", window.width, window.height, bands.len(), self.data_type())?;
         match &mut self.inner {
-            Inner::Tiff(t) => t.read(options.overview.map_or(0, |i| i + 1), window, &bands),
+            Inner::Tiff(t) => t.read_with_threads(options.overview.map_or(0, |i| i + 1), window, &bands, max_threads),
             Inner::Memory(_) | Inner::Source(..) => Err(Error::InvalidArgument("not a GeoTIFF".into())),
         }
     }
@@ -1842,6 +1882,43 @@ impl LazyRaster {
             }
             bands.iter().map(|b| self.band_nodata(*b)).collect()
         }
+    }
+
+    /// A band's nodata value (one-based) at full resolution or of an overview, represented in the
+    /// band's storage data type as GDAL reports it.
+    ///
+    /// For example, a Float32 band whose GeoTIFF tag stores `-9999.9` holds `-9999.900390625` in
+    /// its Float32 pixels; this returns `Some(-9999.900390625_f64)` rather than `-9999.9_f64`.
+    /// Integer bands return `None` when the declared tag value is not an exact representable
+    /// integer of that band's type.
+    pub fn band_nodata_for_type(&self, band: usize, overview: Option<usize>) -> Option<f64> {
+        if band == 0 || band > self.band_count() {
+            return None;
+        }
+        let raw = self.level_band_nodata(&[band], overview).into_iter().next().flatten()?;
+        nodata_for_data_type(raw, self.band_data_type(band))
+    }
+
+    /// Like [`Self::level_band_nodata`], with each band's declared nodata converted to that band's
+    /// storage data type (see [`Self::band_nodata_for_type`]).
+    pub fn level_band_nodata_for_type(&self, bands: &[usize], overview: Option<usize>) -> Vec<Option<f64>> {
+        let count = self.band_count();
+        self.level_band_nodata(bands, overview)
+            .into_iter()
+            .zip(bands)
+            .map(|(raw, &band)| {
+                if band == 0 || band > count {
+                    return None;
+                }
+                nodata_for_data_type(raw?, self.band_data_type(band))
+            })
+            .collect()
+    }
+
+    /// A band's nodata value (one-based) as `f32`, rounded to the band's storage data type first
+    /// (see [`Self::band_nodata_for_type`]). Returns `None` if no representable nodata is declared.
+    pub fn band_nodata_f32(&self, band: usize, overview: Option<usize>) -> Option<f32> {
+        self.band_nodata_for_type(band, overview).map(|v| v as f32)
     }
 
     /// Explicit TIFF-sidecar band nodata wins; otherwise per-band base metadata wins over a
@@ -3133,17 +3210,17 @@ impl TiffRaster {
 
     /// Reads a window of some bands (numbered from 1) of a level, band-major: CMYK read as GDAL
     /// reads it, as RGBA.
-    fn read(&mut self, level: usize, w: Window, bands: &[usize]) -> Result<RasterData> {
+    fn read_with_threads(&mut self, level: usize, w: Window, bands: &[usize], max_threads: Option<usize>) -> Result<RasterData> {
         // A level of an external `.ovr` is read from it.
         if let Some(i) = self.levels[level].external
             && let Some(ovr) = self.ovr.as_mut()
         {
-            return ovr.read(i, w, bands);
+            return ovr.read_with_threads(i, w, bands, max_threads);
         }
         if !self.cmyk {
-            return self.read_samples(level, w, bands);
+            return self.read_samples(level, w, bands, max_threads);
         }
-        let RasterData::U8(cmyk) = self.read_samples(level, w, &[1, 2, 3, 4])? else {
+        let RasterData::U8(cmyk) = self.read_samples(level, w, &[1, 2, 3, 4], max_threads)? else {
             return Err(Error::InvalidData("CMYK samples that are not bytes".into()));
         };
         cmyk_to_rgba(&cmyk, w.width * w.height, bands)
@@ -3257,7 +3334,7 @@ impl TiffRaster {
     }
 
     /// Reads a window of some samples (numbered from 1) of a level, band-major, as stored.
-    fn read_samples(&mut self, level: usize, w: Window, bands: &[usize]) -> Result<RasterData> {
+    fn read_samples(&mut self, level: usize, w: Window, bands: &[usize], max_threads: Option<usize>) -> Result<RasterData> {
         // A window too large for any allocation is refused before its chunks are listed or fetched,
         // and so is one the process cannot hold: allocated beyond the usable memory, it would kill
         // the process as its pages are written.
@@ -3461,13 +3538,24 @@ impl TiffRaster {
         // level's codec is made once, with the level's tables, and kept, as is the lack of one.
         let codec = self.levels[level].codec(dec, limits.chunk_bytes, &tables).map_err(tiff_err)?.map(Arc::as_ref);
         let pool = Some(&self.workers);
-        crate::geotiff::decode_chunks(dec, reopen, pool, ifd, &misses, codec, limits.chunk_bytes, &tiff_err, |(idx, chunk, dims)| {
-            place_decoded(&mut out, &chunk, dims, &targets[&idx], w, spp)?;
-            if caching {
-                crate::block_cache::insert(handle, ifd, idx, chunk, dims);
-            }
-            Ok(())
-        })?;
+        crate::geotiff::decode_chunks(
+            dec,
+            reopen,
+            pool,
+            ifd,
+            &misses,
+            codec,
+            limits.chunk_bytes,
+            max_threads,
+            &tiff_err,
+            |(idx, chunk, dims)| {
+                place_decoded(&mut out, &chunk, dims, &targets[&idx], w, spp)?;
+                if caching {
+                    crate::block_cache::insert(handle, ifd, idx, chunk, dims);
+                }
+                Ok(())
+            },
+        )?;
         Ok(out)
     }
 
@@ -3620,6 +3708,23 @@ impl TiffRaster {
 /// The rows of a strip larger than the chunk limit read at a time: about this many bytes of them,
 /// or one row when a row is larger.
 const STRIP_ROWS_BYTES: usize = 8 << 20;
+
+/// Represents a declared nodata value in a band's storage data type, as GDAL reports it.
+pub(crate) fn nodata_for_data_type(value: f64, dt: DataType) -> Option<f64> {
+    match dt {
+        DataType::F32 => Some(f64::from(value as f32)),
+        DataType::F64 => Some(value),
+        _ if !value.is_finite() || value.fract() != 0.0 => None,
+        DataType::U8 => (0.0..=f64::from(u8::MAX)).contains(&value).then_some(value),
+        DataType::I8 => (f64::from(i8::MIN)..=f64::from(i8::MAX)).contains(&value).then_some(value),
+        DataType::U16 => (0.0..=f64::from(u16::MAX)).contains(&value).then_some(value),
+        DataType::I16 => (f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&value).then_some(value),
+        DataType::U32 => (0.0..=f64::from(u32::MAX)).contains(&value).then_some(value),
+        DataType::I32 => (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value).then_some(value),
+        DataType::U64 => (0.0..18_446_744_073_709_551_616.0).contains(&value).then_some(value),
+        DataType::I64 => (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value).then_some(value),
+    }
+}
 
 /// `len` samples of `data_type` in `bands.len()` bands of `plane` samples each, every band filled
 /// with its nodata (0 without one): the pixels of a chunk that a sparse file leaves out. `bands`
@@ -5264,7 +5369,7 @@ mod tests {
         let file = std::fs::File::open(&path).unwrap();
         let source = Source::File(crate::vfs::NearSeek::new(crate::geotiff::FileCursor::new(file)));
         let mut r = TiffRaster::new::<true>(source, None, TiffReadLimits::default()).unwrap();
-        r.read_samples(0, Window::full(64, 64), &[1]).unwrap();
+        r.read_samples(0, Window::full(64, 64), &[1], None).unwrap();
         let handle = r.cache_handle;
         assert!(crate::block_cache::get(handle, 0, 0).is_some());
         drop(r);
@@ -5425,5 +5530,58 @@ mod tests {
             let Inner::Tiff(tiff) = &r.inner else { panic!("not a TIFF reader") };
             assert_eq!(tiff.levels[0].codec.get().map(Option::is_some), Some(compression != 8), "compression {compression}");
         }
+    }
+
+    #[test]
+    fn band_nodata_for_type_rounds_float32_and_validates_integers() {
+        let dir = tempfile::tempdir().unwrap();
+        let f32_path = dir.path().join("f32_nodata.tif");
+        let cfg = wbraster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::F32, nodata: -9999.9, ..Default::default() };
+        let ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::F32(vec![-9999.9f32; 16])).unwrap(), true);
+        crate::write_raster_dataset(&ds, f32_path.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+        let r = LazyRaster::open_tiff(f32_path.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(r.band_nodata_for_type(1, None), Some(f64::from(-9999.9f32)));
+        assert_eq!(r.band_nodata_f32(1, None), Some(-9999.9f32));
+        assert_eq!(r.level_band_nodata_for_type(&[1], None), vec![Some(f64::from(-9999.9f32))]);
+        assert_eq!(r.band_nodata_for_type(0, None), None);
+        assert_eq!(r.band_nodata_for_type(2, None), None);
+
+        assert_eq!(nodata_for_data_type(-9999.9, DataType::F32), Some(f64::from(-9999.9f32)));
+        assert_eq!(nodata_for_data_type(-3.402_823_5e38, DataType::F32), Some(f64::from(-3.402_823_5e38_f32)));
+        assert!(nodata_for_data_type(f64::NAN, DataType::F32).is_some_and(f64::is_nan));
+        assert_eq!(nodata_for_data_type(255.0, DataType::U8), Some(255.0));
+        assert_eq!(nodata_for_data_type(256.0, DataType::U8), None);
+        assert_eq!(nodata_for_data_type(-1.0, DataType::U8), None);
+        assert_eq!(nodata_for_data_type(1.5, DataType::I16), None);
+        assert_eq!(nodata_for_data_type(-9999.0, DataType::I16), Some(-9999.0));
+    }
+
+    #[test]
+    fn read_window_with_threads_one_opens_no_worker_decoders_and_matches_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiled.tif");
+        let (cols, rows) = (512, 512);
+        let values: Vec<f32> = (0..cols * rows).map(|i| (i % 997) as f32 * 0.25).collect();
+        let cfg = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, nodata: f64::NAN, ..Default::default() };
+        let ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::F32(values)).unwrap(), false);
+        let opts = crate::RasterWriteOptions { compression: Some("DEFLATE".into()), tile_size: Some(256), ..Default::default() };
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &opts).unwrap();
+
+        let mut serial_reader = LazyRaster::open_tiff(path.to_str().unwrap()).unwrap().unwrap();
+        assert!(matches!(
+            serial_reader.read_window_with_threads(Window::full(cols, rows), &WindowOptions::default(), 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            serial_reader.read_geotiff_samples_with_threads(Window::full(cols, rows), &WindowOptions::default(), 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        let serial = serial_reader.read_window_with_threads(Window::full(cols, rows), &WindowOptions::default(), 1).unwrap();
+        let Inner::Tiff(tiff) = &serial_reader.inner else { panic!("expected TIFF") };
+        assert_eq!(tiff.workers.opened.load(std::sync::atomic::Ordering::Relaxed), 0, "max_threads=1 opens no worker decoders");
+
+        let mut parallel_reader = LazyRaster::open_tiff(path.to_str().unwrap()).unwrap().unwrap();
+        let parallel = parallel_reader.read_window_with_threads(Window::full(cols, rows), &WindowOptions::default(), 2).unwrap();
+        assert_eq!(serial.raster.data.as_f32_slice().unwrap(), parallel.raster.data.as_f32_slice().unwrap());
     }
 }
