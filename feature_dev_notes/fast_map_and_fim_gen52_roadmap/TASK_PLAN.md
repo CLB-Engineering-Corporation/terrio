@@ -25,6 +25,10 @@ All tasks target `terrio-clb` on top of `origin/main` (`v0.10.0`, `a2bc9985`), p
 Each workstream executes in its own isolated git worktree off the `feat/fast-map-gen52-p0` base commit, with dedicated `CARGO_TARGET_DIR`, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`, and `CARGO_BUILD_JOBS=2`.
 
 ### Workstream 2A (P1) — Streaming Packed NetCDF-4 Writer & Chunk Range Index (`multidim`)
+- **Status (2026-12-08): withdrawn.** The fork-only writer (a977f4f5) was removed unused; upstream's
+  `NetcdfWriter` (opengeos/terrio#1443, which streams, packs and chunks) arrives with the next sync.
+  If Gen 5.2 needs per-chunk byte ranges, the plan is a small upstream PR adding a chunk-index
+  accessor to `NetcdfWriter`, not this writer.
 - **Downstream target:** `fim-commander` Gen 5.2 `WP4` & `WP6` (25,797 planes on UPGU1 at native resolution, bounded to ≤2 planes in RAM, emitting `fim-packed-stack-ranges/v2` byte-range index + `fim-stage-axis-stack/v1` typed variables).
 - **Files:** `crates/terrio/src/multidim/mod.rs`, `crates/terrio/src/multidim/write.rs`, new `crates/terrio/src/multidim/stream.rs` (or module inside `multidim/`), tests in `crates/terrio/tests/multidim.rs`.
 - **Deliverables:**

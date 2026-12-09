@@ -1,7 +1,7 @@
 //! Numeric snapshots through the existing format writers.
 use super::*;
 
-pub(super) fn valid_fill(value: &Value, dtype: DataType) -> bool {
+fn valid_fill(value: &Value, dtype: DataType) -> bool {
     if matches!(dtype, DataType::F32 | DataType::F64) {
         if matches!(value.as_str(), Some("NaN" | "Infinity" | "-Infinity")) {
             return true;
@@ -49,19 +49,18 @@ pub(super) fn validate_options(options: &NetcdfWriteOptions) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn valid_path(path: &str) -> bool {
-    path == "/"
-        || (path.starts_with('/')
-            && !path.contains(['\\', '\0'])
-            && path[1..].split('/').all(|part| !part.is_empty() && part != "." && part != ".."))
-}
-
 pub(super) fn validate(dataset: &Dataset) -> Result<()> {
+    fn valid(path: &str) -> bool {
+        path == "/"
+            || (path.starts_with('/')
+                && !path.contains(['\\', '\0'])
+                && path[1..].split('/').all(|part| !part.is_empty() && part != "." && part != ".."))
+    }
     fn group(g: &Group, groups: &mut std::collections::HashSet<String>, arrays: &mut std::collections::HashSet<String>) -> Result<()> {
         if let Some(a) = g.unsupported_arrays.first() {
             return Err(Error::Unsupported(format!("array '{}' has an unsupported payload: {}", a.path, a.data_type)));
         }
-        if !valid_path(&g.path) || !groups.insert(g.path.clone()) {
+        if !valid(&g.path) || !groups.insert(g.path.clone()) {
             return Err(bad("group paths must be unique absolute names without empty, . or .. components"));
         }
         for a in &g.arrays {
@@ -70,10 +69,10 @@ pub(super) fn validate(dataset: &Dataset) -> Result<()> {
             {
                 return Err(bad(format!("array '{}' _FillValue must be numeric and representable in its data type", a.info.path)));
             }
-            if !valid_path(&a.info.path)
+            if !valid(&a.info.path)
                 || a.info.path == "/"
                 || !arrays.insert(a.info.path.clone())
-                || a.info.dimensions.iter().any(|d| !valid_path(&d.path) || d.path == "/")
+                || a.info.dimensions.iter().any(|d| !valid(&d.path) || d.path == "/")
             {
                 return Err(bad("array and dimension paths must be valid absolute names, and array paths must be unique"));
             }
@@ -86,7 +85,7 @@ pub(super) fn validate(dataset: &Dataset) -> Result<()> {
     group(&dataset.root, &mut std::collections::HashSet::new(), &mut std::collections::HashSet::new())?;
     fn dimensions(g: &Group, known: &mut std::collections::HashMap<String, Dimension>) -> Result<()> {
         for d in g.dimensions.iter().chain(g.arrays.iter().flat_map(|a| &a.info.dimensions)) {
-            if !valid_path(&d.path) || d.path == "/" {
+            if !valid(&d.path) || d.path == "/" {
                 return Err(bad("dimension paths must be valid absolute names"));
             }
             if let Some(previous) = known.get(&d.path) {
@@ -205,63 +204,48 @@ pub(crate) fn sample(value: &Value, t: DataType) -> Vec<u8> {
     }
 }
 #[cfg(feature = "netcdf-hdf5")]
-pub(super) fn h5_dtype(t: DataType) -> crate::drivers::hdf5_write::H5Type {
-    use crate::drivers::hdf5_write::H5Type;
-    match t {
-        DataType::F32 => H5Type::Float { size: 4 },
-        DataType::F64 => H5Type::Float { size: 8 },
-        DataType::I8 | DataType::I16 | DataType::I32 | DataType::I64 => H5Type::Int { size: t.size_bytes() as u8, signed: true },
-        _ => H5Type::Int { size: t.size_bytes() as u8, signed: false },
+pub(super) fn netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> Result<Vec<u8>> {
+    use crate::drivers::hdf5_write::{self, Attr, H5Type, Values};
+    use std::collections::BTreeMap;
+    fn dtype(t: DataType) -> H5Type {
+        match t {
+            DataType::F32 => H5Type::Float { size: 4 },
+            DataType::F64 => H5Type::Float { size: 8 },
+            DataType::I8 | DataType::I16 | DataType::I32 | DataType::I64 => H5Type::Int { size: t.size_bytes() as u8, signed: true },
+            _ => H5Type::Int { size: t.size_bytes() as u8, signed: false },
+        }
     }
-}
-
-/// HDF5's dimension-scale convention uses NUL-terminated CLASS/NAME strings.
-/// Rust metadata readers also accept unterminated strings, but netCDF-C does not.
-#[cfg(feature = "netcdf-hdf5")]
-pub(super) fn scale_text(name: &str, text: &str) -> crate::drivers::hdf5_write::Attr {
-    use crate::drivers::hdf5_write::{Attr, H5Type, Values};
-    let mut bytes = text.as_bytes().to_vec();
-    bytes.push(0);
-    Attr { name: name.into(), dtype: H5Type::Str { len: bytes.len() as u32 }, shape: None, values: Values::Bytes(bytes) }
-}
-
-#[cfg(feature = "netcdf-hdf5")]
-pub(super) fn h5_int(name: &str, value: i32) -> crate::drivers::hdf5_write::Attr {
-    use crate::drivers::hdf5_write::{Attr, H5Type, Values};
-    Attr {
-        name: name.into(),
-        dtype: H5Type::Int { size: 4, signed: true },
-        shape: None,
-        values: Values::Bytes(value.to_le_bytes().to_vec()),
+    // HDF5's dimension-scale convention uses NUL-terminated CLASS/NAME strings.
+    // Rust metadata readers also accept unterminated strings, but netCDF-C does not.
+    fn scale_text(name: &str, text: &str) -> Attr {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        Attr { name: name.into(), dtype: H5Type::Str { len: bytes.len() as u32 }, shape: None, values: Values::Bytes(bytes) }
     }
-}
-
-#[cfg(feature = "netcdf-hdf5")]
-fn compound_h5_type(t: &CompoundType) -> crate::drivers::hdf5_write::H5Type {
-    use crate::drivers::hdf5_write::H5Type;
-    H5Type::Compound {
-        size: t.size as u32,
-        fields: t
-            .fields
-            .iter()
-            .map(|f| {
-                let field = match &f.dtype {
-                    FieldType::Number(d) => h5_dtype(*d),
-                    FieldType::Compound(c) => compound_h5_type(c),
-                };
-                (f.name.clone(), f.offset as u32, field)
-            })
-            .collect(),
+    fn int(name: &str, value: i32) -> Attr {
+        Attr {
+            name: name.into(),
+            dtype: H5Type::Int { size: 4, signed: true },
+            shape: None,
+            values: Values::Bytes(value.to_le_bytes().to_vec()),
+        }
     }
-}
-
-#[cfg(feature = "netcdf-hdf5")]
-pub(super) fn encode_attrs(
-    raw: &Value,
-    types: &AttributeTypes,
-    committed: &mut Vec<CompoundType>,
-) -> Vec<crate::drivers::hdf5_write::Attr> {
-    use crate::drivers::hdf5_write::{Attr, H5Type, Values};
+    fn compound(t: &CompoundType) -> H5Type {
+        H5Type::Compound {
+            size: t.size as u32,
+            fields: t
+                .fields
+                .iter()
+                .map(|f| {
+                    let field = match &f.dtype {
+                        FieldType::Number(d) => dtype(*d),
+                        FieldType::Compound(c) => compound(c),
+                    };
+                    (f.name.clone(), f.offset as u32, field)
+                })
+                .collect(),
+        }
+    }
     /// Packs one compound value into `out` (its `t.size` bytes); false when the value is not an
     /// object of exactly the type's fields, each representable in its type.
     fn pack(value: &Value, t: &CompoundType, out: &mut [u8]) -> bool {
@@ -290,110 +274,106 @@ pub(super) fn encode_attrs(
             committed.push(t.clone());
         }
     }
-    let Some(attrs) = raw.as_object() else {
-        return Vec::new();
-    };
-    attrs
-        .iter()
-        .filter(|(name, _)| {
-            !matches!(
-                name.as_str(),
-                "CLASS"
-                    | "NAME"
-                    | "DIMENSION_LIST"
-                    | "REFERENCE_LIST"
-                    | "_Netcdf4Coordinates"
-                    | "_Netcdf4Dimid"
-                    | "_ARRAY_DIMENSIONS"
-                    | "_terrio_dimensions"
-                    | "_terrio_attribute_types"
-            )
-        })
-        // netCDF has no null, so a `null` attribute of any source is left out rather than
-        // written as the text "null": a Zarr attribute set to `null`, or one the netCDF
-        // reader could not represent (a vlen), which GDAL's netCDF writer leaves out too.
-        // An empty list with no recorded native type, such as a zero-length string attribute,
-        // has no element type to write and is left out as well, as GDAL 3.13.3's
-        // `gdalmdimtranslate -of netCDF` leaves it out (`zero_length_netcdf_copy` in
-        // `tests/data/netcdf_user_defined/expected.json`); netCDF-C would read a zero-length
-        // string attribute back as "". A typed empty list is written with its type.
-        .filter(|(name, value)| {
-            let empty_untyped = value.as_array().is_some_and(|v| v.is_empty()) && !types.contains(name);
-            !value.is_null() && !empty_untyped
-        })
-        .map(|(name, value)| {
-            let (values, shape) = match value {
-                Value::Array(v) => (v.clone(), Some(vec![v.len() as u64])),
-                v => (vec![v.clone()], None),
-            };
-            // A compound is written as one, as GDAL 3.13.3's `gdalmdimtranslate` copies it: a
-            // one-dimensional attribute whose type a named datatype of the same name defines.
-            if let Some(t) = types.compound.get(name) {
-                let mut bytes = vec![0; values.len() * t.size];
-                if values.iter().zip(bytes.chunks_mut(t.size.max(1))).all(|(v, out)| pack(v, t, out)) {
-                    commit(t, committed);
+    fn attrs(raw: &Value, types: &AttributeTypes, committed: &mut Vec<CompoundType>) -> Vec<Attr> {
+        let Some(attrs) = raw.as_object() else {
+            return Vec::new();
+        };
+        attrs
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "CLASS"
+                        | "NAME"
+                        | "DIMENSION_LIST"
+                        | "REFERENCE_LIST"
+                        | "_Netcdf4Coordinates"
+                        | "_Netcdf4Dimid"
+                        | "_ARRAY_DIMENSIONS"
+                        | "_terrio_dimensions"
+                        | "_terrio_attribute_types"
+                )
+            })
+            // netCDF has no null, so a `null` attribute of any source is left out rather than
+            // written as the text "null": a Zarr attribute set to `null`, or one the netCDF
+            // reader could not represent (a vlen), which GDAL's netCDF writer leaves out too.
+            // An empty list with no recorded native type, such as a zero-length string attribute,
+            // has no element type to write and is left out as well, as GDAL 3.13.3's
+            // `gdalmdimtranslate -of netCDF` leaves it out (`zero_length_netcdf_copy` in
+            // `tests/data/netcdf_user_defined/expected.json`); netCDF-C would read a zero-length
+            // string attribute back as "". A typed empty list is written with its type.
+            .filter(|(name, value)| {
+                let empty_untyped = value.as_array().is_some_and(|v| v.is_empty()) && !types.contains(name);
+                !value.is_null() && !empty_untyped
+            })
+            .map(|(name, value)| {
+                let (values, shape) = match value {
+                    Value::Array(v) => (v.clone(), Some(vec![v.len() as u64])),
+                    v => (vec![v.clone()], None),
+                };
+                // A compound is written as one, as GDAL 3.13.3's `gdalmdimtranslate` copies it: a
+                // one-dimensional attribute whose type a named datatype of the same name defines.
+                if let Some(t) = types.compound.get(name) {
+                    let mut bytes = vec![0; values.len() * t.size];
+                    if values.iter().zip(bytes.chunks_mut(t.size.max(1))).all(|(v, out)| pack(v, t, out)) {
+                        commit(t, committed);
+                        return Attr {
+                            name: name.clone(),
+                            dtype: compound(t),
+                            shape: Some(vec![values.len() as u64]),
+                            values: Values::Bytes(bytes),
+                        };
+                    }
+                }
+                if let Some(&native) = types.numeric.get(name)
+                    && values.iter().all(|v| v.is_number() || matches!(v.as_str(), Some("NaN" | "Infinity" | "-Infinity")))
+                {
                     return Attr {
                         name: name.clone(),
-                        dtype: compound_h5_type(t),
-                        shape: Some(vec![values.len() as u64]),
-                        values: Values::Bytes(bytes),
+                        dtype: dtype(native),
+                        shape,
+                        values: Values::Bytes(values.iter().flat_map(|v| sample(v, native)).collect()),
                     };
                 }
-            }
-            if let Some(&native) = types.numeric.get(name)
-                && values.iter().all(|v| v.is_number() || matches!(v.as_str(), Some("NaN" | "Infinity" | "-Infinity")))
-            {
-                return Attr {
-                    name: name.clone(),
-                    dtype: h5_dtype(native),
-                    shape,
-                    values: Values::Bytes(values.iter().flat_map(|v| sample(v, native)).collect()),
-                };
-            }
-            if values.iter().all(Value::is_i64) {
-                return Attr {
-                    name: name.clone(),
-                    dtype: H5Type::Int { size: 8, signed: true },
-                    shape,
-                    values: Values::Bytes(values.iter().flat_map(|v| v.as_i64().unwrap().to_le_bytes()).collect()),
-                };
-            }
-            if values.iter().all(Value::is_u64) {
-                return Attr {
-                    name: name.clone(),
-                    dtype: H5Type::Int { size: 8, signed: false },
-                    shape,
-                    values: Values::Bytes(values.iter().flat_map(|v| v.as_u64().unwrap().to_le_bytes()).collect()),
-                };
-            }
-            if values.iter().all(Value::is_number) {
-                return Attr {
-                    name: name.clone(),
-                    dtype: H5Type::Float { size: 8 },
-                    shape,
-                    values: Values::Bytes(values.iter().flat_map(|v| v.as_f64().unwrap().to_le_bytes()).collect()),
-                };
-            }
-            if shape.is_none() {
-                return Attr::text(name, value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()).as_str());
-            }
-            let strings: Vec<_> = values.iter().map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())).collect();
-            let size = strings.iter().map(String::len).max().unwrap_or(0).max(1);
-            let mut bytes = Vec::new();
-            for text in strings {
-                let begin = bytes.len();
-                bytes.extend_from_slice(text.as_bytes());
-                bytes.resize(begin + size, 0);
-            }
-            Attr { name: name.clone(), dtype: H5Type::Str { len: size as u32 }, shape, values: Values::Bytes(bytes) }
-        })
-        .collect()
-}
-
-#[cfg(feature = "netcdf-hdf5")]
-pub(super) fn netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> Result<Vec<u8>> {
-    use crate::drivers::hdf5_write::{self, Attr, H5Type, Values};
-    use std::collections::BTreeMap;
+                if values.iter().all(Value::is_i64) {
+                    return Attr {
+                        name: name.clone(),
+                        dtype: H5Type::Int { size: 8, signed: true },
+                        shape,
+                        values: Values::Bytes(values.iter().flat_map(|v| v.as_i64().unwrap().to_le_bytes()).collect()),
+                    };
+                }
+                if values.iter().all(Value::is_u64) {
+                    return Attr {
+                        name: name.clone(),
+                        dtype: H5Type::Int { size: 8, signed: false },
+                        shape,
+                        values: Values::Bytes(values.iter().flat_map(|v| v.as_u64().unwrap().to_le_bytes()).collect()),
+                    };
+                }
+                if values.iter().all(Value::is_number) {
+                    return Attr {
+                        name: name.clone(),
+                        dtype: H5Type::Float { size: 8 },
+                        shape,
+                        values: Values::Bytes(values.iter().flat_map(|v| v.as_f64().unwrap().to_le_bytes()).collect()),
+                    };
+                }
+                if shape.is_none() {
+                    return Attr::text(name, value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()).as_str());
+                }
+                let strings: Vec<_> = values.iter().map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())).collect();
+                let size = strings.iter().map(String::len).max().unwrap_or(0).max(1);
+                let mut bytes = Vec::new();
+                for text in strings {
+                    let begin = bytes.len();
+                    bytes.extend_from_slice(text.as_bytes());
+                    bytes.resize(begin + size, 0);
+                }
+                Attr { name: name.clone(), dtype: H5Type::Str { len: size as u32 }, shape, values: Values::Bytes(bytes) }
+            })
+            .collect()
+    }
     let arrays = dataset.root.arrays_recursive();
     let mut dimensions = Vec::new();
     fn dims(group: &Group, out: &mut Vec<Dimension>) {
@@ -415,27 +395,25 @@ pub(super) fn netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> R
         }
     }
     let mut committed = Vec::new();
-    let mut file = hdf5_write::File {
-        attrs: encode_attrs(&dataset.root.attributes, &dataset.root.attribute_types, &mut committed),
-        ..Default::default()
-    };
+    let mut file =
+        hdf5_write::File { attrs: attrs(&dataset.root.attributes, &dataset.root.attribute_types, &mut committed), ..Default::default() };
     file.attrs.push(Attr::text("_NCProperties", concat!("version=2,terrio=", env!("CARGO_PKG_VERSION"))));
     fn group_attrs(group: &Group, out: &mut Vec<(String, Vec<Attr>)>, committed: &mut Vec<CompoundType>) {
         for child in &group.groups {
-            out.push((child.path.trim_matches('/').into(), encode_attrs(&child.attributes, &child.attribute_types, committed)));
+            out.push((child.path.trim_matches('/').into(), attrs(&child.attributes, &child.attribute_types, committed)));
             group_attrs(child, out, committed);
         }
     }
     group_attrs(&dataset.root, &mut file.group_attrs, &mut committed);
     for array in &arrays {
         let shape = array.shape();
-        let mut attributes = encode_attrs(&array.info.attributes, &array.attribute_types, &mut committed);
+        let mut attributes = attrs(&array.info.attributes, &array.attribute_types, &mut committed);
         let fill = sample(&array.info.attributes["_FillValue"], array.info.data_type);
         if array.info.attributes.get("_FillValue").is_some() {
             attributes.retain(|a| a.name != "_FillValue");
             attributes.push(Attr {
                 name: "_FillValue".into(),
-                dtype: h5_dtype(array.info.data_type),
+                dtype: dtype(array.info.data_type),
                 shape: None,
                 values: Values::Bytes(fill.clone()),
             });
@@ -450,7 +428,7 @@ pub(super) fn netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> R
         });
         file.datasets.push(hdf5_write::Dataset {
             name: array.info.path.trim_start_matches('/').into(),
-            dtype: h5_dtype(array.info.data_type),
+            dtype: dtype(array.info.data_type),
             shape: (!shape.is_empty()).then(|| shape.iter().map(|&n| n as u64).collect()),
             max_shape: unlimited
                 .then(|| array.info.dimensions.iter().map(|d| if d.unlimited { u64::MAX } else { d.size as u64 }).collect()),
@@ -500,7 +478,7 @@ pub(super) fn netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> R
         if !a.attrs.iter().any(|a| a.name == "NAME") {
             a.attrs.push(scale_text("NAME", &d.name));
         }
-        a.attrs.push(h5_int("_Netcdf4Dimid", id as i32));
+        a.attrs.push(int("_Netcdf4Dimid", id as i32));
         scales.insert(d.path.clone(), scale);
     }
     for (i, array) in arrays.iter().enumerate() {
@@ -553,7 +531,7 @@ pub(super) fn netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> R
     for t in &committed {
         let name = std::iter::once(t.name.clone()).chain((2..).map(|i| format!("{}_{i}", t.name))).find(|n| !taken.contains(n)).unwrap();
         taken.insert(name.clone());
-        file.datatypes.push((name, compound_h5_type(t)));
+        file.datatypes.push((name, compound(t)));
     }
     let all = file.attrs.iter().chain(file.group_attrs.iter().flat_map(|(_, a)| a)).chain(file.datasets.iter().flat_map(|d| &d.attrs));
     if let Some(a) = all.into_iter().find(|a| !hdf5_write::attribute_fits(a)) {
