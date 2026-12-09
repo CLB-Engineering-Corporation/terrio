@@ -372,28 +372,10 @@ fn attribute(a: &Attr, addr: &Addresses, heap_ids: &[(usize, u32)]) -> Vec<u8> {
 }
 
 /// Shuffles (by byte position within elements) then deflates a chunk, as HDF5's filters do.
-pub(crate) fn compress(chunk: &[u8], element: usize, level: u32) -> Vec<u8> {
+fn compress(chunk: &[u8], element: usize, level: u32) -> Vec<u8> {
     let n = chunk.len() / element.max(1);
     let mut shuffled = vec![0u8; chunk.len()];
-    if element == 2 {
-        let (b0, b1) = shuffled[..n * 2].split_at_mut(n);
-        for (i, pair) in chunk[..n * 2].as_chunks::<2>().0.iter().enumerate() {
-            b0[i] = pair[0];
-            b1[i] = pair[1];
-        }
-        shuffled[n * 2..].copy_from_slice(&chunk[n * 2..]);
-    } else if element == 4 {
-        let (b0, rest) = shuffled[..n * 4].split_at_mut(n);
-        let (b1, rest) = rest.split_at_mut(n);
-        let (b2, b3) = rest.split_at_mut(n);
-        for (i, quad) in chunk[..n * 4].as_chunks::<4>().0.iter().enumerate() {
-            b0[i] = quad[0];
-            b1[i] = quad[1];
-            b2[i] = quad[2];
-            b3[i] = quad[3];
-        }
-        shuffled[n * 4..].copy_from_slice(&chunk[n * 4..]);
-    } else if element > 1 {
+    if element > 1 {
         for i in 0..n {
             for k in 0..element {
                 shuffled[k * n + i] = chunk[i * element + k];
@@ -534,77 +516,10 @@ fn btree(chunks: &[(Vec<u64>, u32, u64)], chunk: &[u64], at: u64) -> (Vec<(u64, 
     }
 }
 
-/// Streams a version 1 chunk B-tree directly into `sink`, starting at file offset `at`.
-/// `chunks` must be non-empty and sorted lexicographically by element offsets.
-/// Returns `(root_address, end_address)`.
-fn write_btree<W: std::io::Write>(sink: &mut W, chunks: &[(Vec<u64>, u32, u64)], chunk: &[u64], at: u64) -> std::io::Result<(u64, u64)> {
-    debug_assert!(!chunks.is_empty());
-    let rank = chunk.len();
-    let node_size = btree_node_size(rank) as u64;
-    struct Entry {
-        offsets: Vec<u64>,
-        size: u32,
-        child: u64,
-        end: Vec<u64>,
-    }
-    let mut entries: Vec<Entry> = chunks
-        .iter()
-        .map(|(o, size, addr)| Entry {
-            offsets: o.clone(),
-            size: *size,
-            child: *addr,
-            end: o.iter().zip(chunk).map(|(a, b)| a + b).collect(),
-        })
-        .collect();
-    let write_key = |b: &mut Vec<u8>, size: u32, offsets: &[u64]| {
-        b.extend_from_slice(&size.to_le_bytes());
-        b.extend_from_slice(&0u32.to_le_bytes());
-        for o in offsets {
-            b.extend_from_slice(&o.to_le_bytes());
-        }
-        // The element dimension's offset.
-        b.extend_from_slice(&0u64.to_le_bytes());
-    };
-    let mut next = at;
-    let mut level = 0u8;
-    let mut node_buf = Vec::with_capacity(node_size as usize);
-    loop {
-        let groups: Vec<&[Entry]> = entries.chunks(2 * CHUNK_BTREE_K).collect();
-        let n_nodes = groups.len() as u64;
-        let mut parents = Vec::with_capacity(groups.len());
-        for (i, g) in groups.iter().enumerate() {
-            let addr = next + i as u64 * node_size;
-            node_buf.clear();
-            node_buf.extend_from_slice(b"TREE");
-            node_buf.extend_from_slice(&[1, level]);
-            node_buf.extend_from_slice(&(g.len() as u16).to_le_bytes());
-            let left = if i == 0 { UNDEF } else { addr - node_size };
-            let right = if i as u64 + 1 == n_nodes { UNDEF } else { addr + node_size };
-            node_buf.extend_from_slice(&left.to_le_bytes());
-            node_buf.extend_from_slice(&right.to_le_bytes());
-            for e in g.iter() {
-                write_key(&mut node_buf, e.size, &e.offsets);
-                node_buf.extend_from_slice(&e.child.to_le_bytes());
-            }
-            let right_key: &[u64] = if i + 1 < groups.len() { &groups[i + 1][0].offsets } else { &g[g.len() - 1].end };
-            write_key(&mut node_buf, 0, right_key);
-            node_buf.resize(node_size as usize, 0);
-            sink.write_all(&node_buf)?;
-            parents.push(Entry { offsets: g[0].offsets.clone(), size: g[0].size, child: addr, end: right_key.to_vec() });
-        }
-        next += n_nodes * node_size;
-        if parents.len() == 1 {
-            return Ok((parents[0].child, next));
-        }
-        entries = parents;
-        level += 1;
-    }
-}
-
-/// Global heap object descriptors: `(dataset_index, attr_index, element_index)` for every
-/// `DIMENSION_LIST` entry.
-fn collect_heap_objects(f: &File) -> Vec<(usize, usize, usize)> {
-    let mut heap_objects = Vec::new();
+/// Encodes a file.
+pub(crate) fn encode(f: &File) -> Vec<u8> {
+    // Global heap objects: one per DIMENSION_LIST element, holding a reference.
+    let mut heap_objects: Vec<(usize, usize, usize)> = Vec::new(); // (dataset, attribute, element)
     for (di, d) in f.datasets.iter().enumerate() {
         for (ai, a) in d.attrs.iter().enumerate() {
             if let Values::DimensionList(list) = &a.values {
@@ -614,25 +529,20 @@ fn collect_heap_objects(f: &File) -> Vec<(usize, usize, usize)> {
             }
         }
     }
-    heap_objects
-}
-
-/// Encodes the root group, subgroup, named datatype, and dataset object headers for `f`
-/// using the addresses in `addr`.
-fn build_headers(
-    f: &File,
-    groups: &[String],
-    heap_objects: &[(usize, usize, usize)],
-    chunked_flags: &[bool],
-    contiguous_nonempty: &[bool],
-    addr: &Addresses,
-) -> (Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let heap_id = |di: usize, ai: usize| -> Vec<(usize, u32)> {
         heap_objects.iter().enumerate().filter(|(_, o)| o.0 == di && o.1 == ai).map(|(i, o)| (o.2, i as u32 + 1)).collect()
     };
+
+    // The data of each dataset: contiguous bytes, or its stored chunks.
+    let stored: Vec<Option<Vec<Chunk>>> =
+        f.datasets.iter().map(|d| d.storage.chunks.as_ref().filter(|_| d.shape.is_some()).map(|c| chunks(d, c))).collect();
+
+    // Headers depend on addresses only through fixed-size fields: lay them out with placeholder
+    // addresses, then encode them again with the real ones.
+    let groups = group_paths(f);
     // A group's header: hard links (with their creation order) to its datasets and subgroups,
     // in the order they appear, then its attributes.
-    let group_header = |path: &str, attrs: &[Attr]| -> Vec<u8> {
+    let group_header = |path: &str, attrs: &[Attr], addr: &Addresses| -> Vec<u8> {
         let mut links: Vec<(&str, u64)> = Vec::new();
         if path.is_empty() {
             links.extend(f.datatypes.iter().zip(&addr.datatypes).map(|((name, _), &at)| (name.as_str(), at)));
@@ -677,126 +587,68 @@ fn build_headers(
         h.encode()
     };
     let group_attrs = |path: &str| f.group_attrs.iter().find(|(p, _)| p.trim_matches('/') == path).map_or(&[][..], |(_, a)| a.as_slice());
-    let root = group_header("", &f.attrs);
-    let mut group_headers: Vec<Vec<u8>> = groups.iter().map(|g| group_header(g, group_attrs(g))).collect();
-    // A named datatype's header holds only its datatype, as the HDF5 library writes one:
-    // readers such as hdf5-reader take a header with attribute messages but no dataspace for
-    // a group's. It follows the groups' headers.
-    group_headers.extend(f.datatypes.iter().map(|(_, dtype)| Header { messages: vec![(MSG_DATATYPE, datatype(dtype))] }.encode()));
-    let mut headers = Vec::with_capacity(f.datasets.len());
-    for (i, d) in f.datasets.iter().enumerate() {
-        let mut h = Header { messages: Vec::new() };
-        h.messages.push((MSG_DATASPACE, dataspace_with_max(d.shape.as_deref(), d.max_shape.as_deref())));
-        h.messages.push((MSG_DATATYPE, datatype(&d.dtype)));
-        let chunked = chunked_flags[i];
-        // Fill value: allocated late (contiguous) or incrementally (chunked), written if set.
-        let mut fv = vec![3, (if chunked { 3 } else { 2 }) | (2 << 2) | 0x20];
-        fv.extend_from_slice(&(d.fill.len() as u32).to_le_bytes());
-        fv.extend_from_slice(&d.fill);
-        h.messages.push((MSG_FILL_VALUE, fv));
-        let mut layout = vec![3];
-        match (&d.storage.chunks, chunked) {
-            (Some(c), true) => {
-                layout.push(2);
-                layout.push(c.len() as u8 + 1);
-                layout.extend_from_slice(&addr.data[i].to_le_bytes());
-                for x in c {
-                    layout.extend_from_slice(&(*x as u32).to_le_bytes());
+    let build = |addr: &Addresses| -> (Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let root = group_header("", &f.attrs, addr);
+        let mut group_headers: Vec<Vec<u8>> = groups.iter().map(|g| group_header(g, group_attrs(g), addr)).collect();
+        // A named datatype's header holds only its datatype, as the HDF5 library writes one:
+        // readers such as hdf5-reader take a header with attribute messages but no dataspace for
+        // a group's. It follows the groups' headers.
+        group_headers.extend(f.datatypes.iter().map(|(_, dtype)| Header { messages: vec![(MSG_DATATYPE, datatype(dtype))] }.encode()));
+        let mut headers = Vec::new();
+        for (i, d) in f.datasets.iter().enumerate() {
+            let mut h = Header { messages: Vec::new() };
+            h.messages.push((MSG_DATASPACE, dataspace_with_max(d.shape.as_deref(), d.max_shape.as_deref())));
+            h.messages.push((MSG_DATATYPE, datatype(&d.dtype)));
+            let chunked = stored[i].is_some();
+            // Fill value: allocated late (contiguous) or incrementally (chunked), written if set.
+            let mut fv = vec![3, (if chunked { 3 } else { 2 }) | (2 << 2) | 0x20];
+            fv.extend_from_slice(&(d.fill.len() as u32).to_le_bytes());
+            fv.extend_from_slice(&d.fill);
+            h.messages.push((MSG_FILL_VALUE, fv));
+            let mut layout = vec![3];
+            match (&d.storage.chunks, chunked) {
+                (Some(c), true) => {
+                    layout.push(2);
+                    layout.push(c.len() as u8 + 1);
+                    layout.extend_from_slice(&addr.data[i].to_le_bytes());
+                    for x in c {
+                        layout.extend_from_slice(&(*x as u32).to_le_bytes());
+                    }
+                    layout.extend_from_slice(&d.dtype.size().to_le_bytes());
                 }
-                layout.extend_from_slice(&d.dtype.size().to_le_bytes());
+                _ => {
+                    layout.push(1);
+                    let n: u64 = d.shape.as_ref().map_or(1, |s| s.iter().product());
+                    let address = if d.data.is_empty() { UNDEF } else { addr.data[i] };
+                    layout.extend_from_slice(&address.to_le_bytes());
+                    layout.extend_from_slice(&(n * d.dtype.size() as u64).to_le_bytes());
+                }
             }
-            _ => {
-                layout.push(1);
-                let n: u64 = d.shape.as_ref().map_or(1, |s| s.iter().product());
-                let address = if contiguous_nonempty[i] { addr.data[i] } else { UNDEF };
-                layout.extend_from_slice(&address.to_le_bytes());
-                layout.extend_from_slice(&(n * d.dtype.size() as u64).to_le_bytes());
+            h.messages.push((MSG_LAYOUT, layout));
+            if chunked && let Some(level) = d.storage.deflate {
+                // Shuffle (its parameter: the element size), then deflate; both optional.
+                let mut p = vec![2, 2];
+                for (id, cd) in [(2u16, d.dtype.size()), (1, level)] {
+                    p.extend_from_slice(&id.to_le_bytes());
+                    p.extend_from_slice(&1u16.to_le_bytes());
+                    p.extend_from_slice(&1u16.to_le_bytes());
+                    p.extend_from_slice(&cd.to_le_bytes());
+                }
+                h.messages.push((MSG_FILTERS, p));
             }
-        }
-        h.messages.push((MSG_LAYOUT, layout));
-        if chunked && let Some(level) = d.storage.deflate {
-            // Shuffle (its parameter: the element size), then deflate; both optional.
-            let mut p = vec![2, 2];
-            for (id, cd) in [(2u16, d.dtype.size()), (1, level)] {
-                p.extend_from_slice(&id.to_le_bytes());
-                p.extend_from_slice(&1u16.to_le_bytes());
-                p.extend_from_slice(&1u16.to_le_bytes());
-                p.extend_from_slice(&cd.to_le_bytes());
+            h.messages.push((MSG_ATTRIBUTE_INFO, attribute_info(d.attrs.len())));
+            for (ai, a) in d.attrs.iter().enumerate() {
+                h.messages.push((MSG_ATTRIBUTE, attribute(a, addr, &heap_id(i, ai))));
             }
-            h.messages.push((MSG_FILTERS, p));
+            headers.push(h.encode());
         }
-        h.messages.push((MSG_ATTRIBUTE_INFO, attribute_info(d.attrs.len())));
-        for (ai, a) in d.attrs.iter().enumerate() {
-            h.messages.push((MSG_ATTRIBUTE, attribute(a, addr, &heap_id(i, ai))));
-        }
-        headers.push(h.encode());
-    }
-    (root, group_headers, headers)
-}
+        (root, group_headers, headers)
+    };
 
-/// Encodes the 48-byte version 2 HDF5 superblock with `eof` and Jenkins lookup3 checksum.
-fn encode_superblock(eof: u64) -> [u8; 48] {
-    let mut out = Vec::with_capacity(48);
-    out.extend_from_slice(b"\x89HDF\r\n\x1a\n");
-    out.extend_from_slice(&[2, 8, 8, 0]);
-    out.extend_from_slice(&0u64.to_le_bytes());
-    out.extend_from_slice(&UNDEF.to_le_bytes());
-    out.extend_from_slice(&eof.to_le_bytes());
-    out.extend_from_slice(&48u64.to_le_bytes());
-    let sum = hdf5_reader::checksum::jenkins_lookup3(&out);
-    out.extend_from_slice(&sum.to_le_bytes());
-    out.try_into().expect("superblock is 48 bytes")
-}
-
-/// Encodes the global heap collection holding `DIMENSION_LIST` references.
-fn encode_global_heap(f: &File, heap_objects: &[(usize, usize, usize)], dataset_addrs: &[u64]) -> Vec<u8> {
-    if heap_objects.is_empty() {
-        return Vec::new();
-    }
-    let size = (16 + heap_objects.len() * 24).max(GLOBAL_HEAP_SIZE);
-    let mut out = Vec::with_capacity(size);
-    out.extend_from_slice(b"GCOL");
-    out.extend_from_slice(&[1, 0, 0, 0]);
-    out.extend_from_slice(&(size as u64).to_le_bytes());
-    for (i, (di, ai, e)) in heap_objects.iter().enumerate() {
-        let target = match &f.datasets[*di].attrs[*ai].values {
-            Values::DimensionList(list) => list[*e],
-            _ => 0,
-        };
-        out.extend_from_slice(&(i as u16 + 1).to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&[0; 4]);
-        out.extend_from_slice(&8u64.to_le_bytes());
-        out.extend_from_slice(&dataset_addrs[target].to_le_bytes());
-    }
-    // The free space: an object of index 0 spanning the rest of the collection.
-    let free = size - out.len();
-    if free >= 16 {
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&[0; 4]);
-        out.extend_from_slice(&(free as u64).to_le_bytes());
-    }
-    out.resize(size, 0);
-    out
-}
-
-/// Encodes a file.
-pub(crate) fn encode(f: &File) -> Vec<u8> {
-    let heap_objects = collect_heap_objects(f);
-    // The data of each dataset: contiguous bytes, or its stored chunks.
-    let stored: Vec<Option<Vec<Chunk>>> =
-        f.datasets.iter().map(|d| d.storage.chunks.as_ref().filter(|_| d.shape.is_some()).map(|c| chunks(d, c))).collect();
-    let chunked_flags: Vec<bool> = stored.iter().map(Option::is_some).collect();
-    let contiguous_nonempty: Vec<bool> = f.datasets.iter().map(|d| !d.data.is_empty()).collect();
-
-    // Headers depend on addresses only through fixed-size fields: lay them out with placeholder
-    // addresses, then encode them again with the real ones.
-    let groups = group_paths(f);
     let n = f.datasets.len();
     let placeholder =
         Addresses { groups: vec![0; groups.len()], datatypes: vec![0; f.datatypes.len()], datasets: vec![0; n], heap: 0, data: vec![0; n] };
-    let (root, group_headers, headers) = build_headers(f, &groups, &heap_objects, &chunked_flags, &contiguous_nonempty, &placeholder);
+    let (root, group_headers, headers) = build(&placeholder);
     let mut at = 48 + root.len() as u64;
     let mut group_addrs = Vec::with_capacity(group_headers.len());
     for h in &group_headers {
@@ -842,16 +694,49 @@ pub(crate) fn encode(f: &File) -> Vec<u8> {
         }
     }
     let addr = Addresses { groups: group_addrs, datatypes: datatype_addrs, datasets: dataset_addrs, heap: heap_addr, data: data_addrs };
-    let (root, group_headers, headers) = build_headers(f, &groups, &heap_objects, &chunked_flags, &contiguous_nonempty, &addr);
+    let (root, group_headers, headers) = build(&addr);
     let eof = at;
 
     let mut out = Vec::with_capacity(eof as usize);
-    out.extend_from_slice(&encode_superblock(eof));
+    out.extend_from_slice(b"\x89HDF\r\n\x1a\n");
+    out.extend_from_slice(&[2, 8, 8, 0]);
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&UNDEF.to_le_bytes());
+    out.extend_from_slice(&eof.to_le_bytes());
+    out.extend_from_slice(&48u64.to_le_bytes());
+    let sum = hdf5_reader::checksum::jenkins_lookup3(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
     out.extend_from_slice(&root);
     for h in group_headers.iter().chain(&headers) {
         out.extend_from_slice(h);
     }
-    out.extend_from_slice(&encode_global_heap(f, &heap_objects, &addr.datasets));
+    if !heap_objects.is_empty() {
+        let size = (16 + heap_objects.len() * 24).max(GLOBAL_HEAP_SIZE);
+        let start = out.len();
+        out.extend_from_slice(b"GCOL");
+        out.extend_from_slice(&[1, 0, 0, 0]);
+        out.extend_from_slice(&(size as u64).to_le_bytes());
+        for (i, (di, ai, e)) in heap_objects.iter().enumerate() {
+            let target = match &f.datasets[*di].attrs[*ai].values {
+                Values::DimensionList(list) => list[*e],
+                _ => 0,
+            };
+            out.extend_from_slice(&(i as u16 + 1).to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&8u64.to_le_bytes());
+            out.extend_from_slice(&addr.datasets[target].to_le_bytes());
+        }
+        // The free space: an object of index 0 spanning the rest of the collection.
+        let free = size - (out.len() - start);
+        if free >= 16 {
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&(free as u64).to_le_bytes());
+        }
+        out.resize(start + size, 0);
+    }
     raw.sort_by_key(|(a, _)| *a);
     for (a, b) in raw {
         out.resize(a as usize, 0);
@@ -859,177 +744,6 @@ pub(crate) fn encode(f: &File) -> Vec<u8> {
     }
     out.resize(eof as usize, 0);
     out
-}
-
-/// One streamed HDF5 chunk B-tree entry: `(element_offsets, encoded_byte_len, file_byte_offset)`.
-pub(crate) type StreamChunkEntry = (Vec<u64>, u32, u64);
-
-/// All streamed chunk B-tree entries belonging to one dataset index in a [`StreamLayout`].
-pub(crate) type DatasetChunkTable = (usize, Vec<StreamChunkEntry>);
-
-/// Fixed-size header layout for streaming HDF5/NetCDF-4 files directly to a `Write + Seek` sink
-/// without holding chunk payloads in memory.
-pub(crate) struct StreamLayout {
-    file: File,
-    groups: Vec<String>,
-    heap_objects: Vec<(usize, usize, usize)>,
-    chunked_flags: Vec<bool>,
-    contiguous_nonempty: Vec<bool>,
-    group_addrs: Vec<u64>,
-    datatype_addrs: Vec<u64>,
-    dataset_addrs: Vec<u64>,
-    heap_addr: u64,
-    data_addrs: Vec<u64>,
-    data_start: u64,
-}
-
-impl StreamLayout {
-    /// Precomputes fixed object header addresses and reserves `[0..data_start)` for the finalized
-    /// superblock, group/datatype/dataset object headers, and global heap collection.
-    pub(crate) fn prepare(file: File) -> Self {
-        let heap_objects = collect_heap_objects(&file);
-        let groups = group_paths(&file);
-        let n = file.datasets.len();
-        let chunked_flags: Vec<bool> = file.datasets.iter().map(|d| d.storage.chunks.is_some() && d.shape.is_some()).collect();
-        let contiguous_nonempty: Vec<bool> =
-            file.datasets.iter().enumerate().map(|(i, d)| !chunked_flags[i] && !d.data.is_empty()).collect();
-        let placeholder = Addresses {
-            groups: vec![0; groups.len()],
-            datatypes: vec![0; file.datatypes.len()],
-            datasets: vec![0; n],
-            heap: 0,
-            data: vec![0; n],
-        };
-        let (root, group_headers, headers) =
-            build_headers(&file, &groups, &heap_objects, &chunked_flags, &contiguous_nonempty, &placeholder);
-        let mut at = 48 + root.len() as u64;
-        let mut group_addrs = Vec::with_capacity(group_headers.len());
-        for h in &group_headers {
-            group_addrs.push(at);
-            at += h.len() as u64;
-        }
-        let datatype_addrs = group_addrs.split_off(groups.len());
-        let mut dataset_addrs = Vec::with_capacity(n);
-        for h in &headers {
-            dataset_addrs.push(at);
-            at += h.len() as u64;
-        }
-        let heap_addr = if heap_objects.is_empty() { UNDEF } else { at };
-        if !heap_objects.is_empty() {
-            at += (16 + heap_objects.len() * 24).max(GLOBAL_HEAP_SIZE) as u64;
-        }
-        Self {
-            file,
-            groups,
-            heap_objects,
-            chunked_flags,
-            contiguous_nonempty,
-            group_addrs,
-            datatype_addrs,
-            dataset_addrs,
-            heap_addr,
-            data_addrs: vec![UNDEF; n],
-            data_start: at,
-        }
-    }
-
-    /// Writes the zero-filled header reservation `[0..data_start)` followed by all contiguous
-    /// dataset payloads (and any pre-populated chunked synthetic dimension scales), freeing their
-    /// in-memory buffers immediately. Returns the byte offset where streamed chunks begin.
-    pub(crate) fn write_preamble_and_contiguous<W: std::io::Write>(&mut self, sink: &mut W) -> std::io::Result<u64> {
-        const ZERO_BUF: [u8; 8192] = [0u8; 8192];
-        let mut remaining = self.data_start;
-        while remaining > 0 {
-            let n = remaining.min(ZERO_BUF.len() as u64) as usize;
-            sink.write_all(&ZERO_BUF[..n])?;
-            remaining -= n as u64;
-        }
-        let mut at = self.data_start;
-        for i in 0..self.file.datasets.len() {
-            if !self.chunked_flags[i] {
-                if !self.file.datasets[i].data.is_empty() {
-                    self.data_addrs[i] = at;
-                    sink.write_all(&self.file.datasets[i].data)?;
-                    at += self.file.datasets[i].data.len() as u64;
-                    self.file.datasets[i].data = Vec::new();
-                }
-            } else if !self.file.datasets[i].data.is_empty() {
-                // Synthetic unlimited dimension scale: write its pre-populated chunks and B-tree.
-                let chunk_dims = self.file.datasets[i].storage.chunks.clone().unwrap_or_default();
-                let pre_chunks = chunks(&self.file.datasets[i], &chunk_dims);
-                if !pre_chunks.is_empty() {
-                    let mut index = Vec::with_capacity(pre_chunks.len());
-                    for (offsets, bytes) in pre_chunks {
-                        let len = u32::try_from(bytes.len())
-                            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "HDF5 chunk exceeds 4 GiB"))?;
-                        sink.write_all(&bytes)?;
-                        index.push((offsets, len, at));
-                        at += u64::from(len);
-                    }
-                    let (root_addr, end_addr) = write_btree(sink, &index, &chunk_dims, at)?;
-                    self.data_addrs[i] = root_addr;
-                    at = end_addr;
-                }
-                self.file.datasets[i].data = Vec::new();
-            }
-        }
-        Ok(at)
-    }
-
-    /// Writes the version 1 chunk B-trees for every streamed chunked dataset starting at `at`,
-    /// then seeks to byte `0` and writes the finalized superblock, object headers, and global
-    /// heap. Returns the finalized file length in bytes (`eof`).
-    pub(crate) fn finish<W: std::io::Write + std::io::Seek>(
-        mut self,
-        sink: &mut W,
-        mut at: u64,
-        chunk_tables: Vec<DatasetChunkTable>,
-    ) -> std::io::Result<u64> {
-        for (dataset_idx, mut entries) in chunk_tables {
-            if entries.is_empty() {
-                self.data_addrs[dataset_idx] = UNDEF;
-                continue;
-            }
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            let chunk_dims = self.file.datasets[dataset_idx].storage.chunks.as_deref().unwrap_or(&[]);
-            let (root_addr, end_addr) = write_btree(sink, &entries, chunk_dims, at)?;
-            self.data_addrs[dataset_idx] = root_addr;
-            at = end_addr;
-        }
-        let eof = at;
-        let addr = Addresses {
-            groups: self.group_addrs,
-            datatypes: self.datatype_addrs,
-            datasets: self.dataset_addrs,
-            heap: self.heap_addr,
-            data: self.data_addrs,
-        };
-        let (root, group_headers, headers) =
-            build_headers(&self.file, &self.groups, &self.heap_objects, &self.chunked_flags, &self.contiguous_nonempty, &addr);
-        let heap = encode_global_heap(&self.file, &self.heap_objects, &addr.datasets);
-        let written_preamble = 48u64
-            + root.len() as u64
-            + group_headers.iter().map(|h| h.len() as u64).sum::<u64>()
-            + headers.iter().map(|h| h.len() as u64).sum::<u64>()
-            + heap.len() as u64;
-        if written_preamble != self.data_start {
-            return Err(std::io::Error::other(format!(
-                "HDF5 streaming header size mismatch: expected {}, got {written_preamble}",
-                self.data_start
-            )));
-        }
-        sink.seek(std::io::SeekFrom::Start(0))?;
-        sink.write_all(&encode_superblock(eof))?;
-        sink.write_all(&root)?;
-        for h in group_headers.iter().chain(&headers) {
-            sink.write_all(h)?;
-        }
-        if !heap.is_empty() {
-            sink.write_all(&heap)?;
-        }
-        sink.flush()?;
-        Ok(eof)
-    }
 }
 
 #[cfg(test)]

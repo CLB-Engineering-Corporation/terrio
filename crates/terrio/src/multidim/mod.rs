@@ -12,12 +12,8 @@ use wbraster::raster::RasterData;
 mod mosaic;
 #[cfg(feature = "netcdf-hdf5")]
 mod netcdf;
-mod stream;
 pub(crate) mod write;
 pub use mosaic::{MosaicOptions, mosaic};
-pub use stream::{
-    NetcdfFileSink, NetcdfStreamBuilder, StreamArraySpec, StreamVariableSpec, StreamingNetcdfWriter, WrittenChunk, WrittenChunkIndex,
-};
 
 fn bad(message: impl std::fmt::Display) -> Error {
     Error::InvalidArgument(format!("multidim: {message}"))
