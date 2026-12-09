@@ -5,6 +5,13 @@
 Changes of the CLB fork (CLB-Engineering-Corporation/terrio) on top of upstream 0.9.0 and the nine
 commits after it (a7473c2). Upstream's own entries are below, unchanged.
 
+- Zstandard is upstream's `zrip` alone again (CLB fork, 2026-12-08): the `zstd-rust` feature and
+  its git dependency (gpt-cmdr/zstd-rs) are removed from terrio, terrio-cli and the Python
+  package. Without a `libzstd-*` feature, `ZSTD_LEVEL` (or `LEVEL`) above 4 writes `zrip`'s level 4,
+  as upstream does; `zstd-rust` wrote those levels 2% to 4% smaller but about three times more
+  slowly, and the default level is 9. Decoding was already `zrip`'s and is unchanged. The
+  Zstandard BSD notice that came with `zstd-rust` leaves `NOTICE` and `crates/terrio/NOTICE`.
+  Entries below that describe `zstd-rust` are history.
 - Changed default (CLB fork, owner's decision of 2026-11-21): COG overviews are upstream's again,
   `COG_OVERVIEW_POLICY=GDAL_3_13` (GDAL's recursive kernels, `cubic` by default, `nearest` for
   palettes, levels halved and floored). The fork's `SOURCE` policy (`average` from the source
