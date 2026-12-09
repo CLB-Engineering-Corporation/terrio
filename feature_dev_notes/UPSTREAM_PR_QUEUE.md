@@ -5,6 +5,7 @@ rebased on current upstream/main, LF checked, fork CI green first.
 
 ## Open
 - #1580 Windows resolve_href: merged by giswqs 2026-12-09 (5e4697b6)
+- #1597 band-typed nodata (feature 2): approved by giswqs, auto-merge on
 - Issue #1590 FileGDB read-only driver proposal (giswqs 2026-12-09: "That would be a great addition. PR is welcome.")
 
 ## Wave 1 (branches ready)
@@ -38,6 +39,9 @@ rebased on current upstream/main, LF checked, fork CI green first.
 
 ## Only if needed
 - NetcdfWriter chunk byte-range accessor, if fim-commander Gen 5.2 needs packed-stack ranges
+
+## Low priority, after all performance and feature PRs
+- FileGDB reader, then writer: see [FILEGDB_UPSTREAM_PLAN.md](FILEGDB_UPSTREAM_PLAN.md)
 
 ## Last
 - GPU/SIMD opportunity issue (scratchpad upstream_issue_gpu_simd.md, rewrite with quiet numbers, CPU-first)
