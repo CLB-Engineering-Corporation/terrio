@@ -9,21 +9,32 @@ Before building each group, check it against current upstream main and drop what
 already has.
 
 ## Upstream status (2026-12-11)
-- Merged: #1580 Windows resolve_href (5e4697b6), #1597 band-typed nodata.
-- **#1698** (PR 1, thread and memory limits): approved by giswqs on 5f3ce514, all required checks
-  green, in the merge queue since 17:46 UTC. CodeRabbit and claude-review findings answered.
+- Merged: #1580 Windows resolve_href (5e4697b6), #1597 band-typed nodata, **#1698** (PR 1, thread
+  and memory limits; squash dcf460e4, 2026-12-11 19:25 UTC).
+- **#1720** (PR 7, compiled calc; fork #8): opened 2026-12-11. CodeRabbit (6) and claude-review (3)
+  findings fixed in 53d6ca65: program size bounded at 1,024 instructions with masks, declared vs
+  stored type mismatch interpreted, `calc_interpreted` made test-only (the comparisons moved to
+  `ops/calc/engines.rs`). Validation section added; full CodeRabbit re-review requested.
 - Issue #1590 FileGDB read-only driver proposal (giswqs 2026-12-09: "That would be a great addition. PR is welcome.")
 
-## Ready, sent one at a time after #1698 merges (fork drafts in gpt-cmdr/terrio-upstream)
-1. **PR 7, compiled calc** (perf/calc-compiled-evaluator, fork #8). Re-measured on top of upstream
-   #1685 (typed interpreter): evaluation 2-24x on real rasters, whole `terrio calc` 2.4x, files
-   identical; 320,000 fuzz cases equal. Fork CI: only the known fork-only Python test and a flaky
-   `http::store` test fail.
-2. **PR 3, LZW encoder tables + predictor-3 byte planes** (perf/lzw-encoder-tables, fork #9).
+## Ready, sent one at a time after #1720 merges (fork drafts in gpt-cmdr/terrio-upstream)
+1. **PR 3, LZW encoder tables + predictor-3 byte planes** (perf/lzw-encoder-tables, fork #9).
    Encoder 1.1-2.0x on real tiles, whole LZW writes 1.1-1.8x, byte-identical. Independent review
    done and addressed. The SIMD predictor half was dropped: upstream #1691 (merged) vectorised
    predictor 2/3 differencing; the remaining SIMD gain is ~0.3 ms/MiB against ~5 ms/MiB of LZW.
-3. Overview avg2x2 SIMD (port/7-overview-avg2x2-simd): its own PR; rebase (unsafe allowlist conflict).
+2. **PR 8, parallel fill_nodata** (perf/fill-nodata-parallel, fork #10). Bands of rows searched in
+   parallel from snapshots of the donors below; smoothing by bands. Whole `fill-nodata` 2.2-2.3x on 8
+   threads (nearest, max distance 0: 4.6x), within 5% on 1 thread, files identical. Independent review
+   done (1,600-combination differential test equal) and addressed.
+3. **PR 11, opt-in GPU fill_nodata** (perf/gpu-fill-nodata, being built 2026-12-11). Re-measured
+   against PR 8 on a Quadro P2200 (Vulkan, native f64), 16384², 2 smoothing passes: CPU 9.82 s vs GPU
+   f64 1.50 s (6.6x), bit-identical; double-single and f32 not shipped (not exact). Native-f64 only,
+   startup self-test against the CPU, CPU fallback otherwise.
+4. Overview avg2x2 SIMD (port/7-overview-avg2x2-simd): its own PR; rebase (unsafe allowlist conflict).
+
+Fork CI on every draft fails only jobs that fail on fork main too: the docs `build`, and the Python
+test `test_non_dataset_zip_errors_name_the_input` (the fork's repository name), which also fails the
+real-data job; `http::store` tests are occasionally flaky.
 
 ## Rule (user, 2026-12-09): PRs with evidence, not opportunity issues
 - Don't post upstream issues that propose work. Send the work as a PR, and cite our measurements in the
