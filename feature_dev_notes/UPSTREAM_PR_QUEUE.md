@@ -8,29 +8,35 @@ LF checked, fork CI green first. Keep one commit per item, and list the items in
 Before building each group, check it against current upstream main and drop whatever upstream
 already has.
 
-## Upstream status (2026-12-11)
+## Upstream status (2026-12-12)
 - Merged: #1580 Windows resolve_href (5e4697b6), #1597 band-typed nodata, **#1698** (PR 1, thread
-  and memory limits; squash dcf460e4, 2026-12-11 19:25 UTC).
-- **#1720** (PR 7, compiled calc; fork #8): opened 2026-12-11. CodeRabbit (6) and claude-review (3)
-  findings fixed in 53d6ca65: program size bounded at 1,024 instructions with masks, declared vs
-  stored type mismatch interpreted, `calc_interpreted` made test-only (the comparisons moved to
-  `ops/calc/engines.rs`). Validation section added; full CodeRabbit re-review requested.
+  and memory limits; squash dcf460e4, 2026-12-11), **#1720** (PR 7, compiled calc; squash f8db0350,
+  2026-12-12). #1720 took five automated review rounds; upstream's bench bot measured `calc A-B` at
+  -77% instructions, -72% cycles.
+- **#1743** (PR 3, LZW encoder tables + predictor-3 byte planes; fork #9): opened 2026-12-12,
+  approved by giswqs. Re-measured against current main: whole LZW writes 1.18-1.79x on 1 thread,
+  1.11-1.34x on 8, byte-identical. A `try_jump` struct refactor a reviewer asked for was 1-2% slower
+  and was reverted (comment in the code). Removed from the merge queue twice by a flaky test of the
+  shared HTTP cache (zarr_store `parallel_root_probes_honor_stac_asset_read_policy`), which also failed
+  #1727's queue run and main's own run; re-queue requested.
+- **Cache fix** (test/shared-http-cache-lock, fork #11; user-approved 2026-12-12): every remote write
+  advanced one counter that kept all in-flight document reads out of the cache, so writes in other
+  tests made request-counting tests flaky. Now per object: the last 256 forgotten objects are kept
+  with their key matchers. Fork CI and an independent review, then upstream.
 - Issue #1590 FileGDB read-only driver proposal (giswqs 2026-12-09: "That would be a great addition. PR is welcome.")
 
-## Ready, sent one at a time after #1720 merges (fork drafts in gpt-cmdr/terrio-upstream)
-1. **PR 3, LZW encoder tables + predictor-3 byte planes** (perf/lzw-encoder-tables, fork #9).
-   Encoder 1.1-2.0x on real tiles, whole LZW writes 1.1-1.8x, byte-identical. Independent review
-   done and addressed. The SIMD predictor half was dropped: upstream #1691 (merged) vectorised
-   predictor 2/3 differencing; the remaining SIMD gain is ~0.3 ms/MiB against ~5 ms/MiB of LZW.
-2. **PR 8, parallel fill_nodata** (perf/fill-nodata-parallel, fork #10). Bands of rows searched in
-   parallel from snapshots of the donors below; smoothing by bands. Whole `fill-nodata` 2.2-2.3x on 8
-   threads (nearest, max distance 0: 4.6x), within 5% on 1 thread, files identical. Independent review
-   done (1,600-combination differential test equal) and addressed.
-3. **PR 11, opt-in GPU fill_nodata** (perf/gpu-fill-nodata, being built 2026-12-11). Re-measured
-   against PR 8 on a Quadro P2200 (Vulkan, native f64), 16384², 2 smoothing passes: CPU 9.82 s vs GPU
-   f64 1.50 s (6.6x), bit-identical; double-single and f32 not shipped (not exact). Native-f64 only,
-   startup self-test against the CPU, CPU fallback otherwise.
-4. Overview avg2x2 SIMD (port/7-overview-avg2x2-simd): its own PR; rebase (unsafe allowlist conflict).
+## Ready, sent one at a time (fork drafts in gpt-cmdr/terrio-upstream)
+1. **PR 8, parallel fill_nodata** (perf/fill-nodata-parallel, fork #10), after #1743. Bands of rows
+   searched in parallel from snapshots of the donors below; since 991f218e also the setup (masks, top
+   scan, Float32 samples instead of a Float64 copy) and the typed write. Whole `fill-nodata` on the
+   4097² LiDAR tile: 2.8-2.9x on 8 threads (nearest, max distance 0: 4.9x), within 5% on 1 thread,
+   files identical; 1,584-case differential against the previous commit identical.
+2. Overview avg2x2 SIMD (port/7-overview-avg2x2-simd): its own PR; rebase (unsafe allowlist conflict).
+
+**PR 11, opt-in GPU fill_nodata: parked (user, 2026-12-12).** Measured end to end against PR 8 it
+gave 1.50x (bit-identical), under the 2x bar: on a quiet 16384² run the search the GPU replaces is
+about 1.5 s of 6.9 s, the rest being setup, masks and the write, which PR 8 since parallelised. It
+would add wgpu and 48 other crates. Kept as local commit 31f2f792 on perf/gpu-fill-nodata.
 
 Fork CI on every draft fails only jobs that fail on fork main too: the docs `build`, and the Python
 test `test_non_dataset_zip_errors_name_the_input` (the fork's repository name), which also fails the
