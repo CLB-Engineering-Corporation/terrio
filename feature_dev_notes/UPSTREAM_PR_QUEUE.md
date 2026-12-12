@@ -36,7 +36,7 @@ already has.
 **PR 11, opt-in GPU fill_nodata: parked (user, 2026-12-12).** Measured end to end against PR 8 it
 gave 1.50x (bit-identical), under the 2x bar: on a quiet 16384² run the search the GPU replaces is
 about 1.5 s of 6.9 s, the rest being setup, masks and the write, which PR 8 since parallelised. It
-would add wgpu and 48 other crates. Kept as local commit 31f2f792 on perf/gpu-fill-nodata.
+would add 49 crates (wgpu and its dependencies). Kept as local commit 31f2f792 on perf/gpu-fill-nodata.
 
 Fork CI on every draft fails only jobs that fail on fork main too: the docs `build`, and the Python
 test `test_non_dataset_zip_errors_name_the_input` (the fork's repository name), which also fails the
