@@ -23,6 +23,14 @@ use wbraster::DataType;
 use wbraster::raster::RasterData;
 
 /// Distance-transform algorithm used by [`proximity`].
+///
+/// Differences between [`Gdal`](Self::Gdal) and [`Exact`](Self::Exact):
+/// - `Gdal` reproduces GDAL's 2-pass serial heuristic (`GDALComputeProximity`), which rounds
+///   intermediate distances through signed integer output types between passes and may differ
+///   from true Euclidean distance on ~0.1–0.3% of pixels.
+/// - `Exact` computes true 2D Euclidean distances (`sqrt(dx^2 + dy^2)` in `f64` from `i64`
+///   squared distances), compares `dist <= max_dist` in exact `f64` pixel units before
+///   multiplying by `dist_mult` (georeferenced scale), and casts once to `output_type`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ProximityMethod {
     /// GDAL's 2-pass serial heuristic (`GDALComputeProximity`, default for exact GDAL parity).
@@ -31,6 +39,17 @@ pub enum ProximityMethod {
     /// Parallel exact Euclidean Distance Transform (Meijster 2000), using 64-bit squared
     /// distances (overflow-safe beyond 46,340 px) and fork-safe parallelism via `crate::par`.
     Exact,
+}
+
+impl ProximityMethod {
+    /// Parses `"gdal"` or `"exact"` (case-insensitive).
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "gdal" => Ok(Self::Gdal),
+            "exact" => Ok(Self::Exact),
+            other => Err(Error::InvalidArgument(format!("unrecognized proximity method '{other}' (gdal, exact)"))),
+        }
+    }
 }
 
 /// Options for [`proximity`], named after `gdal_proximity.py`'s.
@@ -813,16 +832,27 @@ mod tests {
                 }
             }
         }
+        // Independent output cast (does not call internal `store_exact_f64` helper).
+        let cast_out = |v: f64| -> f64 {
+            match o.output_type {
+                DataType::F32 => (v as f32) as f64,
+                DataType::F64 => v,
+                dt => {
+                    let r = float_to_int(v, dt);
+                    if r == 0.0 { 0.0 } else { r }
+                }
+            }
+        };
         let mut out = vec![0.0; w * h];
         for y in 0..h {
             for x in 0..w {
                 let idx = y * w + x;
                 if is_target_val(src[idx], &o.values) {
-                    out[idx] = store_exact_f64(0.0, o.output_type);
+                    out[idx] = cast_out(0.0);
                     continue;
                 }
                 if src_nodata.is_some_and(|nd| src[idx] as f64 == nd) || targets.is_empty() {
-                    out[idx] = store_exact_f64(fill, o.output_type);
+                    out[idx] = cast_out(fill);
                     continue;
                 }
                 let mut best_sq = u128::MAX;
@@ -843,7 +873,7 @@ mod tests {
                 } else {
                     fill
                 };
-                out[idx] = store_exact_f64(val, o.output_type);
+                out[idx] = cast_out(val);
             }
         }
         out
@@ -883,6 +913,9 @@ mod tests {
 
     #[test]
     fn distances() {
+        assert_eq!(ProximityMethod::parse("gdal").unwrap(), ProximityMethod::Gdal);
+        assert_eq!(ProximityMethod::parse("EXACT").unwrap(), ProximityMethod::Exact);
+        assert!(ProximityMethod::parse("unknown").is_err());
         let mut v = vec![0.0; 25];
         v[12] = 1.0;
         let src = ds(v, 5, 5);
