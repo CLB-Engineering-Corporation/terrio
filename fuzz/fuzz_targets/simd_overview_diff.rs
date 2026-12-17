@@ -128,9 +128,9 @@ fuzz_target!(|data: &[u8]| {
     let mut lazy = LazyRaster::from_tiff_bytes(with_ovr.clone()).expect("updated TIFF must parse").expect("updated TIFF must be valid");
     let expected_ow = w.div_ceil(2);
     let expected_oh = h.div_ceil(2);
-    assert!(!lazy.overviews().is_empty(), "at least one overview must exist");
+    assert_eq!(lazy.overviews().len(), levels.len(), "overview level count mismatch");
     assert_eq!(lazy.overviews()[0], (expected_ow, expected_oh), "level 0 overview dimensions mismatch");
-    if levels.len() == 2 && lazy.overviews().len() >= 2 {
+    if levels.len() == 2 {
         assert_eq!(lazy.overviews()[1], (w.div_ceil(4), h.div_ceil(4)), "level 1 overview dimensions mismatch");
     }
 
@@ -294,10 +294,11 @@ fuzz_target!(|data: &[u8]| {
         _ => Resampling::Mode,
     };
     let sec_opts = OverviewOptions { levels: vec![2], resampling: secondary, ..Default::default() };
-    if let Ok(sec_bytes) = add_overviews_to_bytes(&tiff, &sec_opts)
-        && let Ok(Some(mut sec_lazy)) = LazyRaster::from_tiff_bytes(sec_bytes)
-    {
-        assert_eq!(sec_lazy.overviews().first().copied(), Some((expected_ow, expected_oh)));
-        let _ = sec_lazy.read_window(Window::new(0, 0, expected_ow, expected_oh), &WindowOptions { bands: Vec::new(), overview: Some(0) });
-    }
+    let sec_bytes = add_overviews_to_bytes(&tiff, &sec_opts).expect("add_overviews_to_bytes(secondary) must succeed");
+    let mut sec_lazy =
+        LazyRaster::from_tiff_bytes(sec_bytes).expect("secondary overview TIFF must parse").expect("secondary overview TIFF must be valid");
+    assert_eq!(sec_lazy.overviews().first().copied(), Some((expected_ow, expected_oh)));
+    sec_lazy
+        .read_window(Window::new(0, 0, expected_ow, expected_oh), &WindowOptions { bands: Vec::new(), overview: Some(0) })
+        .expect("reading secondary overview level 0 must succeed");
 });
