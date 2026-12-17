@@ -65,6 +65,8 @@ pub mod nearblack;
 pub mod neighbors;
 pub mod overview;
 pub(crate) mod overview_kernel;
+#[doc(hidden)]
+pub use overview_kernel::verify_avg2x2;
 pub mod palette;
 pub mod pansharpen;
 pub mod partition;

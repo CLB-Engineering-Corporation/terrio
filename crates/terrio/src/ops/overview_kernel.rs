@@ -610,6 +610,63 @@ impl Average {
     }
 }
 
+#[inline]
+fn scalar_u8_u16_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
+    for (i, dst) in out.iter_mut().enumerate() {
+        let (a, b, c, d) = (r0[2 * i], r0[2 * i + 1], r1[2 * i], r1[2 * i + 1]);
+        *dst = (((a + b + c + d) as u64 + 2) as f64 / 4.0).floor();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn scalar_u8_u16_masked(
+    r0: &[f64],
+    r1: &[f64],
+    v0: &[bool],
+    v1: &[bool],
+    has_nodata: bool,
+    work_nodata: f64,
+    replacement: f64,
+    out: &mut [f64],
+) {
+    for (i, dst) in out.iter_mut().enumerate() {
+        let (a, b, c, d) = (r0[2 * i], r0[2 * i + 1], r1[2 * i], r1[2 * i + 1]);
+        let (va, vb, vc, vd) = (v0[2 * i], v0[2 * i + 1], v1[2 * i], v1[2 * i + 1]);
+        let mut count = 0usize;
+        let (mut l0, mut w0) = (0.0, 0.0);
+        if va {
+            count += 1;
+            w0 = 1.0;
+            l0 = a;
+        }
+        if vb {
+            count += 1;
+            w0 += 1.0;
+            l0 += b;
+        }
+        let (mut l1, mut w1) = (0.0, 0.0);
+        if vc {
+            count += 1;
+            w1 = 1.0;
+            l1 = c;
+        }
+        if vd {
+            count += 1;
+            w1 += 1.0;
+            l1 += d;
+        }
+        if count == 0 {
+            *dst = work_nodata;
+            continue;
+        }
+        let total = (0.0 + l0) + l1;
+        let weight = w0 + w1;
+        let v = (total / weight + 0.5).floor();
+        *dst = if has_nodata && v == work_nodata { replacement } else { v };
+    }
+}
+
 /// Runtime-dispatched x86-64 AVX2 / AVX-512F 2x2 AVERAGE reduction kernels.
 ///
 /// Every path preserves 0 ULP bitwise equality with [`Average::row_scalar`]:
@@ -621,6 +678,7 @@ impl Average {
 ///   the exact `i32` range, falling back to scalar otherwise.
 #[cfg(target_arch = "x86_64")]
 mod simd {
+    use super::{scalar_u8_u16_masked, scalar_u8_u16_unmasked};
     use std::arch::x86_64::*;
 
     const MAX_I32_SAFE: f64 = 2_147_483_645.0;
@@ -659,14 +717,6 @@ mod simd {
         for (i, dst) in out.iter_mut().enumerate() {
             let (a, b, c, d) = (r0[2 * i] as f32, r0[2 * i + 1] as f32, r1[2 * i] as f32, r1[2 * i + 1] as f32);
             *dst = ((q * a + q * c) + (q * b + q * d)) as f64;
-        }
-    }
-
-    #[inline]
-    fn scalar_u8_u16_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
-        for (i, dst) in out.iter_mut().enumerate() {
-            let (a, b, c, d) = (r0[2 * i], r0[2 * i + 1], r1[2 * i], r1[2 * i + 1]);
-            *dst = (((a + b + c + d) as u64 + 2) as f64 / 4.0).floor();
         }
     }
 
@@ -715,55 +765,6 @@ mod simd {
             let total = (0.0 + l0) + l1;
             let weight = w0 + w1;
             let v = (total / weight) as f32 as f64;
-            *dst = if has_nodata && v == work_nodata { replacement } else { v };
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    fn scalar_u8_u16_masked(
-        r0: &[f64],
-        r1: &[f64],
-        v0: &[bool],
-        v1: &[bool],
-        has_nodata: bool,
-        work_nodata: f64,
-        replacement: f64,
-        out: &mut [f64],
-    ) {
-        for (i, dst) in out.iter_mut().enumerate() {
-            let (a, b, c, d) = (r0[2 * i], r0[2 * i + 1], r1[2 * i], r1[2 * i + 1]);
-            let (va, vb, vc, vd) = (v0[2 * i], v0[2 * i + 1], v1[2 * i], v1[2 * i + 1]);
-            let mut count = 0usize;
-            let (mut l0, mut w0) = (0.0, 0.0);
-            if va {
-                count += 1;
-                w0 = 1.0;
-                l0 = a;
-            }
-            if vb {
-                count += 1;
-                w0 += 1.0;
-                l0 += b;
-            }
-            let (mut l1, mut w1) = (0.0, 0.0);
-            if vc {
-                count += 1;
-                w1 = 1.0;
-                l1 = c;
-            }
-            if vd {
-                count += 1;
-                w1 += 1.0;
-                l1 += d;
-            }
-            if count == 0 {
-                *dst = work_nodata;
-                continue;
-            }
-            let total = (0.0 + l0) + l1;
-            let weight = w0 + w1;
-            let v = (total / weight + 0.5).floor();
             *dst = if has_nodata && v == work_nodata { replacement } else { v };
         }
     }
@@ -1127,6 +1128,346 @@ mod simd {
             return unsafe { avx2_avg2x2_masked::<true>(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out) };
         }
         scalar_u8_u16_masked(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out);
+    }
+}
+
+/// Verification-only entry points exposing the exact production 2x2 `u8`/`u16` AVERAGE kernels
+/// (scalar, [`Average::row_scalar`], AVX2, and AVX-512F) for exhaustive equivalence testing.
+#[doc(hidden)]
+pub mod verify_avg2x2 {
+    use super::*;
+
+    /// Returns `true` when the host CPU supports AVX2 (`x86_64` only).
+    #[inline]
+    pub fn has_avx2() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    /// Returns `true` when the host CPU supports AVX-512F + AVX2 (`x86_64` only).
+    #[inline]
+    pub fn has_avx512f() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    /// Production `replacement_value` for `DataType::U8`.
+    #[inline]
+    pub fn replacement_value_u8(nd: f64) -> f64 {
+        replacement_value(DataType::U8, nd)
+    }
+
+    /// Production `replacement_value` for `DataType::U16`.
+    #[inline]
+    pub fn replacement_value_u16(nd: f64) -> f64 {
+        replacement_value(DataType::U16, nd)
+    }
+
+    /// Production scalar 2x2 unmasked `u8`/`u16` average kernel.
+    #[inline]
+    pub fn scalar_u8_u16_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
+        assert_eq!(r0.len(), 2 * out.len(), "r0 must have 2 * out.len() elements");
+        assert_eq!(r1.len(), 2 * out.len(), "r1 must have 2 * out.len() elements");
+        super::scalar_u8_u16_unmasked(r0, r1, out);
+    }
+
+    /// Production scalar 2x2 masked `u8`/`u16` average kernel.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn scalar_u8_u16_masked(
+        r0: &[f64],
+        r1: &[f64],
+        v0: &[bool],
+        v1: &[bool],
+        has_nodata: bool,
+        work_nodata: f64,
+        replacement: f64,
+        out: &mut [f64],
+    ) {
+        assert_eq!(r0.len(), 2 * out.len(), "r0 must have 2 * out.len() elements");
+        assert_eq!(r1.len(), 2 * out.len(), "r1 must have 2 * out.len() elements");
+        assert_eq!(v0.len(), 2 * out.len(), "v0 must have 2 * out.len() elements");
+        assert_eq!(v1.len(), 2 * out.len(), "v1 must have 2 * out.len() elements");
+        super::scalar_u8_u16_masked(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out);
+    }
+
+    /// Calls production [`Average::row_scalar`] on a 2-row factor-of-2 strip (`u8` or `u16`).
+    pub fn row_scalar_u8_u16(
+        r0: &[f64],
+        r1: &[f64],
+        v0: Option<&[bool]>,
+        v1: Option<&[bool]>,
+        is_u16: bool,
+        nodata: Option<f64>,
+    ) -> Vec<f64> {
+        assert_eq!(r0.len(), r1.len(), "r0 and r1 must have equal length");
+        assert!(r0.len().is_multiple_of(2), "row length must be even");
+        let src_w = r0.len();
+        let dst_w = src_w / 2;
+        let mut values = Vec::with_capacity(2 * src_w);
+        values.extend_from_slice(r0);
+        values.extend_from_slice(r1);
+        let valid_buf = match (v0, v1) {
+            (Some(a), Some(b)) => {
+                assert_eq!(a.len(), src_w);
+                assert_eq!(b.len(), src_w);
+                let mut v = Vec::with_capacity(2 * src_w);
+                v.extend_from_slice(a);
+                v.extend_from_slice(b);
+                Some(v)
+            }
+            (None, None) => None,
+            _ => panic!("v0 and v1 must both be Some or both be None"),
+        };
+        let dt = if is_u16 { DataType::U16 } else { DataType::U8 };
+        let target = Target { width: dst_w, height: 1, data_type: dt, nodata, method: Method::Average, complex: false };
+        let band = Band { values: &values, valid: valid_buf.as_deref(), width: src_w, height: 2, rows: 0..2 };
+        let xs: Vec<XWindow> = (0..dst_w).map(|i| XWindow::new(i, 2.0, 0, src_w)).collect();
+        let average = Average::new(&target);
+        let mut out = Vec::with_capacity(dst_w);
+        average.row_scalar(&mut out, &band, &xs, (0, 2, 1.0, 1.0), true, 0);
+        out
+    }
+
+    /// Production runtime-dispatched 2x2 unmasked `u8`/`u16` average kernel.
+    #[inline]
+    pub fn dispatched_u8_u16_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
+        assert_eq!(r0.len(), 2 * out.len(), "r0 must have 2 * out.len() elements");
+        assert_eq!(r1.len(), 2 * out.len(), "r1 must have 2 * out.len() elements");
+        #[cfg(target_arch = "x86_64")]
+        simd::avg2x2_u8_u16_unmasked(r0, r1, out);
+        #[cfg(not(target_arch = "x86_64"))]
+        super::scalar_u8_u16_unmasked(r0, r1, out);
+    }
+
+    /// Production runtime-dispatched 2x2 masked `u8`/`u16` average kernel.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn dispatched_u8_u16_masked(
+        r0: &[f64],
+        r1: &[f64],
+        v0: &[bool],
+        v1: &[bool],
+        has_nodata: bool,
+        work_nodata: f64,
+        replacement: f64,
+        out: &mut [f64],
+    ) {
+        assert_eq!(r0.len(), 2 * out.len(), "r0 must have 2 * out.len() elements");
+        assert_eq!(r1.len(), 2 * out.len(), "r1 must have 2 * out.len() elements");
+        assert_eq!(v0.len(), 2 * out.len(), "v0 must have 2 * out.len() elements");
+        assert_eq!(v1.len(), 2 * out.len(), "v1 must have 2 * out.len() elements");
+        #[cfg(target_arch = "x86_64")]
+        simd::avg2x2_u8_u16_masked(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out);
+        #[cfg(not(target_arch = "x86_64"))]
+        super::scalar_u8_u16_masked(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out);
+    }
+
+    /// Production AVX2 2x2 unmasked `u8`/`u16` average kernel.
+    ///
+    /// Panics if the host CPU does not support AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub fn avx2_u8_u16_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
+        assert!(has_avx2(), "CPU does not support AVX2");
+        assert_eq!(r0.len(), 2 * out.len(), "r0 must have 2 * out.len() elements");
+        assert_eq!(r1.len(), 2 * out.len(), "r1 must have 2 * out.len() elements");
+        // SAFETY: `has_avx2()` above verified AVX2 support.
+        unsafe { simd::avx2_avg2x2_u8_u16_unmasked(r0, r1, out) };
+    }
+
+    /// Production AVX-512F 2x2 unmasked `u8`/`u16` average kernel.
+    ///
+    /// Panics if the host CPU does not support AVX-512F + AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub fn avx512f_u8_u16_unmasked(r0: &[f64], r1: &[f64], out: &mut [f64]) {
+        assert!(has_avx512f(), "CPU does not support AVX-512F + AVX2");
+        assert_eq!(r0.len(), 2 * out.len(), "r0 must have 2 * out.len() elements");
+        assert_eq!(r1.len(), 2 * out.len(), "r1 must have 2 * out.len() elements");
+        // SAFETY: `has_avx512f()` above verified AVX-512F and AVX2 support.
+        unsafe { simd::avx512f_avg2x2_u8_u16_unmasked(r0, r1, out) };
+    }
+
+    /// Production AVX2 2x2 masked `u8`/`u16` average kernel.
+    ///
+    /// Panics if the host CPU does not support AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn avx2_u8_u16_masked(
+        r0: &[f64],
+        r1: &[f64],
+        v0: &[bool],
+        v1: &[bool],
+        has_nodata: bool,
+        work_nodata: f64,
+        replacement: f64,
+        out: &mut [f64],
+    ) {
+        assert!(has_avx2(), "CPU does not support AVX2");
+        assert_eq!(r0.len(), 2 * out.len(), "r0 must have 2 * out.len() elements");
+        assert_eq!(r1.len(), 2 * out.len(), "r1 must have 2 * out.len() elements");
+        assert_eq!(v0.len(), 2 * out.len(), "v0 must have 2 * out.len() elements");
+        assert_eq!(v1.len(), 2 * out.len(), "v1 must have 2 * out.len() elements");
+        // SAFETY: `has_avx2()` above verified AVX2 support.
+        unsafe { simd::avx2_avg2x2_masked::<true>(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out) };
+    }
+
+    /// Production AVX-512F 2x2 masked `u8`/`u16` average kernel.
+    ///
+    /// Panics if the host CPU does not support AVX-512F + AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn avx512f_u8_u16_masked(
+        r0: &[f64],
+        r1: &[f64],
+        v0: &[bool],
+        v1: &[bool],
+        has_nodata: bool,
+        work_nodata: f64,
+        replacement: f64,
+        out: &mut [f64],
+    ) {
+        assert!(has_avx512f(), "CPU does not support AVX-512F + AVX2");
+        assert_eq!(r0.len(), 2 * out.len(), "r0 must have 2 * out.len() elements");
+        assert_eq!(r1.len(), 2 * out.len(), "r1 must have 2 * out.len() elements");
+        assert_eq!(v0.len(), 2 * out.len(), "v0 must have 2 * out.len() elements");
+        assert_eq!(v1.len(), 2 * out.len(), "v1 must have 2 * out.len() elements");
+        // SAFETY: `has_avx512f()` above verified AVX-512F and AVX2 support.
+        unsafe { simd::avx512f_avg2x2_masked::<true>(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out) };
+    }
+}
+
+#[allow(unexpected_cfgs)]
+mod kani_harness {
+    #[cfg(kani)]
+    mod kani_proofs {
+        use super::super::*;
+
+        /// Exactness guard matching `simd::MAX_I32_SAFE`.
+        const MAX_I32_SAFE: f64 = 2_147_483_645.0;
+
+        /// Bounded symbolic proof for the `u16` unmasked integer average path:
+        /// proves that for every `(a, b, c, d) in u16^4`:
+        /// 1. `((a + b) + c) + d` in IEEE-754 `f64` equals the exact integer sum `a + b + c + d`,
+        /// 2. the `simd::MAX_I32_SAFE` guard `[0.0, 2_147_483_645.0]` always holds (AVX2/AVX-512F
+        ///    always take the SIMD integer path on `u16` inputs),
+        /// 3. truncating `sum_f64` to `i32` (`cvttpd_epi32`), adding `2`, and logically shifting right
+        ///    by `2` (`srli_epi32::<2>`) cannot overflow `i32` and equals `(exact_sum + 2) >> 2`,
+        /// 4. production `scalar_u8_u16_unmasked` produces the bit-identical `f64` result, and
+        /// 5. the rounded result stays within `0..=65535`.
+        #[kani::proof]
+        fn prove_u16_unmasked_integer_path_exactness() {
+            let a: u16 = kani::any();
+            let b: u16 = kani::any();
+            let c: u16 = kani::any();
+            let d: u16 = kani::any();
+
+            let (af, bf, cf, df) = (a as f64, b as f64, c as f64, d as f64);
+            let exact_sum: u32 = a as u32 + b as u32 + c as u32 + d as u32;
+            let expected_int: u32 = (exact_sum + 2) >> 2;
+
+            // AVX2 / AVX-512F left-to-right f64 sum and range-guard exactness assumptions.
+            let sum_f64 = ((af + bf) + cf) + df;
+            assert!(sum_f64 == exact_sum as f64);
+            assert!(sum_f64 >= 0.0 && sum_f64 <= MAX_I32_SAFE);
+
+            // Models `_mm*_cvttpd_epi32`, `_mm*_add_epi32(_, 2)`, `_mm*_srli_epi32::<2>`, `_mm*_cvtepi32_pd`.
+            let sum_i32 = sum_f64 as i32;
+            assert!(sum_i32 >= 0);
+            let sum_plus_2 = sum_i32.checked_add(2).expect("u16 sum + 2 fits in i32");
+            let avg_i32 = ((sum_plus_2 as u32) >> 2) as i32;
+            assert!(avg_i32 as u32 == expected_int);
+            assert!(expected_int <= u16::MAX as u32);
+            let simd_model_f64 = avg_i32 as f64;
+
+            let mut out = [0.0f64; 1];
+            scalar_u8_u16_unmasked(&[af, bf], &[cf, df], &mut out);
+            assert!(out[0].to_bits() == simd_model_f64.to_bits());
+            assert!(out[0].to_bits() == (expected_int as f64).to_bits());
+        }
+
+        /// Same bounded symbolic proof specialized to `u8^4`, confirming output stays in `0..=255`.
+        #[kani::proof]
+        fn prove_u8_unmasked_integer_path_exactness() {
+            let a: u8 = kani::any();
+            let b: u8 = kani::any();
+            let c: u8 = kani::any();
+            let d: u8 = kani::any();
+
+            let (af, bf, cf, df) = (a as f64, b as f64, c as f64, d as f64);
+            let exact_sum: u32 = a as u32 + b as u32 + c as u32 + d as u32;
+            let expected_int: u32 = (exact_sum + 2) >> 2;
+            assert!(expected_int <= u8::MAX as u32);
+
+            let sum_f64 = ((af + bf) + cf) + df;
+            assert!(sum_f64 == exact_sum as f64);
+            assert!(sum_f64 >= 0.0 && sum_f64 <= MAX_I32_SAFE);
+            let avg_i32 = (((sum_f64 as i32) + 2) as u32 >> 2) as i32;
+
+            let mut out = [0.0f64; 1];
+            scalar_u8_u16_unmasked(&[af, bf], &[cf, df], &mut out);
+            assert!(out[0].to_bits() == (avg_i32 as f64).to_bits());
+            assert!(out[0].to_bits() == (expected_int as f64).to_bits());
+        }
+
+        /// Bounded symbolic proof for the `u16` masked scalar path:
+        /// verifies empty-window fill, nodata-collision avoidance, output range `[0, 65535]`,
+        /// and exact agreement with `(a + b + c + d + 2) >> 2` when all 4 pixels are valid and
+        /// `has_nodata == false`.
+        #[kani::proof]
+        fn prove_u16_masked_invariants() {
+            let a: u16 = kani::any();
+            let b: u16 = kani::any();
+            let c: u16 = kani::any();
+            let d: u16 = kani::any();
+            let va: bool = kani::any();
+            let vb: bool = kani::any();
+            let vc: bool = kani::any();
+            let vd: bool = kani::any();
+            let has_nodata: bool = kani::any();
+            let nd: u16 = kani::any();
+
+            let work_nodata = nd as f64;
+            let rep = replacement_value(DataType::U16, work_nodata);
+            let mut out = [0.0f64; 1];
+            scalar_u8_u16_masked(
+                &[a as f64, b as f64],
+                &[c as f64, d as f64],
+                &[va, vb],
+                &[vc, vd],
+                has_nodata,
+                work_nodata,
+                rep,
+                &mut out,
+            );
+
+            if !(va || vb || vc || vd) {
+                assert!(out[0].to_bits() == work_nodata.to_bits());
+            } else {
+                assert!(out[0] >= 0.0 && out[0] <= u16::MAX as f64);
+                if has_nodata {
+                    assert!(out[0] != work_nodata);
+                } else if va && vb && vc && vd {
+                    let expected = ((a as u32 + b as u32 + c as u32 + d as u32 + 2) >> 2) as f64;
+                    assert!(out[0].to_bits() == expected.to_bits());
+                }
+            }
+        }
     }
 }
 
@@ -1650,6 +1991,57 @@ mod tests {
                 let mut got_m = vec![0.0; dst_w];
                 unsafe { simd::avx512f_avg2x2_masked::<false>(&r0, &r1, &v0, &v1, true, nd, rep, &mut got_m) };
                 assert_bits_eq(&got_m, &exp_m, &format!("direct avx512f f32 masked w={dst_w}"));
+            }
+        }
+    }
+
+    #[test]
+    fn verify_avg2x2_matches_row_scalar_across_masks_and_tails() {
+        let adversarial = [f64::NAN, -0.0, 255.0, 0.0, 127.0, f64::INFINITY, f64::NEG_INFINITY];
+        for dst_w in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 19] {
+            let src_w = dst_w * 2;
+            let mut r0 = vec![0.0f64; src_w];
+            let mut r1 = vec![0.0f64; src_w];
+            let mut v0 = vec![true; src_w];
+            let mut v1 = vec![true; src_w];
+            for col in 0..dst_w {
+                let pat = col % 16;
+                let va = (pat & 1) != 0;
+                let vb = (pat & 2) != 0;
+                let vc = (pat & 4) != 0;
+                let vd = (pat & 8) != 0;
+                v0[2 * col] = va;
+                v0[2 * col + 1] = vb;
+                v1[2 * col] = vc;
+                v1[2 * col + 1] = vd;
+                r0[2 * col] = if va { ((col * 37) % 256) as f64 } else { adversarial[col % adversarial.len()] };
+                r0[2 * col + 1] = if vb { ((col * 53 + 1) % 256) as f64 } else { adversarial[(col + 1) % adversarial.len()] };
+                r1[2 * col] = if vc { ((col * 71 + 2) % 256) as f64 } else { adversarial[(col + 2) % adversarial.len()] };
+                r1[2 * col + 1] = if vd { ((col * 97 + 3) % 256) as f64 } else { adversarial[(col + 3) % adversarial.len()] };
+            }
+
+            // Unmasked (use clean u8 inputs)
+            let r0_u: Vec<f64> = (0..src_w).map(|i| ((i * 29 + 7) % 256) as f64).collect();
+            let r1_u: Vec<f64> = (0..src_w).map(|i| ((i * 43 + 13) % 256) as f64).collect();
+            let exp_row_u = verify_avg2x2::row_scalar_u8_u16(&r0_u, &r1_u, None, None, false, None);
+            let mut sc_u = vec![0.0; dst_w];
+            verify_avg2x2::scalar_u8_u16_unmasked(&r0_u, &r1_u, &mut sc_u);
+            assert_bits_eq(&sc_u, &exp_row_u, &format!("scalar vs row_scalar unmasked w={dst_w}"));
+            let mut disp_u = vec![0.0; dst_w];
+            verify_avg2x2::dispatched_u8_u16_unmasked(&r0_u, &r1_u, &mut disp_u);
+            assert_bits_eq(&disp_u, &exp_row_u, &format!("dispatched vs row_scalar unmasked w={dst_w}"));
+
+            // Masked with None, 0.0, 127.0, 255.0
+            for nd in [None, Some(0.0), Some(127.0), Some(255.0)] {
+                let exp_row_m = verify_avg2x2::row_scalar_u8_u16(&r0, &r1, Some(&v0), Some(&v1), false, nd);
+                let work_nd = nd.unwrap_or(0.0);
+                let rep = nd.map_or(0.0, verify_avg2x2::replacement_value_u8);
+                let mut sc_m = vec![0.0; dst_w];
+                verify_avg2x2::scalar_u8_u16_masked(&r0, &r1, &v0, &v1, nd.is_some(), work_nd, rep, &mut sc_m);
+                assert_bits_eq(&sc_m, &exp_row_m, &format!("scalar vs row_scalar masked w={dst_w} nd={nd:?}"));
+                let mut disp_m = vec![0.0; dst_w];
+                verify_avg2x2::dispatched_u8_u16_masked(&r0, &r1, &v0, &v1, nd.is_some(), work_nd, rep, &mut disp_m);
+                assert_bits_eq(&disp_m, &exp_row_m, &format!("dispatched vs row_scalar masked w={dst_w} nd={nd:?}"));
             }
         }
     }
