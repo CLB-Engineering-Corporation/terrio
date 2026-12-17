@@ -53,11 +53,11 @@ impl DType {
         matches!(self, Self::F16 | Self::F32 | Self::F64)
     }
 
-    fn is_int(self) -> bool {
+    pub(super) fn is_int(self) -> bool {
         !self.is_float() && self != Self::Bool
     }
 
-    fn is_signed(self) -> bool {
+    pub(super) fn is_signed(self) -> bool {
         matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
     }
 
@@ -84,7 +84,7 @@ impl DType {
     }
 
     /// The range of an integer type.
-    fn range(self) -> (i128, i128) {
+    pub(super) fn range(self) -> (i128, i128) {
         match self {
             Self::Bool => (0, 1),
             Self::U8 => (0, u8::MAX as i128),
@@ -136,7 +136,7 @@ impl DType {
     }
 
     /// The floating-point type NumPy's float functions use for this type.
-    fn float_of(self) -> Self {
+    pub(super) fn float_of(self) -> Self {
         match self {
             Self::Bool | Self::U8 | Self::I8 => Self::F16,
             Self::U16 | Self::I16 => Self::F32,
@@ -147,7 +147,7 @@ impl DType {
 }
 
 /// NumPy's promotion of two types.
-fn promote(a: DType, b: DType) -> DType {
+pub(super) fn promote(a: DType, b: DType) -> DType {
     use DType::*;
     if a == b {
         return a;
@@ -260,7 +260,7 @@ impl Arr {
 }
 
 /// Wraps an integer around to an integer type's range.
-fn wrap(v: i128, dt: DType) -> i128 {
+pub(super) fn wrap(v: i128, dt: DType) -> i128 {
     match dt {
         DType::Bool => (v != 0) as i128,
         DType::U8 => v as u8 as i128,
@@ -276,7 +276,7 @@ fn wrap(v: i128, dt: DType) -> i128 {
 
 /// C's conversion of a double to an integer type as compiled on x86-64: truncation, with
 /// out-of-range values and NaN giving the "integer indefinite" value.
-fn float_to_int(f: f64, dt: DType) -> i128 {
+pub(super) fn float_to_int(f: f64, dt: DType) -> i128 {
     let t = f.trunc();
     if dt.bits() <= 32 && dt != DType::U32 {
         if t.is_finite() && t >= i32::MIN as f64 && t <= i32::MAX as f64 { t as i128 } else { i32::MIN as i128 }
@@ -288,7 +288,7 @@ fn float_to_int(f: f64, dt: DType) -> i128 {
 }
 
 /// Rounds a float to a float type's precision.
-fn round_float(v: f64, dt: DType) -> f64 {
+pub(super) fn round_float(v: f64, dt: DType) -> f64 {
     match dt {
         DType::F16 => f16::from_f64(v).to_f64(),
         DType::F32 => v as f32 as f64,
@@ -312,12 +312,12 @@ impl Val {
         Val::Arr(Arr { dt, data })
     }
 
-    fn is_weak(&self) -> bool {
+    pub(super) fn is_weak(&self) -> bool {
         !matches!(self, Val::Arr(_))
     }
 
     /// The value as an array, weak scalars taking NumPy's default types.
-    fn strong(&self) -> Result<Arr> {
+    pub(super) fn strong(&self) -> Result<Arr> {
         Ok(match self {
             Val::Arr(a) => a.clone(),
             Val::Int(i) => {
@@ -335,7 +335,7 @@ impl Val {
 
     /// The value converted to `dt`. Weak integers outside the type's range are an error when
     /// `strict`, and wrap around otherwise.
-    fn to(&self, dt: DType, strict: bool) -> Result<Arr> {
+    pub(super) fn to(&self, dt: DType, strict: bool) -> Result<Arr> {
         match self {
             Val::Arr(a) => Ok(a.cast(dt)),
             Val::Int(i) if dt.is_int() || dt == DType::Bool => {
@@ -352,7 +352,7 @@ impl Val {
 }
 
 /// The result type of an operation on these values, with NEP 50's weak Python scalars.
-fn result_type(vals: &[&Val]) -> Result<DType> {
+pub(super) fn result_type(vals: &[&Val]) -> Result<DType> {
     let strong: Vec<DType> = vals
         .iter()
         .filter_map(|v| match v {
@@ -400,7 +400,7 @@ fn map2<T: Copy, U: Copy, R>(a: &[T], b: &[U], f: impl Fn(T, U) -> R) -> Result<
 }
 
 /// Floating-point arithmetic in a given precision.
-trait Fl:
+pub(super) trait Fl:
     Copy
     + PartialOrd
     + std::ops::Add<Output = Self>
@@ -524,7 +524,7 @@ fn fbin(dt: DType, a: f64, b: f64, f: fn(Fbin, f64, f64) -> f64, f32op: fn(Fbin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fbin {
+pub(super) enum Fbin {
     Add,
     Sub,
     Mul,
@@ -542,7 +542,7 @@ enum Fbin {
     Copysign,
 }
 
-fn fbin_t<T: Fl>(op: Fbin, a: T, b: T) -> T {
+pub(super) fn fbin_t<T: Fl>(op: Fbin, a: T, b: T) -> T {
     match op {
         Fbin::Add => a + b,
         Fbin::Sub => a - b,
@@ -631,7 +631,7 @@ enum Ibin {
     Max,
 }
 
-fn int_pow(mut base: i128, mut exp: i128) -> i128 {
+pub(super) fn int_pow(mut base: i128, mut exp: i128) -> i128 {
     let mut r: i128 = 1;
     while exp > 0 {
         if exp & 1 == 1 {
@@ -888,7 +888,7 @@ fn logical(vals: &[Val], f: impl Fn(&[bool]) -> bool) -> Result<Val> {
 }
 
 /// The value of a named constant.
-fn constant(name: &str) -> Option<Val> {
+pub(super) fn constant(name: &str) -> Option<Val> {
     Some(match name {
         "pi" => Val::Float(std::f64::consts::PI),
         "e" => Val::Float(std::f64::consts::E),
@@ -1258,12 +1258,12 @@ impl Evaluator<'_> {
 
 /// The type of a NumPy function's operands, Python numbers taking default types when all
 /// operands are Python numbers.
-fn function_type(a: &Val, b: &Val) -> Result<DType> {
+pub(super) fn function_type(a: &Val, b: &Val) -> Result<DType> {
     if a.is_weak() && b.is_weak() { Ok(promote(a.strong()?.dt, b.strong()?.dt)) } else { result_type(&[a, b]) }
 }
 
 /// A type named in an expression (`float32`, `np.uint8`, `"int16"`).
-fn type_name(e: &Expr) -> Result<DType> {
+pub(super) fn type_name(e: &Expr) -> Result<DType> {
     match e {
         Expr::Name(n) => DType::parse(n).ok_or_else(|| Error::InvalidArgument(format!("unknown data type '{n}'"))),
         _ => Err(Error::InvalidArgument("astype() needs a type name such as float32".into())),
