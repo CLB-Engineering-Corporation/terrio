@@ -196,7 +196,18 @@ fn main() {
     }
 
     let simd_disabled = matches!(std::env::var("TERRIO_NO_SIMD_CONVERT").ok().as_deref(), Some("1" | "true" | "TRUE" | "yes" | "YES"));
-    let mode = if simd_disabled { "scalar (TERRIO_NO_SIMD_CONVERT)" } else { "runtime-dispatch (AVX2 on x86_64)" };
+    let mode = if simd_disabled {
+        "scalar (TERRIO_NO_SIMD_CONVERT)"
+    } else {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") { "runtime-dispatch (AVX2 on x86_64)" } else { "scalar fallback (no AVX2)" }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            "scalar fallback (non-x86_64)"
+        }
+    };
 
     let nodata = -9999.0f32;
     let pixels = build_synthetic_f32(size, nodata);
