@@ -50,6 +50,8 @@ fn assert_raster_data_bits_eq(a: &RasterData, b: &RasterData) {
         (RasterData::F32(x), RasterData::F32(y)) => {
             assert_eq!(x.len(), y.len());
             for (i, (lhs, rhs)) in x.iter().zip(y.iter()).enumerate() {
+                // NaN-class parity only (NaN payload bits are exempted because Rust does not
+                // specify NaN payload propagation across SIMD/scalar paths; tracked separately).
                 if lhs.is_nan() && rhs.is_nan() {
                     continue;
                 }
@@ -106,11 +108,8 @@ fuzz_target!(|data: &[u8]| {
         }
     };
 
-    let mask: Option<Vec<u8>> = if use_mask {
-        Some((0..pixels).map(|_| if (cur.next_u8() & 1) != 0 { 255 } else { 0 }).collect())
-    } else {
-        None
-    };
+    let mask: Option<Vec<u8>> =
+        if use_mask { Some((0..pixels).map(|_| if (cur.next_u8() & 1) != 0 { 255 } else { 0 }).collect()) } else { None };
 
     let config = RasterConfig { cols: w, rows: h, bands, data_type, nodata, ..Default::default() };
     let Ok(raster) = Raster::from_data_native(config, raster_data.clone()) else {
@@ -126,9 +125,7 @@ fuzz_target!(|data: &[u8]| {
     let avg_opts = OverviewOptions { levels: levels.clone(), resampling: Resampling::Average, ..Default::default() };
     let with_ovr = add_overviews_to_bytes(&tiff, &avg_opts).expect("add_overviews_to_bytes(Average) must succeed");
 
-    let mut lazy = LazyRaster::from_tiff_bytes(with_ovr.clone())
-        .expect("updated TIFF must parse")
-        .expect("updated TIFF must be valid");
+    let mut lazy = LazyRaster::from_tiff_bytes(with_ovr.clone()).expect("updated TIFF must parse").expect("updated TIFF must be valid");
     let expected_ow = w.div_ceil(2);
     let expected_oh = h.div_ceil(2);
     assert!(!lazy.overviews().is_empty(), "at least one overview must exist");
@@ -184,6 +181,9 @@ fuzz_target!(|data: &[u8]| {
             }
             (RasterData::F32(src), RasterData::F32(got)) => {
                 assert_eq!(got.len(), ow * oh * bands);
+                // Coupled to `ops::overview_kernel`'s unmasked F32 2x2 path, which processes full
+                // rows from `group_origin = 0` in 4-wide `(q*a + q*c) + (q*b + q*d)` groups before
+                // falling back to left-to-right `q*a + q*b + q*c + q*d` for the `< 4` tail.
                 let grouped_end = (ow / 4) * 4;
                 for b in 0..bands {
                     let s = &src[b * pixels..(b + 1) * pixels];
@@ -195,12 +195,10 @@ fuzz_target!(|data: &[u8]| {
                             let c = s[(2 * oy + 1) * w + 2 * ox];
                             let d = s[(2 * oy + 1) * w + 2 * ox + 1];
                             let q = 0.25f32;
-                            let expected = if ox < grouped_end {
-                                (q * a + q * c) + (q * b0 + q * d)
-                            } else {
-                                q * a + q * b0 + q * c + q * d
-                            };
+                            let expected =
+                                if ox < grouped_end { (q * a + q * c) + (q * b0 + q * d) } else { q * a + q * b0 + q * c + q * d };
                             let actual = g[oy * ow + ox];
+                            // NaN-class parity only (see `assert_raster_data_bits_eq` note above).
                             if actual.is_nan() && expected.is_nan() {
                                 continue;
                             }
@@ -280,11 +278,9 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // Refreshing existing overviews must reproduce identical level-0 pixels.
-    let refreshed = refresh_overviews_in_bytes(&with_ovr, &RefreshOptions::default())
-        .expect("refresh_overviews_in_bytes must succeed");
-    let mut lazy_refreshed = LazyRaster::from_tiff_bytes(refreshed)
-        .expect("refreshed TIFF must parse")
-        .expect("refreshed TIFF must be valid");
+    let refreshed = refresh_overviews_in_bytes(&with_ovr, &RefreshOptions::default()).expect("refresh_overviews_in_bytes must succeed");
+    let mut lazy_refreshed =
+        LazyRaster::from_tiff_bytes(refreshed).expect("refreshed TIFF must parse").expect("refreshed TIFF must be valid");
     let refreshed_ov = lazy_refreshed
         .read_window(Window::new(0, 0, expected_ow, expected_oh), &WindowOptions { bands: Vec::new(), overview: Some(0) })
         .expect("reading refreshed overview level 0 must succeed");
@@ -302,9 +298,6 @@ fuzz_target!(|data: &[u8]| {
         && let Ok(Some(mut sec_lazy)) = LazyRaster::from_tiff_bytes(sec_bytes)
     {
         assert_eq!(sec_lazy.overviews().first().copied(), Some((expected_ow, expected_oh)));
-        let _ = sec_lazy.read_window(
-            Window::new(0, 0, expected_ow, expected_oh),
-            &WindowOptions { bands: Vec::new(), overview: Some(0) },
-        );
+        let _ = sec_lazy.read_window(Window::new(0, 0, expected_ow, expected_oh), &WindowOptions { bands: Vec::new(), overview: Some(0) });
     }
 });

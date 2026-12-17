@@ -750,10 +750,16 @@ fn prefetchw(mf: &Matchfinder, i: usize) {
     let _ = (mf, i);
 }
 
+/// Rebase a single matchfinder offset by `-32768`, saturating at `i16::MIN`.
+#[inline(always)]
+fn slide_entry(x: i16) -> i16 {
+    i16::MIN | (x & !(x >> 15))
+}
+
 /// matchfinder_rebase(): subtract 32768 from every entry, saturating.
 fn slide_window(mf: &mut Matchfinder) {
     for x in mf.iter_mut() {
-        *x = i16::MIN | (*x & !(*x >> 15));
+        *x = slide_entry(*x);
     }
 }
 
@@ -1894,11 +1900,11 @@ mod kani_proofs {
     #[cfg(kani)]
     mod harnesses {
         use super::super::{
-            MF_INITVAL, MF_SIZE, Matchfinder, OFFSET_SLOT_BASE, adjust_max_and_nice_len, load_u32_at, lz_extend,
-            make_huffman_code, offset_slot, slide_window,
+            OFFSET_SLOT_BASE, adjust_max_and_nice_len, load_u32_at, lz_extend, make_huffman_code, offset_slot, slide_entry,
         };
 
-        /// Proves `load_u32_at` is memory-safe (no out-of-bounds read, alignment-independent) and
+        /// Staged Kani harness (not yet executed; requires Linux `cargo kani`):
+        /// proves `load_u32_at` is memory-safe (no out-of-bounds read, alignment-independent) and
         /// agrees with little-endian byte decoding for every slice length `n in 4..=64` and offset
         /// `0..=n - 4`.
         #[kani::proof]
@@ -1915,7 +1921,8 @@ mod kani_proofs {
             assert_eq!(got, expected);
         }
 
-        /// Proves `lz_extend` is memory-safe on bounded buffers (covering both the 8-byte unaligned
+        /// Staged Kani harness (not yet executed; requires Linux `cargo kani`):
+        /// proves `lz_extend` is memory-safe on bounded buffers (covering both the 8-byte unaligned
         /// `u64` word loop and the 1-byte tail loop) and satisfies its postcondition:
         /// `start_len <= returned_len <= max_len`, all bytes in `start_len..returned_len` agree, and
         /// if `returned_len < max_len` then `a[returned_len] != b[returned_len]`.
@@ -1947,35 +1954,20 @@ mod kani_proofs {
             }
         }
 
-        /// Proves the `slide_window` element rebase formula never overflows/panics, always yields a
-        /// non-positive (`<= 0`, in fact `< 0`) position, and equals saturating subtraction of 32768
-        /// clamped at `i16::MIN`.
+        /// Staged Kani harness (not yet executed; requires Linux `cargo kani`):
+        /// proves the production `slide_entry` helper called by `slide_window` never
+        /// overflows/panics, always yields a non-positive (`<= 0`, in fact `< 0`) position, and
+        /// equals saturating subtraction of 32768 clamped at `i16::MIN` for all `x: i16`.
         #[kani::proof]
-        fn proof_slide_window_rebase_saturates_non_positive() {
+        fn proof_slide_entry_saturates_non_positive() {
             let x: i16 = kani::any();
-            let rebased = i16::MIN | (x & !(x >> 15));
+            let rebased = slide_entry(x);
             assert!(rebased <= 0);
             let spec = (i32::from(x) - 32768).max(i32::from(i16::MIN)) as i16;
             assert_eq!(rebased, spec);
             if x < 0 {
                 assert_eq!(rebased, i16::MIN);
             }
-        }
-
-        /// Proves `slide_window` over a `Matchfinder` array never panics/overflows and preserves the
-        /// `<= 0` saturation invariant at an arbitrary symbolic entry.
-        #[kani::proof]
-        #[kani::unwind(131073)]
-        fn proof_slide_window_call_preserves_invariant() {
-            let mut mf: Box<Matchfinder> = vec![MF_INITVAL; MF_SIZE].into_boxed_slice().try_into().unwrap();
-            let idx: usize = kani::any();
-            kani::assume(idx < MF_SIZE);
-            let val: i16 = kani::any();
-            mf[idx] = val;
-            slide_window(&mut mf);
-            assert!(mf[idx] <= 0);
-            let expected = (i32::from(val) - 32768).max(i32::from(i16::MIN)) as i16;
-            assert_eq!(mf[idx], expected);
         }
 
         /// Proves `offset_slot` is strictly in bounds `0..30` and maps every RFC 1951 distance

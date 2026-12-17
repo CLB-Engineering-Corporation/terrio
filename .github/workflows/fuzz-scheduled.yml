@@ -135,7 +135,8 @@ jobs:
           RAYON_NUM_THREADS: "2"
         run: |
           set -euo pipefail
-          cargo +nightly miri test -p terrio --lib \
+          cargo +nightly miri test -p terrio --lib -- \
+            --exact \
             par::tests::initialized_range_keeps_order_and_serial_scratch \
             par::tests::with_max_threads_one_runs_strictly_on_calling_thread_and_preserves_order
       - name: Run Miri on ops::overview_kernel scalar fallback tests
