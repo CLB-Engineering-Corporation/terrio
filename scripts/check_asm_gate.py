@@ -742,6 +742,7 @@ def run_build(
     deps_dir = target_subdir / "release" / "deps"
 
     env = os.environ.copy()
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     env["CARGO_TARGET_DIR"] = str(target_subdir)
     if jobs:
         env["CARGO_BUILD_JOBS"] = jobs
