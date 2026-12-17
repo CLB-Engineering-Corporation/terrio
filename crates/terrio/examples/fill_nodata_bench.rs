@@ -13,7 +13,7 @@
 //! ```
 
 use std::time::Instant;
-use terrio::ops::fill_nodata::{FillNodataOptions, Interpolation, fill_nodata};
+use terrio::ops::fill_nodata::{FillNodataOptions, Interpolation, fill_nodata, fill_nodata_serial_reference};
 use terrio::raster::RasterData;
 use terrio::{DataType, Raster, RasterConfig, RasterDataset};
 
@@ -27,6 +27,7 @@ struct Args {
     smoothing: usize,
     interpolation: Interpolation,
     skip_serial: bool,
+    only_serial: bool,
 }
 
 fn parse_args() -> Args {
@@ -38,6 +39,7 @@ fn parse_args() -> Args {
         smoothing: 2,
         interpolation: Interpolation::InverseDistance,
         skip_serial: false,
+        only_serial: false,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -70,9 +72,12 @@ fn parse_args() -> Args {
             "--skip-serial" => {
                 args.skip_serial = true;
             }
+            "--only-serial" => {
+                args.only_serial = true;
+            }
             "--help" | "-h" => {
                 eprintln!(
-                    "usage: fill_nodata_bench [--size N] [--threads T] [--iters K] [--max-distance D] [--smoothing S] [--interp inv_dist|nearest] [--skip-serial]"
+                    "usage: fill_nodata_bench [--size N] [--threads T] [--iters K] [--max-distance D] [--smoothing S] [--interp inv_dist|nearest] [--skip-serial|--only-serial]"
                 );
                 std::process::exit(0);
             }
@@ -154,166 +159,6 @@ fn build_synthetic_dem(size: usize) -> (RasterDataset, usize) {
     (RasterDataset::new(raster, true), holes)
 }
 
-#[inline]
-fn gdal_real_equal32(a: f32, b: f32) -> bool {
-    a == b || (a - b).abs() < f32::EPSILON * (a + b).abs() * 2.0
-}
-
-/// Verbatim serial baseline matching the pre-optimization `ops::fill_nodata` for F32 rasters.
-fn fill_nodata_serial_baseline(ds: &RasterDataset, o: &FillNodataOptions<'_>) -> RasterDataset {
-    let r = &ds.raster;
-    let (w, h) = (r.cols, r.rows);
-    let n = w * h;
-    let RasterData::F32(src_slice) = &r.data else {
-        panic!("benchmark baseline expects F32 input");
-    };
-    let raw: Vec<f64> = src_slice.iter().map(|&v| v as f64).collect();
-    let nd = r.nodata;
-    let nd32 = nd as f32;
-    let mut valid: Vec<bool> = raw.iter().map(|&v| !(nd.is_nan() && v.is_nan() || gdal_real_equal32(v as f32, nd32))).collect();
-
-    let mut out_data = src_slice.clone();
-    if valid.iter().all(|v| *v) || valid.iter().all(|v| !*v) {
-        let raster = Raster::from_data_native(
-            RasterConfig { cols: w, rows: h, bands: 1, cell_size: 1.0, nodata: nd, data_type: DataType::F32, ..Default::default() },
-            RasterData::F32(out_data),
-        )
-        .unwrap();
-        return RasterDataset::new(raster, true);
-    }
-
-    let original = valid.clone();
-    let mut values: Vec<f32> = raw.iter().map(|v| *v as f32).collect();
-    let max = if o.max_distance == 0.0 { w.max(h) as f64 + 1.0 } else { o.max_distance };
-    let limit = max.floor().min(w.max(h) as f64 + 1.0) as usize;
-    let mut top = vec![usize::MAX; n];
-    let mut last = vec![usize::MAX; w];
-    for y in 0..h {
-        for x in 0..w {
-            if original[y * w + x] {
-                last[x] = y;
-            }
-            if last[x] != usize::MAX && (y - last[x]) as f64 <= max {
-                top[y * w + x] = last[x];
-            }
-        }
-    }
-    last.fill(usize::MAX);
-    let mut filled = vec![false; n];
-    for y in (0..h).rev() {
-        for x in 0..w {
-            let p = y * w + x;
-            if original[p] {
-                continue;
-            }
-            let mut distances = [max + 1.0; 4];
-            let mut samples = [0f32; 4];
-            let mut search = limit;
-            let mut step = 0;
-            while step <= search {
-                let left = x.saturating_sub(step);
-                let right = x.saturating_add(step).min(w - 1);
-                for (q, cx, cy) in
-                    [(0, left, top[y * w + left]), (1, left, last[left]), (2, right, top[y * w + right]), (3, right, last[right])]
-                {
-                    if cy == usize::MAX || (step == 0 && q >= 2) {
-                        continue;
-                    }
-                    let dx = cx as f64 - x as f64;
-                    let dy = cy as f64 - y as f64;
-                    let sq = dx * dx + dy * dy;
-                    if sq < distances[q] * distances[q] {
-                        distances[q] = sq.sqrt();
-                        samples[q] = raw[cy * w + cx] as f32;
-                    }
-                }
-                if step != 0 && step & 3 == 0 {
-                    search = distances.iter().copied().fold(0.0, f64::max).floor().min(w.max(h) as f64 + 1.0) as usize;
-                }
-                step += 1;
-            }
-            let mut accepted = true;
-            let result = match o.interpolation {
-                Interpolation::Nearest => {
-                    let mut best = max + 1.0;
-                    let mut value = None;
-                    for q in 0..4 {
-                        if distances[q] < best {
-                            best = distances[q];
-                            value = Some(samples[q]);
-                        }
-                    }
-                    value.map(|v| {
-                        if best <= max {
-                            v
-                        } else {
-                            accepted = false;
-                            0.0
-                        }
-                    })
-                }
-                Interpolation::InverseDistance => {
-                    let (mut weights, mut sum) = (0.0, 0.0);
-                    for q in 0..4 {
-                        if distances[q] <= max {
-                            let weight = 1.0 / distances[q];
-                            weights += weight;
-                            sum += samples[q] as f64 * weight;
-                        }
-                    }
-                    (weights > 0.0).then(|| (sum / weights) as f32)
-                }
-            };
-            if let Some(value) = result {
-                values[p] = value;
-                valid[p] = accepted;
-                filled[p] = true;
-            }
-        }
-        for x in 0..w {
-            if original[y * w + x] {
-                last[x] = y;
-            }
-        }
-    }
-    valid = values.iter().map(|&v| !(nd.is_nan() && v.is_nan() || gdal_real_equal32(v, nd32))).collect();
-    for _ in 0..o.smoothing_iterations {
-        let mut next = values.clone();
-        for y in 1..h.saturating_sub(1) {
-            for x in 0..w {
-                let p = y * w + x;
-                if !filled[p] {
-                    continue;
-                }
-                let (mut sum, mut count) = (0f32, 0f32);
-                for cy in y - 1..=y + 1 {
-                    for cx in x.saturating_sub(1)..=x.saturating_add(1).min(w - 1) {
-                        if valid[cy * w + cx] {
-                            sum += values[cy * w + cx];
-                            count += 1.0;
-                        }
-                    }
-                }
-                if count > 0.0 {
-                    next[p] = sum / count;
-                }
-            }
-        }
-        values = next;
-    }
-    for p in 0..n {
-        if filled[p] {
-            out_data[p] = values[p];
-        }
-    }
-    let raster = Raster::from_data_native(
-        RasterConfig { cols: w, rows: h, bands: 1, cell_size: 1.0, nodata: nd, data_type: DataType::F32, ..Default::default() },
-        RasterData::F32(out_data),
-    )
-    .unwrap();
-    RasterDataset::new(raster, true)
-}
-
 fn median(mut times: Vec<f64>) -> f64 {
     times.sort_by(f64::total_cmp);
     let m = times.len() / 2;
@@ -325,7 +170,7 @@ fn count_diff_pixels(a: &RasterDataset, b: &RasterDataset) -> usize {
         panic!("expected F32 outputs");
     };
     assert_eq!(av.len(), bv.len());
-    av.iter().zip(bv).filter(|&(x, y)| !(x.is_nan() && y.is_nan()) && x.to_bits() != y.to_bits()).count()
+    av.iter().zip(bv).filter(|&(x, y)| x.to_bits() != y.to_bits()).count()
 }
 
 fn main() {
@@ -361,36 +206,80 @@ fn main() {
         args.threads.map_or_else(|| "default".to_string(), |t| t.to_string()),
     );
 
-    // Warmup parallel once and retain output for bit-exact parity comparison.
-    let par_ref = fill_nodata(&ds, &opts).expect("parallel fill_nodata failed");
-    let mut par_ms = Vec::with_capacity(args.iters);
-    for _ in 0..args.iters {
-        let t0 = Instant::now();
-        let out = fill_nodata(&ds, &opts).expect("parallel fill_nodata failed");
-        std::hint::black_box(&out.raster.data);
-        par_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-    }
-    let par_med = median(par_ms.clone());
-    let par_min = par_ms.iter().copied().fold(f64::INFINITY, f64::min);
-    println!("parallel: median={par_med:.2} ms ({:.2} Mpx/s), min={par_min:.2} ms, runs={par_ms:?}", (n as f64 / 1e6) / (par_med / 1e3));
-
-    if !args.skip_serial {
-        let ser_ref = fill_nodata_serial_baseline(&ds, &opts);
-        let diffs = count_diff_pixels(&par_ref, &ser_ref);
-        assert_eq!(diffs, 0, "bit-exact parity failed: {diffs} differing pixels out of {n}");
+    if args.only_serial {
+        let _warm = fill_nodata_serial_reference(&ds, &opts).expect("serial reference failed");
         let mut ser_ms = Vec::with_capacity(args.iters);
         for _ in 0..args.iters {
             let t0 = Instant::now();
-            let out = fill_nodata_serial_baseline(&ds, &opts);
+            let out = fill_nodata_serial_reference(&ds, &opts).expect("serial reference failed");
             std::hint::black_box(&out.raster.data);
             ser_ms.push(t0.elapsed().as_secs_f64() * 1e3);
         }
         let ser_med = median(ser_ms.clone());
         let ser_min = ser_ms.iter().copied().fold(f64::INFINITY, f64::min);
         println!(
-            "serial:   median={ser_med:.2} ms ({:.2} Mpx/s), min={ser_min:.2} ms, runs={ser_ms:?}",
+            "serial_ref: median={ser_med:.2} ms ({:.2} Mpx/s), min={ser_min:.2} ms, runs={ser_ms:?}",
             (n as f64 / 1e6) / (ser_med / 1e3)
         );
-        println!("speedup:  {:.2}x (median), parity=0 differing pixels (bit-exact f32::to_bits)", ser_med / par_med);
+        return;
     }
+
+    if args.skip_serial {
+        let _warm = fill_nodata(&ds, &opts).expect("parallel fill_nodata failed");
+        let mut par_ms = Vec::with_capacity(args.iters);
+        for _ in 0..args.iters {
+            let t0 = Instant::now();
+            let out = fill_nodata(&ds, &opts).expect("parallel fill_nodata failed");
+            std::hint::black_box(&out.raster.data);
+            par_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let par_med = median(par_ms.clone());
+        let par_min = par_ms.iter().copied().fold(f64::INFINITY, f64::min);
+        println!(
+            "parallel: median={par_med:.2} ms ({:.2} Mpx/s), min={par_min:.2} ms, runs={par_ms:?}",
+            (n as f64 / 1e6) / (par_med / 1e3)
+        );
+        return;
+    }
+
+    // Warmup both paths once and assert strict bit-exact parity against verbatim `850aac58` serial reference.
+    let par_ref = fill_nodata(&ds, &opts).expect("parallel fill_nodata failed");
+    let ser_ref = fill_nodata_serial_reference(&ds, &opts).expect("serial reference failed");
+    let diffs = count_diff_pixels(&par_ref, &ser_ref);
+    assert_eq!(diffs, 0, "bit-exact parity failed: {diffs} differing pixels out of {n}");
+    drop(par_ref);
+    drop(ser_ref);
+
+    let mut par_ms = Vec::with_capacity(args.iters);
+    let mut ser_ms = Vec::with_capacity(args.iters);
+    for i in 0..args.iters {
+        if i % 2 == 0 {
+            let t0 = Instant::now();
+            let out = fill_nodata(&ds, &opts).expect("parallel fill_nodata failed");
+            std::hint::black_box(&out.raster.data);
+            par_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+
+            let t1 = Instant::now();
+            let out = fill_nodata_serial_reference(&ds, &opts).expect("serial reference failed");
+            std::hint::black_box(&out.raster.data);
+            ser_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+        } else {
+            let t1 = Instant::now();
+            let out = fill_nodata_serial_reference(&ds, &opts).expect("serial reference failed");
+            std::hint::black_box(&out.raster.data);
+            ser_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+
+            let t0 = Instant::now();
+            let out = fill_nodata(&ds, &opts).expect("parallel fill_nodata failed");
+            std::hint::black_box(&out.raster.data);
+            par_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    let par_med = median(par_ms.clone());
+    let par_min = par_ms.iter().copied().fold(f64::INFINITY, f64::min);
+    let ser_med = median(ser_ms.clone());
+    let ser_min = ser_ms.iter().copied().fold(f64::INFINITY, f64::min);
+    println!("parallel:   median={par_med:.2} ms ({:.2} Mpx/s), min={par_min:.2} ms, runs={par_ms:?}", (n as f64 / 1e6) / (par_med / 1e3));
+    println!("serial_ref: median={ser_med:.2} ms ({:.2} Mpx/s), min={ser_min:.2} ms, runs={ser_ms:?}", (n as f64 / 1e6) / (ser_med / 1e3));
+    println!("speedup:    {:.2}x (median vs verbatim 850aac58 serial), parity=0 differing pixels (strict f32::to_bits)", ser_med / par_med);
 }

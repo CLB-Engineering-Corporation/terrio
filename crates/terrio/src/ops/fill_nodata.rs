@@ -885,6 +885,202 @@ pub fn fill_nodata(ds: &RasterDataset, o: &FillNodataOptions<'_>) -> Result<Rast
     Ok(make_output(ds, band_nodata, out_data))
 }
 
+/// Verbatim copy of the pre-optimization serial `fill_nodata` implementation (`850aac58`)
+/// retained strictly for differential parity testing and apples-to-apples benchmarking.
+#[doc(hidden)]
+pub fn fill_nodata_serial_reference(ds: &RasterDataset, o: &FillNodataOptions<'_>) -> Result<RasterDataset> {
+    let r = &ds.raster;
+    let (w, h) = (r.cols, r.rows);
+    if ds.complex {
+        return Err(Error::Unsupported("fill nodata requires real-valued bands".into()));
+    }
+    if o.band == 0 || o.band > r.bands || w == 0 || h == 0 {
+        return Err(Error::InvalidArgument("fill nodata needs a nonempty raster and an existing band (from 1)".into()));
+    }
+    if !o.max_distance.is_finite() || o.max_distance < 0.0 {
+        return Err(Error::InvalidArgument("maximum search distance must be finite and nonnegative".into()));
+    }
+    if o.mask.is_some_and(|m| m.len() != w * h) {
+        return Err(Error::InvalidArgument("the mask's size differs from the raster's".into()));
+    }
+    let n = w * h;
+    let start = (o.band - 1) * n;
+    let raw = super::band_f64(r, o.band - 1);
+    let band_nodata = ds.band_nodata(o.band);
+    let mut valid: Vec<bool> = match o.mask {
+        Some(m) => m.iter().map(|v| *v != 0).collect(),
+        None => match band_nodata {
+            Some(nd) if super::is_integer(r.data_type) => {
+                let (lo, hi) = super::type_range(r.data_type);
+                if !nd.is_finite() || nd.fract() != 0.0 || nd < lo || nd > hi {
+                    vec![true; n]
+                } else {
+                    fn mask<T: crate::pixel::Pixel>(v: &[T], nd: f64) -> Vec<bool> {
+                        let nd = T::from_f64(nd);
+                        v.iter().map(|x| *x != nd).collect()
+                    }
+                    crate::pixel::with_data!(&r.data, v => mask(&v[start..start + n], nd))
+                }
+            }
+            Some(nd) => super::sieve::nodata_mask(&raw, nd, r.data_type),
+            None => vec![true; w * h],
+        },
+    };
+    let raster = wbraster::Raster {
+        cols: w,
+        rows: h,
+        bands: 1,
+        x_min: r.x_min,
+        y_min: r.y_min,
+        cell_size_x: r.cell_size_x,
+        cell_size_y: r.cell_size_y,
+        nodata: band_nodata.unwrap_or(r.nodata),
+        data_type: r.data_type,
+        crs: r.crs.clone(),
+        metadata: r.metadata.clone(),
+        data: crate::pixel::map_data!(&r.data, v => v[start..start + n].to_vec()),
+    };
+    let mut out = RasterDataset::with_driver(raster, ds.driver, band_nodata.is_some());
+    out.affine = ds.affine;
+    out.geolocation = ds.geolocation.clone();
+    if valid.iter().all(|v| *v) || valid.iter().all(|v| !*v) {
+        return Ok(out);
+    }
+    let original = valid.clone();
+    let mut values: Vec<f32> = raw.iter().map(|v| *v as f32).collect();
+    let max = if o.max_distance == 0.0 { w.max(h) as f64 + 1.0 } else { o.max_distance };
+    let limit = max.floor().min(w.max(h) as f64 + 1.0) as usize;
+    let mut top = vec![usize::MAX; n];
+    let mut last = vec![usize::MAX; w];
+    for y in 0..h {
+        for x in 0..w {
+            if original[y * w + x] {
+                last[x] = y;
+            }
+            if last[x] != usize::MAX && (y - last[x]) as f64 <= max {
+                top[y * w + x] = last[x];
+            }
+        }
+    }
+    last.fill(usize::MAX);
+    let mut filled = vec![false; n];
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let p = y * w + x;
+            if original[p] {
+                continue;
+            }
+            let mut distances = [max + 1.0; 4];
+            let mut samples = [0f32; 4];
+            let mut search = limit;
+            let mut step = 0;
+            while step <= search {
+                let left = x.saturating_sub(step);
+                let right = x.saturating_add(step).min(w - 1);
+                for (q, cx, cy) in
+                    [(0, left, top[y * w + left]), (1, left, last[left]), (2, right, top[y * w + right]), (3, right, last[right])]
+                {
+                    if cy == usize::MAX || (step == 0 && q >= 2) {
+                        continue;
+                    }
+                    let dx = cx as f64 - x as f64;
+                    let dy = cy as f64 - y as f64;
+                    let sq = dx * dx + dy * dy;
+                    if sq < distances[q] * distances[q] {
+                        distances[q] = sq.sqrt();
+                        samples[q] = raw[cy * w + cx] as f32;
+                    }
+                }
+                if step != 0 && step & 3 == 0 {
+                    search = distances.iter().copied().fold(0.0, f64::max).floor().min(w.max(h) as f64 + 1.0) as usize;
+                }
+                step += 1;
+            }
+            let mut accepted = true;
+            let result = match o.interpolation {
+                Interpolation::Nearest => {
+                    let mut best = max + 1.0;
+                    let mut value = None;
+                    for q in 0..4 {
+                        if distances[q] < best {
+                            best = distances[q];
+                            value = Some(samples[q]);
+                        }
+                    }
+                    value.map(|v| {
+                        if best <= max {
+                            v
+                        } else {
+                            accepted = false;
+                            0.0
+                        }
+                    })
+                }
+                Interpolation::InverseDistance => {
+                    let (mut weights, mut sum) = (0.0, 0.0);
+                    for q in 0..4 {
+                        if distances[q] <= max {
+                            let weight = 1.0 / distances[q];
+                            weights += weight;
+                            sum += samples[q] as f64 * weight;
+                        }
+                    }
+                    (weights > 0.0).then(|| (sum / weights) as f32)
+                }
+            };
+            if let Some(value) = result {
+                values[p] = super::convert_value(value as f64, r.data_type) as f32;
+                valid[p] = accepted;
+                filled[p] = true;
+            }
+        }
+        for x in 0..w {
+            if original[y * w + x] {
+                last[x] = y;
+            }
+        }
+    }
+    if o.mask.is_none() {
+        valid = match band_nodata {
+            Some(nd) => super::sieve::nodata_mask(&values.iter().map(|v| *v as f64).collect::<Vec<_>>(), nd, r.data_type),
+            None => vec![true; n],
+        };
+    }
+    for _ in 0..o.smoothing_iterations {
+        let mut next = values.clone();
+        for y in 1..h.saturating_sub(1) {
+            for x in 0..w {
+                let p = y * w + x;
+                if !filled[p] {
+                    continue;
+                }
+                let (mut sum, mut count) = (0f32, 0f32);
+                for cy in y - 1..=y + 1 {
+                    for cx in x.saturating_sub(1)..=x.saturating_add(1).min(w - 1) {
+                        if valid[cy * w + cx] {
+                            sum += values[cy * w + cx];
+                            count += 1.0;
+                        }
+                    }
+                }
+                if count > 0.0 {
+                    next[p] = sum / count;
+                }
+            }
+        }
+        values = next;
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let p = y * w + x;
+            if filled[p] {
+                out.raster.set(0, y as isize, x as isize, super::convert_value(values[p] as f64, r.data_type))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -915,200 +1111,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Verbatim copy of the original serial `fill_nodata` implementation used as the bit-exact oracle.
-    fn fill_nodata_serial_reference(ds: &RasterDataset, o: &FillNodataOptions<'_>) -> Result<RasterDataset> {
-        let r = &ds.raster;
-        let (w, h) = (r.cols, r.rows);
-        if ds.complex {
-            return Err(Error::Unsupported("fill nodata requires real-valued bands".into()));
-        }
-        if o.band == 0 || o.band > r.bands || w == 0 || h == 0 {
-            return Err(Error::InvalidArgument("fill nodata needs a nonempty raster and an existing band (from 1)".into()));
-        }
-        if !o.max_distance.is_finite() || o.max_distance < 0.0 {
-            return Err(Error::InvalidArgument("maximum search distance must be finite and nonnegative".into()));
-        }
-        if o.mask.is_some_and(|m| m.len() != w * h) {
-            return Err(Error::InvalidArgument("the mask's size differs from the raster's".into()));
-        }
-        let n = w * h;
-        let start = (o.band - 1) * n;
-        let raw = super::super::band_f64(r, o.band - 1);
-        let band_nodata = ds.band_nodata(o.band);
-        let mut valid: Vec<bool> = match o.mask {
-            Some(m) => m.iter().map(|v| *v != 0).collect(),
-            None => match band_nodata {
-                Some(nd) if super::super::is_integer(r.data_type) => {
-                    let (lo, hi) = super::super::type_range(r.data_type);
-                    if !nd.is_finite() || nd.fract() != 0.0 || nd < lo || nd > hi {
-                        vec![true; n]
-                    } else {
-                        fn mask<T: crate::pixel::Pixel>(v: &[T], nd: f64) -> Vec<bool> {
-                            let nd = T::from_f64(nd);
-                            v.iter().map(|x| *x != nd).collect()
-                        }
-                        crate::pixel::with_data!(&r.data, v => mask(&v[start..start + n], nd))
-                    }
-                }
-                Some(nd) => super::super::sieve::nodata_mask(&raw, nd, r.data_type),
-                None => vec![true; w * h],
-            },
-        };
-        let raster = wbraster::Raster {
-            cols: w,
-            rows: h,
-            bands: 1,
-            x_min: r.x_min,
-            y_min: r.y_min,
-            cell_size_x: r.cell_size_x,
-            cell_size_y: r.cell_size_y,
-            nodata: band_nodata.unwrap_or(r.nodata),
-            data_type: r.data_type,
-            crs: r.crs.clone(),
-            metadata: r.metadata.clone(),
-            data: crate::pixel::map_data!(&r.data, v => v[start..start + n].to_vec()),
-        };
-        let mut out = RasterDataset::with_driver(raster, ds.driver, band_nodata.is_some());
-        out.affine = ds.affine;
-        out.geolocation = ds.geolocation.clone();
-        if valid.iter().all(|v| *v) || valid.iter().all(|v| !*v) {
-            return Ok(out);
-        }
-        let original = valid.clone();
-        let mut values: Vec<f32> = raw.iter().map(|v| *v as f32).collect();
-        let max = if o.max_distance == 0.0 { w.max(h) as f64 + 1.0 } else { o.max_distance };
-        let limit = max.floor().min(w.max(h) as f64 + 1.0) as usize;
-        let mut top = vec![usize::MAX; n];
-        let mut last = vec![usize::MAX; w];
-        for y in 0..h {
-            for x in 0..w {
-                if original[y * w + x] {
-                    last[x] = y;
-                }
-                if last[x] != usize::MAX && (y - last[x]) as f64 <= max {
-                    top[y * w + x] = last[x];
-                }
-            }
-        }
-        last.fill(usize::MAX);
-        let mut filled = vec![false; n];
-        for y in (0..h).rev() {
-            for x in 0..w {
-                let p = y * w + x;
-                if original[p] {
-                    continue;
-                }
-                let mut distances = [max + 1.0; 4];
-                let mut samples = [0f32; 4];
-                let mut search = limit;
-                let mut step = 0;
-                while step <= search {
-                    let left = x.saturating_sub(step);
-                    let right = x.saturating_add(step).min(w - 1);
-                    for (q, cx, cy) in
-                        [(0, left, top[y * w + left]), (1, left, last[left]), (2, right, top[y * w + right]), (3, right, last[right])]
-                    {
-                        if cy == usize::MAX || (step == 0 && q >= 2) {
-                            continue;
-                        }
-                        let dx = cx as f64 - x as f64;
-                        let dy = cy as f64 - y as f64;
-                        let sq = dx * dx + dy * dy;
-                        if sq < distances[q] * distances[q] {
-                            distances[q] = sq.sqrt();
-                            samples[q] = raw[cy * w + cx] as f32;
-                        }
-                    }
-                    if step != 0 && step & 3 == 0 {
-                        search = distances.iter().copied().fold(0.0, f64::max).floor().min(w.max(h) as f64 + 1.0) as usize;
-                    }
-                    step += 1;
-                }
-                let mut accepted = true;
-                let result = match o.interpolation {
-                    Interpolation::Nearest => {
-                        let mut best = max + 1.0;
-                        let mut value = None;
-                        for q in 0..4 {
-                            if distances[q] < best {
-                                best = distances[q];
-                                value = Some(samples[q]);
-                            }
-                        }
-                        value.map(|v| {
-                            if best <= max {
-                                v
-                            } else {
-                                accepted = false;
-                                0.0
-                            }
-                        })
-                    }
-                    Interpolation::InverseDistance => {
-                        let (mut weights, mut sum) = (0.0, 0.0);
-                        for q in 0..4 {
-                            if distances[q] <= max {
-                                let weight = 1.0 / distances[q];
-                                weights += weight;
-                                sum += samples[q] as f64 * weight;
-                            }
-                        }
-                        (weights > 0.0).then(|| (sum / weights) as f32)
-                    }
-                };
-                if let Some(value) = result {
-                    values[p] = super::super::convert_value(value as f64, r.data_type) as f32;
-                    valid[p] = accepted;
-                    filled[p] = true;
-                }
-            }
-            for x in 0..w {
-                if original[y * w + x] {
-                    last[x] = y;
-                }
-            }
-        }
-        if o.mask.is_none() {
-            valid = match band_nodata {
-                Some(nd) => super::super::sieve::nodata_mask(&values.iter().map(|v| *v as f64).collect::<Vec<_>>(), nd, r.data_type),
-                None => vec![true; n],
-            };
-        }
-        for _ in 0..o.smoothing_iterations {
-            let mut next = values.clone();
-            for y in 1..h.saturating_sub(1) {
-                for x in 0..w {
-                    let p = y * w + x;
-                    if !filled[p] {
-                        continue;
-                    }
-                    let (mut sum, mut count) = (0f32, 0f32);
-                    for cy in y - 1..=y + 1 {
-                        for cx in x.saturating_sub(1)..=x.saturating_add(1).min(w - 1) {
-                            if valid[cy * w + cx] {
-                                sum += values[cy * w + cx];
-                                count += 1.0;
-                            }
-                        }
-                    }
-                    if count > 0.0 {
-                        next[p] = sum / count;
-                    }
-                }
-            }
-            values = next;
-        }
-        for y in 0..h {
-            for x in 0..w {
-                let p = y * w + x;
-                if filled[p] {
-                    out.raster.set(0, y as isize, x as isize, super::super::convert_value(values[p] as f64, r.data_type))?;
-                }
-            }
-        }
-        Ok(out)
-    }
-
     fn assert_raster_bit_identical(actual: &RasterDataset, expected: &RasterDataset, ctx: &str) {
         assert_eq!(actual.raster.data_type, expected.raster.data_type, "{ctx}: dtype");
         assert_eq!(actual.raster.cols, expected.raster.cols, "{ctx}: cols");
@@ -1117,9 +1119,6 @@ mod tests {
             (RasterData::F32(a), RasterData::F32(b)) => {
                 assert_eq!(a.len(), b.len(), "{ctx}: len");
                 for (i, (x, y)) in a.iter().zip(b).enumerate() {
-                    if x.is_nan() && y.is_nan() {
-                        continue;
-                    }
                     assert_eq!(
                         x.to_bits(),
                         y.to_bits(),
@@ -1132,10 +1131,13 @@ mod tests {
             (RasterData::F64(a), RasterData::F64(b)) => {
                 assert_eq!(a.len(), b.len(), "{ctx}: len");
                 for (i, (x, y)) in a.iter().zip(b).enumerate() {
-                    if x.is_nan() && y.is_nan() {
-                        continue;
-                    }
-                    assert_eq!(x.to_bits(), y.to_bits(), "{ctx}: f64 mismatch at {i}: actual={x} vs expected={y}");
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "{ctx}: f64 mismatch at {i}: actual={x} ({:#x}) vs expected={y} ({:#x})",
+                        x.to_bits(),
+                        y.to_bits()
+                    );
                 }
             }
             (RasterData::U8(a), RasterData::U8(b)) => assert_eq!(a, b, "{ctx}"),
@@ -1154,8 +1156,10 @@ mod tests {
         let ref_out = fill_nodata_serial_reference(ds, o).unwrap();
         let par_out = fill_nodata(ds, o).unwrap();
         let one_out = crate::par::with_max_threads(Some(1), || fill_nodata(ds, o)).unwrap();
+        let eight_out = crate::par::with_max_threads(Some(8), || fill_nodata(ds, o)).unwrap();
         assert_raster_bit_identical(&par_out, &ref_out, &format!("{ctx} (par vs serial ref)"));
         assert_raster_bit_identical(&one_out, &ref_out, &format!("{ctx} (1T vs serial ref)"));
+        assert_raster_bit_identical(&eight_out, &ref_out, &format!("{ctx} (8T vs serial ref)"));
         assert_raster_bit_identical(&par_out, &one_out, &format!("{ctx} (par vs 1T)"));
     }
 
@@ -1379,10 +1383,13 @@ mod tests {
             (DataType::F32, -9999.0, -1e6, 1e6),
             (DataType::F64, -9999.0, -1e6, 1e6),
             (DataType::U8, 0.0, 1.0, 250.0),
+            (DataType::I8, -128.0, -100.0, 100.0),
             (DataType::I16, -32768.0, -500.0, 500.0),
             (DataType::U16, 65535.0, 10.0, 40000.0),
+            (DataType::U32, 0.0, 1.0, 50000.0),
             (DataType::I32, -9999.0, -5000.0, 5000.0),
             (DataType::U64, 0.0, 1.0, 10000.0),
+            (DataType::I64, -9999.0, -5000.0, 5000.0),
         ];
         for (dt, nd, lo, hi) in cases {
             let mut vals = synthetic_dem(w, h, nd);
@@ -1437,6 +1444,33 @@ mod tests {
                     &FillNodataOptions { max_distance: 12.0, interpolation: interp, smoothing_iterations: smooth, ..Default::default() },
                     &format!("sqrt-tie {interp:?} s={smooth}"),
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn differential_parity_degenerate_1d_grids() {
+        for (w, h) in [(1, 1), (1, 19), (19, 1), (1, 128), (128, 1)] {
+            let mut vals = vec![-9999.0; w * h];
+            for i in 0..vals.len() {
+                if i % 3 == 0 {
+                    vals[i] = 10.0 + i as f64 * 1.25;
+                }
+            }
+            let ds = source(vals, w, h, Some(-9999.0));
+            for interp in [Interpolation::InverseDistance, Interpolation::Nearest] {
+                for smooth in [0, 2] {
+                    assert_parity_all_modes(
+                        &ds,
+                        &FillNodataOptions {
+                            max_distance: 10.0,
+                            interpolation: interp,
+                            smoothing_iterations: smooth,
+                            ..Default::default()
+                        },
+                        &format!("1d {w}x{h} {interp:?} s={smooth}"),
+                    );
+                }
             }
         }
     }
