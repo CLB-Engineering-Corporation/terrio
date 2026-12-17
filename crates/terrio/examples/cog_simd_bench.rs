@@ -6,7 +6,7 @@
 //! overview pixels (P7).
 //!
 //! Usage:
-//!   cargo run --release --example cog_simd_bench -- [--size 4096] [--iters 3]
+//!   cargo run --release --example cog_simd_bench -- [--size 4096] [--iters 3] [--threads 1]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -247,6 +247,7 @@ fn main() {
     let mut cog_size = 4096usize;
     let mut cog_iters = 3usize;
     let mut pred_iters = 15usize;
+    let mut threads: Option<usize> = None;
     let mut worker: Option<String> = None;
     let mut dump_dir: Option<PathBuf> = None;
 
@@ -256,14 +257,23 @@ fn main() {
             "--size" => {
                 i += 1;
                 cog_size = args[i].parse().expect("--size expects integer");
+                assert!(cog_size > 0, "--size must be > 0");
             }
             "--iters" => {
                 i += 1;
                 cog_iters = args[i].parse().expect("--iters expects integer");
+                assert!(cog_iters > 0, "--iters must be > 0");
             }
             "--pred-iters" => {
                 i += 1;
                 pred_iters = args[i].parse().expect("--pred-iters expects integer");
+                assert!(pred_iters > 0, "--pred-iters must be > 0");
+            }
+            "--threads" => {
+                i += 1;
+                let t: usize = args[i].parse().expect("--threads expects integer");
+                assert!(t > 0, "--threads must be > 0");
+                threads = Some(t);
             }
             "--worker" => {
                 i += 1;
@@ -287,22 +297,24 @@ fn main() {
     let tmp = tempfile::tempdir().expect("tempdir");
 
     let run_child = |mode: &str| {
-        let out = Command::new(&exe)
-            .args([
-                "--worker",
-                mode,
-                "--size",
-                &cog_size.to_string(),
-                "--iters",
-                &cog_iters.to_string(),
-                "--pred-iters",
-                &pred_iters.to_string(),
-                "--dump-dir",
-                tmp.path().to_str().expect("utf8 tempdir"),
-            ])
-            .env("TERRIO_SIMD", mode)
-            .output()
-            .expect("spawn benchmark worker");
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--worker",
+            mode,
+            "--size",
+            &cog_size.to_string(),
+            "--iters",
+            &cog_iters.to_string(),
+            "--pred-iters",
+            &pred_iters.to_string(),
+            "--dump-dir",
+            tmp.path().to_str().expect("utf8 tempdir"),
+        ])
+        .env("TERRIO_SIMD", mode);
+        if let Some(t) = threads {
+            cmd.env("RAYON_NUM_THREADS", t.to_string());
+        }
+        let out = cmd.output().expect("spawn benchmark worker");
         if !out.status.success() {
             panic!("worker {mode} failed:\n{}", String::from_utf8_lossy(&out.stderr));
         }
@@ -316,7 +328,8 @@ fn main() {
     let avx2_map: BTreeMap<String, (f64, String)> = avx2_rows.into_iter().map(|(k, ms, h)| (k, (ms, h))).collect();
 
     println!(
-        "=== Terrio COG & Predictor SIMD Benchmark (cog_size={cog_size}x{cog_size}, cog_iters={cog_iters}, pred_iters={pred_iters}, avx2_active={avx2_active}) ==="
+        "=== Terrio COG & Predictor SIMD Benchmark (cog_size={cog_size}x{cog_size}, threads={}, cog_iters={cog_iters}, pred_iters={pred_iters}, avx2_active={avx2_active}) ===",
+        threads.map_or_else(|| "default".into(), |t| t.to_string())
     );
     println!("{:<38} {:>11} {:>11} {:>9} {:>10}", "Workload", "Scalar(ms)", "AVX2(ms)", "Speedup", "Parity");
     for (name, s_ms, s_hash) in &scalar_rows {
