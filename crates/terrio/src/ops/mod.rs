@@ -390,6 +390,1542 @@ pub(crate) fn warp_round(v: f64, dt: DataType) -> f64 {
     }
 }
 
+/// Optional rescaling applied to a slice before converting to an output data type.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SliceScale {
+    /// No rescaling.
+    None,
+    /// Linear rescaling: `v * ratio + offset`, rounded to `f32` when `!float_working`.
+    Linear { ratio: f64, offset: f64, float_working: bool },
+    /// Power rescaling: `(dmax - dmin) * clamp((v - smin) / (smax - smin), 0, 1)^exponent + dmin`.
+    Exponent { smin: f64, smax: f64, dmin: f64, dmax: f64, exponent: f64, float_working: bool },
+}
+
+/// Whether runtime AVX2 slice conversion/rounding is enabled on this x86-64 host.
+/// Set `TERRIO_NO_SIMD_CONVERT=1` to force the scalar fallback for A/B benchmarking.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn avx2_convert_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2")
+            && !matches!(std::env::var("TERRIO_NO_SIMD_CONVERT").ok().as_deref(), Some("1" | "true" | "TRUE" | "yes" | "YES"))
+    })
+}
+
+/// Exact IEEE-754 `f64::round` (ties half away from zero) + clamp `[lo, hi]` + `NaN -> 0.0`
+/// for 4 `f64` lanes using AVX2 `vroundpd` (`_MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC`),
+/// with zero FMA and zero out-of-line libm calls.
+///
+/// Uses `trunc(v + copysign(next_down(0.5), v))` where `next_down(0.5) = 0x3fdf_ffff_ffff_ffff`:
+/// - For `|v| >= 2^52`: `next_down(0.5) < 0.5 <= ulp(v) / 2`, so the addition is exact no-op.
+/// - For `|v| < 2^52` and fractional part `< 0.5`: sum remains strictly `< floor(|v|) + 1`.
+/// - For `|v| < 2^52` and fractional part `>= 0.5`: sum rounds to `>= floor(|v|) + 1`.
+/// - `vmaxpd(lo, r)` / `vminpd(hi, r)` operand order preserves `-0.0` identically to Rust's
+///   `f64::clamp(lo, hi)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn avx2_convert_f64x4(
+    v: std::arch::x86_64::__m256d,
+    v_lo: std::arch::x86_64::__m256d,
+    v_hi: std::arch::x86_64::__m256d,
+) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::*;
+    let sign_mask = _mm256_set1_pd(-0.0);
+    let magic_half = _mm256_set1_pd(f64::from_bits(0x3fdf_ffff_ffff_ffff));
+    let signed_half = _mm256_or_pd(_mm256_and_pd(v, sign_mask), magic_half);
+    let rounded = _mm256_round_pd(_mm256_add_pd(v, signed_half), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    let clamped = _mm256_min_pd(v_hi, _mm256_max_pd(v_lo, rounded));
+    let ord = _mm256_cmp_pd(v, v, _CMP_ORD_Q);
+    _mm256_and_pd(clamped, ord)
+}
+
+/// Exact IEEE-754 `warp_round` (`(v + 0.5).floor()` with range checks and `NaN -> 0.0`)
+/// for 4 `f64` lanes using AVX2 `vroundpd` (`_MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC`),
+/// with zero FMA and zero libm calls.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn avx2_warp_round_f64x4(
+    v: std::arch::x86_64::__m256d,
+    v_lo: std::arch::x86_64::__m256d,
+    v_hi: std::arch::x86_64::__m256d,
+) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::*;
+    let half = _mm256_set1_pd(0.5);
+    let fl = _mm256_round_pd(_mm256_add_pd(v, half), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    let lt_lo = _mm256_cmp_pd(v, v_lo, _CMP_LT_OQ);
+    let gt_hi = _mm256_cmp_pd(v, v_hi, _CMP_GT_OQ);
+    let ord = _mm256_cmp_pd(v, v, _CMP_ORD_Q);
+    let r = _mm256_blendv_pd(fl, v_lo, lt_lo);
+    let r = _mm256_blendv_pd(r, v_hi, gt_hi);
+    _mm256_and_pd(r, ord)
+}
+
+/// Applies [`convert_value`] to every element of `vals` in place, using runtime-dispatched AVX2
+/// `vroundpd` when available (zero FMA, 0-ULP bitwise identical to [`convert_value`]).
+pub(crate) fn convert_f64_slice_in_place(vals: &mut [f64], dt: DataType) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_convert_enabled() {
+        // SAFETY: `avx2_convert_enabled()` verified AVX2 support on this CPU.
+        unsafe { convert_f64_slice_in_place_avx2(vals, dt) };
+        return;
+    }
+    convert_f64_slice_in_place_scalar(vals, dt);
+}
+
+/// Scalar reference implementation of [`convert_f64_slice_in_place`].
+pub(crate) fn convert_f64_slice_in_place_scalar(vals: &mut [f64], dt: DataType) {
+    match dt {
+        DataType::F64 => {}
+        DataType::F32 => {
+            for v in vals {
+                *v = *v as f32 as f64;
+            }
+        }
+        _ => {
+            let (lo, hi) = type_range(dt);
+            for v in vals {
+                *v = if v.is_nan() { 0.0 } else { v.round().clamp(lo, hi) };
+            }
+        }
+    }
+}
+
+/// AVX2 (no-FMA) implementation of [`convert_f64_slice_in_place`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) fn convert_f64_slice_in_place_avx2(vals: &mut [f64], dt: DataType) {
+    use std::arch::x86_64::*;
+    match dt {
+        DataType::F64 => {}
+        DataType::F32 => {
+            let mut i = 0;
+            while i + 4 <= vals.len() {
+                // SAFETY: `i + 4 <= vals.len()` guarantees 4 valid `f64` elements.
+                unsafe {
+                    let p = vals.as_mut_ptr().add(i);
+                    let v = _mm256_loadu_pd(p);
+                    _mm256_storeu_pd(p, _mm256_cvtps_pd(_mm256_cvtpd_ps(v)));
+                }
+                i += 4;
+            }
+            for v in &mut vals[i..] {
+                *v = *v as f32 as f64;
+            }
+        }
+        _ => {
+            let (lo, hi) = type_range(dt);
+            let v_lo = _mm256_set1_pd(lo);
+            let v_hi = _mm256_set1_pd(hi);
+            let mut i = 0;
+            while i + 4 <= vals.len() {
+                // SAFETY: `i + 4 <= vals.len()` guarantees 4 valid `f64` elements.
+                unsafe {
+                    let p = vals.as_mut_ptr().add(i);
+                    let v = _mm256_loadu_pd(p);
+                    _mm256_storeu_pd(p, avx2_convert_f64x4(v, v_lo, v_hi));
+                }
+                i += 4;
+            }
+            let tail = &mut vals[i..];
+            if !tail.is_empty() {
+                let mut buf = [0.0f64; 4];
+                buf[..tail.len()].copy_from_slice(tail);
+                // SAFETY: `buf` holds 4 `f64` values.
+                unsafe {
+                    let v = _mm256_loadu_pd(buf.as_ptr());
+                    _mm256_storeu_pd(buf.as_mut_ptr(), avx2_convert_f64x4(v, v_lo, v_hi));
+                }
+                tail.copy_from_slice(&buf[..tail.len()]);
+            }
+        }
+    }
+}
+
+/// Applies [`warp_round`] to every element of `vals` in place, using runtime-dispatched AVX2
+/// `vroundpd` when available (zero FMA, 0-ULP bitwise identical to [`warp_round`]).
+pub(crate) fn warp_round_f64_slice_in_place(vals: &mut [f64], dt: DataType) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_convert_enabled() {
+        // SAFETY: `avx2_convert_enabled()` verified AVX2 support on this CPU.
+        unsafe { warp_round_f64_slice_in_place_avx2(vals, dt) };
+        return;
+    }
+    warp_round_f64_slice_in_place_scalar(vals, dt);
+}
+
+/// Scalar reference implementation of [`warp_round_f64_slice_in_place`].
+pub(crate) fn warp_round_f64_slice_in_place_scalar(vals: &mut [f64], dt: DataType) {
+    match dt {
+        DataType::F64 => {}
+        DataType::F32 => {
+            for v in vals {
+                *v = *v as f32 as f64;
+            }
+        }
+        _ => {
+            let (lo, hi) = type_range(dt);
+            for v in vals {
+                *v = if v.is_nan() {
+                    0.0
+                } else if *v < lo {
+                    lo
+                } else if *v > hi {
+                    hi
+                } else {
+                    (*v + 0.5).floor()
+                };
+            }
+        }
+    }
+}
+
+/// AVX2 (no-FMA) implementation of [`warp_round_f64_slice_in_place`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) fn warp_round_f64_slice_in_place_avx2(vals: &mut [f64], dt: DataType) {
+    use std::arch::x86_64::*;
+    match dt {
+        DataType::F64 => {}
+        DataType::F32 => {
+            let mut i = 0;
+            while i + 4 <= vals.len() {
+                // SAFETY: `i + 4 <= vals.len()` guarantees 4 valid `f64` elements.
+                unsafe {
+                    let p = vals.as_mut_ptr().add(i);
+                    let v = _mm256_loadu_pd(p);
+                    _mm256_storeu_pd(p, _mm256_cvtps_pd(_mm256_cvtpd_ps(v)));
+                }
+                i += 4;
+            }
+            for v in &mut vals[i..] {
+                *v = *v as f32 as f64;
+            }
+        }
+        _ => {
+            let (lo, hi) = type_range(dt);
+            let v_lo = _mm256_set1_pd(lo);
+            let v_hi = _mm256_set1_pd(hi);
+            let mut i = 0;
+            while i + 4 <= vals.len() {
+                // SAFETY: `i + 4 <= vals.len()` guarantees 4 valid `f64` elements.
+                unsafe {
+                    let p = vals.as_mut_ptr().add(i);
+                    let v = _mm256_loadu_pd(p);
+                    _mm256_storeu_pd(p, avx2_warp_round_f64x4(v, v_lo, v_hi));
+                }
+                i += 4;
+            }
+            let tail = &mut vals[i..];
+            if !tail.is_empty() {
+                let mut buf = [0.0f64; 4];
+                buf[..tail.len()].copy_from_slice(tail);
+                // SAFETY: `buf` holds 4 `f64` values.
+                unsafe {
+                    let v = _mm256_loadu_pd(buf.as_ptr());
+                    _mm256_storeu_pd(buf.as_mut_ptr(), avx2_warp_round_f64x4(v, v_lo, v_hi));
+                }
+                tail.copy_from_slice(&buf[..tail.len()]);
+            }
+        }
+    }
+}
+
+/// Converts a slice of `f64` values into a typed band slice using [`convert_value`] semantics,
+/// dispatching to AVX2 when available on x86-64.
+pub(crate) fn convert_slice_f64_to_typed(src: &[f64], dst: BandViewMut<'_>) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_convert_enabled() {
+        // SAFETY: `avx2_convert_enabled()` verified AVX2 support on this CPU.
+        unsafe { convert_slice_f64_to_typed_avx2(src, dst) };
+        return;
+    }
+    convert_slice_f64_to_typed_scalar(src, dst);
+}
+
+/// Scalar reference implementation of [`convert_slice_f64_to_typed`].
+pub(crate) fn convert_slice_f64_to_typed_scalar(src: &[f64], dst: BandViewMut<'_>) {
+    macro_rules! conv_int {
+        ($dst:expr, $dt:expr, $t:ty) => {{
+            let (lo, hi) = type_range($dt);
+            for (o, &x) in $dst.iter_mut().zip(src) {
+                *o = if x.is_nan() { 0.0 } else { x.round().clamp(lo, hi) } as $t;
+            }
+        }};
+    }
+    match dst {
+        BandViewMut::U8(d) => conv_int!(d, DataType::U8, u8),
+        BandViewMut::I8(d) => conv_int!(d, DataType::I8, i8),
+        BandViewMut::U16(d) => conv_int!(d, DataType::U16, u16),
+        BandViewMut::I16(d) => conv_int!(d, DataType::I16, i16),
+        BandViewMut::U32(d) => conv_int!(d, DataType::U32, u32),
+        BandViewMut::I32(d) => conv_int!(d, DataType::I32, i32),
+        BandViewMut::U64(d) => conv_int!(d, DataType::U64, u64),
+        BandViewMut::I64(d) => conv_int!(d, DataType::I64, i64),
+        BandViewMut::F32(d) => {
+            for (o, &x) in d.iter_mut().zip(src) {
+                *o = x as f32;
+            }
+        }
+        BandViewMut::F64(d) => d.copy_from_slice(&src[..d.len()]),
+    }
+}
+
+/// AVX2 (no-FMA) implementation of [`convert_slice_f64_to_typed`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) fn convert_slice_f64_to_typed_avx2(src: &[f64], dst: BandViewMut<'_>) {
+    use std::arch::x86_64::*;
+    match dst {
+        BandViewMut::U8(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(255.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_convert_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    let r1 = avx2_convert_f64x4(_mm256_loadu_pd(src.as_ptr().add(i + 4)), v_lo, v_hi);
+                    let p16 = _mm_packus_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    let p8 = _mm_packus_epi16(p16, p16);
+                    _mm_storel_epi64(d.as_mut_ptr().add(i).cast(), p8);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = convert_value(x, DataType::U8) as u8;
+            }
+        }
+        BandViewMut::I8(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(-128.0), _mm256_set1_pd(127.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_convert_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    let r1 = avx2_convert_f64x4(_mm256_loadu_pd(src.as_ptr().add(i + 4)), v_lo, v_hi);
+                    let p16 = _mm_packs_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    let p8 = _mm_packs_epi16(p16, p16);
+                    _mm_storel_epi64(d.as_mut_ptr().add(i).cast(), p8);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = convert_value(x, DataType::I8) as i8;
+            }
+        }
+        BandViewMut::U16(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(65535.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_convert_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    let r1 = avx2_convert_f64x4(_mm256_loadu_pd(src.as_ptr().add(i + 4)), v_lo, v_hi);
+                    let p16 = _mm_packus_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), p16);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = convert_value(x, DataType::U16) as u16;
+            }
+        }
+        BandViewMut::I16(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(-32768.0), _mm256_set1_pd(32767.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_convert_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    let r1 = avx2_convert_f64x4(_mm256_loadu_pd(src.as_ptr().add(i + 4)), v_lo, v_hi);
+                    let p16 = _mm_packs_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), p16);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = convert_value(x, DataType::I16) as i16;
+            }
+        }
+        BandViewMut::U32(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(4294967295.0));
+            let bias = _mm256_set1_pd(2147483648.0);
+            let flip = _mm_set1_epi32(i32::MIN);
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let r0 = avx2_convert_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    let u0 = _mm_xor_si128(_mm256_cvttpd_epi32(_mm256_sub_pd(r0, bias)), flip);
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), u0);
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = convert_value(x, DataType::U32) as u32;
+            }
+        }
+        BandViewMut::I32(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(-2147483648.0), _mm256_set1_pd(2147483647.0));
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let r0 = avx2_convert_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), _mm256_cvttpd_epi32(r0));
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = convert_value(x, DataType::I32) as i32;
+            }
+        }
+        BandViewMut::U64(d) => {
+            let n = d.len().min(src.len());
+            let (lo, hi) = type_range(DataType::U64);
+            let (v_lo, v_hi) = (_mm256_set1_pd(lo), _mm256_set1_pd(hi));
+            let mut tmp = [0.0f64; 4];
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees 4 valid `f64` elements; `tmp` holds 4 `f64`s.
+                unsafe {
+                    let r0 = avx2_convert_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    _mm256_storeu_pd(tmp.as_mut_ptr(), r0);
+                }
+                for k in 0..4 {
+                    d[i + k] = tmp[k] as u64;
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = convert_value(x, DataType::U64) as u64;
+            }
+        }
+        BandViewMut::I64(d) => {
+            let n = d.len().min(src.len());
+            let (lo, hi) = type_range(DataType::I64);
+            let (v_lo, v_hi) = (_mm256_set1_pd(lo), _mm256_set1_pd(hi));
+            let mut tmp = [0.0f64; 4];
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees 4 valid `f64` elements; `tmp` holds 4 `f64`s.
+                unsafe {
+                    let r0 = avx2_convert_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    _mm256_storeu_pd(tmp.as_mut_ptr(), r0);
+                }
+                for k in 0..4 {
+                    d[i + k] = tmp[k] as i64;
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = convert_value(x, DataType::I64) as i64;
+            }
+        }
+        BandViewMut::F32(d) => {
+            let n = d.len().min(src.len());
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let v = _mm256_loadu_pd(src.as_ptr().add(i));
+                    _mm_storeu_ps(d.as_mut_ptr().add(i), _mm256_cvtpd_ps(v));
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = x as f32;
+            }
+        }
+        BandViewMut::F64(d) => {
+            let n = d.len().min(src.len());
+            d[..n].copy_from_slice(&src[..n]);
+        }
+    }
+}
+
+/// Converts a slice of `f64` values into a typed band slice using [`warp_round`] semantics,
+/// dispatching to AVX2 when available on x86-64.
+pub(crate) fn warp_round_slice_f64_to_typed(src: &[f64], dst: BandViewMut<'_>) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_convert_enabled() {
+        // SAFETY: `avx2_convert_enabled()` verified AVX2 support on this CPU.
+        unsafe { warp_round_slice_f64_to_typed_avx2(src, dst) };
+        return;
+    }
+    warp_round_slice_f64_to_typed_scalar(src, dst);
+}
+
+/// Scalar reference implementation of [`warp_round_slice_f64_to_typed`].
+pub(crate) fn warp_round_slice_f64_to_typed_scalar(src: &[f64], dst: BandViewMut<'_>) {
+    macro_rules! warp_int {
+        ($dst:expr, $dt:expr, $t:ty) => {{
+            let (lo, hi) = type_range($dt);
+            for (o, &x) in $dst.iter_mut().zip(src) {
+                *o = if x.is_nan() {
+                    0.0
+                } else if x < lo {
+                    lo
+                } else if x > hi {
+                    hi
+                } else {
+                    (x + 0.5).floor()
+                } as $t;
+            }
+        }};
+    }
+    match dst {
+        BandViewMut::U8(d) => warp_int!(d, DataType::U8, u8),
+        BandViewMut::I8(d) => warp_int!(d, DataType::I8, i8),
+        BandViewMut::U16(d) => warp_int!(d, DataType::U16, u16),
+        BandViewMut::I16(d) => warp_int!(d, DataType::I16, i16),
+        BandViewMut::U32(d) => warp_int!(d, DataType::U32, u32),
+        BandViewMut::I32(d) => warp_int!(d, DataType::I32, i32),
+        BandViewMut::U64(d) => {
+            let mut buf = [0.0f64; 256];
+            for (d_chunk, s_chunk) in d.chunks_mut(buf.len()).zip(src.chunks(buf.len())) {
+                let k = d_chunk.len().min(s_chunk.len());
+                buf[..k].copy_from_slice(&s_chunk[..k]);
+                warp_round_f64_slice_in_place_scalar(&mut buf[..k], DataType::U64);
+                for (o, &v) in d_chunk[..k].iter_mut().zip(&buf[..k]) {
+                    *o = v as u64;
+                }
+            }
+        }
+        BandViewMut::I64(d) => {
+            let mut buf = [0.0f64; 256];
+            for (d_chunk, s_chunk) in d.chunks_mut(buf.len()).zip(src.chunks(buf.len())) {
+                let k = d_chunk.len().min(s_chunk.len());
+                buf[..k].copy_from_slice(&s_chunk[..k]);
+                warp_round_f64_slice_in_place_scalar(&mut buf[..k], DataType::I64);
+                for (o, &v) in d_chunk[..k].iter_mut().zip(&buf[..k]) {
+                    *o = v as i64;
+                }
+            }
+        }
+        BandViewMut::F32(d) => {
+            for (o, &x) in d.iter_mut().zip(src) {
+                *o = x as f32;
+            }
+        }
+        BandViewMut::F64(d) => d.copy_from_slice(&src[..d.len()]),
+    }
+}
+
+/// AVX2 (no-FMA) implementation of [`warp_round_slice_f64_to_typed`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) fn warp_round_slice_f64_to_typed_avx2(src: &[f64], dst: BandViewMut<'_>) {
+    use std::arch::x86_64::*;
+    match dst {
+        BandViewMut::U8(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(255.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_warp_round_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    let r1 = avx2_warp_round_f64x4(_mm256_loadu_pd(src.as_ptr().add(i + 4)), v_lo, v_hi);
+                    let p16 = _mm_packus_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    let p8 = _mm_packus_epi16(p16, p16);
+                    _mm_storel_epi64(d.as_mut_ptr().add(i).cast(), p8);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = warp_round(x, DataType::U8) as u8;
+            }
+        }
+        BandViewMut::I8(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(-128.0), _mm256_set1_pd(127.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_warp_round_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    let r1 = avx2_warp_round_f64x4(_mm256_loadu_pd(src.as_ptr().add(i + 4)), v_lo, v_hi);
+                    let p16 = _mm_packs_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    let p8 = _mm_packs_epi16(p16, p16);
+                    _mm_storel_epi64(d.as_mut_ptr().add(i).cast(), p8);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = warp_round(x, DataType::I8) as i8;
+            }
+        }
+        BandViewMut::U16(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(65535.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_warp_round_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    let r1 = avx2_warp_round_f64x4(_mm256_loadu_pd(src.as_ptr().add(i + 4)), v_lo, v_hi);
+                    let p16 = _mm_packus_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), p16);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = warp_round(x, DataType::U16) as u16;
+            }
+        }
+        BandViewMut::I16(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(-32768.0), _mm256_set1_pd(32767.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_warp_round_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    let r1 = avx2_warp_round_f64x4(_mm256_loadu_pd(src.as_ptr().add(i + 4)), v_lo, v_hi);
+                    let p16 = _mm_packs_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), p16);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = warp_round(x, DataType::I16) as i16;
+            }
+        }
+        BandViewMut::U32(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(4294967295.0));
+            let bias = _mm256_set1_pd(2147483648.0);
+            let flip = _mm_set1_epi32(i32::MIN);
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let r0 = avx2_warp_round_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    let u0 = _mm_xor_si128(_mm256_cvttpd_epi32(_mm256_sub_pd(r0, bias)), flip);
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), u0);
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = warp_round(x, DataType::U32) as u32;
+            }
+        }
+        BandViewMut::I32(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(-2147483648.0), _mm256_set1_pd(2147483647.0));
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let r0 = avx2_warp_round_f64x4(_mm256_loadu_pd(src.as_ptr().add(i)), v_lo, v_hi);
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), _mm256_cvttpd_epi32(r0));
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = warp_round(x, DataType::I32) as i32;
+            }
+        }
+        BandViewMut::U64(d) => {
+            let mut buf = [0.0f64; 256];
+            for (d_chunk, s_chunk) in d.chunks_mut(buf.len()).zip(src.chunks(buf.len())) {
+                let k = d_chunk.len().min(s_chunk.len());
+                buf[..k].copy_from_slice(&s_chunk[..k]);
+                warp_round_f64_slice_in_place(&mut buf[..k], DataType::U64);
+                for (o, &v) in d_chunk[..k].iter_mut().zip(&buf[..k]) {
+                    *o = v as u64;
+                }
+            }
+        }
+        BandViewMut::I64(d) => {
+            let mut buf = [0.0f64; 256];
+            for (d_chunk, s_chunk) in d.chunks_mut(buf.len()).zip(src.chunks(buf.len())) {
+                let k = d_chunk.len().min(s_chunk.len());
+                buf[..k].copy_from_slice(&s_chunk[..k]);
+                warp_round_f64_slice_in_place(&mut buf[..k], DataType::I64);
+                for (o, &v) in d_chunk[..k].iter_mut().zip(&buf[..k]) {
+                    *o = v as i64;
+                }
+            }
+        }
+        BandViewMut::F32(d) => {
+            let n = d.len().min(src.len());
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let v = _mm256_loadu_pd(src.as_ptr().add(i));
+                    _mm_storeu_ps(d.as_mut_ptr().add(i), _mm256_cvtpd_ps(v));
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = x as f32;
+            }
+        }
+        BandViewMut::F64(d) => {
+            let n = d.len().min(src.len());
+            d[..n].copy_from_slice(&src[..n]);
+        }
+    }
+}
+
+/// Applies one scalar sample's rescaling + conversion, substituting `fill` when `skip_nodata` matches.
+#[inline]
+fn scale_and_convert_one(v: f64, dt: DataType, scale: SliceScale, skip_nodata: Option<f64>, fill: f64) -> f64 {
+    if let Some(nd) = skip_nodata
+        && is_nodata(v, nd)
+    {
+        return fill;
+    }
+    let s = match scale {
+        SliceScale::None => v,
+        SliceScale::Linear { ratio, offset, float_working } => {
+            let s = v * ratio + offset;
+            if float_working { s } else { s as f32 as f64 }
+        }
+        SliceScale::Exponent { smin, smax, dmin, dmax, exponent, float_working } => {
+            let t = ((v - smin) / (smax - smin)).clamp(0.0, 1.0);
+            let s = (dmax - dmin) * t.powf(exponent) + dmin;
+            if float_working { s } else { s as f32 as f64 }
+        }
+    };
+    convert_value(s, dt)
+}
+
+/// Scales and converts a typed source slice into a typed destination slice, hoisting the
+/// `(src_type, dst_type)` match once per slice and dispatching to AVX2 when available.
+pub(crate) fn scale_and_convert_slice(src: BandView<'_>, dst: BandViewMut<'_>, scale: SliceScale, skip_nodata: Option<f64>, fill: f64) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_convert_enabled() {
+        // SAFETY: `avx2_convert_enabled()` verified AVX2 support on this CPU.
+        unsafe { scale_and_convert_slice_avx2(src, dst, scale, skip_nodata, fill) };
+        return;
+    }
+    scale_and_convert_slice_scalar(src, dst, scale, skip_nodata, fill);
+}
+
+/// Scalar reference implementation of [`scale_and_convert_slice`], hoisting both source and
+/// destination type matches out of the pixel loop.
+pub(crate) fn scale_and_convert_slice_scalar(
+    src: BandView<'_>,
+    dst: BandViewMut<'_>,
+    scale: SliceScale,
+    skip_nodata: Option<f64>,
+    fill: f64,
+) {
+    fn from_typed<S: crate::pixel::Pixel>(src: &[S], dst: BandViewMut<'_>, scale: SliceScale, skip_nodata: Option<f64>, fill: f64) {
+        macro_rules! run {
+            ($d:expr, $dt:expr, $t:ty) => {{
+                for (o, &x) in $d.iter_mut().zip(src) {
+                    *o = scale_and_convert_one(x.to_f64(), $dt, scale, skip_nodata, fill) as $t;
+                }
+            }};
+        }
+        match dst {
+            BandViewMut::U8(d) => run!(d, DataType::U8, u8),
+            BandViewMut::I8(d) => run!(d, DataType::I8, i8),
+            BandViewMut::U16(d) => run!(d, DataType::U16, u16),
+            BandViewMut::I16(d) => run!(d, DataType::I16, i16),
+            BandViewMut::U32(d) => run!(d, DataType::U32, u32),
+            BandViewMut::I32(d) => run!(d, DataType::I32, i32),
+            BandViewMut::U64(d) => run!(d, DataType::U64, u64),
+            BandViewMut::I64(d) => run!(d, DataType::I64, i64),
+            BandViewMut::F32(d) => run!(d, DataType::F32, f32),
+            BandViewMut::F64(d) => run!(d, DataType::F64, f64),
+        }
+    }
+    // Same-type identity copies without scaling or nodata skipping (excluding F32 sNaN quieting
+    // and U64/I64 > 2^53 rounding through f64).
+    if matches!(scale, SliceScale::None) && skip_nodata.is_none() {
+        match (src, dst) {
+            (BandView::U8(s), BandViewMut::U8(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (BandView::I8(s), BandViewMut::I8(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (BandView::U16(s), BandViewMut::U16(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (BandView::I16(s), BandViewMut::I16(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (BandView::U32(s), BandViewMut::U32(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (BandView::I32(s), BandViewMut::I32(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (BandView::F64(s), BandViewMut::F64(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (s, d) => match s {
+                BandView::U8(s) => from_typed(s, d, scale, skip_nodata, fill),
+                BandView::I8(s) => from_typed(s, d, scale, skip_nodata, fill),
+                BandView::U16(s) => from_typed(s, d, scale, skip_nodata, fill),
+                BandView::I16(s) => from_typed(s, d, scale, skip_nodata, fill),
+                BandView::U32(s) => from_typed(s, d, scale, skip_nodata, fill),
+                BandView::I32(s) => from_typed(s, d, scale, skip_nodata, fill),
+                BandView::U64(s) => from_typed(s, d, scale, skip_nodata, fill),
+                BandView::I64(s) => from_typed(s, d, scale, skip_nodata, fill),
+                BandView::F32(s) => from_typed(s, d, scale, skip_nodata, fill),
+                BandView::F64(s) => from_typed(s, d, scale, skip_nodata, fill),
+            },
+        }
+        return;
+    }
+    match src {
+        BandView::U8(s) => from_typed(s, dst, scale, skip_nodata, fill),
+        BandView::I8(s) => from_typed(s, dst, scale, skip_nodata, fill),
+        BandView::U16(s) => from_typed(s, dst, scale, skip_nodata, fill),
+        BandView::I16(s) => from_typed(s, dst, scale, skip_nodata, fill),
+        BandView::U32(s) => from_typed(s, dst, scale, skip_nodata, fill),
+        BandView::I32(s) => from_typed(s, dst, scale, skip_nodata, fill),
+        BandView::U64(s) => from_typed(s, dst, scale, skip_nodata, fill),
+        BandView::I64(s) => from_typed(s, dst, scale, skip_nodata, fill),
+        BandView::F32(s) => from_typed(s, dst, scale, skip_nodata, fill),
+        BandView::F64(s) => from_typed(s, dst, scale, skip_nodata, fill),
+    }
+}
+
+/// Applies optional linear scaling, destination conversion, and nodata fill blending to 4 `f64`
+/// lanes in AVX2 (no FMA). `ND_MODE`: `0` = none, `1` = finite/inf nodata, `2` = NaN nodata.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn avx2_step_f64x4<const HAS_SCALE: bool, const F32_WORK: bool, const ND_MODE: u8, const DST_KIND: u8>(
+    v: std::arch::x86_64::__m256d,
+    v_ratio: std::arch::x86_64::__m256d,
+    v_offset: std::arch::x86_64::__m256d,
+    v_nd: std::arch::x86_64::__m256d,
+    v_fill: std::arch::x86_64::__m256d,
+    v_lo: std::arch::x86_64::__m256d,
+    v_hi: std::arch::x86_64::__m256d,
+) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::*;
+    let is_nd = match ND_MODE {
+        1 => _mm256_cmp_pd(v, v_nd, _CMP_EQ_OQ),
+        2 => _mm256_cmp_pd(v, v, _CMP_UNORD_Q),
+        _ => _mm256_setzero_pd(),
+    };
+    let mut s = if HAS_SCALE {
+        let lin = _mm256_add_pd(_mm256_mul_pd(v, v_ratio), v_offset);
+        if F32_WORK { _mm256_cvtps_pd(_mm256_cvtpd_ps(lin)) } else { lin }
+    } else {
+        v
+    };
+    // DST_KIND: 0 = integer, 1 = f32, 2 = f64.
+    s = match DST_KIND {
+        0 => avx2_convert_f64x4(s, v_lo, v_hi),
+        1 => _mm256_cvtps_pd(_mm256_cvtpd_ps(s)),
+        _ => s,
+    };
+    if ND_MODE != 0 { _mm256_blendv_pd(s, v_fill, is_nd) } else { s }
+}
+
+/// Fused AVX2 conversion kernel reading `f32` directly into typed destinations without an
+/// intermediate buffer (zero FMA, 0-ULP bitwise identical to [`scale_and_convert_one`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn avx2_scale_convert_f32_specialized<const HAS_SCALE: bool, const F32_WORK: bool, const ND_MODE: u8>(
+    src: &[f32],
+    dst: BandViewMut<'_>,
+    ratio: f64,
+    offset: f64,
+    nd: f64,
+    fill: f64,
+    scale: SliceScale,
+    skip_nodata: Option<f64>,
+) {
+    use std::arch::x86_64::*;
+    let v_ratio = _mm256_set1_pd(ratio);
+    let v_offset = _mm256_set1_pd(offset);
+    let v_nd = _mm256_set1_pd(nd);
+    let v_fill = _mm256_set1_pd(fill);
+    macro_rules! load4 {
+        ($i:expr) => {
+            _mm256_cvtps_pd(_mm_loadu_ps(src.as_ptr().add($i)))
+        };
+    }
+    match dst {
+        BandViewMut::U8(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(255.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let r1 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i + 4), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let p16 = _mm_packus_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    let p8 = _mm_packus_epi16(p16, p16);
+                    _mm_storel_epi64(d.as_mut_ptr().add(i).cast(), p8);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x as f64, DataType::U8, scale, skip_nodata, fill) as u8;
+            }
+        }
+        BandViewMut::I8(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(-128.0), _mm256_set1_pd(127.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let r1 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i + 4), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let p16 = _mm_packs_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    let p8 = _mm_packs_epi16(p16, p16);
+                    _mm_storel_epi64(d.as_mut_ptr().add(i).cast(), p8);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x as f64, DataType::I8, scale, skip_nodata, fill) as i8;
+            }
+        }
+        BandViewMut::U16(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(65535.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let r1 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i + 4), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let p16 = _mm_packus_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), p16);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x as f64, DataType::U16, scale, skip_nodata, fill) as u16;
+            }
+        }
+        BandViewMut::I16(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(-32768.0), _mm256_set1_pd(32767.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let r1 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i + 4), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let p16 = _mm_packs_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), p16);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x as f64, DataType::I16, scale, skip_nodata, fill) as i16;
+            }
+        }
+        BandViewMut::U32(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(4294967295.0));
+            let bias = _mm256_set1_pd(2147483648.0);
+            let flip = _mm_set1_epi32(i32::MIN);
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let u0 = _mm_xor_si128(_mm256_cvttpd_epi32(_mm256_sub_pd(r0, bias)), flip);
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), u0);
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x as f64, DataType::U32, scale, skip_nodata, fill) as u32;
+            }
+        }
+        BandViewMut::I32(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(-2147483648.0), _mm256_set1_pd(2147483647.0));
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), _mm256_cvttpd_epi32(r0));
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x as f64, DataType::I32, scale, skip_nodata, fill) as i32;
+            }
+        }
+        BandViewMut::U64(d) => {
+            let n = d.len().min(src.len());
+            let (lo, hi) = type_range(DataType::U64);
+            let (v_lo, v_hi) = (_mm256_set1_pd(lo), _mm256_set1_pd(hi));
+            let mut tmp = [0.0f64; 4];
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads; `tmp` holds 4 `f64`s.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    _mm256_storeu_pd(tmp.as_mut_ptr(), r0);
+                }
+                for k in 0..4 {
+                    d[i + k] = tmp[k] as u64;
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x as f64, DataType::U64, scale, skip_nodata, fill) as u64;
+            }
+        }
+        BandViewMut::I64(d) => {
+            let n = d.len().min(src.len());
+            let (lo, hi) = type_range(DataType::I64);
+            let (v_lo, v_hi) = (_mm256_set1_pd(lo), _mm256_set1_pd(hi));
+            let mut tmp = [0.0f64; 4];
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads; `tmp` holds 4 `f64`s.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    _mm256_storeu_pd(tmp.as_mut_ptr(), r0);
+                }
+                for k in 0..4 {
+                    d[i + k] = tmp[k] as i64;
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x as f64, DataType::I64, scale, skip_nodata, fill) as i64;
+            }
+        }
+        BandViewMut::F32(d) => {
+            let n = d.len().min(src.len());
+            let z = _mm256_setzero_pd();
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 1>(load4!(i), v_ratio, v_offset, v_nd, v_fill, z, z);
+                    _mm_storeu_ps(d.as_mut_ptr().add(i), _mm256_cvtpd_ps(r0));
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x as f64, DataType::F32, scale, skip_nodata, fill) as f32;
+            }
+        }
+        BandViewMut::F64(d) => {
+            let n = d.len().min(src.len());
+            let z = _mm256_setzero_pd();
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 2>(load4!(i), v_ratio, v_offset, v_nd, v_fill, z, z);
+                    _mm256_storeu_pd(d.as_mut_ptr().add(i), r0);
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x as f64, DataType::F64, scale, skip_nodata, fill);
+            }
+        }
+    }
+}
+
+/// Fused AVX2 conversion kernel reading `f64` directly into typed destinations without an
+/// intermediate buffer (zero FMA, 0-ULP bitwise identical to [`scale_and_convert_one`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn avx2_scale_convert_f64_specialized<const HAS_SCALE: bool, const F32_WORK: bool, const ND_MODE: u8>(
+    src: &[f64],
+    dst: BandViewMut<'_>,
+    ratio: f64,
+    offset: f64,
+    nd: f64,
+    fill: f64,
+    scale: SliceScale,
+    skip_nodata: Option<f64>,
+) {
+    use std::arch::x86_64::*;
+    let v_ratio = _mm256_set1_pd(ratio);
+    let v_offset = _mm256_set1_pd(offset);
+    let v_nd = _mm256_set1_pd(nd);
+    let v_fill = _mm256_set1_pd(fill);
+    macro_rules! load4 {
+        ($i:expr) => {
+            _mm256_loadu_pd(src.as_ptr().add($i))
+        };
+    }
+    match dst {
+        BandViewMut::U8(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(255.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let r1 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i + 4), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let p16 = _mm_packus_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    let p8 = _mm_packus_epi16(p16, p16);
+                    _mm_storel_epi64(d.as_mut_ptr().add(i).cast(), p8);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x, DataType::U8, scale, skip_nodata, fill) as u8;
+            }
+        }
+        BandViewMut::I8(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(-128.0), _mm256_set1_pd(127.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let r1 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i + 4), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let p16 = _mm_packs_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    let p8 = _mm_packs_epi16(p16, p16);
+                    _mm_storel_epi64(d.as_mut_ptr().add(i).cast(), p8);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x, DataType::I8, scale, skip_nodata, fill) as i8;
+            }
+        }
+        BandViewMut::U16(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(65535.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let r1 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i + 4), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let p16 = _mm_packus_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), p16);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x, DataType::U16, scale, skip_nodata, fill) as u16;
+            }
+        }
+        BandViewMut::I16(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(-32768.0), _mm256_set1_pd(32767.0));
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: `i + 8 <= n` guarantees valid 8-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let r1 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i + 4), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let p16 = _mm_packs_epi32(_mm256_cvttpd_epi32(r0), _mm256_cvttpd_epi32(r1));
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), p16);
+                }
+                i += 8;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x, DataType::I16, scale, skip_nodata, fill) as i16;
+            }
+        }
+        BandViewMut::U32(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(4294967295.0));
+            let bias = _mm256_set1_pd(2147483648.0);
+            let flip = _mm_set1_epi32(i32::MIN);
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    let u0 = _mm_xor_si128(_mm256_cvttpd_epi32(_mm256_sub_pd(r0, bias)), flip);
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), u0);
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x, DataType::U32, scale, skip_nodata, fill) as u32;
+            }
+        }
+        BandViewMut::I32(d) => {
+            let n = d.len().min(src.len());
+            let (v_lo, v_hi) = (_mm256_set1_pd(-2147483648.0), _mm256_set1_pd(2147483647.0));
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    _mm_storeu_si128(d.as_mut_ptr().add(i).cast(), _mm256_cvttpd_epi32(r0));
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x, DataType::I32, scale, skip_nodata, fill) as i32;
+            }
+        }
+        BandViewMut::U64(d) => {
+            let n = d.len().min(src.len());
+            let (lo, hi) = type_range(DataType::U64);
+            let (v_lo, v_hi) = (_mm256_set1_pd(lo), _mm256_set1_pd(hi));
+            let mut tmp = [0.0f64; 4];
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads; `tmp` holds 4 `f64`s.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    _mm256_storeu_pd(tmp.as_mut_ptr(), r0);
+                }
+                for k in 0..4 {
+                    d[i + k] = tmp[k] as u64;
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x, DataType::U64, scale, skip_nodata, fill) as u64;
+            }
+        }
+        BandViewMut::I64(d) => {
+            let n = d.len().min(src.len());
+            let (lo, hi) = type_range(DataType::I64);
+            let (v_lo, v_hi) = (_mm256_set1_pd(lo), _mm256_set1_pd(hi));
+            let mut tmp = [0.0f64; 4];
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads; `tmp` holds 4 `f64`s.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 0>(load4!(i), v_ratio, v_offset, v_nd, v_fill, v_lo, v_hi);
+                    _mm256_storeu_pd(tmp.as_mut_ptr(), r0);
+                }
+                for k in 0..4 {
+                    d[i + k] = tmp[k] as i64;
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x, DataType::I64, scale, skip_nodata, fill) as i64;
+            }
+        }
+        BandViewMut::F32(d) => {
+            let n = d.len().min(src.len());
+            let z = _mm256_setzero_pd();
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 1>(load4!(i), v_ratio, v_offset, v_nd, v_fill, z, z);
+                    _mm_storeu_ps(d.as_mut_ptr().add(i), _mm256_cvtpd_ps(r0));
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x, DataType::F32, scale, skip_nodata, fill) as f32;
+            }
+        }
+        BandViewMut::F64(d) => {
+            let n = d.len().min(src.len());
+            let z = _mm256_setzero_pd();
+            let mut i = 0;
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
+                unsafe {
+                    let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 2>(load4!(i), v_ratio, v_offset, v_nd, v_fill, z, z);
+                    _mm256_storeu_pd(d.as_mut_ptr().add(i), r0);
+                }
+                i += 4;
+            }
+            for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
+                *o = scale_and_convert_one(x, DataType::F64, scale, skip_nodata, fill);
+            }
+        }
+    }
+}
+
+/// Dispatches `f32` or `f64` AVX2 specialized kernel across `(scale, skip_nodata)` modes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn avx2_dispatch_f64_or_f32(
+    src_f32: Option<&[f32]>,
+    src_f64: Option<&[f64]>,
+    dst: BandViewMut<'_>,
+    scale: SliceScale,
+    skip_nodata: Option<f64>,
+    fill: f64,
+) {
+    let nd = skip_nodata.unwrap_or(0.0);
+    let nd_mode = match skip_nodata {
+        None => 0u8,
+        Some(v) if v.is_nan() => 2u8,
+        Some(_) => 1u8,
+    };
+    macro_rules! invoke {
+        ($hs:expr, $fw:expr, $nm:expr, $ratio:expr, $offset:expr) => {
+            if let Some(s) = src_f32 {
+                avx2_scale_convert_f32_specialized::<$hs, $fw, $nm>(s, dst, $ratio, $offset, nd, fill, scale, skip_nodata);
+            } else if let Some(s) = src_f64 {
+                avx2_scale_convert_f64_specialized::<$hs, $fw, $nm>(s, dst, $ratio, $offset, nd, fill, scale, skip_nodata);
+            }
+        };
+    }
+    match scale {
+        SliceScale::None => match nd_mode {
+            0 => invoke!(false, false, 0, 1.0, 0.0),
+            1 => invoke!(false, false, 1, 1.0, 0.0),
+            _ => invoke!(false, false, 2, 1.0, 0.0),
+        },
+        SliceScale::Linear { ratio, offset, float_working: true } => match nd_mode {
+            0 => invoke!(true, false, 0, ratio, offset),
+            1 => invoke!(true, false, 1, ratio, offset),
+            _ => invoke!(true, false, 2, ratio, offset),
+        },
+        SliceScale::Linear { ratio, offset, float_working: false } => match nd_mode {
+            0 => invoke!(true, true, 0, ratio, offset),
+            1 => invoke!(true, true, 1, ratio, offset),
+            _ => invoke!(true, true, 2, ratio, offset),
+        },
+        SliceScale::Exponent { .. } => {
+            if let Some(s) = src_f32 {
+                scale_and_convert_slice_scalar(BandView::F32(s), dst, scale, skip_nodata, fill);
+            } else if let Some(s) = src_f64 {
+                scale_and_convert_slice_scalar(BandView::F64(s), dst, scale, skip_nodata, fill);
+            }
+        }
+    }
+}
+
+/// AVX2 (no-FMA) implementation of [`scale_and_convert_slice`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) fn scale_and_convert_slice_avx2(
+    src: BandView<'_>,
+    mut dst: BandViewMut<'_>,
+    scale: SliceScale,
+    skip_nodata: Option<f64>,
+    fill: f64,
+) {
+    if matches!(scale, SliceScale::Exponent { .. }) {
+        scale_and_convert_slice_scalar(src, dst, scale, skip_nodata, fill);
+        return;
+    }
+    // Same-type identity copies without scaling or nodata skipping.
+    if matches!(scale, SliceScale::None) && skip_nodata.is_none() {
+        match (src, dst) {
+            (BandView::U8(s), BandViewMut::U8(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (BandView::I8(s), BandViewMut::I8(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (BandView::U16(s), BandViewMut::U16(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (BandView::I16(s), BandViewMut::I16(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (BandView::U32(s), BandViewMut::U32(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (BandView::I32(s), BandViewMut::I32(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (BandView::F64(s), BandViewMut::F64(d)) => return d.copy_from_slice(&s[..d.len()]),
+            (s, d) => {
+                // Rebind so we fall through to the fused F32/F64 or chunked integer paths.
+                dst = d;
+                match s {
+                    BandView::F32(s) => return avx2_dispatch_f64_or_f32(Some(s), None, dst, scale, skip_nodata, fill),
+                    BandView::F64(s) => return avx2_dispatch_f64_or_f32(None, Some(s), dst, scale, skip_nodata, fill),
+                    _ => {}
+                }
+            }
+        }
+    }
+    match src {
+        BandView::F32(s) => {
+            // If `skip_nodata` is finite/inf and not representable as `f32`, no pixel can match it.
+            let skip = skip_nodata.filter(|&nd| nd.is_nan() || (nd as f32) as f64 == nd);
+            avx2_dispatch_f64_or_f32(Some(s), None, dst, scale, skip, fill);
+        }
+        BandView::F64(s) => avx2_dispatch_f64_or_f32(None, Some(s), dst, scale, skip_nodata, fill),
+        _ => {
+            #[target_feature(enable = "avx2")]
+            fn chunked<S: crate::pixel::Pixel>(
+                src: &[S],
+                mut dst: BandViewMut<'_>,
+                scale: SliceScale,
+                skip_nodata: Option<f64>,
+                fill: f64,
+            ) {
+                let n = src.len().min(dst.len());
+                let mut buf = [0.0f64; 256];
+                let mut pos = 0;
+                while pos < n {
+                    let k = (n - pos).min(buf.len());
+                    for (b, &x) in buf[..k].iter_mut().zip(&src[pos..pos + k]) {
+                        *b = x.to_f64();
+                    }
+                    avx2_dispatch_f64_or_f32(None, Some(&buf[..k]), dst.slice_mut(pos..pos + k), scale, skip_nodata, fill);
+                    pos += k;
+                }
+            }
+            match src {
+                BandView::U8(s) => chunked(s, dst, scale, skip_nodata, fill),
+                BandView::I8(s) => chunked(s, dst, scale, skip_nodata, fill),
+                BandView::U16(s) => chunked(s, dst, scale, skip_nodata, fill),
+                BandView::I16(s) => chunked(s, dst, scale, skip_nodata, fill),
+                BandView::U32(s) => chunked(s, dst, scale, skip_nodata, fill),
+                BandView::I32(s) => chunked(s, dst, scale, skip_nodata, fill),
+                BandView::U64(s) => chunked(s, dst, scale, skip_nodata, fill),
+                BandView::I64(s) => chunked(s, dst, scale, skip_nodata, fill),
+                BandView::F32(_) | BandView::F64(_) => unreachable!(),
+            }
+        }
+    }
+}
+
+/// Converts a band in place to its own data type (matching [`convert_value`] semantics:
+/// exact no-op for `U8/I8/U16/I16/U32/I32/F64`, quiets sNaNs for `F32`, rounds `> 2^53` for `U64/I64`).
+pub(crate) fn convert_band_in_place(dst: BandViewMut<'_>) {
+    match dst {
+        BandViewMut::U8(_)
+        | BandViewMut::I8(_)
+        | BandViewMut::U16(_)
+        | BandViewMut::I16(_)
+        | BandViewMut::U32(_)
+        | BandViewMut::I32(_)
+        | BandViewMut::F64(_) => {}
+        BandViewMut::F32(v) => {
+            let chunk = crate::par::chunk_len(v.len(), 1 << 16);
+            crate::par::chunks_mut(v, chunk, |_, c| {
+                #[cfg(target_arch = "x86_64")]
+                if avx2_convert_enabled() {
+                    #[target_feature(enable = "avx2")]
+                    fn quiet_f32_avx2(slice: &mut [f32]) {
+                        use std::arch::x86_64::*;
+                        let mut i = 0;
+                        while i + 4 <= slice.len() {
+                            // SAFETY: `i + 4 <= slice.len()` guarantees 4 valid `f32` elements.
+                            unsafe {
+                                let p = slice.as_mut_ptr().add(i);
+                                let v = _mm_loadu_ps(p);
+                                _mm_storeu_ps(p, _mm256_cvtpd_ps(_mm256_cvtps_pd(v)));
+                            }
+                            i += 4;
+                        }
+                        for x in &mut slice[i..] {
+                            *x = *x as f64 as f32;
+                        }
+                    }
+                    // SAFETY: `avx2_convert_enabled()` verified AVX2 support on this CPU.
+                    unsafe { quiet_f32_avx2(c) };
+                    return;
+                }
+                for x in c {
+                    *x = *x as f64 as f32;
+                }
+            });
+        }
+        BandViewMut::U64(v) => {
+            let chunk = crate::par::chunk_len(v.len(), 1 << 16);
+            crate::par::chunks_mut(v, chunk, |_, c| {
+                let mut buf = [0.0f64; 256];
+                for sub in c.chunks_mut(buf.len()) {
+                    let k = sub.len();
+                    for (b, &x) in buf[..k].iter_mut().zip(sub.iter()) {
+                        *b = x as f64;
+                    }
+                    convert_f64_slice_in_place(&mut buf[..k], DataType::U64);
+                    for (o, &b) in sub.iter_mut().zip(&buf[..k]) {
+                        *o = b as u64;
+                    }
+                }
+            });
+        }
+        BandViewMut::I64(v) => {
+            let chunk = crate::par::chunk_len(v.len(), 1 << 16);
+            crate::par::chunks_mut(v, chunk, |_, c| {
+                let mut buf = [0.0f64; 256];
+                for sub in c.chunks_mut(buf.len()) {
+                    let k = sub.len();
+                    for (b, &x) in buf[..k].iter_mut().zip(sub.iter()) {
+                        *b = x as f64;
+                    }
+                    convert_f64_slice_in_place(&mut buf[..k], DataType::I64);
+                    for (o, &b) in sub.iter_mut().zip(&buf[..k]) {
+                        *o = b as i64;
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Parallel full-band [`scale_and_convert_slice`] over chunks of `1 << 16` pixels.
+pub(crate) fn scale_and_convert_band_par(src: BandView<'_>, dst: BandViewMut<'_>, scale: SliceScale, skip_nodata: Option<f64>, fill: f64) {
+    let n = src.len().min(dst.len());
+    let chunk = crate::par::chunk_len(n, 1 << 16);
+    macro_rules! run {
+        ($d:expr, $variant:ident) => {
+            crate::par::chunks_mut(&mut $d[..n], chunk, |ci, d_chunk| {
+                let start = ci * chunk;
+                let end = start + d_chunk.len();
+                scale_and_convert_slice(src.slice(start..end), BandViewMut::$variant(d_chunk), scale, skip_nodata, fill);
+            })
+        };
+    }
+    match dst {
+        BandViewMut::U8(d) => run!(d, U8),
+        BandViewMut::I8(d) => run!(d, I8),
+        BandViewMut::U16(d) => run!(d, U16),
+        BandViewMut::I16(d) => run!(d, I16),
+        BandViewMut::U32(d) => run!(d, U32),
+        BandViewMut::I32(d) => run!(d, I32),
+        BandViewMut::U64(d) => run!(d, U64),
+        BandViewMut::I64(d) => run!(d, I64),
+        BandViewMut::F32(d) => run!(d, F32),
+        BandViewMut::F64(d) => run!(d, F64),
+    }
+}
+
+/// Parallel row-wise [`scale_and_convert_slice`] for a 1-to-1 subwindow copy.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scale_and_convert_window_par(
+    src: BandView<'_>,
+    src_width: usize,
+    src_off: (usize, usize),
+    dst: BandViewMut<'_>,
+    dst_width: usize,
+    dst_x: usize,
+    dst_rows: std::ops::Range<usize>,
+    cols: usize,
+    scale: SliceScale,
+    skip_nodata: Option<f64>,
+    fill: f64,
+) {
+    if cols == 0 || dst_rows.is_empty() {
+        return;
+    }
+    let start_idx = dst_rows.start * dst_width;
+    let end_idx = dst_rows.end * dst_width;
+    macro_rules! run {
+        ($d:expr, $variant:ident) => {
+            crate::par::chunks_mut(&mut $d[start_idx..end_idx], dst_width, |row_off, dst_row| {
+                let src_start = (src_off.1 + row_off) * src_width + src_off.0;
+                scale_and_convert_slice(
+                    src.slice(src_start..src_start + cols),
+                    BandViewMut::$variant(&mut dst_row[dst_x..dst_x + cols]),
+                    scale,
+                    skip_nodata,
+                    fill,
+                );
+            })
+        };
+    }
+    match dst {
+        BandViewMut::U8(d) => run!(d, U8),
+        BandViewMut::I8(d) => run!(d, I8),
+        BandViewMut::U16(d) => run!(d, U16),
+        BandViewMut::I16(d) => run!(d, I16),
+        BandViewMut::U32(d) => run!(d, U32),
+        BandViewMut::I32(d) => run!(d, I32),
+        BandViewMut::U64(d) => run!(d, U64),
+        BandViewMut::I64(d) => run!(d, I64),
+        BandViewMut::F32(d) => run!(d, F32),
+        BandViewMut::F64(d) => run!(d, F64),
+    }
+}
+
 /// GDAL's ARE_REAL_EQUAL comparison at single precision.
 #[inline]
 pub(crate) fn gdal_real_equal32(a: f32, b: f32) -> bool {
@@ -549,7 +2085,138 @@ impl<'a> BandView<'a> {
 
     /// Which values are not `nodata` (see [`is_nodata`]).
     pub(crate) fn valid(self, nodata: f64) -> Vec<bool> {
-        crate::par::map_range(self.len(), |i| !is_nodata(self.get(i), nodata))
+        self.valid_mask(nodata)
+    }
+
+    /// Which values are not `nodata`, matching the band's storage type once per slice instead of
+    /// dispatching `BandView::get` per pixel.
+    pub(crate) fn valid_mask(self, nodata: f64) -> Vec<bool> {
+        let n = self.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let chunk = crate::par::chunk_len(n, 1 << 16);
+        macro_rules! int_mask {
+            ($s:expr, $dt:expr, $t:ty) => {{
+                if nodata.is_nan() || nodata.fract() != 0.0 {
+                    return vec![true; n];
+                }
+                let (lo, hi) = type_range($dt);
+                if nodata < lo || nodata > hi {
+                    return vec![true; n];
+                }
+                let nd = nodata as $t;
+                let mut out = vec![false; n];
+                crate::par::chunks_mut(&mut out, chunk, |ci, o| {
+                    let base = ci * chunk;
+                    let m = o.len();
+                    for (dst, &x) in o.iter_mut().zip(&$s[base..base + m]) {
+                        *dst = x != nd;
+                    }
+                });
+                out
+            }};
+        }
+        match self {
+            Self::U8(s) => int_mask!(s, DataType::U8, u8),
+            Self::I8(s) => int_mask!(s, DataType::I8, i8),
+            Self::U16(s) => int_mask!(s, DataType::U16, u16),
+            Self::I16(s) => int_mask!(s, DataType::I16, i16),
+            Self::U32(s) => int_mask!(s, DataType::U32, u32),
+            Self::I32(s) => int_mask!(s, DataType::I32, i32),
+            Self::U64(s) => {
+                if nodata.is_nan() || nodata.fract() != 0.0 || !(0.0..=18446744073709551616.0).contains(&nodata) {
+                    return vec![true; n];
+                }
+                let mut out = vec![false; n];
+                crate::par::chunks_mut(&mut out, chunk, |ci, o| {
+                    let base = ci * chunk;
+                    let m = o.len();
+                    for (dst, &x) in o.iter_mut().zip(&s[base..base + m]) {
+                        *dst = (x as f64) != nodata;
+                    }
+                });
+                out
+            }
+            Self::I64(s) => {
+                if nodata.is_nan() || nodata.fract() != 0.0 || !(-9223372036854775808.0..=9223372036854775808.0).contains(&nodata) {
+                    return vec![true; n];
+                }
+                let mut out = vec![false; n];
+                crate::par::chunks_mut(&mut out, chunk, |ci, o| {
+                    let base = ci * chunk;
+                    let m = o.len();
+                    for (dst, &x) in o.iter_mut().zip(&s[base..base + m]) {
+                        *dst = (x as f64) != nodata;
+                    }
+                });
+                out
+            }
+            Self::F32(s) => {
+                if nodata.is_nan() {
+                    let mut out = vec![false; n];
+                    crate::par::chunks_mut(&mut out, chunk, |ci, o| {
+                        let base = ci * chunk;
+                        let m = o.len();
+                        for (dst, &x) in o.iter_mut().zip(&s[base..base + m]) {
+                            *dst = !x.is_nan();
+                        }
+                    });
+                    return out;
+                }
+                let nd = nodata as f32;
+                if (nd as f64) != nodata {
+                    return vec![true; n];
+                }
+                let mut out = vec![false; n];
+                crate::par::chunks_mut(&mut out, chunk, |ci, o| {
+                    let base = ci * chunk;
+                    let m = o.len();
+                    for (dst, &x) in o.iter_mut().zip(&s[base..base + m]) {
+                        *dst = x != nd;
+                    }
+                });
+                out
+            }
+            Self::F64(s) => {
+                let mut out = vec![false; n];
+                if nodata.is_nan() {
+                    crate::par::chunks_mut(&mut out, chunk, |ci, o| {
+                        let base = ci * chunk;
+                        let m = o.len();
+                        for (dst, &x) in o.iter_mut().zip(&s[base..base + m]) {
+                            *dst = !x.is_nan();
+                        }
+                    });
+                } else {
+                    crate::par::chunks_mut(&mut out, chunk, |ci, o| {
+                        let base = ci * chunk;
+                        let m = o.len();
+                        for (dst, &x) in o.iter_mut().zip(&s[base..base + m]) {
+                            *dst = x != nodata;
+                        }
+                    });
+                }
+                out
+            }
+        }
+    }
+
+    /// Sub-slice of this band view.
+    #[inline]
+    pub(crate) fn slice(self, range: std::ops::Range<usize>) -> Self {
+        match self {
+            Self::U8(v) => Self::U8(&v[range]),
+            Self::I8(v) => Self::I8(&v[range]),
+            Self::U16(v) => Self::U16(&v[range]),
+            Self::I16(v) => Self::I16(&v[range]),
+            Self::U32(v) => Self::U32(&v[range]),
+            Self::I32(v) => Self::I32(&v[range]),
+            Self::U64(v) => Self::U64(&v[range]),
+            Self::I64(v) => Self::I64(&v[range]),
+            Self::F32(v) => Self::F32(&v[range]),
+            Self::F64(v) => Self::F64(&v[range]),
+        }
     }
 
     /// The storage occupied by the borrowed samples, independent of working precision.
@@ -570,6 +2237,73 @@ impl<'a> BandView<'a> {
 
     /// The number of values.
     pub(crate) fn len(self) -> usize {
+        match self {
+            Self::U8(v) => v.len(),
+            Self::I8(v) => v.len(),
+            Self::U16(v) => v.len(),
+            Self::I16(v) => v.len(),
+            Self::U32(v) => v.len(),
+            Self::I32(v) => v.len(),
+            Self::U64(v) => v.len(),
+            Self::I64(v) => v.len(),
+            Self::F32(v) => v.len(),
+            Self::F64(v) => v.len(),
+        }
+    }
+}
+
+/// A mutable view of a band's values in their native storage type.
+pub(crate) enum BandViewMut<'a> {
+    U8(&'a mut [u8]),
+    I8(&'a mut [i8]),
+    U16(&'a mut [u16]),
+    I16(&'a mut [i16]),
+    U32(&'a mut [u32]),
+    I32(&'a mut [i32]),
+    U64(&'a mut [u64]),
+    I64(&'a mut [i64]),
+    F32(&'a mut [f32]),
+    F64(&'a mut [f64]),
+}
+
+impl<'a> BandViewMut<'a> {
+    /// Mutable slice `range` of `data`.
+    pub(crate) fn from_raster_data(data: &'a mut RasterData, range: std::ops::Range<usize>) -> Self {
+        match data {
+            RasterData::U8(v) => Self::U8(&mut v[range]),
+            RasterData::I8(v) => Self::I8(&mut v[range]),
+            RasterData::U16(v) => Self::U16(&mut v[range]),
+            RasterData::I16(v) => Self::I16(&mut v[range]),
+            RasterData::U32(v) => Self::U32(&mut v[range]),
+            RasterData::I32(v) => Self::I32(&mut v[range]),
+            RasterData::U64(v) => Self::U64(&mut v[range]),
+            RasterData::I64(v) => Self::I64(&mut v[range]),
+            RasterData::F32(v) => Self::F32(&mut v[range]),
+            RasterData::F64(v) => Self::F64(&mut v[range]),
+        }
+    }
+
+    /// Reborrowed mutable sub-slice.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn slice_mut(&mut self, range: std::ops::Range<usize>) -> BandViewMut<'_> {
+        match self {
+            Self::U8(v) => BandViewMut::U8(&mut v[range]),
+            Self::I8(v) => BandViewMut::I8(&mut v[range]),
+            Self::U16(v) => BandViewMut::U16(&mut v[range]),
+            Self::I16(v) => BandViewMut::I16(&mut v[range]),
+            Self::U32(v) => BandViewMut::U32(&mut v[range]),
+            Self::I32(v) => BandViewMut::I32(&mut v[range]),
+            Self::U64(v) => BandViewMut::U64(&mut v[range]),
+            Self::I64(v) => BandViewMut::I64(&mut v[range]),
+            Self::F32(v) => BandViewMut::F32(&mut v[range]),
+            Self::F64(v) => BandViewMut::F64(&mut v[range]),
+        }
+    }
+
+    /// The number of values.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::U8(v) => v.len(),
             Self::I8(v) => v.len(),
@@ -631,27 +2365,36 @@ pub(crate) fn bands_data(bands: &[Vec<f64>], n: usize, data_type: DataType, conv
     let nbands = bands.len().max(1);
     let mut data = RasterData::new_filled(data_type, n * nbands, 0.0);
     let len = crate::par::chunk_len(n, 1 << 16);
+    let is_convert = std::ptr::fn_addr_eq(convert, convert_value as fn(f64, DataType) -> f64);
+    let is_warp = std::ptr::fn_addr_eq(convert, warp_round as fn(f64, DataType) -> f64);
     for (b, band) in bands.iter().enumerate() {
         macro_rules! fill {
-            ($v:expr, $t:ty) => {
+            ($v:expr, $t:ty, $variant:ident) => {
                 crate::par::chunks_mut(&mut $v[b * n..(b + 1) * n], len, |i, o| {
-                    for (o, x) in o.iter_mut().zip(&band[i * len..]) {
-                        *o = convert(*x, data_type) as $t;
+                    let s = &band[i * len..i * len + o.len()];
+                    if is_convert {
+                        convert_slice_f64_to_typed(s, BandViewMut::$variant(o));
+                    } else if is_warp {
+                        warp_round_slice_f64_to_typed(s, BandViewMut::$variant(o));
+                    } else {
+                        for (o, x) in o.iter_mut().zip(s) {
+                            *o = convert(*x, data_type) as $t;
+                        }
                     }
                 })
             };
         }
         match &mut data {
-            RasterData::U8(v) => fill!(v, u8),
-            RasterData::I8(v) => fill!(v, i8),
-            RasterData::U16(v) => fill!(v, u16),
-            RasterData::I16(v) => fill!(v, i16),
-            RasterData::U32(v) => fill!(v, u32),
-            RasterData::I32(v) => fill!(v, i32),
-            RasterData::U64(v) => fill!(v, u64),
-            RasterData::I64(v) => fill!(v, i64),
-            RasterData::F32(v) => fill!(v, f32),
-            RasterData::F64(v) => fill!(v, f64),
+            RasterData::U8(v) => fill!(v, u8, U8),
+            RasterData::I8(v) => fill!(v, i8, I8),
+            RasterData::U16(v) => fill!(v, u16, U16),
+            RasterData::I16(v) => fill!(v, i16, I16),
+            RasterData::U32(v) => fill!(v, u32, U32),
+            RasterData::I32(v) => fill!(v, i32, I32),
+            RasterData::U64(v) => fill!(v, u64, U64),
+            RasterData::I64(v) => fill!(v, i64, I64),
+            RasterData::F32(v) => fill!(v, f32, F32),
+            RasterData::F64(v) => fill!(v, f64, F64),
         }
     }
     data

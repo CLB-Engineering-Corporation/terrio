@@ -397,37 +397,19 @@ fn translate_pixels(ds: &RasterDataset, o: &TranslateOptions, pixels: Option<Ras
     for (k, &b) in bands.iter().enumerate() {
         if in_place {
             // Converted as the copy below converts them.
-            crate::pixel::with_data!(&mut out, v => {
-                crate::par::chunks_mut(&mut v[k * n..(k + 1) * n], crate::par::chunk_len(n, 1 << 16), |_, chunk| {
-                    chunk.iter_mut().for_each(|x| *x = convert_value(crate::pixel::Pixel::to_f64(*x), out_type) as _);
-                });
-            });
+            super::convert_band_in_place(super::BandViewMut::from_raster_data(&mut out, k * n..(k + 1) * n));
             continue;
         }
         let src_nodata = ds.band_nodata(b);
         let values = super::BandView::of(r, b - 1);
         // Rescaling and resampling skip invalid pixels; a nearest-neighbour read copies them.
-        let valid: Option<Vec<bool>> = if complex || !nearest { src_nodata.map(|nd| values.valid(nd)) } else { None };
-        let read = SourceRead {
-            values,
-            valid: valid.as_deref(),
-            width: r.cols,
-            height: r.rows,
-            row0: 0,
-            src_type: r.data_type,
-            src_rect: s,
-            dst_rect: d,
-            resampling: o.resampling.unwrap_or_default(),
-            working_float: modern && (complex || out_type != r.data_type),
-            invalid_value: if complex { None } else { src_nodata },
-            within_rects: false,
-        };
+        let skip_nodata = if complex || !nearest { src_nodata } else { None };
         // Scaling parameters, as gdal_translate derives them.
         let scaling = if complex {
             let sc = o.scale.unwrap_or_default();
             let (smin, mut smax) = match sc.src {
                 Some(r) => r,
-                None => min_max(values, valid.as_deref()).unwrap_or((0.0, 0.0)),
+                None => min_max(values, src_nodata).unwrap_or((0.0, 0.0)),
             };
             if smax == smin {
                 smax += 0.1;
@@ -444,6 +426,104 @@ fn translate_pixels(ds: &RasterDataset, o: &TranslateOptions, pixels: Option<Ras
         };
         let float_working = matches!(r.data_type, DataType::F64 | DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64);
         let fill = convert_value(out_nodata[k].unwrap_or(0.0), out_type);
+        // GDAL 3.13.3 resamples SimpleSource unsigned outputs in their packed domain.
+        // ComplexSource scaling and signed/floating outputs keep their working overshoot.
+        // GDAL 3.12.1 instead clamps to source NBITS before scaling or retyping.
+        let maximum = (convolution && (legacy_convolution || !complex)).then(|| ds.band_sample_bits(b - 1)).flatten().and_then(|bits| {
+            crate::drivers::gdal_overview::nbits_max(u32::from(bits), if legacy_convolution { r.data_type } else { out_type })
+        });
+        let plain = if maximum.is_none() {
+            SourceRead {
+                values,
+                valid: None,
+                width: r.cols,
+                height: r.rows,
+                row0: 0,
+                src_type: r.data_type,
+                src_rect: s,
+                dst_rect: d,
+                resampling: o.resampling.unwrap_or_default(),
+                working_float: modern && (complex || out_type != r.data_type),
+                invalid_value: if complex { None } else { src_nodata },
+                within_rects: false,
+            }
+            .plain_copy(ow, oh)
+        } else {
+            Err(())
+        };
+        let fill_band = |out: &mut RasterData| {
+            if fill.to_bits() != 0 {
+                let chunk = crate::par::chunk_len(n, 1 << 16);
+                crate::pixel::with_data!(out, v => {
+                    crate::par::chunks_mut(&mut v[k * n..(k + 1) * n], chunk, |_, c| {
+                        c.fill(fill as _);
+                    });
+                });
+            }
+        };
+        match plain {
+            Ok(None) => {
+                fill_band(&mut out);
+                continue;
+            }
+            Ok(Some(pc)) => {
+                let slice_scale = match scaling {
+                    None => super::SliceScale::None,
+                    Some((smin, smax, dmin, dmax)) => match o.exponent {
+                        Some(exponent) if exponent != 1.0 => {
+                            super::SliceScale::Exponent { smin, smax, dmin, dmax, exponent, float_working }
+                        }
+                        _ => {
+                            let ratio = (dmax - dmin) / (smax - smin);
+                            let offset = dmin - smin * ratio;
+                            super::SliceScale::Linear { ratio, offset, float_working }
+                        }
+                    },
+                };
+                let full_contiguous = pc.src == (0, 0) && pc.dst_x == 0 && pc.cols == ow && ow == r.cols && pc.dst_rows == (0..oh);
+                if full_contiguous {
+                    super::scale_and_convert_band_par(
+                        values,
+                        super::BandViewMut::from_raster_data(&mut out, k * n..(k + 1) * n),
+                        slice_scale,
+                        skip_nodata,
+                        fill,
+                    );
+                } else {
+                    fill_band(&mut out);
+                    super::scale_and_convert_window_par(
+                        values,
+                        r.cols,
+                        pc.src,
+                        super::BandViewMut::from_raster_data(&mut out, k * n..(k + 1) * n),
+                        ow,
+                        pc.dst_x,
+                        pc.dst_rows,
+                        pc.cols,
+                        slice_scale,
+                        skip_nodata,
+                        fill,
+                    );
+                }
+                continue;
+            }
+            Err(()) => {}
+        }
+        let valid: Option<Vec<bool>> = skip_nodata.map(|nd| values.valid_mask(nd));
+        let read = SourceRead {
+            values,
+            valid: valid.as_deref(),
+            width: r.cols,
+            height: r.rows,
+            row0: 0,
+            src_type: r.data_type,
+            src_rect: s,
+            dst_rect: d,
+            resampling: o.resampling.unwrap_or_default(),
+            working_float: modern && (complex || out_type != r.data_type),
+            invalid_value: if complex { None } else { src_nodata },
+            within_rects: false,
+        };
         let scaled = |v: f64| match scaling {
             None => v,
             Some((smin, smax, dmin, dmax)) => {
@@ -460,20 +540,14 @@ fn translate_pixels(ds: &RasterDataset, o: &TranslateOptions, pixels: Option<Ras
                 if float_working { s } else { s as f32 as f64 }
             }
         };
-        // GDAL 3.13.3 resamples SimpleSource unsigned outputs in their packed domain.
-        // ComplexSource scaling and signed/floating outputs keep their working overshoot.
-        // GDAL 3.12.1 instead clamps to source NBITS before scaling or retyping.
-        let maximum = (convolution && (legacy_convolution || !complex)).then(|| ds.band_sample_bits(b - 1)).flatten().and_then(|bits| {
-            crate::drivers::gdal_overview::nbits_max(u32::from(bits), if legacy_convolution { r.data_type } else { out_type })
-        });
         let packed = |value: f64| match maximum {
             Some(maximum) if !src_nodata.is_some_and(|nd| value == nd || (value.is_nan() && nd.is_nan())) => value.clamp(0.0, maximum),
             _ => value,
         };
         // Written in the output's type, converted as they are stored.
+        fill_band(&mut out);
         crate::pixel::with_data!(&mut out, v => {
             let band = &mut v[k * n..(k + 1) * n];
-            band.iter_mut().for_each(|x| *x = fill as _);
             read.read_with_retained(ow, oh, band, retained, |x| convert_value(scaled(packed(x)), out_type) as _)?;
         });
     }
@@ -942,11 +1016,163 @@ pub(crate) fn round_if_close(v: f64) -> f64 {
     if (v - closest).abs() < 1e-3 { closest } else { v }
 }
 
-/// The smallest and largest valid values.
-fn min_max(values: super::BandView, valid: Option<&[bool]>) -> Option<(f64, f64)> {
-    let mut it = (0..values.len()).map(|i| (i, values.get(i))).filter(|(i, v)| !v.is_nan() && valid.is_none_or(|m| m[*i])).map(|(_, v)| v);
-    let first = it.next()?;
-    Some(it.fold((first, first), |(a, b), v| (a.min(v), b.max(v))))
+/// The smallest and largest valid values, matching the band's storage type once and reducing
+/// across chunks in parallel without allocating a validity mask.
+fn min_max(values: super::BandView, nodata: Option<f64>) -> Option<(f64, f64)> {
+    let n = values.len();
+    if n == 0 {
+        return None;
+    }
+    let chunk = crate::par::chunk_len(n, 1 << 16);
+    let nchunks = n.div_ceil(chunk);
+    macro_rules! int_min_max {
+        ($s:expr, $dt:expr, $t:ty) => {{
+            let (lo_lim, hi_lim) = type_range($dt);
+            let nd_t = nodata.filter(|&nd| !nd.is_nan() && nd.fract() == 0.0 && nd >= lo_lim && nd <= hi_lim).map(|nd| nd as $t);
+            let partials: Vec<Option<($t, $t)>> = crate::par::map_range(nchunks, |ci| {
+                let start = ci * chunk;
+                let end = (start + chunk).min(n);
+                let sub = &$s[start..end];
+                if let Some(nd) = nd_t {
+                    let mut acc: Option<($t, $t)> = None;
+                    for &x in sub {
+                        if x != nd {
+                            acc = Some(match acc {
+                                None => (x, x),
+                                Some((a, b)) => (a.min(x), b.max(x)),
+                            });
+                        }
+                    }
+                    acc
+                } else {
+                    let mut lo = sub[0];
+                    let mut hi = sub[0];
+                    for &x in &sub[1..] {
+                        if x < lo {
+                            lo = x;
+                        }
+                        if x > hi {
+                            hi = x;
+                        }
+                    }
+                    Some((lo, hi))
+                }
+            });
+            let mut acc: Option<($t, $t)> = None;
+            for p in partials.into_iter().flatten() {
+                acc = Some(match acc {
+                    None => p,
+                    Some((a, b)) => (a.min(p.0), b.max(p.1)),
+                });
+            }
+            acc.map(|(a, b)| (a as f64, b as f64))
+        }};
+    }
+    match values {
+        super::BandView::U8(s) => int_min_max!(s, DataType::U8, u8),
+        super::BandView::I8(s) => int_min_max!(s, DataType::I8, i8),
+        super::BandView::U16(s) => int_min_max!(s, DataType::U16, u16),
+        super::BandView::I16(s) => int_min_max!(s, DataType::I16, i16),
+        super::BandView::U32(s) => int_min_max!(s, DataType::U32, u32),
+        super::BandView::I32(s) => int_min_max!(s, DataType::I32, i32),
+        super::BandView::U64(s) => {
+            let nd_f = nodata.filter(|&nd| !nd.is_nan() && nd.fract() == 0.0 && (0.0..=18446744073709551616.0).contains(&nd));
+            let partials: Vec<Option<(f64, f64)>> = crate::par::map_range(nchunks, |ci| {
+                let start = ci * chunk;
+                let end = (start + chunk).min(n);
+                let mut acc: Option<(f64, f64)> = None;
+                for &x in &s[start..end] {
+                    let v = x as f64;
+                    if nd_f.is_some_and(|nd| v == nd) {
+                        continue;
+                    }
+                    acc = Some(match acc {
+                        None => (v, v),
+                        Some((a, b)) => (a.min(v), b.max(v)),
+                    });
+                }
+                acc
+            });
+            partials.into_iter().flatten().reduce(|(a0, b0), (a1, b1)| (a0.min(a1), b0.max(b1)))
+        }
+        super::BandView::I64(s) => {
+            let nd_f =
+                nodata.filter(|&nd| !nd.is_nan() && nd.fract() == 0.0 && (-9223372036854775808.0..=9223372036854775808.0).contains(&nd));
+            let partials: Vec<Option<(f64, f64)>> = crate::par::map_range(nchunks, |ci| {
+                let start = ci * chunk;
+                let end = (start + chunk).min(n);
+                let mut acc: Option<(f64, f64)> = None;
+                for &x in &s[start..end] {
+                    let v = x as f64;
+                    if nd_f.is_some_and(|nd| v == nd) {
+                        continue;
+                    }
+                    acc = Some(match acc {
+                        None => (v, v),
+                        Some((a, b)) => (a.min(v), b.max(v)),
+                    });
+                }
+                acc
+            });
+            partials.into_iter().flatten().reduce(|(a0, b0), (a1, b1)| (a0.min(a1), b0.max(b1)))
+        }
+        super::BandView::F32(s) => {
+            let nd_f = nodata.filter(|&nd| !nd.is_nan() && (nd as f32) as f64 == nd).map(|nd| nd as f32);
+            let partials: Vec<(f32, f32)> = crate::par::map_range(nchunks, |ci| {
+                let start = ci * chunk;
+                let end = (start + chunk).min(n);
+                let (mut lo, mut hi) = (f32::NAN, f32::NAN);
+                if let Some(nd) = nd_f {
+                    for &x in &s[start..end] {
+                        if x != nd {
+                            lo = lo.min(x);
+                            hi = hi.max(x);
+                        }
+                    }
+                } else {
+                    for &x in &s[start..end] {
+                        lo = lo.min(x);
+                        hi = hi.max(x);
+                    }
+                }
+                (lo, hi)
+            });
+            let (mut lo, mut hi) = (f32::NAN, f32::NAN);
+            for (a, b) in partials {
+                lo = lo.min(a);
+                hi = hi.max(b);
+            }
+            (!lo.is_nan()).then_some((lo as f64, hi as f64))
+        }
+        super::BandView::F64(s) => {
+            let nd_f = nodata.filter(|&nd| !nd.is_nan());
+            let partials: Vec<(f64, f64)> = crate::par::map_range(nchunks, |ci| {
+                let start = ci * chunk;
+                let end = (start + chunk).min(n);
+                let (mut lo, mut hi) = (f64::NAN, f64::NAN);
+                if let Some(nd) = nd_f {
+                    for &x in &s[start..end] {
+                        if x != nd {
+                            lo = lo.min(x);
+                            hi = hi.max(x);
+                        }
+                    }
+                } else {
+                    for &x in &s[start..end] {
+                        lo = lo.min(x);
+                        hi = hi.max(x);
+                    }
+                }
+                (lo, hi)
+            });
+            let (mut lo, mut hi) = (f64::NAN, f64::NAN);
+            for (a, b) in partials {
+                lo = lo.min(a);
+                hi = hi.max(b);
+            }
+            (!lo.is_nan()).then_some((lo, hi))
+        }
+    }
 }
 
 /// GDAL's `FixSrcDstWindow()`: clamps the source window to the raster and shrinks the destination
@@ -1884,5 +2110,477 @@ mod tests {
                 assert_eq!(out.raster.data.to_f64_vec(), copied, "{m:?} {window:?}");
             }
         }
+    }
+
+    /// IEEE-754 torture corpus covering ties half away from zero, `next_down(0.5)`, `±2^52 ± 0.5`,
+    /// `±2^52 + 1`, quiet/signaling/negative NaNs, `±0.0`, `±inf`, subnormals, and out-of-range clamps.
+    fn edge_f64_corpus() -> Vec<f64> {
+        let two52 = (1u64 << 52) as f64;
+        let two53 = (1u64 << 53) as f64;
+        vec![
+            0.0,
+            -0.0,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::from_bits(0x000f_ffff_ffff_ffff),
+            -f64::from_bits(0x000f_ffff_ffff_ffff),
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(0x3fdf_ffff_ffff_ffff),  // 0.5 - 2^-54 (next_down(0.5))
+            -f64::from_bits(0x3fdf_ffff_ffff_ffff), // -(0.5 - 2^-54)
+            0.5,
+            -0.5,
+            f64::from_bits(0x3fe0_0000_0000_0001), // next_up(0.5)
+            -f64::from_bits(0x3fe0_0000_0000_0001),
+            0.9999999999999999,
+            -0.9999999999999999,
+            1.0,
+            -1.0,
+            1.4999999999999998,
+            -1.4999999999999998,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            3.5,
+            -3.5,
+            127.0,
+            127.49999999999999,
+            127.5,
+            -128.0,
+            -128.5,
+            254.5,
+            255.0,
+            255.5,
+            300.0,
+            -300.0,
+            32766.5,
+            32767.0,
+            32767.5,
+            -32768.0,
+            -32768.5,
+            65534.5,
+            65535.0,
+            65535.5,
+            100_000.0,
+            -100_000.0,
+            2_147_483_647.0,
+            2_147_483_647.5,
+            -2_147_483_648.0,
+            -2_147_483_648.5,
+            4_294_967_294.5,
+            4_294_967_295.0,
+            4_294_967_295.5,
+            5_000_000_000.0,
+            -5_000_000_000.0,
+            two52 - 1.5,
+            two52 - 1.0,
+            two52 - 0.5,
+            two52,
+            two52 + 1.0,
+            two52 + 2.0,
+            -(two52 - 0.5),
+            -two52,
+            -(two52 + 1.0),
+            two53 - 1.0,
+            two53,
+            two53 + 2.0,
+            -two53,
+            9_223_372_036_854_775_808.0,
+            -9_223_372_036_854_775_808.0,
+            18_446_744_073_709_551_616.0,
+            1e30,
+            -1e30,
+            f64::MAX,
+            f64::MIN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7ff0_0000_0000_0001), // signaling NaN
+            f64::from_bits(0xfff8_0000_0000_1234), // negative quiet NaN
+            -9999.0,
+        ]
+    }
+
+    fn edge_f32_corpus() -> Vec<f32> {
+        let two23 = (1u32 << 23) as f32;
+        vec![
+            0.0,
+            -0.0,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(0x3eff_ffff), // next_down(0.5f32)
+            -f32::from_bits(0x3eff_ffff),
+            0.5,
+            -0.5,
+            f32::from_bits(0x3f00_0001), // next_up(0.5f32)
+            -f32::from_bits(0x3f00_0001),
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            3.5,
+            -3.5,
+            127.5,
+            -128.5,
+            255.0,
+            255.5,
+            32767.0,
+            32767.5,
+            -32768.0,
+            -32768.5,
+            65535.0,
+            65535.5,
+            two23 - 0.5,
+            two23,
+            two23 + 1.0,
+            -(two23 - 0.5),
+            -two23,
+            2_147_483_648.0,
+            -2_147_483_648.0,
+            4_294_967_296.0,
+            1e20,
+            -1e20,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7f80_0001), // signaling NaN
+            f32::from_bits(0xffc0_1234), // negative quiet NaN
+            -9999.0,
+        ]
+    }
+
+    fn raster_data_raw_bytes(data: &RasterData) -> Vec<u8> {
+        let mut out = Vec::new();
+        crate::pixel::with_data!(data, v => {
+            out.resize(std::mem::size_of_val(v.as_slice()), 0);
+            crate::pixel::Pixel::put_le_slice(v, &mut out);
+        });
+        out
+    }
+
+    #[test]
+    fn avx2_and_scalar_f64_in_place_round_have_zero_bit_diffs() {
+        let corpus = edge_f64_corpus();
+        let types = [
+            DataType::U8,
+            DataType::I8,
+            DataType::U16,
+            DataType::I16,
+            DataType::U32,
+            DataType::I32,
+            DataType::U64,
+            DataType::I64,
+            DataType::F32,
+            DataType::F64,
+        ];
+        for dt in types {
+            for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, corpus.len()] {
+                let input = &corpus[..len];
+                // Compare convert_f64_slice_in_place_scalar vs convert_value and vs AVX2.
+                let mut scalar_c = input.to_vec();
+                super::super::convert_f64_slice_in_place_scalar(&mut scalar_c, dt);
+                for (i, (&x, &got)) in input.iter().zip(&scalar_c).enumerate() {
+                    let want = convert_value(x, dt);
+                    if dt == DataType::F32 || dt == DataType::F64 {
+                        assert!(want.is_nan() && got.is_nan() || want.to_bits() == got.to_bits(), "convert scalar {dt:?}[{i}] x={x:?}");
+                    } else {
+                        assert_eq!(got.to_bits(), want.to_bits(), "convert scalar {dt:?}[{i}] x={x:?} ({got:?} vs {want:?})");
+                    }
+                }
+                let mut scalar_w = input.to_vec();
+                super::super::warp_round_f64_slice_in_place_scalar(&mut scalar_w, dt);
+                for (i, (&x, &got)) in input.iter().zip(&scalar_w).enumerate() {
+                    let want = super::super::warp_round(x, dt);
+                    if dt == DataType::F32 || dt == DataType::F64 {
+                        assert!(want.is_nan() && got.is_nan() || want.to_bits() == got.to_bits(), "warp scalar {dt:?}[{i}] x={x:?}");
+                    } else {
+                        assert_eq!(got.to_bits(), want.to_bits(), "warp scalar {dt:?}[{i}] x={x:?} ({got:?} vs {want:?})");
+                    }
+                }
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut avx_c = input.to_vec();
+                    // SAFETY: CPU feature checked above.
+                    unsafe { super::super::convert_f64_slice_in_place_avx2(&mut avx_c, dt) };
+                    for (i, (&a, &b)) in avx_c.iter().zip(&scalar_c).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "convert avx2 vs scalar {dt:?} len={len}[{i}] in={:?}", input[i]);
+                    }
+                    let mut avx_w = input.to_vec();
+                    // SAFETY: CPU feature checked above.
+                    unsafe { super::super::warp_round_f64_slice_in_place_avx2(&mut avx_w, dt) };
+                    for (i, (&a, &b)) in avx_w.iter().zip(&scalar_w).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "warp avx2 vs scalar {dt:?} len={len}[{i}] in={:?}", input[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_and_scalar_typed_conversions_have_zero_bit_diffs() {
+        let corpus_f64 = edge_f64_corpus();
+        let corpus_f32 = edge_f32_corpus();
+        let all_dst = [
+            DataType::U8,
+            DataType::I8,
+            DataType::U16,
+            DataType::I16,
+            DataType::U32,
+            DataType::I32,
+            DataType::U64,
+            DataType::I64,
+            DataType::F32,
+            DataType::F64,
+        ];
+        // 1. convert_slice_f64_to_typed & warp_round_slice_f64_to_typed across lengths & dst types.
+        for dst_dt in all_dst {
+            for len in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, corpus_f64.len()] {
+                let src = &corpus_f64[..len];
+                let mut sc = RasterData::new_filled(dst_dt, len, 0.0);
+                super::super::convert_slice_f64_to_typed_scalar(src, super::super::BandViewMut::from_raster_data(&mut sc, 0..len));
+                let mut sw = RasterData::new_filled(dst_dt, len, 0.0);
+                super::super::warp_round_slice_f64_to_typed_scalar(src, super::super::BandViewMut::from_raster_data(&mut sw, 0..len));
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut ac = RasterData::new_filled(dst_dt, len, 0.0);
+                    // SAFETY: CPU feature checked above.
+                    unsafe {
+                        super::super::convert_slice_f64_to_typed_avx2(src, super::super::BandViewMut::from_raster_data(&mut ac, 0..len));
+                    }
+                    assert_eq!(raster_data_raw_bytes(&ac), raster_data_raw_bytes(&sc), "convert_slice_f64_to_typed {dst_dt:?} len={len}");
+                    let mut aw = RasterData::new_filled(dst_dt, len, 0.0);
+                    // SAFETY: CPU feature checked above.
+                    unsafe {
+                        super::super::warp_round_slice_f64_to_typed_avx2(src, super::super::BandViewMut::from_raster_data(&mut aw, 0..len));
+                    }
+                    assert_eq!(
+                        raster_data_raw_bytes(&aw),
+                        raster_data_raw_bytes(&sw),
+                        "warp_round_slice_f64_to_typed {dst_dt:?} len={len}"
+                    );
+                }
+            }
+        }
+        // 2. scale_and_convert_slice across F32 -> all_dst and F64 -> all_dst with scales & nodatas.
+        let scales = [
+            super::super::SliceScale::None,
+            super::super::SliceScale::Linear { ratio: 65535.0 / 1000.0, offset: 3276.75, float_working: false },
+            super::super::SliceScale::Linear { ratio: 65535.0 / 1000.0, offset: 3276.75, float_working: true },
+            super::super::SliceScale::Linear { ratio: -1.37, offset: 128.5, float_working: false },
+            super::super::SliceScale::Exponent { smin: -100.0, smax: 100.0, dmin: 0.0, dmax: 65535.0, exponent: 0.5, float_working: false },
+        ];
+        let nodatas = [None, Some(-9999.0), Some(0.0), Some(f64::NAN), Some(f64::NEG_INFINITY), Some(1.000_000_000_000_1)];
+        for &scale in &scales {
+            for &nd in &nodatas {
+                for dst_dt in all_dst {
+                    let fill = convert_value(nd.unwrap_or(7.0), dst_dt);
+                    // F32 -> dst_dt
+                    let n32 = corpus_f32.len();
+                    let mut sc = RasterData::new_filled(dst_dt, n32, 0.0);
+                    super::super::scale_and_convert_slice_scalar(
+                        super::super::BandView::F32(&corpus_f32),
+                        super::super::BandViewMut::from_raster_data(&mut sc, 0..n32),
+                        scale,
+                        nd,
+                        fill,
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        let mut ac = RasterData::new_filled(dst_dt, n32, 0.0);
+                        // SAFETY: CPU feature checked above.
+                        unsafe {
+                            super::super::scale_and_convert_slice_avx2(
+                                super::super::BandView::F32(&corpus_f32),
+                                super::super::BandViewMut::from_raster_data(&mut ac, 0..n32),
+                                scale,
+                                nd,
+                                fill,
+                            );
+                        }
+                        assert_eq!(
+                            raster_data_raw_bytes(&ac),
+                            raster_data_raw_bytes(&sc),
+                            "scale_and_convert F32->{dst_dt:?} scale={scale:?} nd={nd:?}"
+                        );
+                    }
+                    // F64 -> dst_dt
+                    let n64 = corpus_f64.len();
+                    let mut sc64 = RasterData::new_filled(dst_dt, n64, 0.0);
+                    super::super::scale_and_convert_slice_scalar(
+                        super::super::BandView::F64(&corpus_f64),
+                        super::super::BandViewMut::from_raster_data(&mut sc64, 0..n64),
+                        scale,
+                        nd,
+                        fill,
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        let mut ac64 = RasterData::new_filled(dst_dt, n64, 0.0);
+                        // SAFETY: CPU feature checked above.
+                        unsafe {
+                            super::super::scale_and_convert_slice_avx2(
+                                super::super::BandView::F64(&corpus_f64),
+                                super::super::BandViewMut::from_raster_data(&mut ac64, 0..n64),
+                                scale,
+                                nd,
+                                fill,
+                            );
+                        }
+                        assert_eq!(
+                            raster_data_raw_bytes(&ac64),
+                            raster_data_raw_bytes(&sc64),
+                            "scale_and_convert F64->{dst_dt:?} scale={scale:?} nd={nd:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn valid_mask_and_min_max_match_scalar_reference_across_all_types() {
+        let u8s = [0u8, 1, 127, 255];
+        let i8s = [i8::MIN, -1, 0, i8::MAX];
+        let u16s = [0u16, 1, 32768, u16::MAX];
+        let i16s = [i16::MIN, -9999, 0, i16::MAX];
+        let u32s = [0u32, 1, 1 << 24, u32::MAX];
+        let i32s = [i32::MIN, -9999, 0, i32::MAX];
+        let u64s = [0u64, 1, (1u64 << 53) + 1, u64::MAX];
+        let i64s = [i64::MIN, -9999, 0, (1i64 << 53) + 1, i64::MAX];
+        let f32s = edge_f32_corpus();
+        let f64s = edge_f64_corpus();
+        let views = [
+            super::super::BandView::U8(&u8s),
+            super::super::BandView::I8(&i8s),
+            super::super::BandView::U16(&u16s),
+            super::super::BandView::I16(&i16s),
+            super::super::BandView::U32(&u32s),
+            super::super::BandView::I32(&i32s),
+            super::super::BandView::U64(&u64s),
+            super::super::BandView::I64(&i64s),
+            super::super::BandView::F32(&f32s),
+            super::super::BandView::F64(&f64s),
+        ];
+        let nodatas = [
+            0.0,
+            -0.0,
+            -9999.0,
+            0.5,
+            255.0,
+            -128.0,
+            1e30,
+            f64::NAN,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            1.000_000_000_000_1,
+            18_446_744_073_709_551_616.0,
+        ];
+        for v in views {
+            for &nd in &nodatas {
+                let fast_mask = v.valid_mask(nd);
+                let ref_mask: Vec<bool> = (0..v.len()).map(|i| !super::super::is_nodata(v.get(i), nd)).collect();
+                assert_eq!(fast_mask, ref_mask, "valid_mask nd={nd:?}");
+                let fast_mm = min_max(v, Some(nd));
+                let ref_mm = {
+                    let mut it = (0..v.len()).map(|i| (i, v.get(i))).filter(|(i, x)| !x.is_nan() && ref_mask[*i]).map(|(_, x)| x);
+                    it.next().map(|first| it.fold((first, first), |(a, b), x| (a.min(x), b.max(x))))
+                };
+                assert_eq!(fast_mm, ref_mm, "min_max nd={nd:?}");
+            }
+            let fast_mm_none = min_max(v, None);
+            let ref_mm_none = {
+                let mut it = (0..v.len()).map(|i| v.get(i)).filter(|x| !x.is_nan());
+                it.next().map(|first| it.fold((first, first), |(a, b), x| (a.min(x), b.max(x))))
+            };
+            assert_eq!(fast_mm_none, ref_mm_none, "min_max None");
+        }
+        // All-nodata / all-NaN returns None.
+        let nans = [f32::NAN; 17];
+        assert_eq!(min_max(super::super::BandView::F32(&nans), None), None);
+        let all_nd = [-9999.0f32; 17];
+        assert_eq!(min_max(super::super::BandView::F32(&all_nd), Some(-9999.0)), None);
+    }
+
+    #[test]
+    fn translate_end_to_end_scale_and_nodata_matches_scalar_reference() {
+        let corpus = edge_f32_corpus();
+        let cols = 16;
+        let rows = 8;
+        let n = cols * rows;
+        let pixels: Vec<f32> = (0..n).map(|i| corpus[i % corpus.len()]).collect();
+        let cfg = RasterConfig {
+            cols,
+            rows,
+            bands: 1,
+            x_min: 0.0,
+            y_min: 0.0,
+            cell_size: 1.0,
+            cell_size_y: Some(1.0),
+            nodata: -9999.0,
+            data_type: DataType::F32,
+            crs: wbraster::CrsInfo::from_epsg(32610),
+            metadata: vec![],
+        };
+        let src = RasterDataset::new(Raster::from_data_native(cfg, RasterData::F32(pixels.clone())).unwrap(), true);
+        // 1. Full band F32 -> U16 with --scale (explicit range) and nodata.
+        let opts_u16 = TranslateOptions {
+            output_type: Some(DataType::U16),
+            scale: Some(Scale { src: Some((-100.0, 100.0)), dst: Some((0.0, 65535.0)) }),
+            assign_nodata: Some(Some(65535.0)),
+            ..Default::default()
+        };
+        let out_u16 = translate(&src, &opts_u16).unwrap();
+        let ratio = 65535.0 / 200.0;
+        let offset = 0.0 - (-100.0) * ratio;
+        let expected_u16: Vec<u16> = pixels
+            .iter()
+            .map(|&p| {
+                let v = p as f64;
+                if v == -9999.0 {
+                    65535u16
+                } else {
+                    let s = (v * ratio + offset) as f32 as f64;
+                    convert_value(s, DataType::U16) as u16
+                }
+            })
+            .collect();
+        let RasterData::U16(got_u16) = &out_u16.raster.data else { panic!("expected U16") };
+        assert_eq!(got_u16, &expected_u16);
+
+        // 2. Full band F32 -> I16 without scaling (nearest copies nodata through convert_value).
+        let opts_i16 = TranslateOptions { output_type: Some(DataType::I16), ..Default::default() };
+        let out_i16 = translate(&src, &opts_i16).unwrap();
+        let expected_i16: Vec<i16> = pixels.iter().map(|&p| convert_value(p as f64, DataType::I16) as i16).collect();
+        let RasterData::I16(got_i16) = &out_i16.raster.data else { panic!("expected I16") };
+        assert_eq!(got_i16, &expected_i16);
+
+        // 3. Subwindow PlainCopy with nodata + scale.
+        let opts_win = TranslateOptions {
+            src_win: Some((3.0, 2.0, 7.0, 4.0)),
+            output_type: Some(DataType::U16),
+            scale: Some(Scale { src: Some((-100.0, 100.0)), dst: Some((0.0, 65535.0)) }),
+            assign_nodata: Some(Some(0.0)),
+            ..Default::default()
+        };
+        let out_win = translate(&src, &opts_win).unwrap();
+        let mut expected_win = Vec::with_capacity(28);
+        for r in 2..6 {
+            for c in 3..10 {
+                let v = pixels[r * cols + c] as f64;
+                if v == -9999.0 {
+                    expected_win.push(0u16);
+                } else {
+                    let s = (v * ratio + offset) as f32 as f64;
+                    expected_win.push(convert_value(s, DataType::U16) as u16);
+                }
+            }
+        }
+        let RasterData::U16(got_win) = &out_win.raster.data else { panic!("expected U16") };
+        assert_eq!(got_win, &expected_win);
     }
 }
