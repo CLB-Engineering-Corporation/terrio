@@ -794,8 +794,13 @@ struct TileRect {
 /// snake traversal (`O(k)` updates and `O(1)` rank query per pixel, zero `O(k^2)` scan).
 fn filter_median_tiled(pass: &Pass<'_>, c: f64) -> Vec<f32> {
     const TILE_W: usize = 128;
+    const MAX_TILE_H: usize = 64;
+    const MAX_RADIUS: usize = 63; // k <= 127 => radius <= 63
+    // Enforce that the extended tile `(TILE_W + 2*r) * (MAX_TILE_H + 2*r)` strictly fits in `u16`
+    // (leaving `u16::MAX` as sentinel): `(128 + 126) * (64 + 126) = 48,260 < 65,535`.
+    const _: () = assert!((TILE_W + 2 * MAX_RADIUS) * (MAX_TILE_H + 2 * MAX_RADIUS) < u16::MAX as usize);
     let (width, height) = (pass.width, pass.height);
-    let tile_h = (height / (crate::par::threads() * 4).max(1)).clamp(16, 64).min(height);
+    let tile_h = (height / (crate::par::threads() * 4).max(1)).clamp(16, MAX_TILE_H).min(height);
     let mut output = vec![0f32; width * height];
     crate::par::chunks_mut(&mut output, width * tile_h, |band_idx, band_out| {
         let y0 = band_idx * tile_h;
@@ -1838,7 +1843,7 @@ mod tests {
 
     #[test]
     fn fast_median_single_thread_matches_multi_thread_across_tiles() {
-        // 300 x 140 spans >1 horizontal tile (TILE_W=256) and multiple row bands.
+        // 300 x 140 spans >2 horizontal tiles (TILE_W=128) and multiple row bands.
         let (w, h) = (300usize, 140usize);
         let mut seed = 42u64;
         let src: Vec<f32> = (0..w * h)

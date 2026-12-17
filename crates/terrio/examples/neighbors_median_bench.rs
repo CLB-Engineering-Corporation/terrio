@@ -7,7 +7,7 @@
 //!
 //! ```sh
 //! cargo run --release -p terrio --no-default-features --features geotiff --example neighbors_median_bench -- \
-//!     --size 4096 --threads 8 --iters 1
+//!     --size 4096 --threads 8 --iters 3
 //! ```
 
 use std::time::Instant;
@@ -125,7 +125,7 @@ fn synthetic_dem(width: usize, height: usize) -> Vec<f32> {
 fn main() -> terrio::Result<()> {
     let mut size = 4096usize;
     let mut threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let mut iters = 1usize;
+    let mut iters = 3usize;
     let mut kernels = vec![3usize, 5, 9, 15, 31];
 
     let args: Vec<String> = std::env::args().collect();
