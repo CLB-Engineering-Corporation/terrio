@@ -2735,6 +2735,7 @@ impl<'a, T> Samples<'a, T> {
 struct ChunkScratch {
     lzw: Option<super::tiff_lzw::Encoder>,
     raw: Vec<u8>,
+    pred_tmp: Vec<u8>,
 }
 
 /// How an image's chunks are cut, predicted, packed and compressed: everything about them but
@@ -2815,7 +2816,7 @@ impl<'a> ChunkEncoder<'a> {
             }
             return self.compression.compress_reusing(packed, &info, self.codec, &mut scratch.lzw);
         }
-        apply_predictor(&mut scratch.raw, layout.predictor, chunk_w * chunk_spp, chunk_spp, size);
+        apply_predictor_with_tmp(&mut scratch.raw, layout.predictor, chunk_w * chunk_spp, chunk_spp, size, &mut scratch.pred_tmp);
         if matches!(self.compression, Compression::None | Compression::Jxl | Compression::WebP) {
             let owned = std::mem::take(&mut scratch.raw);
             self.compression.compress(owned, &info, self.codec)
@@ -2825,16 +2826,37 @@ impl<'a> ChunkEncoder<'a> {
     }
 }
 
-// Applies a TIFF predictor to the little-endian rows of a chunk, as libtiff does: 2 differences
+/// Applies a TIFF predictor to the little-endian rows of a chunk, as libtiff does: 2 differences
 /// each sample with the previous pixel's (as unsigned integers of the sample size, wrapping); 3
 /// splits each row's samples into byte planes, most significant first, then differences each
 /// byte with the one `stride` bytes before.
 fn apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: usize, size: usize) {
+    let mut tmp = Vec::new();
+    apply_predictor_with_tmp(buf, predictor, row_samples, stride, size, &mut tmp);
+}
+
+fn apply_predictor_with_tmp(buf: &mut [u8], predictor: u16, row_samples: usize, stride: usize, size: usize, tmp: &mut Vec<u8>) {
     let row_len = row_samples * size;
     if predictor < 2 || row_len == 0 {
         return;
     }
-    let mut tmp = if predictor == 3 { vec![0u8; row_len] } else { Vec::new() };
+    #[cfg(target_arch = "x86_64")]
+    if super::gdal_overview::avx2_enabled() && stride > 0 {
+        // SAFETY: `avx2_enabled()` verified AVX2 CPU support via `is_x86_feature_detected!("avx2")`.
+        unsafe { apply_predictor_avx2(buf, predictor, row_samples, stride, size, tmp) };
+        return;
+    }
+    apply_predictor_scalar(buf, predictor, row_samples, stride, size, tmp);
+}
+
+fn apply_predictor_scalar(buf: &mut [u8], predictor: u16, row_samples: usize, stride: usize, size: usize, tmp: &mut Vec<u8>) {
+    let row_len = row_samples * size;
+    if predictor < 2 || row_len == 0 {
+        return;
+    }
+    if predictor == 3 && tmp.len() < row_len {
+        tmp.resize(row_len, 0);
+    }
     for row in buf.chunks_exact_mut(row_len) {
         if predictor == 2 {
             macro_rules! diff {
@@ -2854,16 +2876,163 @@ fn apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: u
                 _ => diff!(u64),
             }
         } else {
-            tmp.copy_from_slice(row);
+            let tmp_row = &mut tmp[..row_len];
+            tmp_row.copy_from_slice(row);
             for i in 0..row_samples {
                 for b in 0..size {
                     // Little-endian bytes: byte `b` is the (size - 1 - b)th most significant.
-                    row[(size - b - 1) * row_samples + i] = tmp[size * i + b];
+                    row[(size - b - 1) * row_samples + i] = tmp_row[size * i + b];
                 }
             }
             for i in (stride..row_len).rev() {
                 row[i] = row[i].wrapping_sub(row[i - stride]);
             }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_predictor_avx2(buf: &mut [u8], predictor: u16, row_samples: usize, stride: usize, size: usize, tmp: &mut Vec<u8>) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_permutevar8x32_epi32, _mm256_setr_epi8, _mm256_setr_epi32,
+        _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_sub_epi16, _mm256_sub_epi32, _mm256_sub_epi64,
+        _mm256_unpackhi_epi64, _mm256_unpacklo_epi64,
+    };
+
+    let row_len = row_samples * size;
+    if predictor < 2 || row_len == 0 {
+        return;
+    }
+    if predictor == 2 {
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            apply_predictor_scalar(buf, predictor, row_samples, stride, size, tmp);
+            return;
+        }
+        let bstride = stride.saturating_mul(size);
+        for row in buf.chunks_exact_mut(row_len) {
+            let ptr = row.as_mut_ptr();
+            let mut end = row_len;
+            // Reverse 32-byte blocks: both loads happen before the store, so overlapping
+            // `[cur_off - bstride .. +32]` and `[cur_off .. +32]` (when `bstride < 32`)
+            // always read unmodified input bytes for every `stride >= 1`.
+            while end >= bstride.saturating_add(32) {
+                let cur_off = end - 32;
+                let prev_off = cur_off - bstride;
+                // SAFETY: `prev_off + 32 <= cur_off + 32 == end <= row_len`, all in bounds of `row`.
+                unsafe {
+                    let cur = _mm256_loadu_si256(ptr.add(cur_off).cast::<__m256i>());
+                    let prev = _mm256_loadu_si256(ptr.add(prev_off).cast::<__m256i>());
+                    let diff = match size {
+                        1 => _mm256_sub_epi8(cur, prev),
+                        2 => _mm256_sub_epi16(cur, prev),
+                        4 => _mm256_sub_epi32(cur, prev),
+                        _ => _mm256_sub_epi64(cur, prev),
+                    };
+                    _mm256_storeu_si256(ptr.add(cur_off).cast::<__m256i>(), diff);
+                }
+                end = cur_off;
+            }
+            let tail_samples = end / size;
+            macro_rules! diff_tail {
+                ($t:ty) => {{
+                    const N: usize = std::mem::size_of::<$t>();
+                    for i in (stride..tail_samples).rev() {
+                        let cur = <$t>::from_le_bytes(row[i * N..(i + 1) * N].try_into().unwrap_or_default());
+                        let prev = <$t>::from_le_bytes(row[(i - stride) * N..(i - stride + 1) * N].try_into().unwrap_or_default());
+                        row[i * N..(i + 1) * N].copy_from_slice(&cur.wrapping_sub(prev).to_le_bytes());
+                    }
+                }};
+            }
+            match size {
+                1 => diff_tail!(u8),
+                2 => diff_tail!(u16),
+                4 => diff_tail!(u32),
+                _ => diff_tail!(u64),
+            }
+        }
+        return;
+    }
+
+    // Predictor 3: transpose `row -> tmp` (MSB-first byte planes), then forward-diff `tmp -> row`.
+    if tmp.len() < row_len {
+        tmp.resize(row_len, 0);
+    }
+    let tmp_row = &mut tmp[..row_len];
+    let shuf4 =
+        _mm256_setr_epi8(3, 7, 11, 15, 2, 6, 10, 14, 1, 5, 9, 13, 0, 4, 8, 12, 3, 7, 11, 15, 2, 6, 10, 14, 1, 5, 9, 13, 0, 4, 8, 12);
+    let perm4 = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+    for row in buf.chunks_exact_mut(row_len) {
+        if size == 4 {
+            let rptr = row.as_ptr();
+            let tptr = tmp_row.as_mut_ptr();
+            let mut i = 0usize;
+            while i + 32 <= row_samples {
+                // SAFETY: `4 * (i + 32) <= 4 * row_samples == row_len`, and each plane
+                // `[p * row_samples + i .. +32]` is within `tmp_row[..row_len]`.
+                unsafe {
+                    let v0 = _mm256_loadu_si256(rptr.add(i * 4).cast::<__m256i>());
+                    let v1 = _mm256_loadu_si256(rptr.add(i * 4 + 32).cast::<__m256i>());
+                    let v2 = _mm256_loadu_si256(rptr.add(i * 4 + 64).cast::<__m256i>());
+                    let v3 = _mm256_loadu_si256(rptr.add(i * 4 + 96).cast::<__m256i>());
+
+                    let q0 = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v0, shuf4), perm4);
+                    let q1 = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v1, shuf4), perm4);
+                    let q2 = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v2, shuf4), perm4);
+                    let q3 = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v3, shuf4), perm4);
+
+                    let t0 = _mm256_unpacklo_epi64(q0, q1);
+                    let t1 = _mm256_unpackhi_epi64(q0, q1);
+                    let t2 = _mm256_unpacklo_epi64(q2, q3);
+                    let t3 = _mm256_unpackhi_epi64(q2, q3);
+
+                    let p0 = _mm256_permute2x128_si256::<0x20>(t0, t2);
+                    let p1 = _mm256_permute2x128_si256::<0x20>(t1, t3);
+                    let p2 = _mm256_permute2x128_si256::<0x31>(t0, t2);
+                    let p3 = _mm256_permute2x128_si256::<0x31>(t1, t3);
+
+                    _mm256_storeu_si256(tptr.add(i).cast::<__m256i>(), p0);
+                    _mm256_storeu_si256(tptr.add(row_samples + i).cast::<__m256i>(), p1);
+                    _mm256_storeu_si256(tptr.add(2 * row_samples + i).cast::<__m256i>(), p2);
+                    _mm256_storeu_si256(tptr.add(3 * row_samples + i).cast::<__m256i>(), p3);
+                }
+                i += 32;
+            }
+            while i < row_samples {
+                tmp_row[i] = row[4 * i + 3];
+                tmp_row[row_samples + i] = row[4 * i + 2];
+                tmp_row[2 * row_samples + i] = row[4 * i + 1];
+                tmp_row[3 * row_samples + i] = row[4 * i];
+                i += 1;
+            }
+        } else {
+            for i in 0..row_samples {
+                for b in 0..size {
+                    tmp_row[(size - b - 1) * row_samples + i] = row[size * i + b];
+                }
+            }
+        }
+
+        // Forward byte-differencing from disjoint `tmp_row` into `row` is mathematically
+        // identical to reverse in-place differencing and avoids an extra full-row copy.
+        let head = stride.min(row_len);
+        row[..head].copy_from_slice(&tmp_row[..head]);
+        let mut off = head;
+        let tptr = tmp_row.as_ptr();
+        let rptr = row.as_mut_ptr();
+        while off + 32 <= row_len {
+            // SAFETY: `off >= stride`, `off + 32 <= row_len`, and `tmp_row` / `row` are disjoint.
+            unsafe {
+                let cur = _mm256_loadu_si256(tptr.add(off).cast::<__m256i>());
+                let prev = _mm256_loadu_si256(tptr.add(off - stride).cast::<__m256i>());
+                _mm256_storeu_si256(rptr.add(off).cast::<__m256i>(), _mm256_sub_epi8(cur, prev));
+            }
+            off += 32;
+        }
+        while off < row_len {
+            row[off] = tmp_row[off].wrapping_sub(tmp_row[off - stride]);
+            off += 1;
         }
     }
 }
@@ -3844,6 +4013,23 @@ impl TileEncoder {
         let mut scratch = ChunkScratch::default();
         let chunks = (0..self.planes).map(|plane| encoder.encode(src, plane, 0, 0, &mut scratch)).collect::<Result<Vec<_>>>()?;
         Ok(CompressedTile { writer: self.writer, col, row, chunks, clipped_bits: encoder.clipped_bits() })
+    }
+
+    #[doc(hidden)]
+    pub fn bench_apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: usize, size: usize) {
+        apply_predictor(buf, predictor, row_samples, stride, size);
+    }
+
+    #[doc(hidden)]
+    pub fn bench_avx2_enabled() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            super::gdal_overview::avx2_enabled()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
     }
 }
 
@@ -9757,6 +9943,94 @@ following conditions:
         let mut f: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
         apply_predictor(&mut f, 3, 2, 1, 4);
         assert_eq!(f, vec![0x3f, 0x01, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn predictor_avx2_matches_scalar_byte_for_byte() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut widths: Vec<usize> = (0..=139).collect();
+        widths.extend([255, 256, 257, 512, 1024]);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // Predictor 2 across sizes 1, 2, 4, 8 and strides 1..=5, multi-row chunks.
+        let mut tmp_s = Vec::new();
+        let mut tmp_a = Vec::new();
+        for &size in &[1usize, 2, 4, 8] {
+            for stride in 1..=5usize {
+                for &w in &widths {
+                    let rows = if w <= 139 { 3 } else { 2 };
+                    let row_samples = w * stride;
+                    let len = rows * row_samples * size;
+                    let mut input = vec![0u8; len];
+                    for (idx, b) in input.iter_mut().enumerate() {
+                        *b = match idx % 19 {
+                            0 => 0x00,
+                            1 => 0xFF,
+                            2 => 0x80,
+                            3 => 0x7F,
+                            _ => (next_u64() & 0xFF) as u8,
+                        };
+                    }
+                    let mut scalar_buf = input.clone();
+                    let mut avx2_buf = input.clone();
+                    apply_predictor_scalar(&mut scalar_buf, 2, row_samples, stride, size, &mut tmp_s);
+                    // SAFETY: `is_x86_feature_detected!("avx2")` was checked above.
+                    unsafe { apply_predictor_avx2(&mut avx2_buf, 2, row_samples, stride, size, &mut tmp_a) };
+                    assert_eq!(avx2_buf, scalar_buf, "pred2 mismatch: size={size}, stride={stride}, w={w}");
+                }
+            }
+        }
+
+        // Predictor 3 across sizes 2, 4, 8 and strides 1..=5 with adversarial float bit patterns.
+        let special_f32: [f32; 12] = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -9999.0,
+        ];
+        for &size in &[2usize, 4, 8] {
+            for stride in 1..=5usize {
+                for &w in &widths {
+                    let rows = if w <= 139 { 3 } else { 2 };
+                    let row_samples = w * stride;
+                    let len = rows * row_samples * size;
+                    let mut input = vec![0u8; len];
+                    if size == 4 {
+                        for s in 0..rows * row_samples {
+                            let bits = if s % 13 < special_f32.len() { special_f32[s % 13].to_bits() } else { next_u64() as u32 };
+                            input[s * 4..(s + 1) * 4].copy_from_slice(&bits.to_le_bytes());
+                        }
+                    } else {
+                        for b in &mut input {
+                            *b = (next_u64() & 0xFF) as u8;
+                        }
+                    }
+                    let mut scalar_buf = input.clone();
+                    let mut avx2_buf = input.clone();
+                    apply_predictor_scalar(&mut scalar_buf, 3, row_samples, stride, size, &mut tmp_s);
+                    // SAFETY: `is_x86_feature_detected!("avx2")` was checked above.
+                    unsafe { apply_predictor_avx2(&mut avx2_buf, 3, row_samples, stride, size, &mut tmp_a) };
+                    assert_eq!(avx2_buf, scalar_buf, "pred3 mismatch: size={size}, stride={stride}, w={w}");
+                }
+            }
+        }
     }
 
     /// `SPARSE_OK` leaves out of a GeoTIFF, written whole or in rows, tiled or striped, by pixel
