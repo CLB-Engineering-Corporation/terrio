@@ -382,12 +382,14 @@ fn main() {
 
     let codecs = [
         Codec::DeflatePlain(1),
+        Codec::DeflatePlain(2),
         Codec::DeflatePlain(3),
         Codec::DeflatePlain(4),
         Codec::DeflatePlain(5),
         Codec::DeflatePlain(6),
         Codec::DeflatePlain(7),
         Codec::DeflateRows(1),
+        Codec::DeflateRows(2),
         Codec::DeflateRows(3),
         Codec::DeflateRows(4),
         Codec::DeflateRows(5),
