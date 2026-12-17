@@ -76,6 +76,8 @@ CRATE_BUILDS: dict[str, dict[str, object]] = {
             "--release",
             "--lib",
             "--",
+            "-C",
+            "codegen-units=1",
             "--emit=asm",
         ],
     },
@@ -89,10 +91,18 @@ CRATE_BUILDS: dict[str, dict[str, object]] = {
             "--release",
             "--lib",
             "--",
+            "-C",
+            "codegen-units=1",
             "--emit=asm",
         ],
     },
 }
+
+# Optional assembler encoding prefixes (`{vex}`, `{vex2}`, `{vex3}`, `{evex}`, `{rex}`, `{disp8}`, etc.).
+ENCODING_PREFIX_RE = re.compile(r"^(?:\{[a-z0-9_]+\}\s+)+", re.IGNORECASE)
+
+# CRT / libm FMA call targets lowered from `f32::mul_add` / `f64::mul_add` on non-FMA targets (e.g. SSE2).
+FMA_CALL_NAMES = frozenset({"fma", "fmaf", "libm::fma", "libm::fmaf"})
 
 # Exact x86-64 FMA instruction mnemonic pattern (FMA3 and FMA4, scalar & packed).
 FMA_MNEMONIC_RE = re.compile(
@@ -370,12 +380,13 @@ def parse_asm_functions(asm_path: Path) -> list[SymbolMetrics]:
             continue
 
         # Check for end of current function block.
+        # Do not terminate on `.section` alone, because COFF cold-path / EH section switches
+        # can appear inside a single function before `.seh_endproc` / `.Lfunc_end`.
         if cur is not None:
             if (
                 s == ".seh_endproc"
                 or s.startswith(".size ")
                 or s.startswith(".size\t")
-                or s.startswith(".section")
                 or s.startswith(".def ")
                 or s.startswith(".def\t")
                 or s.startswith(".Lfunc_end")
@@ -409,12 +420,15 @@ def parse_asm_functions(asm_path: Path) -> list[SymbolMetrics]:
         if s.endswith(":"):
             continue
 
-        # Strip inline comment.
+        # Strip inline comment and optional assembler encoding prefixes (`{vex}`, `{evex}`, etc.).
         code = re.split(r"\s(?:#|//|;)", s, maxsplit=1)[0].strip()
         if not code:
             continue
+        code_norm = ENCODING_PREFIX_RE.sub("", code).strip()
+        if not code_norm:
+            continue
 
-        parts = code.split(None, 1)
+        parts = code_norm.split(None, 1)
         mnemonic = parts[0].lower()
         operands = parts[1] if len(parts) > 1 else ""
 
@@ -439,7 +453,7 @@ def parse_asm_functions(asm_path: Path) -> list[SymbolMetrics]:
         if INLINE_SQRT_RE.match(mnemonic):
             cur.inline_sqrt_hits.append((lineno, code))
 
-        m_call = CALL_JMP_RE.match(code)
+        m_call = CALL_JMP_RE.match(code_norm)
         if m_call:
             target = m_call.group(1)
             if not target.startswith("."):
@@ -447,6 +461,8 @@ def parse_asm_functions(asm_path: Path) -> list[SymbolMetrics]:
                 math_name = is_math_call(target)
                 if math_name is not None:
                     cur.math_calls.append((lineno, code, math_name))
+                    if math_name in FMA_CALL_NAMES:
+                        cur.fma_hits.append((lineno, code))
 
     if cur is not None:
         flush_cur(n)
@@ -692,20 +708,24 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def find_asm_file(target_subdir: Path, crate_ident: str) -> Path:
+def find_asm_files(target_subdir: Path, crate_ident: str) -> list[Path]:
+    """Return ALL emitted `.s` files for `crate_ident` (covers both single-CGU and multi-CGU)."""
     deps_dir = target_subdir / "release" / "deps"
     if not deps_dir.is_dir():
         raise FileNotFoundError(f"Expected deps directory not found: {deps_dir}")
+    # Match both single-file `<crate>-<hash>.s` and per-CGU `<crate>-<hash>.<cgu>.rcgu.s`.
     candidates = sorted(
-        deps_dir.glob(f"{crate_ident}-*.s"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
+        p for p in deps_dir.glob(f"{crate_ident}-*.s") if p.is_file()
     )
     if not candidates:
         raise FileNotFoundError(
             f"No emitted `{crate_ident}-*.s` file found in {deps_dir}"
         )
-    return candidates[0]
+    # If multiple crate hashes exist from prior builds, keep only the newest hash prefix.
+    newest = max(candidates, key=lambda p: p.stat().st_mtime)
+    hash_prefix = newest.name.split(".", 1)[0]
+    selected = sorted(p for p in candidates if p.name.split(".", 1)[0] == hash_prefix)
+    return selected
 
 
 def run_build(
@@ -715,7 +735,7 @@ def run_build(
     repo_root: Path,
     jobs: str | None,
     retry_once: bool,
-) -> tuple[Path, float]:
+) -> tuple[list[Path], float]:
     spec = CRATE_BUILDS[crate_key]
     isa = ISA_TARGETS[isa_key]
     target_subdir = base_target_dir / isa["subdir"]
@@ -770,8 +790,8 @@ def run_build(
         )
         if proc.returncode == 0:
             elapsed = time.monotonic() - t0
-            asm_path = find_asm_file(target_subdir, str(spec["crate_ident"]))
-            return asm_path, elapsed
+            asm_paths = find_asm_files(target_subdir, str(spec["crate_ident"]))
+            return asm_paths, elapsed
         last_err = proc.stderr[-4000:] if proc.stderr else proc.stdout[-4000:]
         if attempt < attempts:
             print(
@@ -866,10 +886,22 @@ def summarize_group(
 def analyze_crate_asm(
     crate_key: str,
     isa_key: str,
-    asm_path: Path,
+    asm_paths: list[Path],
     specs: Iterable[KernelGroupSpec],
 ) -> dict[str, object]:
-    syms = parse_asm_functions(asm_path)
+    syms: list[SymbolMetrics] = []
+    combined_hash = hashlib.sha256()
+    asm_file_meta: list[dict[str, object]] = []
+    total_bytes = 0
+    for asm_path in asm_paths:
+        syms.extend(parse_asm_functions(asm_path))
+        file_sha = sha256_file(asm_path)
+        file_bytes = asm_path.stat().st_size
+        total_bytes += file_bytes
+        combined_hash.update(f"{asm_path.name}:{file_sha}\n".encode("utf-8"))
+        asm_file_meta.append(
+            {"path": str(asm_path), "bytes": file_bytes, "sha256": file_sha}
+        )
     whole_crate_fma = []
     whole_crate_rsqrt = []
     for s in syms:
@@ -904,13 +936,16 @@ def analyze_crate_asm(
                         if len(ops_round_callers[mname]) < 15 and s.short_name not in ops_round_callers[mname]:
                             ops_round_callers[mname].append(s.short_name)
 
-    crate_pass = all(g["status"] == "PASS" for g in group_reports)
+    # Hard crate-wide FMA-zero enforcement: BOTH named kernel groups AND the entire crate must have 0 FMA hits.
+    crate_pass = (len(whole_crate_fma) == 0) and all(g["status"] == "PASS" for g in group_reports)
     return {
         "crate": crate_key,
         "isa": isa_key,
-        "asm_file": str(asm_path),
-        "asm_bytes": asm_path.stat().st_size,
-        "asm_sha256": sha256_file(asm_path),
+        "asm_file": str(asm_paths[0]),
+        "asm_file_count": len(asm_paths),
+        "asm_files": asm_file_meta,
+        "asm_bytes": total_bytes,
+        "asm_sha256": asm_file_meta[0]["sha256"] if len(asm_file_meta) == 1 else combined_hash.hexdigest(),
         "total_functions": len(syms),
         "gate_pass": crate_pass,
         "whole_crate_fma_count": len(whole_crate_fma),
@@ -958,6 +993,14 @@ def print_summary(report: dict[str, object]) -> None:
                         print(
                             f"      L{site['line']} {site['symbol']}: `{site['insn']}` -> {site['source_hint']}"
                         )
+
+
+def _capture_stdout(cmd: list[str], cwd: Path) -> str:
+    try:
+        out = subprocess.check_output(cmd, cwd=cwd, text=True, stderr=subprocess.DEVNULL)
+        return out.strip()
+    except Exception:
+        return "unknown"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1014,8 +1057,10 @@ def main(argv: list[str] | None = None) -> int:
     specs = build_kernel_specs()
 
     report: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "repo_root": str(REPO_ROOT),
+        "git_head": _capture_stdout(["git", "rev-parse", "HEAD"], REPO_ROOT),
+        "rustc_version": _capture_stdout(["rustc", "-vV"], REPO_ROOT),
         "targets": {},
         "overall_pass": True,
     }
@@ -1028,13 +1073,13 @@ def main(argv: list[str] | None = None) -> int:
         }
         for crate_key in crates:
             if args.skip_build:
-                asm_path = find_asm_file(
+                asm_paths = find_asm_files(
                     base_target_dir / ISA_TARGETS[isa_key]["subdir"],
                     str(CRATE_BUILDS[crate_key]["crate_ident"]),
                 )
                 build_sec = 0.0
             else:
-                asm_path, build_sec = run_build(
+                asm_paths, build_sec = run_build(
                     crate_key=crate_key,
                     isa_key=isa_key,
                     base_target_dir=base_target_dir,
@@ -1042,7 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
                     jobs=args.jobs,
                     retry_once=args.retry_once,
                 )
-            cdata = analyze_crate_asm(crate_key, isa_key, asm_path, specs)
+            cdata = analyze_crate_asm(crate_key, isa_key, asm_paths, specs)
             cdata["build_seconds"] = round(build_sec, 2)
             isa_entry["crates"][crate_key] = cdata
             if not cdata["gate_pass"]:
