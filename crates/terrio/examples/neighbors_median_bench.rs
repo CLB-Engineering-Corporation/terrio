@@ -135,6 +135,7 @@ fn main() -> terrio::Result<()> {
             "--size" => {
                 i += 1;
                 size = args[i].parse().expect("valid --size");
+                assert!(size > 0, "--size must be at least 1");
             }
             "--threads" => {
                 i += 1;
@@ -143,6 +144,7 @@ fn main() -> terrio::Result<()> {
             "--iters" => {
                 i += 1;
                 iters = args[i].parse().expect("valid --iters");
+                assert!(iters > 0, "--iters must be at least 1");
             }
             "--kernels" => {
                 i += 1;
@@ -207,6 +209,7 @@ fn main() -> terrio::Result<()> {
             }
         }
 
+        assert_eq!(fast_out.len(), ref_out.len(), "output length mismatch for k={k}");
         let diffs = fast_out.iter().zip(&ref_out).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         let speedup = best_ref / best_fast;
         let mpx_s = (pixels / 1e6) / (best_fast / 1e3);
