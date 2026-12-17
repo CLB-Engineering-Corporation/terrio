@@ -48,6 +48,7 @@ fn parse_args() -> Args {
             "--size" => {
                 i += 1;
                 args.size = raw[i].parse().expect("--size expects a positive integer");
+                assert!(args.size > 0, "--size must be > 0");
             }
             "--threads" => {
                 i += 1;
@@ -56,6 +57,7 @@ fn parse_args() -> Args {
             "--iters" => {
                 i += 1;
                 args.iters = raw[i].parse().expect("--iters expects a positive integer");
+                assert!(args.iters > 0, "--iters must be > 0");
             }
             "--max-distance" => {
                 i += 1;
