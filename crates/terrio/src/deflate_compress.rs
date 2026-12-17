@@ -1888,3 +1888,161 @@ mod tests {
         }
     }
 }
+
+#[allow(unexpected_cfgs)]
+mod kani_proofs {
+    #[cfg(kani)]
+    mod harnesses {
+        use super::super::{
+            MF_INITVAL, MF_SIZE, Matchfinder, OFFSET_SLOT_BASE, adjust_max_and_nice_len, load_u32_at, lz_extend,
+            make_huffman_code, offset_slot, slide_window,
+        };
+
+        /// Proves `load_u32_at` is memory-safe (no out-of-bounds read, alignment-independent) and
+        /// agrees with little-endian byte decoding for every slice length `n in 4..=64` and offset
+        /// `0..=n - 4`.
+        #[kani::proof]
+        fn proof_load_u32_at_in_bounds() {
+            let buf: [u8; 64] = kani::any();
+            let n: usize = kani::any();
+            kani::assume((4..=64).contains(&n));
+            let offset: usize = kani::any();
+            kani::assume(offset <= n - 4);
+            let slice = &buf[..n];
+            // SAFETY: `offset + 4 <= n == slice.len()`.
+            let got = unsafe { load_u32_at(slice.as_ptr().add(offset)) };
+            let expected = u32::from_le_bytes([slice[offset], slice[offset + 1], slice[offset + 2], slice[offset + 3]]);
+            assert_eq!(got, expected);
+        }
+
+        /// Proves `lz_extend` is memory-safe on bounded buffers (covering both the 8-byte unaligned
+        /// `u64` word loop and the 1-byte tail loop) and satisfies its postcondition:
+        /// `start_len <= returned_len <= max_len`, all bytes in `start_len..returned_len` agree, and
+        /// if `returned_len < max_len` then `a[returned_len] != b[returned_len]`.
+        #[kani::proof]
+        #[kani::unwind(25)]
+        fn proof_lz_extend_in_bounds_and_prefix() {
+            let a: [u8; 24] = kani::any();
+            let b: [u8; 24] = kani::any();
+            let max_len: u32 = kani::any();
+            kani::assume(max_len <= 24);
+            let start_len: u32 = kani::any();
+            kani::assume(start_len <= max_len);
+            let mut i = 0usize;
+            while i < start_len as usize {
+                kani::assume(a[i] == b[i]);
+                i += 1;
+            }
+            // SAFETY: `max_len <= 24`, so both `a..a + max_len` and `b..b + max_len` are in bounds.
+            let got = unsafe { lz_extend(a.as_ptr(), b.as_ptr(), start_len, max_len) };
+            assert!(got >= start_len);
+            assert!(got <= max_len);
+            let mut j = start_len as usize;
+            while j < got as usize {
+                assert_eq!(a[j], b[j]);
+                j += 1;
+            }
+            if got < max_len {
+                assert_ne!(a[got as usize], b[got as usize]);
+            }
+        }
+
+        /// Proves the `slide_window` element rebase formula never overflows/panics, always yields a
+        /// non-positive (`<= 0`, in fact `< 0`) position, and equals saturating subtraction of 32768
+        /// clamped at `i16::MIN`.
+        #[kani::proof]
+        fn proof_slide_window_rebase_saturates_non_positive() {
+            let x: i16 = kani::any();
+            let rebased = i16::MIN | (x & !(x >> 15));
+            assert!(rebased <= 0);
+            let spec = (i32::from(x) - 32768).max(i32::from(i16::MIN)) as i16;
+            assert_eq!(rebased, spec);
+            if x < 0 {
+                assert_eq!(rebased, i16::MIN);
+            }
+        }
+
+        /// Proves `slide_window` over a `Matchfinder` array never panics/overflows and preserves the
+        /// `<= 0` saturation invariant at an arbitrary symbolic entry.
+        #[kani::proof]
+        #[kani::unwind(131073)]
+        fn proof_slide_window_call_preserves_invariant() {
+            let mut mf: Box<Matchfinder> = vec![MF_INITVAL; MF_SIZE].into_boxed_slice().try_into().unwrap();
+            let idx: usize = kani::any();
+            kani::assume(idx < MF_SIZE);
+            let val: i16 = kani::any();
+            mf[idx] = val;
+            slide_window(&mut mf);
+            assert!(mf[idx] <= 0);
+            let expected = (i32::from(val) - 32768).max(i32::from(i16::MIN)) as i16;
+            assert_eq!(mf[idx], expected);
+        }
+
+        /// Proves `offset_slot` is strictly in bounds `0..30` and maps every RFC 1951 distance
+        /// `offset in 1..=32768` to the exact slot whose base interval contains `offset`.
+        #[kani::proof]
+        fn proof_offset_slot_in_bounds() {
+            let offset: u32 = kani::any();
+            kani::assume((1..=32768).contains(&offset));
+            let slot = offset_slot(offset);
+            assert!(slot < 30);
+            assert!(offset >= OFFSET_SLOT_BASE[slot]);
+            if slot + 1 < 30 {
+                assert!(offset < OFFSET_SLOT_BASE[slot + 1]);
+            }
+        }
+
+        /// Proves `make_huffman_code` on a small alphabet (`N = 6`, `max_len in 3..=7`) satisfies:
+        /// 1. Every assigned codeword length is `<= max_len`.
+        /// 2. Every symbol with positive frequency gets length `>= 1`.
+        /// 3. Exact Kraft equality: `sum_{l > 0} 2^(max_len - l) == 2^max_len` (including the
+        ///    0-symbol and 1-symbol degenerate branches).
+        #[kani::proof]
+        #[kani::unwind(10)]
+        fn proof_make_huffman_code_kraft_and_max_len() {
+            const N: usize = 6;
+            let max_len: u32 = kani::any();
+            kani::assume((3..=7).contains(&max_len));
+            let freqs: [u32; N] = kani::any();
+            let mut total: u64 = 0;
+            let mut i = 0;
+            while i < N {
+                kani::assume(freqs[i] <= 1024);
+                total += u64::from(freqs[i]);
+                i += 1;
+            }
+            kani::assume(total < (1u64 << 20));
+
+            let mut lens = [0u8; N];
+            let mut codewords = [0u32; N];
+            make_huffman_code(max_len, &freqs, &mut lens, &mut codewords);
+
+            let mut kraft: u64 = 0;
+            let mut s = 0;
+            while s < N {
+                assert!(u32::from(lens[s]) <= max_len);
+                if freqs[s] > 0 {
+                    assert!(lens[s] >= 1);
+                }
+                if lens[s] > 0 {
+                    kraft += 1u64 << (max_len - u32::from(lens[s]));
+                }
+                s += 1;
+            }
+            assert_eq!(kraft, 1u64 << max_len);
+        }
+
+        /// Proves `adjust_max_and_nice_len` maintains the `longest_match` caller safety invariant
+        /// `nice_len <= max_len <= remaining` whenever initially `nice_len <= max_len <= MAX_MATCH_LEN`.
+        #[kani::proof]
+        fn proof_adjust_max_and_nice_len_safety_invariant() {
+            let mut max_len: u32 = kani::any();
+            let mut nice_len: u32 = kani::any();
+            let remaining: usize = kani::any();
+            kani::assume(max_len <= 258 && nice_len <= max_len);
+            adjust_max_and_nice_len(&mut max_len, &mut nice_len, remaining);
+            assert!(nice_len <= max_len);
+            assert!((max_len as usize) <= remaining);
+        }
+    }
+}

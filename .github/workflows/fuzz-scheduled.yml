@@ -1,0 +1,161 @@
+name: Scheduled Fuzzing & Miri
+
+# IDEA-0008: Weekly continuous fuzzing (all 10 libFuzzer targets with corpus caching and LLVM
+# source-based coverage) plus Miri undefined-behavior checks on unsafe/parallel/codec units.
+#
+# Kill rule: Kill schedule if 3 consecutive cycles find 0 issues and coverage is flat.
+
+on:
+  schedule:
+    # Weekly on Sunday at 03:00 UTC.
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: "libFuzzer -max_total_time per target (seconds)"
+        required: false
+        default: "300"
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - tiff
+          - jpeg_png
+          - vector
+          - sozip
+          - gpkg_validate
+          - hecras
+          - osm
+          - raster_headers
+          - simd_overview_diff
+          - codec_roundtrip_diff
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          key: fuzz-build-${{ matrix.target }}
+      - name: Restore fuzz corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+      - name: Run cargo fuzz target
+        env:
+          DURATION_SECONDS: ${{ github.event.inputs.duration_seconds || '300' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$DURATION_SECONDS" =~ ^[0-9]+$ ]] || [ "$DURATION_SECONDS" -le 0 ]; then
+            echo "::error::duration_seconds must be a positive integer, got '$DURATION_SECONDS'"
+            exit 1
+          fi
+          mkdir -p "fuzz/corpus/$TARGET"
+          cargo +nightly fuzz run "$TARGET" -- \
+            -max_total_time="$DURATION_SECONDS" \
+            -rss_limit_mb=4096 \
+            -print_final_stats=1
+      - name: Collect LLVM source-based coverage summary
+        if: success()
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo +nightly fuzz coverage "$TARGET"
+          SYSROOT="$(rustc +nightly --print sysroot)"
+          LLVM_COV="$(find "$SYSROOT/lib/rustlib" -name llvm-cov -type f | head -n 1)"
+          COV_BIN="$(find fuzz/target -path "*/coverage/*/release/$TARGET" -type f | head -n 1)"
+          PROFDATA="fuzz/coverage/$TARGET/coverage.profdata"
+          {
+            echo "### Fuzz Coverage: \`$TARGET\`"
+            echo ""
+            if [ -n "${LLVM_COV:-}" ] && [ -n "${COV_BIN:-}" ] && [ -f "$PROFDATA" ]; then
+              echo '```text'
+              "$LLVM_COV" report "$COV_BIN" \
+                --instr-profile="$PROFDATA" \
+                --ignore-filename-regex='/.cargo/|/rustc/|/fuzz/target/' \
+                --summary-only | tail -n 30
+              echo '```'
+            else
+              echo "Coverage profdata or llvm-cov binary not found; skipped report."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}-${{ github.run_id }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+
+  miri:
+    name: Miri (par, overview_kernel scalar, deflate_compress)
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri-terrio
+      - name: Run Miri on par:: (skipping POSIX fork() tests)
+        env:
+          # Miri cannot emulate POSIX fork() or pthread_atfork() process duplication; tests that
+          # isolate via par::alone()/in_child() (calling libc::fork()) are skipped under Miri.
+          # Isolation is disabled so thread-pool initialization and timing primitives run cleanly.
+          # Default features are kept because terrio's `--lib` test harness compiles `memory`,
+          # `stream`, and `vsi` unit tests that reference default-feature drivers.
+          MIRIFLAGS: "-Zmiri-disable-isolation"
+          RAYON_NUM_THREADS: "2"
+        run: |
+          set -euo pipefail
+          cargo +nightly miri test -p terrio --lib \
+            par::tests::initialized_range_keeps_order_and_serial_scratch \
+            par::tests::with_max_threads_one_runs_strictly_on_calling_thread_and_preserves_order
+      - name: Run Miri on ops::overview_kernel scalar fallback tests
+        env:
+          # Under Miri, std::arch::is_x86_feature_detected! is false so all overview_kernel
+          # tests exercise the pure scalar fallback paths; direct AVX2/AVX-512F intrinsic
+          # tests are skipped.
+          MIRIFLAGS: "-Zmiri-disable-isolation"
+        run: |
+          set -euo pipefail
+          cargo +nightly miri test -p terrio --lib \
+            ops::overview_kernel::tests:: -- \
+            --skip simd_direct_avx2_and_avx512f_match_scalar_bit_for_bit \
+            --skip parallel_mode_matches_individual_rows_on_uneven_grids
+      - name: Run Miri on deflate_compress unsafe matchfinder paths
+        env:
+          # Exercises unsafe load_u32_at, lz_extend, longest_match, and skip_bytes on small
+          # deterministic inputs within Miri's execution budget.
+          MIRIFLAGS: "-Zmiri-disable-isolation"
+        run: |
+          set -euo pipefail
+          cargo +nightly miri test -p terrio --lib \
+            deflate_compress::tests::repeating_runs_reuse_the_previous_row
