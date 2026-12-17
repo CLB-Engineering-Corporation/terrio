@@ -2583,4 +2583,72 @@ mod tests {
         let RasterData::U16(got_win) = &out_win.raster.data else { panic!("expected U16") };
         assert_eq!(got_win, &expected_win);
     }
+
+    #[test]
+    fn scale_auto_nan_policy_parity() {
+        // Explicit NaN parity contract (B1/B2):
+        // - Unscaled / finite-scale F32->F32 quiets sNaNs (`0x7f800001 -> 0x7fc00001`) identically
+        //   to scalar in both debug and `--release` builds.
+        // - Under NaN-valued scale parameters (e.g. `scale_auto` when inputs include `±inf`),
+        //   non-NaN values match bit-for-bit and NaNs satisfy NaN->NaN class parity.
+        let src_vals =
+            vec![f32::from_bits(0x7f80_0001), f32::from_bits(0x7fc0_0001), f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0, 1.5, -9999.0];
+        let mut sc = RasterData::new_filled(DataType::F32, src_vals.len(), 0.0);
+        let mut ac = RasterData::new_filled(DataType::F32, src_vals.len(), 0.0);
+        // 1. Unscaled F32->F32 must quiet sNaN identically bit-for-bit even at -O3.
+        super::super::scale_and_convert_slice_scalar(
+            super::super::BandView::F32(&src_vals),
+            super::super::BandViewMut::from_raster_data(&mut sc, 0..src_vals.len()),
+            super::super::SliceScale::None,
+            None,
+            0.0,
+        );
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked above.
+            unsafe {
+                super::super::scale_and_convert_slice_avx2(
+                    super::super::BandView::F32(&src_vals),
+                    super::super::BandViewMut::from_raster_data(&mut ac, 0..src_vals.len()),
+                    super::super::SliceScale::None,
+                    None,
+                    0.0,
+                );
+            }
+            let (RasterData::F32(sv), RasterData::F32(av)) = (&sc, &ac) else { panic!("F32") };
+            for (i, (&s, &a)) in sv.iter().zip(av).enumerate() {
+                assert_eq!(a.to_bits(), s.to_bits(), "unscaled F32->F32 idx {i}: {a:#?} vs {s:#?}");
+            }
+            assert_eq!(av[0].to_bits(), 0x7fc0_0001, "sNaN must be quieted even under -O3");
+
+            // 2. NaN-bearing scale parameters (from ±inf auto-scale): NaN->NaN class parity.
+            let nan_scale = super::super::SliceScale::Linear { ratio: 0.0, offset: f64::NAN, float_working: true };
+            super::super::scale_and_convert_slice_scalar(
+                super::super::BandView::F32(&src_vals),
+                super::super::BandViewMut::from_raster_data(&mut sc, 0..src_vals.len()),
+                nan_scale,
+                None,
+                0.0,
+            );
+            // SAFETY: AVX2 checked above.
+            unsafe {
+                super::super::scale_and_convert_slice_avx2(
+                    super::super::BandView::F32(&src_vals),
+                    super::super::BandViewMut::from_raster_data(&mut ac, 0..src_vals.len()),
+                    nan_scale,
+                    None,
+                    0.0,
+                );
+            }
+            let (RasterData::F32(sv), RasterData::F32(av)) = (&sc, &ac) else { panic!("F32") };
+            for (i, (&s, &a)) in sv.iter().zip(av).enumerate() {
+                assert!(
+                    (a.is_nan() && s.is_nan()) || a.to_bits() == s.to_bits(),
+                    "nan-scale idx {i}: av={:#010x} vs sv={:#010x}",
+                    a.to_bits(),
+                    s.to_bits()
+                );
+            }
+        }
+    }
 }

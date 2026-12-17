@@ -545,9 +545,9 @@ pub(crate) fn convert_f64_slice_in_place_avx2(vals: &mut [f64], dt: DataType) {
 }
 
 /// Applies [`warp_round`] to every element of `vals` in place, using runtime-dispatched AVX2
-/// `vroundpd` when available (zero FMA, 0-ULP bitwise identical to [`warp_round`]).
+/// `vroundpd` when available (zero FMA, 0-ULP bitwise identical to [`warp_round`] on non-NaN values).
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn warp_round_f64_slice_in_place(vals: &mut [f64], dt: DataType) {
-    #[cfg(target_arch = "x86_64")]
     if avx2_convert_enabled() {
         // SAFETY: `avx2_convert_enabled()` verified AVX2 support on this CPU.
         unsafe { warp_round_f64_slice_in_place_avx2(vals, dt) };
@@ -1184,8 +1184,25 @@ pub(crate) fn scale_and_convert_slice_scalar(
     }
 }
 
+/// Explicitly sets the IEEE-754 quiet bit (`0x0040_0000`) on NaN lanes of an `f32x4` vector so
+/// `-O3` LLVM folding of `fpext`/`fptrunc` cannot preserve unquieted signaling NaNs where scalar
+/// `f32 -> f64 -> f32` quiets them (`0x7f800001 -> 0x7fc00001`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn quiet_nan_ps(p: std::arch::x86_64::__m128) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::*;
+    let unord = _mm_cmp_ps(p, p, _CMP_UNORD_Q);
+    let qbit = _mm_castsi128_ps(_mm_set1_epi32(0x0040_0000));
+    _mm_or_ps(p, _mm_and_ps(unord, qbit))
+}
+
 /// Applies optional linear scaling, destination conversion, and nodata fill blending to 4 `f64`
 /// lanes in AVX2 (no FMA). `ND_MODE`: `0` = none, `1` = finite/inf nodata, `2` = NaN nodata.
+///
+/// Parity contract: 0-ULP bit-exact to [`scale_and_convert_one`] on all non-NaN values (including
+/// `±0.0`, `±inf`, subnormals, ties, and clamp bounds) and sNaN→qNaN quieted on `F32` stores;
+/// NaN→NaN class parity when NaN-valued scale parameters (`ratio`/`offset`) collide with NaN inputs.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -1247,6 +1264,7 @@ fn avx2_scale_convert_f32_specialized<const HAS_SCALE: bool, const F32_WORK: boo
     }
     match dst {
         BandViewMut::U8(d) => {
+            debug_assert!(ND_MODE == 0 || (fill.is_finite() && (0.0..=255.0).contains(&fill)));
             let n = d.len().min(src.len());
             let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(255.0));
             let mut i = 0;
@@ -1405,7 +1423,7 @@ fn avx2_scale_convert_f32_specialized<const HAS_SCALE: bool, const F32_WORK: boo
                 // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
                 unsafe {
                     let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 1>(load4!(i), v_ratio, v_offset, v_nd, v_fill, z, z);
-                    _mm_storeu_ps(d.as_mut_ptr().add(i), _mm256_cvtpd_ps(r0));
+                    _mm_storeu_ps(d.as_mut_ptr().add(i), quiet_nan_ps(_mm256_cvtpd_ps(r0)));
                 }
                 i += 4;
             }
@@ -1459,6 +1477,7 @@ fn avx2_scale_convert_f64_specialized<const HAS_SCALE: bool, const F32_WORK: boo
     }
     match dst {
         BandViewMut::U8(d) => {
+            debug_assert!(ND_MODE == 0 || (fill.is_finite() && (0.0..=255.0).contains(&fill)));
             let n = d.len().min(src.len());
             let (v_lo, v_hi) = (_mm256_set1_pd(0.0), _mm256_set1_pd(255.0));
             let mut i = 0;
@@ -1617,7 +1636,7 @@ fn avx2_scale_convert_f64_specialized<const HAS_SCALE: bool, const F32_WORK: boo
                 // SAFETY: `i + 4 <= n` guarantees valid 4-element reads and writes.
                 unsafe {
                     let r0 = avx2_step_f64x4::<HAS_SCALE, F32_WORK, ND_MODE, 1>(load4!(i), v_ratio, v_offset, v_nd, v_fill, z, z);
-                    _mm_storeu_ps(d.as_mut_ptr().add(i), _mm256_cvtpd_ps(r0));
+                    _mm_storeu_ps(d.as_mut_ptr().add(i), quiet_nan_ps(_mm256_cvtpd_ps(r0)));
                 }
                 i += 4;
             }
@@ -2371,13 +2390,16 @@ pub(crate) fn bands_data(bands: &[Vec<f64>], n: usize, data_type: DataType, conv
         macro_rules! fill {
             ($v:expr, $t:ty, $variant:ident) => {
                 crate::par::chunks_mut(&mut $v[b * n..(b + 1) * n], len, |i, o| {
-                    let s = &band[i * len..i * len + o.len()];
+                    let start = (i * len).min(band.len());
+                    let end = (start + o.len()).min(band.len());
+                    let s = &band[start..end];
+                    let o_sub = &mut o[..s.len()];
                     if is_convert {
-                        convert_slice_f64_to_typed(s, BandViewMut::$variant(o));
+                        convert_slice_f64_to_typed(s, BandViewMut::$variant(o_sub));
                     } else if is_warp {
-                        warp_round_slice_f64_to_typed(s, BandViewMut::$variant(o));
+                        warp_round_slice_f64_to_typed(s, BandViewMut::$variant(o_sub));
                     } else {
-                        for (o, x) in o.iter_mut().zip(s) {
+                        for (o, x) in o_sub.iter_mut().zip(s) {
                             *o = convert(*x, data_type) as $t;
                         }
                     }
