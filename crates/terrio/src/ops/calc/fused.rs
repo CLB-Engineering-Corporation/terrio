@@ -1564,7 +1564,16 @@ impl<'a> Compiler<'a> {
                 match cond {
                     CompileVal::Const(_) => {
                         let c = Self::const_bool(&cond)?;
-                        Some(if c { x } else { y })
+                        let chosen = if c { x } else { y };
+                        // If either branch was an array (`Reg`) while the chosen branch is a
+                        // scalar (`Const`), `eval.rs` still returns an array of length `total_len`
+                        // with dtype `dt`. Fall back to `Evaluator` so we never fold an array
+                        // expression down to a 1-element scalar that `compile_const` promotes to f64.
+                        let any_reg = matches!(vals[1], CompileVal::Reg { .. }) || matches!(vals[2], CompileVal::Reg { .. });
+                        if any_reg && matches!(chosen, CompileVal::Const(_)) {
+                            return None;
+                        }
+                        Some(chosen)
                     }
                     CompileVal::Reg { reg: cr, .. } => match bank {
                         Bank::F32 => {
@@ -1915,6 +1924,11 @@ impl CompiledPlan {
         out_nodata: Option<&Val>,
         total_len: usize,
     ) -> Option<Self> {
+        // On 1-pixel rasters, `eval.rs::float_binary` sees `b.len() == 1` even for an array
+        // exponent and takes the NumPy scalar power fast path; fall back so 1x1 rasters stay exact.
+        if total_len <= 1 {
+            return None;
+        }
         let mut compiler = Compiler::new(input_names, input_dtypes);
         let compiled = compiler.compile_expr(expr)?;
 
@@ -1926,7 +1940,12 @@ impl CompiledPlan {
         };
 
         // Handle compile-time constant expressions (no varying inputs).
+        // Defense-in-depth: if an expression referencing inputs folded back to a scalar `Const`,
+        // fall back to `Evaluator` so array-broadcast dtype promotion rules stay exact.
         if let CompileVal::Const(val) = compiled {
+            if uses_any_input(expr, input_names) {
+                return None;
+            }
             return Self::compile_const(&val, has_mask, mask_checks, out_type, out_nodata, total_len);
         }
 
@@ -2645,7 +2664,11 @@ fn eval_tile(
         match *op {
             Op::LoadF32 { dst, input } => {
                 let InputSlice::F32(src) = inputs[input] else { unreachable!() };
-                s.f32_regs[dst][..m].copy_from_slice(&src[pos..pos + m]);
+                for (o, &x) in s.f32_regs[dst][..m].iter_mut().zip(&src[pos..pos + m]) {
+                    // Match `Evaluator`'s `f32 -> f64` widening (`cvtss2sd`) which quiets
+                    // signaling NaNs while preserving finite values, `-0.0`, infinities, and qNaNs.
+                    *o = if x.is_nan() { f32::from_bits(x.to_bits() | 0x0040_0000) } else { x };
+                }
             }
             Op::LoadF64 { dst, input } => {
                 let InputSlice::F64(src) = inputs[input] else { unreachable!() };
@@ -3708,22 +3731,32 @@ mod tests {
         RasterDataset::new(raster, nodata.is_some())
     }
 
-    /// Compares two `RasterData` buffers bit-for-bit (canonicalizing NaN payloads, preserving exact
-    /// `-0.0` vs `+0.0` sign bits).
+    /// Compares two `RasterData` buffers strictly bit-for-bit (`to_bits()`, including NaN
+    /// payloads, sNaN quieting, and `-0.0` vs `+0.0` sign bits).
     fn assert_bitwise_equal(a: &RasterData, b: &RasterData, label: &str) {
         assert_eq!(a.data_type(), b.data_type(), "{label}: data type mismatch");
         assert_eq!(a.len(), b.len(), "{label}: length mismatch");
         match (a, b) {
             (RasterData::F32(x), RasterData::F32(y)) => {
                 for (i, (&u, &v)) in x.iter().zip(y).enumerate() {
-                    let ok = if u.is_nan() && v.is_nan() { true } else { u.to_bits() == v.to_bits() };
-                    assert!(ok, "{label}: pixel {i} mismatch: fused={u:?} (0x{:08x}) vs ref={v:?} (0x{:08x})", u.to_bits(), v.to_bits());
+                    assert_eq!(
+                        u.to_bits(),
+                        v.to_bits(),
+                        "{label}: pixel {i} mismatch: fused={u:?} (0x{:08x}) vs ref={v:?} (0x{:08x})",
+                        u.to_bits(),
+                        v.to_bits()
+                    );
                 }
             }
             (RasterData::F64(x), RasterData::F64(y)) => {
                 for (i, (&u, &v)) in x.iter().zip(y).enumerate() {
-                    let ok = if u.is_nan() && v.is_nan() { true } else { u.to_bits() == v.to_bits() };
-                    assert!(ok, "{label}: pixel {i} mismatch: fused={u:?} (0x{:016x}) vs ref={v:?} (0x{:016x})", u.to_bits(), v.to_bits());
+                    assert_eq!(
+                        u.to_bits(),
+                        v.to_bits(),
+                        "{label}: pixel {i} mismatch: fused={u:?} (0x{:016x}) vs ref={v:?} (0x{:016x})",
+                        u.to_bits(),
+                        v.to_bits()
+                    );
                 }
             }
             (RasterData::U8(x), RasterData::U8(y)) => assert_eq!(x, y, "{label}"),
@@ -3739,6 +3772,7 @@ mod tests {
     }
 
     fn check_fused_matches_unfused(inputs: &[CalcInput], o: &CalcOptions, expect_compiled: bool, label: &str) {
+        assert!(std::env::var_os("TERRIO_CALC_UNFUSED").is_none(), "TERRIO_CALC_UNFUSED must be unset during differential parity tests");
         if expect_compiled {
             let names: Vec<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
             let dtypes: Vec<DType> = inputs.iter().map(|i| super::super::dtype_of(i.ds.raster.data_type)).collect();
@@ -3993,5 +4027,93 @@ mod tests {
             let o = CalcOptions { calc: vec![expr.into()], output_type: out_type, ..Default::default() };
             check_fused_matches_unfused(&mixed_in, &o, true, &format!("fuzz100k mixed {expr}"));
         }
+    }
+
+    #[test]
+    fn referee_regressions_where_const_snan_and_1x1_pow() {
+        // C-M1: constant-condition `where` with an array branch must keep the branch's f32 rounding.
+        let ds_a = make_ds(RasterData::F32(vec![1.0; 64]), 8, 8, None);
+        let inputs_a = [CalcInput { name: "A".into(), ds: &ds_a, band: 1 }];
+        for out_type in [Some(DataType::U8), Some(DataType::I16), Some(DataType::F32)] {
+            for expr in ["where(1, 0.49999997, A)", "where(0, A, 0.49999997)"] {
+                let o = CalcOptions { calc: vec![expr.into()], output_type: out_type, ..Default::default() };
+                check_fused_matches_unfused(&inputs_a, &o, false, &format!("C-M1 {expr} {out_type:?}"));
+            }
+        }
+
+        // C-M2: signaling NaNs (`0x7fa00001`, `0xffa00001`) must be quieted identically to `Evaluator`.
+        let snan_vals = vec![
+            f32::from_bits(0x7fa0_0001),
+            f32::from_bits(0xffa0_0001),
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0xffc0_5678),
+            -0.0,
+            0.0,
+            1.5,
+            -9999.0,
+        ];
+        let ds_s = make_ds(RasterData::F32(snan_vals), 4, 2, Some(-9999.0));
+        let inputs_s = [CalcInput { name: "A".into(), ds: &ds_s, band: 1 }];
+        for expr in ["A", "-A", "abs(A)", "minimum(A, A)", "maximum(A, A)", "A * 1.0", "A + 0.0", "where(A > 0.0, A, A)"] {
+            let o = CalcOptions { calc: vec![expr.into()], output_type: Some(DataType::F32), ..Default::default() };
+            check_fused_matches_unfused(&inputs_s, &o, true, &format!("C-M2 {expr}"));
+        }
+
+        // C-m4: 1x1 raster `A ** B` with B = 0.5 matches `eval.rs`'s `b.len() == 1` fast path.
+        for a_val in [-0.0f32, f32::NEG_INFINITY, 4.0, -4.0] {
+            let ds1_a = make_ds(RasterData::F32(vec![a_val]), 1, 1, None);
+            let ds1_b = make_ds(RasterData::F32(vec![0.5]), 1, 1, None);
+            let in1 = [CalcInput { name: "A".into(), ds: &ds1_a, band: 1 }, CalcInput { name: "B".into(), ds: &ds1_b, band: 1 }];
+            let o = CalcOptions { calc: vec!["A ** B".into()], output_type: Some(DataType::F32), ..Default::default() };
+            check_fused_matches_unfused(&in1, &o, false, &format!("C-m4 1x1 pow a={a_val:?}"));
+        }
+    }
+
+    #[test]
+    fn calc_to_path_strip_and_thread_count_parity() {
+        use super::super::{CalcPathInput, calc_to_path};
+        let (w, h) = (96, 80);
+        let n = w * h;
+        let a_v: Vec<f32> = (0..n).map(|i| if i % 17 == 0 { -9999.0 } else { (i as f32) * 0.01 - 15.0 }).collect();
+        let b_v: Vec<f32> = (0..n).map(|i| if i % 23 == 0 { -9999.0 } else { ((i % 97) as f32) * 0.05 }).collect();
+        let ds_a = make_ds(RasterData::F32(a_v), w, h, Some(-9999.0));
+        let ds_b = make_ds(RasterData::F32(b_v), w, h, Some(-9999.0));
+
+        let dir = std::env::temp_dir().join(format!("terrio_calc_strip_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pa = dir.join("a.tif");
+        let pb = dir.join("b.tif");
+        let po = dir.join("out.tif");
+        crate::write_raster_dataset(&ds_a, pa.to_str().unwrap(), &Default::default()).unwrap();
+        crate::write_raster_dataset(&ds_b, pb.to_str().unwrap(), &Default::default()).unwrap();
+
+        let expr = "where((A - B) > 2.0, 3, where((A - B) > 0.5, 2, where((A - B) > 0.0, 1, 0)))";
+        let o_strip = CalcOptions {
+            calc: vec![expr.into()],
+            output_type: Some(DataType::U8),
+            max_memory_mib: Some(0.01), // Force multiple strips.
+            ..Default::default()
+        };
+        calc_to_path(
+            &[
+                CalcPathInput { name: "A".into(), path: pa.to_str().unwrap().into(), band: 1 },
+                CalcPathInput { name: "B".into(), path: pb.to_str().unwrap().into(), band: 1 },
+            ],
+            &o_strip,
+            po.to_str().unwrap(),
+            &Default::default(),
+        )
+        .unwrap();
+        let got_strip = crate::open_raster(po.to_str().unwrap()).unwrap();
+        let inputs = [CalcInput { name: "A".into(), ds: &ds_a, band: 1 }, CalcInput { name: "B".into(), ds: &ds_b, band: 1 }];
+        let expected = calc_unfused(&inputs, &o_strip).unwrap();
+        assert_bitwise_equal(&got_strip.raster.data, &expected.raster.data, "calc_to_path multi-strip vs unfused");
+
+        // Thread-count invariance (P5): 1 thread vs 4 threads must match bit-for-bit.
+        let r1 = crate::par::with_max_threads(Some(1), || calc(&inputs, &o_strip)).unwrap();
+        let r4 = crate::par::with_max_threads(Some(4), || calc(&inputs, &o_strip)).unwrap();
+        assert_bitwise_equal(&r1.raster.data, &r4.raster.data, "calc 1T vs 4T invariance");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

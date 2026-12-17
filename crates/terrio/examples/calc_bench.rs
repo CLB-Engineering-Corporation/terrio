@@ -43,25 +43,42 @@ fn diff_pixels(a: &RasterData, b: &RasterData) -> usize {
     assert_eq!(a.data_type(), b.data_type());
     assert_eq!(a.len(), b.len());
     match (a, b) {
-        (RasterData::F32(x), RasterData::F32(y)) => {
-            x.iter().zip(y).filter(|&(&u, &v)| !(u.is_nan() && v.is_nan()) && u.to_bits() != v.to_bits()).count()
-        }
+        (RasterData::F32(x), RasterData::F32(y)) => x.iter().zip(y).filter(|&(&u, &v)| u.to_bits() != v.to_bits()).count(),
         (RasterData::U8(x), RasterData::U8(y)) => x.iter().zip(y).filter(|&(&u, &v)| u != v).count(),
-        _ => a.to_f64_vec().iter().zip(b.to_f64_vec()).filter(|&(&u, v)| !(u.is_nan() && v.is_nan()) && u.to_bits() != v.to_bits()).count(),
+        _ => a.to_f64_vec().iter().zip(b.to_f64_vec()).filter(|&(&u, v)| u.to_bits() != v.to_bits()).count(),
     }
 }
 
-fn time_median<T>(iters: usize, mut f: impl FnMut() -> T) -> (f64, T) {
-    let mut times = Vec::with_capacity(iters);
-    let mut last = None;
-    for _ in 0..iters {
-        let t0 = Instant::now();
-        let out = f();
-        times.push(t0.elapsed().as_secs_f64() * 1000.0);
-        last = Some(out);
-    }
+fn median_ms(mut times: Vec<f64>) -> f64 {
     times.sort_by(|a, b| a.total_cmp(b));
-    (times[times.len() / 2], last.expect("at least one iteration"))
+    let m = times.len() / 2;
+    if times.len() % 2 == 1 { times[m] } else { 0.5 * (times[m - 1] + times[m]) }
+}
+
+/// Runs 1 discarded warmup per path, then interleaves `ref` and `opt` across `iters` rounds.
+fn time_interleaved<T>(iters: usize, mut f_ref: impl FnMut() -> T, mut f_opt: impl FnMut() -> T) -> (f64, T, f64, T) {
+    let mut last_ref = f_ref();
+    let mut last_opt = f_opt();
+    let mut t_ref = Vec::with_capacity(iters);
+    let mut t_opt = Vec::with_capacity(iters);
+    for i in 0..iters {
+        if i % 2 == 0 {
+            let t0 = Instant::now();
+            last_ref = f_ref();
+            t_ref.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let t1 = Instant::now();
+            last_opt = f_opt();
+            t_opt.push(t1.elapsed().as_secs_f64() * 1000.0);
+        } else {
+            let t1 = Instant::now();
+            last_opt = f_opt();
+            t_opt.push(t1.elapsed().as_secs_f64() * 1000.0);
+            let t0 = Instant::now();
+            last_ref = f_ref();
+            t_ref.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    (median_ms(t_ref), last_ref, median_ms(t_opt), last_opt)
 }
 
 fn run_chain(a: &RasterDataset, b: &RasterDataset, fused: bool) -> RasterDataset {
@@ -96,8 +113,8 @@ fn bench_size(size: usize, iters: usize) {
 
     // 1. A + B (f32 -> f32, with nodata)
     let o_add = CalcOptions { calc: vec!["A + B".into()], output_type: Some(DataType::F32), ..Default::default() };
-    let (ms_ref, out_ref) = time_median(iters, || calc_unfused(&inputs, &o_add).expect("unfused A+B"));
-    let (ms_fus, out_fus) = time_median(iters, || calc(&inputs, &o_add).expect("fused A+B"));
+    let (ms_ref, out_ref, ms_fus, out_fus) =
+        time_interleaved(iters, || calc_unfused(&inputs, &o_add).expect("unfused A+B"), || calc(&inputs, &o_add).expect("fused A+B"));
     let diffs = diff_pixels(&out_fus.raster.data, &out_ref.raster.data);
     println!(
         "A + B (f32->f32, nodata):     unfused={ms_ref:8.2} ms  fused={ms_fus:8.2} ms  speedup={:5.2}x  diff={diffs}",
@@ -107,8 +124,11 @@ fn bench_size(size: usize, iters: usize) {
 
     // 2. A + B (f32 -> f32, hide_nodata=true)
     let o_add_h = CalcOptions { calc: vec!["A + B".into()], output_type: Some(DataType::F32), hide_nodata: true, ..Default::default() };
-    let (ms_ref, out_ref) = time_median(iters, || calc_unfused(&inputs, &o_add_h).expect("unfused A+B hide"));
-    let (ms_fus, out_fus) = time_median(iters, || calc(&inputs, &o_add_h).expect("fused A+B hide"));
+    let (ms_ref, out_ref, ms_fus, out_fus) = time_interleaved(
+        iters,
+        || calc_unfused(&inputs, &o_add_h).expect("unfused A+B hide"),
+        || calc(&inputs, &o_add_h).expect("fused A+B hide"),
+    );
     let diffs = diff_pixels(&out_fus.raster.data, &out_ref.raster.data);
     println!(
         "A + B (f32->f32, no-nodata):  unfused={ms_ref:8.2} ms  fused={ms_fus:8.2} ms  speedup={:5.2}x  diff={diffs}",
@@ -117,8 +137,8 @@ fn bench_size(size: usize, iters: usize) {
     assert_eq!(diffs, 0);
 
     // 3. 3-step sequential chain (3 calc calls -> Byte)
-    let (ms_chain_ref, out_chain_ref) = time_median(iters, || run_chain(&a, &b, false));
-    let (ms_chain_fus, out_chain_fus) = time_median(iters, || run_chain(&a, &b, true));
+    let (ms_chain_ref, out_chain_ref, ms_chain_fus, out_chain_fus) =
+        time_interleaved(iters, || run_chain(&a, &b, false), || run_chain(&a, &b, true));
     let diffs = diff_pixels(&out_chain_fus.raster.data, &out_chain_ref.raster.data);
     println!(
         "3-step chain (3 calls->Byte): unfused={ms_chain_ref:8.2} ms  fused={ms_chain_fus:8.2} ms  speedup={:5.2}x  diff={diffs}",
@@ -132,14 +152,17 @@ fn bench_size(size: usize, iters: usize) {
         output_type: Some(DataType::U8),
         ..Default::default()
     };
-    let (ms_rc_ref, out_rc_ref) = time_median(iters, || calc_unfused(&inputs, &o_reclass).expect("unfused reclass"));
-    let (ms_rc_fus, out_rc_fus) = time_median(iters, || calc(&inputs, &o_reclass).expect("fused reclass"));
+    let (ms_rc_ref, out_rc_ref, ms_rc_fus, out_rc_fus) = time_interleaved(
+        iters,
+        || calc_unfused(&inputs, &o_reclass).expect("unfused reclass"),
+        || calc(&inputs, &o_reclass).expect("fused reclass"),
+    );
     let diffs = diff_pixels(&out_rc_fus.raster.data, &out_rc_ref.raster.data);
     println!(
         "1-expr reclass (nested->Byte):unfused={ms_rc_ref:8.2} ms  fused={ms_rc_fus:8.2} ms  speedup={:5.2}x  diff={diffs}",
         ms_rc_ref / ms_rc_fus
     );
-    println!("  vs 3-step unfused chain:    speedup={:5.2}x", ms_chain_ref / ms_rc_fus);
+    println!("  [cross-workload: 1-expr fused vs 3-step unfused chain] speedup={:5.2}x", ms_chain_ref / ms_rc_fus);
     assert_eq!(diffs, 0);
 }
 
