@@ -967,6 +967,7 @@ pub fn proximity(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
         use_input_nodata: a.use_input_nodata,
         fixed_value: a.fixed_buf_val,
         output_type: parse_data_type(&a.ot).map_err(js_err)?,
+        ..Default::default()
     };
     let ds = input_raster(&src)?;
     Ok(Dataset::from_raster(terrio::ops::proximity::proximity(&ds, &o).map_err(js_err)?))

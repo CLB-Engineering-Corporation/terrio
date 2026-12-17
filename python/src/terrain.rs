@@ -480,6 +480,7 @@ fn proximity(
         use_input_nodata,
         fixed_value: fixed_buf_val,
         output_type: parse_data_type(ot).py()?,
+        ..Default::default()
     };
     let ds = input_raster(py, src)?;
     let out = py.detach_result(|| terrio::ops::proximity::proximity(&ds, &o)).py()?;

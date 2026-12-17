@@ -59,6 +59,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         use_input_nodata: a.use_input_nodata,
         fixed_value: a.fixed_buf_val,
         output_type: parse_data_type(&a.ot)?,
+        ..Default::default()
     };
     let ds = open(&a.input)?;
     a.out.write(&proximity(&ds, &o)?, &a.output)
