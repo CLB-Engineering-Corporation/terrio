@@ -665,10 +665,12 @@ fn run_exact_phase2<T: ExactOut>(out: &mut [T], p: &ExactPhase2<'_>) {
 /// Parallel exact Euclidean Distance Transform (Meijster 2000) with 64-bit / 128-bit squared
 /// distances and fork-safe parallelism via `crate::par`.
 fn proximity_exact(ds: &RasterDataset, o: &ProximityOptions) -> Result<RasterDataset> {
+    let grid = Grid::of(&ds.raster);
+    super::north_up(&grid)?;
     let (w, h) = (ds.raster.cols, ds.raster.rows);
     if w == 0 || h == 0 {
         let data = RasterData::new_filled(o.output_type, 0, 0.0);
-        return build_raster_data(Grid::of(&ds.raster), data, 1, None, &ds.crs());
+        return build_raster_data(grid, data, 1, None, &ds.crs());
     }
     if h >= EXACT_INF as usize {
         return Err(Error::InvalidArgument(format!("raster height {h} exceeds exact proximity limit")));
