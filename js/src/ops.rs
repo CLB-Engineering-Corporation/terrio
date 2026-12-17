@@ -923,6 +923,7 @@ struct ProximityArgs {
     use_input_nodata: bool,
     fixed_buf_val: Option<f64>,
     ot: String,
+    method: String,
 }
 
 impl Default for ProximityArgs {
@@ -936,6 +937,7 @@ impl Default for ProximityArgs {
             use_input_nodata: false,
             fixed_buf_val: None,
             ot: "Float32".into(),
+            method: "gdal".into(),
         }
     }
 }
@@ -944,7 +946,8 @@ impl Default for ProximityArgs {
 /// `gdal_proximity.py`).
 ///
 /// Options: `band`, `values` (the target values; every non-zero pixel by default), `distunits`
-/// (`PIXEL` or `GEO`), `maxdist`, `nodata`, `useInputNodata`, `fixedBufVal`, `ot` (`Float32`).
+/// (`PIXEL` or `GEO`), `maxdist`, `nodata`, `useInputNodata`, `fixedBufVal`, `ot` (`Float32`),
+/// `method` (`gdal` or `exact`).
 #[wasm_bindgen]
 pub fn proximity(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
     let a: ProximityArgs = parse_options(&options)?;
@@ -967,6 +970,7 @@ pub fn proximity(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
         use_input_nodata: a.use_input_nodata,
         fixed_value: a.fixed_buf_val,
         output_type: parse_data_type(&a.ot).map_err(js_err)?,
+        method: terrio::ops::proximity::ProximityMethod::parse(&a.method).map_err(js_err)?,
     };
     let ds = input_raster(&src)?;
     Ok(Dataset::from_raster(terrio::ops::proximity::proximity(&ds, &o).map_err(js_err)?))

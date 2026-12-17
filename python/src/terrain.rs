@@ -427,6 +427,7 @@ fn calc(
 ///     use_input_nodata: Keep the input's nodata pixels as `nodata`.
 ///     fixed_buf_val: Give pixels within `maxdist` this value instead of their distance.
 ///     ot: The output data type (Float32 by default).
+///     method: `"gdal"` (default, GDAL 2-pass heuristic) or `"exact"` (parallel exact Euclidean).
 ///     format: The output format's short name, for `dst`.
 ///     compress: GeoTIFF/COG compression, for `dst`.
 ///     tile_size: GeoTIFF/COG tile size, for `dst`.
@@ -438,7 +439,7 @@ fn calc(
 #[pyfunction]
 #[pyo3(signature = (
     src, dst=None, *, band=1, values=None, distunits="PIXEL", maxdist=None, nodata=None, use_input_nodata=false,
-    fixed_buf_val=None, ot="Float32", format=None, compress=None, tile_size=None, bigtiff=false, options=None
+    fixed_buf_val=None, ot="Float32", method="gdal", format=None, compress=None, tile_size=None, bigtiff=false, options=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn proximity(
@@ -453,6 +454,7 @@ fn proximity(
     use_input_nodata: bool,
     fixed_buf_val: Option<f64>,
     ot: &str,
+    method: &str,
     format: Option<&str>,
     compress: Option<String>,
     tile_size: Option<u32>,
@@ -480,6 +482,7 @@ fn proximity(
         use_input_nodata,
         fixed_value: fixed_buf_val,
         output_type: parse_data_type(ot).py()?,
+        method: terrio::ops::proximity::ProximityMethod::parse(method).py()?,
     };
     let ds = input_raster(py, src)?;
     let out = py.detach_result(|| terrio::ops::proximity::proximity(&ds, &o)).py()?;

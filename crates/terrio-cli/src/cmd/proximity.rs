@@ -8,7 +8,7 @@
 use super::rasterout::{OutputArgs, open};
 use terrio::Error;
 use terrio::ops::parse_data_type;
-use terrio::ops::proximity::{ProximityOptions, parse_values, proximity};
+use terrio::ops::proximity::{ProximityMethod, ProximityOptions, parse_values, proximity};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -40,6 +40,9 @@ pub struct Args {
     /// The output type (Float32 by default).
     #[arg(long, default_value = "Float32")]
     ot: String,
+    /// Distance algorithm: gdal (default, GDAL 2-pass heuristic) or exact (parallel exact Euclidean).
+    #[arg(long, default_value = "gdal")]
+    method: String,
     #[command(flatten)]
     out: OutputArgs,
 }
@@ -59,6 +62,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         use_input_nodata: a.use_input_nodata,
         fixed_value: a.fixed_buf_val,
         output_type: parse_data_type(&a.ot)?,
+        method: ProximityMethod::parse(&a.method)?,
     };
     let ds = open(&a.input)?;
     a.out.write(&proximity(&ds, &o)?, &a.output)
