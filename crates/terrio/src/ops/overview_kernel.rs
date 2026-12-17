@@ -1133,6 +1133,13 @@ mod simd {
 
 /// Verification-only entry points exposing the exact production 2x2 `u8`/`u16` AVERAGE kernels
 /// (scalar, [`Average::row_scalar`], AVX2, and AVX-512F) for exhaustive equivalence testing.
+///
+/// For every integer input tuple `(a, b, c, d)` in `0..=65535`, `scalar_u8_u16_unmasked` computes
+/// `((s + 2) >> 2)` while [`Average::row_scalar`] computes `(s / 4.0 + 0.5).floor()`; because
+/// `s / 4.0` is dyadic and exact in IEEE-754 `f64`, `floor((s + 2) / 4) == floor(s / 4 + 0.5)`
+/// holds identically for all `s in 0..=262140`.
+///
+/// Callers invoking `avx2_*` or `avx512f_*` directly must gate on [`has_avx2`] / [`has_avx512f`].
 #[doc(hidden)]
 pub mod verify_avg2x2 {
     use super::*;
@@ -1361,13 +1368,18 @@ mod kani_harness {
         /// Exactness guard matching `simd::MAX_I32_SAFE`.
         const MAX_I32_SAFE: f64 = 2_147_483_645.0;
 
-        /// Bounded symbolic proof for the `u16` unmasked integer average path:
-        /// proves that for every `(a, b, c, d) in u16^4`:
+        /// Staged Kani harness (not yet executed; requires Linux `cargo kani`) over a hand-written
+        /// scalar model of the AVX2/AVX-512F integer rounding steps (`cvttpd_epi32`, `add_epi32`,
+        /// `srli_epi32::<2>`, `cvtepi32_pd`) on `u16^4`.
+        ///
+        /// Note: Kani cannot symbolically execute x86 SIMD intrinsics directly, so this harness
+        /// models the integer step semantics and checks exact agreement with production
+        /// `scalar_u8_u16_unmasked`; it does NOT formally verify the SIMD intrinsic bodies.
+        /// For every `(a, b, c, d) in u16^4`, it asserts:
         /// 1. `((a + b) + c) + d` in IEEE-754 `f64` equals the exact integer sum `a + b + c + d`,
-        /// 2. the `simd::MAX_I32_SAFE` guard `[0.0, 2_147_483_645.0]` always holds (AVX2/AVX-512F
-        ///    always take the SIMD integer path on `u16` inputs),
-        /// 3. truncating `sum_f64` to `i32` (`cvttpd_epi32`), adding `2`, and logically shifting right
-        ///    by `2` (`srli_epi32::<2>`) cannot overflow `i32` and equals `(exact_sum + 2) >> 2`,
+        /// 2. the `simd::MAX_I32_SAFE` guard `[0.0, 2_147_483_645.0]` always holds,
+        /// 3. truncating `sum_f64` to `i32`, adding `2`, and logically shifting right by `2`
+        ///    cannot overflow `i32` and equals `(exact_sum + 2) >> 2`,
         /// 4. production `scalar_u8_u16_unmasked` produces the bit-identical `f64` result, and
         /// 5. the rounded result stays within `0..=65535`.
         #[kani::proof]
@@ -1425,7 +1437,8 @@ mod kani_harness {
             assert!(out[0].to_bits() == (expected_int as f64).to_bits());
         }
 
-        /// Bounded symbolic proof for the `u16` masked scalar path:
+        /// Staged Kani harness (not yet executed; requires Linux `cargo kani`) over the scalar
+        /// `u16` masked path (`scalar_u8_u16_masked`, not the SIMD intrinsic bodies):
         /// verifies empty-window fill, nodata-collision avoidance, output range `[0, 65535]`,
         /// and exact agreement with `(a + b + c + d + 2) >> 2` when all 4 pixels are valid and
         /// `has_nodata == false`.

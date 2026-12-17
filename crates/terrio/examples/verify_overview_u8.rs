@@ -924,7 +924,7 @@ fn run_u16_structured(threads: usize, isa: IsaFlags) -> ModeReport {
     });
 
     ModeReport {
-        name: "u16 structured (11^4 x 17 + 10M rand x 5)",
+        name: "u16 structured (11^4 x 65 + 10M rand x 5)",
         checked: checked.load(Ordering::Relaxed),
         mismatches: mismatches.load(Ordering::Relaxed),
         elapsed_secs: t0.elapsed().as_secs_f64(),
