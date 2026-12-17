@@ -39,12 +39,13 @@
 
 pub mod eval;
 pub mod expr;
+mod fused;
 
 pub use eval::DType;
 pub use expr::Expr;
 
 use super::mosaic::{MosaicOptions, MosaicSource, mosaic_allow_empty};
-use super::{Grid, build_raster};
+use super::{Grid, build_raster, build_raster_data};
 use crate::{Error, RasterDataset, Result};
 use eval::{Arr, Data, Evaluator, Val};
 use std::borrow::Cow;
@@ -348,8 +349,49 @@ impl Rect {
     }
 }
 
+fn unfused_forced() -> bool {
+    std::env::var_os("TERRIO_CALC_UNFUSED").is_some_and(|v| v == "1")
+}
+
+/// Copies an evaluated `f64` band slice into `out[offset..offset + src.len()]` in its native type.
+fn write_f64_band(out: &mut RasterData, offset: usize, src: &[f64]) {
+    let n = src.len();
+    let len = crate::par::chunk_len(n, 1 << 16);
+    macro_rules! fill {
+        ($v:expr, $t:ty) => {
+            crate::par::chunks_mut(&mut $v[offset..offset + n], len, |i, o| {
+                for (o, x) in o.iter_mut().zip(&src[i * len..]) {
+                    *o = *x as $t;
+                }
+            })
+        };
+    }
+    match out {
+        RasterData::U8(v) => fill!(v, u8),
+        RasterData::I8(v) => fill!(v, i8),
+        RasterData::U16(v) => fill!(v, u16),
+        RasterData::I16(v) => fill!(v, i16),
+        RasterData::U32(v) => fill!(v, u32),
+        RasterData::I32(v) => fill!(v, i32),
+        RasterData::U64(v) => fill!(v, u64),
+        RasterData::I64(v) => fill!(v, i64),
+        RasterData::F32(v) => fill!(v, f32),
+        RasterData::F64(v) => fill!(v, f64),
+    }
+}
+
 /// Evaluates expressions over input bands, as `gdal_calc.py` does.
 pub fn calc(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
+    calc_impl(inputs, o, unfused_forced())
+}
+
+/// Reference unfused [`calc`] evaluator, exposed for differential verification and benchmarking.
+#[doc(hidden)]
+pub fn calc_unfused(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
+    calc_impl(inputs, o, true)
+}
+
+fn calc_impl(inputs: &[CalcInput], o: &CalcOptions, force_unfused: bool) -> Result<RasterDataset> {
     let plan = plan(inputs, o)?;
     // Align inputs with different extents.
     let sources: Vec<Cow<RasterDataset>> = match &plan.align {
@@ -365,10 +407,53 @@ pub fn calc(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
     // Each input band's own nodata value.
     let in_nodata = |i: usize, band: usize| if o.hide_nodata { None } else { sources[i].band_nodata(band) };
 
-    // Evaluate in chunks of rows.
     let (width, height) = (plan.width, plan.height);
     let n = width * height;
     let chunk = chunk_len(width);
+    let grid = Grid { width, height, geo_transform: plan.geo_transform };
+
+    if !force_unfused {
+        let input_names: Vec<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
+        let input_dtypes: Vec<DType> = sources.iter().map(|s| dtype_of(s.raster.data_type)).collect();
+        let compiled: Vec<Option<fused::CompiledPlan>> = (0..plan.band_count)
+            .map(|b| {
+                let expr = &plan.exprs[if plan.exprs.len() > 1 { b } else { 0 }];
+                let nds: Vec<Option<f64>> = (0..inputs.len()).map(|i| in_nodata(i, plan.input_band(inputs, i, b))).collect();
+                fused::CompiledPlan::compile(expr, &input_names, &input_dtypes, &nds, plan.out_type, plan.out_nodata.as_ref(), n)
+            })
+            .collect();
+        if compiled.iter().any(Option::is_some) {
+            let mut out_data = RasterData::new_filled(plan.out_type, n * plan.band_count.max(1), 0.0);
+            let nchunks = n.div_ceil(chunk.max(1));
+            for (b, cp) in compiled.iter().enumerate() {
+                if let Some(cp) = cp {
+                    let slices: Vec<fused::InputSlice<'_>> = (0..inputs.len())
+                        .map(|i| {
+                            let band = plan.input_band(inputs, i, b);
+                            fused::InputSlice::from_raster_data(&sources[i].raster.data, (band - 1) * n, n)
+                        })
+                        .collect();
+                    cp.eval_band_parallel(&slices, &mut out_data, b * n, n, chunk, None);
+                } else {
+                    let run = |c: usize| -> Result<Vec<f64>> {
+                        let (start, end) = (c * chunk, ((c + 1) * chunk).min(n));
+                        let arrays = inputs
+                            .iter()
+                            .zip(&sources)
+                            .enumerate()
+                            .map(|(i, (_, s))| read_chunk(&s.raster, plan.input_band(inputs, i, b), start, end))
+                            .collect();
+                        plan.eval_chunk(inputs, b, arrays, &in_nodata, end - start)
+                    };
+                    let band_f64: Vec<f64> = run_chunks(nchunks, 16, &run)?.into_iter().flatten().collect();
+                    write_f64_band(&mut out_data, b * n, &band_f64);
+                }
+            }
+            return build_raster_data(grid, out_data, plan.band_count.max(1), plan.nodata(), &inputs[0].ds.crs());
+        }
+    }
+
+    // Fallback / unfused reference evaluator: evaluate in chunks of rows.
     let nchunks = n.div_ceil(chunk.max(1));
     let mut bands = Vec::with_capacity(plan.band_count);
     for b in 0..plan.band_count {
@@ -385,7 +470,6 @@ pub fn calc(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
         let chunks = run_chunks(nchunks, 16, &run)?;
         bands.push(chunks.into_iter().flatten().collect::<Vec<f64>>());
     }
-    let grid = Grid { width, height, geo_transform: plan.geo_transform };
     build_raster(grid, bands, plan.out_type, plan.nodata(), &inputs[0].ds.crs(), |v, _| v)
 }
 
@@ -447,19 +531,24 @@ pub fn calc_to_path(inputs: &[CalcPathInput], o: &CalcOptions, path: &str, optio
     let mut strips = Vec::with_capacity(inputs.len());
     // Each input's nodata values, by band read (the order of `bands[i]`).
     let mut band_nodata: Vec<Vec<Option<f64>>> = Vec::with_capacity(inputs.len());
+    let mut input_dtypes: Vec<DType> = Vec::with_capacity(inputs.len());
     let mut value_bytes = 0;
     for (i, vrt) in vrts.iter().enumerate() {
         let nodata: Vec<Option<f64>> = match vrt {
             Some(v) => {
                 let zero_based: Vec<usize> = bands[i].iter().map(|b| b - 1).collect();
                 strips.push(Some(super::mosaic::Strips::new(v, &sources[i], &zero_based)?));
-                value_bytes += bands[i].len() * v.bands[0].data_type.size_bytes();
+                let dt = v.bands[0].data_type;
+                input_dtypes.push(dtype_of(dt));
+                value_bytes += bands[i].len() * dt.size_bytes();
                 let header = super::mosaic::mosaic_header(v)?;
                 bands[i].iter().map(|b| header.band_nodata(*b)).collect()
             }
             None => {
                 strips.push(None);
-                value_bytes += bands[i].len() * headers[i].raster.data_type.size_bytes();
+                let dt = headers[i].raster.data_type;
+                input_dtypes.push(dtype_of(dt));
+                value_bytes += bands[i].len() * dt.size_bytes();
                 bands[i].iter().map(|b| headers[i].band_nodata(*b)).collect()
             }
         };
@@ -469,15 +558,37 @@ pub fn calc_to_path(inputs: &[CalcPathInput], o: &CalcOptions, path: &str, optio
         if o.hide_nodata { None } else { bands[i].iter().position(|b| *b == band).and_then(|k| band_nodata[i][k]) }
     };
 
+    // Pre-compile fused band plans once across all strips.
+    // Also disable fusion when `w <= 1` so a 1-pixel final strip cannot diverge on `A ** B`
+    // where `eval.rs` sees `b.len() == 1` and takes the scalar power fast path.
+    let compiled: Vec<Option<fused::CompiledPlan>> = if unfused_forced() || w <= 1 {
+        vec![None; plan.band_count]
+    } else {
+        let input_names: Vec<&str> = named.iter().map(|i| i.name.as_str()).collect();
+        (0..plan.band_count)
+            .map(|b| {
+                let expr = &plan.exprs[if plan.exprs.len() > 1 { b } else { 0 }];
+                let nds: Vec<Option<f64>> = (0..inputs.len()).map(|i| in_nodata(i, plan.input_band(&named, i, b))).collect();
+                fused::CompiledPlan::compile(expr, &input_names, &input_dtypes, &nds, plan.out_type, plan.out_nodata.as_ref(), w * h)
+            })
+            .collect()
+    };
+    let all_fused = compiled.iter().all(Option::is_some);
+    let any_fused = compiled.iter().any(Option::is_some);
+
     // Strips of whole chunks, sized to the budget: about three strips of inputs (read ahead,
-    // read, evaluated) and the output's values (as f64, then in the output type, queued).
+    // read, evaluated) and the output's values (queued in the writer, plus f64 staging if unfused).
     let chunk = chunk_len(w);
     let chunk_rows = (chunk / w.max(1)).max(1);
     let budget = (o.max_memory_mib.unwrap_or(DEFAULT_MEMORY_MIB) * 1048576.0) as usize;
-    let out_bytes = plan.band_count * (8 + 2 * plan.out_type.size_bytes());
+    let out_bytes =
+        if all_fused { plan.band_count * (2 * plan.out_type.size_bytes()) } else { plan.band_count * (8 + 2 * plan.out_type.size_bytes()) };
     let row = w * (3 * value_bytes + out_bytes);
-    // The chunks evaluated at once hold their inputs and a few temporaries (16 bytes a value).
-    let per_chunk = chunk * 16 * (inputs.len() + 4);
+    let per_chunk = if all_fused {
+        compiled.iter().flatten().map(fused::CompiledPlan::scratch_bytes).max().unwrap_or(0).max(32 * 1024)
+    } else {
+        chunk * 16 * (inputs.len() + 4)
+    };
     let threads = (budget / 3 / per_chunk.max(1)).clamp(1, 16);
     let rows = ((budget / 2 / row.max(1)) / chunk_rows * chunk_rows).max(chunk_rows);
 
@@ -509,22 +620,52 @@ pub fn calc_to_path(inputs: &[CalcPathInput], o: &CalcOptions, path: &str, optio
             let (y0, y1) = span(s);
             let n = w * (y1 - y0);
             let nchunks = n.div_ceil(chunk);
-            let mut values = Vec::with_capacity(plan.band_count);
-            for b in 0..plan.band_count {
-                let run = |c: usize| -> Result<Vec<f64>> {
-                    let (start, end) = (c * chunk, ((c + 1) * chunk).min(n));
-                    let arrays = (0..inputs.len())
-                        .map(|i| {
-                            let k = bands[i].iter().position(|x| *x == plan.input_band(&named, i, b)).expect("band read");
-                            values_of(&data[i], k * n + start, k * n + end)
-                        })
-                        .collect();
-                    plan.eval_chunk(&named, b, arrays, &in_nodata, end - start)
-                };
-                values.push(run_chunks(nchunks, threads, &run)?.into_iter().flatten().collect::<Vec<f64>>());
+            if any_fused {
+                let mut strip_out = RasterData::new_filled(plan.out_type, n * plan.band_count.max(1), 0.0);
+                for (b, cp) in compiled.iter().enumerate() {
+                    if let Some(cp) = cp {
+                        let slices: Vec<fused::InputSlice<'_>> = (0..inputs.len())
+                            .map(|i| {
+                                let k = bands[i].iter().position(|x| *x == plan.input_band(&named, i, b)).expect("band read");
+                                fused::InputSlice::from_raster_data(&data[i], k * n, n)
+                            })
+                            .collect();
+                        cp.eval_band_parallel(&slices, &mut strip_out, b * n, n, chunk, Some(threads));
+                    } else {
+                        let run = |c: usize| -> Result<Vec<f64>> {
+                            let (start, end) = (c * chunk, ((c + 1) * chunk).min(n));
+                            let arrays = (0..inputs.len())
+                                .map(|i| {
+                                    let k = bands[i].iter().position(|x| *x == plan.input_band(&named, i, b)).expect("band read");
+                                    values_of(&data[i], k * n + start, k * n + end)
+                                })
+                                .collect();
+                            plan.eval_chunk(&named, b, arrays, &in_nodata, end - start)
+                        };
+                        let band_f64: Vec<f64> = run_chunks(nchunks, threads, &run)?.into_iter().flatten().collect();
+                        write_f64_band(&mut strip_out, b * n, &band_f64);
+                    }
+                }
+                drop(data);
+                out.write(strip_out, y1 - y0)
+            } else {
+                let mut values = Vec::with_capacity(plan.band_count);
+                for b in 0..plan.band_count {
+                    let run = |c: usize| -> Result<Vec<f64>> {
+                        let (start, end) = (c * chunk, ((c + 1) * chunk).min(n));
+                        let arrays = (0..inputs.len())
+                            .map(|i| {
+                                let k = bands[i].iter().position(|x| *x == plan.input_band(&named, i, b)).expect("band read");
+                                values_of(&data[i], k * n + start, k * n + end)
+                            })
+                            .collect();
+                        plan.eval_chunk(&named, b, arrays, &in_nodata, end - start)
+                    };
+                    values.push(run_chunks(nchunks, threads, &run)?.into_iter().flatten().collect::<Vec<f64>>());
+                }
+                drop(data);
+                out.write(super::bands_data(&values, n, plan.out_type, |v, _| v), y1 - y0)
             }
-            drop(data);
-            out.write(super::bands_data(&values, n, plan.out_type, |v, _| v), y1 - y0)
         },
     )?;
     out.finish()

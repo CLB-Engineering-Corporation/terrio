@@ -1598,6 +1598,7 @@ def proximity(
     use_input_nodata: bool = False,
     fixed_buf_val: float | None = None,
     ot: str = "Float32",
+    method: str = "gdal",
     format: str | None = None,
     compress: str | None = None,
     tile_size: int | None = None,

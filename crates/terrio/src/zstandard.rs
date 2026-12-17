@@ -69,10 +69,27 @@ fn too_long(limit: usize) -> Error {
 #[allow(dead_code)]
 mod libzstd {
     use super::*;
+    use std::cell::RefCell;
 
-    /// Compresses `data` at `level`.
+    thread_local! {
+        static COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> = const { RefCell::new(None) };
+        static DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
+    }
+
+    /// Compresses `data` at `level`, reusing a thread-local `ZSTD_CCtx` across chunks.
     pub(crate) fn compress(data: &[u8], level: i32) -> Result<Vec<u8>> {
-        zstd::bulk::compress(data, level)
+        COMPRESSOR.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let need_new = !matches!(slot.as_ref(), Some((cur, _)) if *cur == level);
+            if need_new {
+                *slot = Some((level, zstd::bulk::Compressor::new(level)?));
+            }
+            let res = slot.as_mut().expect("compressor initialized").1.compress(data);
+            if res.is_err() {
+                *slot = None;
+            }
+            res
+        })
     }
 
     /// Decompresses every frame of `data`, to at most `limit` bytes (more is an error, rather
@@ -84,7 +101,19 @@ mod libzstd {
     pub(crate) fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
         match recorded_size(data) {
             Some(size) if size > limit as u64 => return Err(too_long(limit)),
-            Some(size) => return zstd::bulk::decompress(data, size as usize),
+            Some(size) => {
+                return DECOMPRESSOR.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some(zstd::bulk::Decompressor::new()?);
+                    }
+                    let res = slot.as_mut().expect("decompressor initialized").decompress(data, size as usize);
+                    if res.is_err() {
+                        *slot = None;
+                    }
+                    res
+                });
+            }
             None => {}
         }
         let mut out = Vec::new();
@@ -111,7 +140,17 @@ mod libzstd {
         out.clear();
         if let Some(size) = recorded_size(data).filter(|&size| size <= max as u64) {
             out.try_reserve(size as usize).map_err(|e| Error::new(ErrorKind::OutOfMemory, e))?;
-            zstd::bulk::Decompressor::new()?.decompress_to_buffer(data, out)?;
+            DECOMPRESSOR.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(zstd::bulk::Decompressor::new()?);
+                }
+                let res = slot.as_mut().expect("decompressor initialized").decompress_to_buffer(data, out);
+                if res.is_err() {
+                    *slot = None;
+                }
+                res.map(|_| ())
+            })?;
             return Ok(());
         }
         zstd::stream::read::Decoder::with_buffer(data)?.take(max as u64).read_to_end(out)?;
@@ -145,18 +184,70 @@ mod libzstd {
 #[allow(dead_code)]
 pub(crate) mod pure {
     use super::*;
+    use std::cell::RefCell;
     use zrip::DecompressError;
 
-    /// Compresses `data` at `level`: 0 is zstd's default, 3, and `zrip` writes levels -7 to 4, so a
-    /// higher level writes level 4.
-    pub(crate) fn compress(data: &[u8], level: i32) -> Result<Vec<u8>> {
-        let level = if level == 0 { 3 } else { level.clamp(zrip::MIN_LEVEL, zrip::MAX_LEVEL) };
-        zrip::compress(data, level).map_err(|e| Error::new(ErrorKind::InvalidInput, format!("Zstandard: {e}")))
+    thread_local! {
+        static COMPRESS_CTX: RefCell<Option<(i32, zrip::CompressContext)>> = const { RefCell::new(None) };
+        static DECOMPRESS_CTX: RefCell<Option<zrip::DecompressContext>> = const { RefCell::new(None) };
     }
 
-    /// Decompresses every frame of `data`, to at most `limit` bytes (more is an error).
+    /// Maps an input zstd level for pure-Rust `zrip` (`-7..=4`):
+    /// - `0` (zstd default) and `> zrip::MAX_LEVEL` (such as GDAL's default `ZSTD_LEVEL=9`,
+    ///   intended for C `libzstd`) map to level `3`, because `zrip` level `4` is 1.8–3.5x slower
+    ///   and larger on continuous rasters than level `3`.
+    /// - Explicit levels within `zrip::MIN_LEVEL..=zrip::MAX_LEVEL` (including `4`) are honored.
+    #[inline]
+    fn pure_level(level: i32) -> i32 {
+        if level == 0 || level > zrip::MAX_LEVEL { 3 } else { level.max(zrip::MIN_LEVEL) }
+    }
+
+    /// Compresses `data` at `level`, reusing a thread-local `zrip::CompressContext` across chunks.
+    pub(crate) fn compress(data: &[u8], level: i32) -> Result<Vec<u8>> {
+        let level = pure_level(level);
+        COMPRESS_CTX.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let ctx = match slot.as_mut() {
+                Some((cur_level, ctx)) => {
+                    if *cur_level != level {
+                        if let Err(e) = ctx.set_level(level) {
+                            *slot = None;
+                            return Err(Error::new(ErrorKind::InvalidInput, format!("Zstandard: {e}")));
+                        }
+                        *cur_level = level;
+                    }
+                    ctx
+                }
+                None => {
+                    let ctx =
+                        zrip::CompressContext::new(level).map_err(|e| Error::new(ErrorKind::InvalidInput, format!("Zstandard: {e}")))?;
+                    &mut slot.insert((level, ctx)).1
+                }
+            };
+            match ctx.compress(data) {
+                Ok(out) => Ok(out.into_owned()),
+                Err(e) => {
+                    *slot = None;
+                    Err(Error::new(ErrorKind::InvalidInput, format!("Zstandard: {e}")))
+                }
+            }
+        })
+    }
+
+    /// Decompresses every frame of `data`, to at most `limit` bytes (more is an error), reusing a
+    /// thread-local `zrip::DecompressContext` across chunks.
     pub(crate) fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
-        zrip::decompress_with_limit(data, limit).map_err(|e| match e {
+        let mut out = Vec::new();
+        let res = DECOMPRESS_CTX.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let ctx = slot.get_or_insert_with(zrip::DecompressContext::new);
+            let r = ctx.decompress_into_with_limit(data, &mut out, limit);
+            if r.is_err() {
+                *slot = None;
+            }
+            r
+        });
+        res.map(|_| out).map_err(|e| match e {
             DecompressError::OutputTooSmall => too_long(limit),
             e => invalid(e),
         })
@@ -174,7 +265,16 @@ pub(crate) mod pure {
     /// [`frames`] into `out`, replacing what it holds and keeping its allocation.
     pub(crate) fn frames_into(data: &[u8], max: usize, out: &mut Vec<u8>) -> Result<()> {
         out.clear();
-        match zrip::DecompressContext::new().decompress_into_with_limit(data, out, max) {
+        let res = DECOMPRESS_CTX.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let ctx = slot.get_or_insert_with(zrip::DecompressContext::new);
+            let r = ctx.decompress_into_with_limit(data, out, max);
+            if r.is_err() {
+                *slot = None;
+            }
+            r
+        });
+        match res {
             Err(DecompressError::OutputTooSmall) => {
                 out.clear();
                 zrip::FrameDecoder::with_limit(data, read_limit(max)).take(max as u64).read_to_end(out)?;
@@ -265,8 +365,8 @@ mod tests {
     }
 
     /// Each format's Zstandard is the C library exactly when its feature is on (natively), as its
-    /// output shows: `zrip`'s level 4 (what it writes for 9) and the C library's level 9 write
-    /// different bytes.
+    /// output shows: `zrip`'s level 3 (what it writes for default/level 9) and the C library's
+    /// level 9 write different bytes.
     #[test]
     fn each_format_uses_the_library_its_feature_names() {
         let a = data(200_000, 13);
@@ -329,5 +429,40 @@ mod tests {
         let both = [a, b].concat();
         assert_eq!(pure::decompress(&mixed, both.len()).unwrap(), both);
         assert_eq!(libzstd::decompress(&mixed, both.len()).unwrap(), both);
+    }
+
+    /// Pooled thread-local `zrip` contexts match fresh unpooled `zrip::compress` byte-for-byte
+    /// across alternating levels, default/high level (>4) mapping to level 3, explicit level 4,
+    /// and recovery after corrupted frames.
+    #[test]
+    fn pure_pooled_contexts_match_fresh_and_map_default_level_to_3() {
+        let a = data(131_072, 17);
+        let b = data(65_536, 53);
+
+        // Default (0) and high (>4, e.g. GDAL default 9) map to level 3; explicit 4 stays level 4.
+        assert_eq!(pure::compress(&a, 0).unwrap(), zrip::compress(&a, 3).unwrap());
+        assert_eq!(pure::compress(&a, 9).unwrap(), zrip::compress(&a, 3).unwrap());
+        assert_eq!(pure::compress(&a, 19).unwrap(), zrip::compress(&a, 3).unwrap());
+        assert_eq!(pure::compress(&a, 4).unwrap(), zrip::compress(&a, 4).unwrap());
+
+        // Alternating levels and payloads on the same thread-local context must not leak state.
+        for &(level, expected_level) in &[(1, 1), (3, 3), (4, 4), (9, 3), (-2, -2), (0, 3), (4, 4), (1, 1)] {
+            for payload in [&a, &b] {
+                let got = pure::compress(payload, level).unwrap();
+                let fresh = zrip::compress(payload, expected_level).unwrap();
+                assert_eq!(got, fresh, "pooled vs fresh mismatch at level={level}");
+                assert_eq!(pure::decompress(&got, payload.len()).unwrap(), *payload);
+            }
+        }
+
+        // Corrupted input must error cleanly and leave the thread-local DecompressContext usable.
+        let corrupt = [0x28u8, 0xb5, 0x2f, 0xfd, 0xff, 0xff, 0xff, 0xff];
+        assert!(pure::decompress(&corrupt, 1024).is_err());
+        let mut buf = Vec::new();
+        assert!(pure::frames_into(&corrupt, 1024, &mut buf).is_err());
+        let ok_frame = pure::compress(&b, 3).unwrap();
+        assert_eq!(pure::decompress(&ok_frame, b.len()).unwrap(), b);
+        pure::frames_into(&ok_frame, b.len(), &mut buf).unwrap();
+        assert_eq!(buf, b);
     }
 }
