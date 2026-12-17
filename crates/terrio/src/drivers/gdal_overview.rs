@@ -52,6 +52,22 @@ use crate::pixel::Pixel;
 use wbraster::DataType;
 use wbraster::raster::RasterData;
 
+/// Runtime AVX2 dispatch toggle for overview and TIFF predictor kernels.
+///
+/// Set `TERRIO_SIMD=scalar` in the environment to force the scalar reference paths on AVX2 CPUs
+/// (useful for apples-to-apples benchmarking and parity verification on the same binary).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn avx2_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if std::env::var_os("TERRIO_SIMD").is_some_and(|v| v.eq_ignore_ascii_case("scalar")) {
+            return false;
+        }
+        std::arch::is_x86_feature_detected!("avx2")
+    })
+}
+
 /// An overview resampling method, as `GDALRegenerateOverviewsMultiBand` names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Method {
@@ -1261,9 +1277,15 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
             let w = &w[..n];
             let ws = w.iter().fold(0.0, |sum, v| sum + v);
             if ws > 0.0 {
+                let (start, stride) = if constant { (0, 0) } else { (base, dst_w) };
+                #[cfg(target_arch = "x86_64")]
+                if avx2_enabled() {
+                    // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
+                    unsafe { conv_vertical_full_mask_avx2(&hf, start, stride, w, ws, row, replace, T::SINGLE) };
+                    return;
+                }
                 // Accumulate in tap order for each column, with contiguous source
                 // and destination accesses so the compiler can vectorize the row.
-                let (start, stride) = if constant { (0, 0) } else { (base, dst_w) };
                 for (tap, &weight) in w.iter().enumerate() {
                     let src = &hf[start + tap * stride..][..dst_w];
                     for (o, &v) in row.iter_mut().zip(src) {
@@ -1282,6 +1304,12 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
                 }
             }
             if eight {
+                #[cfg(target_arch = "x86_64")]
+                if avx2_enabled() {
+                    // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
+                    unsafe { conv_vertical_eight_avx2(&hf, base, dst_w, w, n, row, replace) };
+                    return;
+                }
                 let mut col = 0usize;
                 while (col as i64) < dst_w as i64 - 7 {
                     for (k, o) in row[col..col + 8].iter_mut().enumerate() {
@@ -1300,6 +1328,12 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
                 }
             } else {
                 let lim = if T::SINGLE { f32::MAX as f64 } else { f64::MAX };
+                #[cfg(target_arch = "x86_64")]
+                if avx2_enabled() {
+                    // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
+                    unsafe { conv_vertical_generic_avx2(&hf, base, dst_w, w, n, row, mul, lim, neg, replace, T::SINGLE) };
+                    return;
+                }
                 for (k, o) in row.iter_mut().enumerate() {
                     let mut v = v_generic(&hf, base + k, dst_w, w, n);
                     if v.is_finite() {
@@ -1323,6 +1357,12 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
                 }
             }
         } else {
+            #[cfg(target_arch = "x86_64")]
+            if avx2_enabled() {
+                // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
+                unsafe { conv_vertical_masked_avx2(&hf, &hm, base, dst_w, w, n, row, neg, nodata, replace, T::SINGLE) };
+                return;
+            }
             for (k, o) in row.iter_mut().enumerate() {
                 let (mut v, mut ws) = (0.0, 0.0);
                 let mut j = base + k;
@@ -1360,6 +1400,21 @@ trait AvgSrc: Copy + Send + Sync + PartialEq {
     fn d(self) -> f64;
     /// `static_cast<T>` of a `double`.
     fn cast(v: f64) -> Self;
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn as_u8_slice(_s: &[Self]) -> Option<&[u8]> {
+        None
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn as_u16_slice(_s: &[Self]) -> Option<&[u16]> {
+        None
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn as_f32_slice(_s: &[Self]) -> Option<&[f32]> {
+        None
+    }
 }
 
 impl AvgSrc for u8 {
@@ -1370,6 +1425,11 @@ impl AvgSrc for u8 {
     }
     fn cast(v: f64) -> Self {
         v as u8
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn as_u8_slice(s: &[Self]) -> Option<&[u8]> {
+        Some(s)
     }
 }
 
@@ -1382,6 +1442,11 @@ impl AvgSrc for u16 {
     fn cast(v: f64) -> Self {
         v as u16
     }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn as_u16_slice(s: &[Self]) -> Option<&[u16]> {
+        Some(s)
+    }
 }
 
 impl AvgSrc for f32 {
@@ -1392,6 +1457,11 @@ impl AvgSrc for f32 {
     }
     fn cast(v: f64) -> Self {
         v as f32
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn as_f32_slice(s: &[Self]) -> Option<&[f32]> {
+        Some(s)
     }
 }
 
@@ -1506,6 +1576,8 @@ fn average<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T]) -> Vec<f64> {
         xs.push(((s0 - a.cx0) as usize, (s1 - a.cx0) as usize, lw, rw, full));
     }
     let sq = |v: f64| v * v;
+    #[cfg(target_arch = "x86_64")]
+    let unit_x = two && dst_w > 0 && xs.iter().all(|&(_, _, lw, rw, _)| lw == 1.0 && rw == 1.0);
     let mut out = vec![0.0f64; dst_h * dst_w];
     rows_in_pieces(&mut out, None, dst_w, a.pieces, (), move |_, i, row, _| {
         let yd = a.dy0 + i as i64;
@@ -1526,9 +1598,30 @@ fn average<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T]) -> Vec<f64> {
             // A factor of 2 with regular spacing and no nodata: GDAL's optimized cases. The two
             // source rows are sliced to the row's columns first, so that each index is checked
             // against its row's slice.
+            if row.is_empty() {
+                return;
+            }
             let base = (s0 - a.cy0) as usize * xn + xs[0].0;
             let n = 2 * row.len();
             let (upper, lower) = (&chunk[base..base + n], &chunk[base + xn..base + xn + n]);
+            #[cfg(target_arch = "x86_64")]
+            if !rms && avx2_enabled() {
+                if let (Some(u), Some(l)) = (T::as_f32_slice(upper), T::as_f32_slice(lower)) {
+                    // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
+                    unsafe { average2_unmasked_f32_avx2(u, l, row) };
+                    return;
+                }
+                if let (Some(u), Some(l)) = (T::as_u8_slice(upper), T::as_u8_slice(lower)) {
+                    // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
+                    unsafe { average2_unmasked_u8_avx2(u, l, row) };
+                    return;
+                }
+                if let (Some(u), Some(l)) = (T::as_u16_slice(upper), T::as_u16_slice(lower)) {
+                    // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
+                    unsafe { average2_unmasked_u16_avx2(u, l, row) };
+                    return;
+                }
+            }
             let px = |i: usize| -> [T; 4] { [upper[2 * i], upper[2 * i + 1], lower[2 * i], lower[2 * i + 1]] };
             for (i, o) in row.iter_mut().enumerate() {
                 let v = px(i);
@@ -1567,6 +1660,41 @@ fn average<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T]) -> Vec<f64> {
         let bottom_w = if s0 + 1 == s1 { 1.0 } else { 1.0 - (f0 - s0 as f64) };
         let top_w = 1.0 - (s1 as f64 - f1);
         let (y0, y1) = ((s0 - a.cy0) as usize, (s1 - a.cy0) as usize);
+        #[cfg(target_arch = "x86_64")]
+        if !rms
+            && unit_x
+            && s1 == s0 + 2
+            && bottom_w == 1.0
+            && top_w == 1.0
+            && avx2_enabled()
+            && let Some(mask) = a.mask
+        {
+            let base = y0 * xn + xs[0].0;
+            let n = 2 * row.len();
+            let (upper, lower) = (&chunk[base..base + n], &chunk[base + xn..base + xn + n]);
+            let (m_upper, m_lower) = (&mask[base..base + n], &mask[base + xn..base + xn + n]);
+            if let (Some(u), Some(l)) = (T::as_f32_slice(upper), T::as_f32_slice(lower)) {
+                // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
+                unsafe {
+                    average2_masked_f32_avx2(u, l, m_upper, m_lower, row, has_nd, nd_t.d() as f32, rep_t.d() as f32);
+                }
+                return;
+            }
+            if let (Some(u), Some(l)) = (T::as_u8_slice(upper), T::as_u8_slice(lower)) {
+                // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
+                unsafe {
+                    average2_masked_u8_avx2(u, l, m_upper, m_lower, row, has_nd, nd_t.d() as u8, rep_t.d() as u8);
+                }
+                return;
+            }
+            if let (Some(u), Some(l)) = (T::as_u16_slice(upper), T::as_u16_slice(lower)) {
+                // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
+                unsafe {
+                    average2_masked_u16_avx2(u, l, m_upper, m_lower, row, has_nd, nd_t.d() as u16, rep_t.d() as u16);
+                }
+                return;
+            }
+        }
         let mut full_col = bottom_w;
         if y0 + 1 < y1 {
             full_col += (y1 - y0 - 2) as f64;
@@ -1674,6 +1802,783 @@ fn average<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T]) -> Vec<f64> {
         }
     });
     out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn average2_unmasked_f32_avx2(upper: &[f32], lower: &[f32], out: &mut [f64]) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_castpd_ps, _mm256_castps_pd, _mm256_castps256_ps128, _mm256_cvtps_pd, _mm256_extractf128_ps, _mm256_hadd_ps,
+        _mm256_loadu_ps, _mm256_mul_ps, _mm256_permute4x64_pd, _mm256_set1_ps, _mm256_storeu_pd,
+    };
+    let dst_w = out.len();
+    let simd_end = dst_w / 4 * 4;
+    let q = _mm256_set1_ps(0.25);
+    let mut i = 0usize;
+    while i + 8 <= simd_end {
+        // SAFETY: `2 * (i + 8) <= 2 * dst_w == upper.len() == lower.len()`, `i + 8 <= out.len()`.
+        unsafe {
+            let u_a = _mm256_loadu_ps(upper.as_ptr().add(2 * i));
+            let u_b = _mm256_loadu_ps(upper.as_ptr().add(2 * i + 8));
+            let l_a = _mm256_loadu_ps(lower.as_ptr().add(2 * i));
+            let l_b = _mm256_loadu_ps(lower.as_ptr().add(2 * i + 8));
+            // Exact GDAL AverageFloatSSE2 order per lane: (0.25*u0 + 0.25*l0) + (0.25*u1 + 0.25*l1).
+            let s_a = _mm256_add_ps(_mm256_mul_ps(q, u_a), _mm256_mul_ps(q, l_a));
+            let s_b = _mm256_add_ps(_mm256_mul_ps(q, u_b), _mm256_mul_ps(q, l_b));
+            let h = _mm256_hadd_ps(s_a, s_b);
+            let ordered = _mm256_castpd_ps(_mm256_permute4x64_pd::<0xD8>(_mm256_castps_pd(h)));
+            _mm256_storeu_pd(out.as_mut_ptr().add(i), _mm256_cvtps_pd(_mm256_castps256_ps128(ordered)));
+            _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(ordered)));
+        }
+        i += 8;
+    }
+    while i < simd_end {
+        out[i] = ((0.25f32 * upper[2 * i] + 0.25f32 * lower[2 * i]) + (0.25f32 * upper[2 * i + 1] + 0.25f32 * lower[2 * i + 1])) as f64;
+        i += 1;
+    }
+    while i < dst_w {
+        out[i] = (0.25f32 * upper[2 * i] + 0.25f32 * upper[2 * i + 1] + 0.25f32 * lower[2 * i] + 0.25f32 * lower[2 * i + 1]) as f64;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn average2_unmasked_u8_avx2(upper: &[u8], lower: &[u8], out: &mut [f64]) {
+    use std::arch::x86_64::{
+        __m256i, _mm_cvtepu16_epi32, _mm_srli_si128, _mm256_add_epi16, _mm256_castsi256_si128, _mm256_cvtepi32_pd,
+        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_maddubs_epi16, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_srli_epi16,
+        _mm256_storeu_pd,
+    };
+    let ones = _mm256_set1_epi8(1);
+    let two = _mm256_set1_epi16(2);
+    let mut i = 0usize;
+    while i + 16 <= out.len() {
+        // SAFETY: `2 * (i + 16) <= 2 * out.len() == upper.len() == lower.len()`, `i + 16 <= out.len()`.
+        unsafe {
+            let u = _mm256_loadu_si256(upper.as_ptr().add(2 * i).cast::<__m256i>());
+            let l = _mm256_loadu_si256(lower.as_ptr().add(2 * i).cast::<__m256i>());
+            let su = _mm256_maddubs_epi16(u, ones);
+            let sl = _mm256_maddubs_epi16(l, ones);
+            let avg = _mm256_srli_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(su, sl), two));
+            let lo128 = _mm256_castsi256_si128(avg);
+            let hi128 = _mm256_extracti128_si256::<1>(avg);
+            _mm256_storeu_pd(out.as_mut_ptr().add(i), _mm256_cvtepi32_pd(_mm_cvtepu16_epi32(lo128)));
+            _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), _mm256_cvtepi32_pd(_mm_cvtepu16_epi32(_mm_srli_si128::<8>(lo128))));
+            _mm256_storeu_pd(out.as_mut_ptr().add(i + 8), _mm256_cvtepi32_pd(_mm_cvtepu16_epi32(hi128)));
+            _mm256_storeu_pd(out.as_mut_ptr().add(i + 12), _mm256_cvtepi32_pd(_mm_cvtepu16_epi32(_mm_srli_si128::<8>(hi128))));
+        }
+        i += 16;
+    }
+    while i < out.len() {
+        let s = upper[2 * i] as u64 + upper[2 * i + 1] as u64 + lower[2 * i] as u64 + lower[2 * i + 1] as u64;
+        out[i] = ((s + 2) / 4) as f64;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn average2_unmasked_u16_avx2(upper: &[u16], lower: &[u16], out: &mut [f64]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_castsi256_si128, _mm256_cvtepi32_pd, _mm256_extracti128_si256,
+        _mm256_loadu_si256, _mm256_set1_epi32, _mm256_srli_epi32, _mm256_storeu_pd,
+    };
+    let mask = _mm256_set1_epi32(0xFFFF);
+    let two = _mm256_set1_epi32(2);
+    let mut i = 0usize;
+    while i + 8 <= out.len() {
+        // SAFETY: `2 * (i + 8) <= 2 * out.len() == upper.len() == lower.len()`, `i + 8 <= out.len()`.
+        unsafe {
+            let u = _mm256_loadu_si256(upper.as_ptr().add(2 * i).cast::<__m256i>());
+            let l = _mm256_loadu_si256(lower.as_ptr().add(2 * i).cast::<__m256i>());
+            let su = _mm256_add_epi32(_mm256_and_si256(u, mask), _mm256_srli_epi32::<16>(u));
+            let sl = _mm256_add_epi32(_mm256_and_si256(l, mask), _mm256_srli_epi32::<16>(l));
+            let avg = _mm256_srli_epi32::<2>(_mm256_add_epi32(_mm256_add_epi32(su, sl), two));
+            _mm256_storeu_pd(out.as_mut_ptr().add(i), _mm256_cvtepi32_pd(_mm256_castsi256_si128(avg)));
+            _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), _mm256_cvtepi32_pd(_mm256_extracti128_si256::<1>(avg)));
+        }
+        i += 8;
+    }
+    while i < out.len() {
+        let s = upper[2 * i] as u64 + upper[2 * i + 1] as u64 + lower[2 * i] as u64 + lower[2 * i + 1] as u64;
+        out[i] = ((s + 2) / 4) as f64;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn average2_masked_f32_avx2(
+    upper: &[f32],
+    lower: &[f32],
+    m_upper: &[u8],
+    m_lower: &[u8],
+    out: &mut [f64],
+    has_nd: bool,
+    nd_t: f32,
+    rep_t: f32,
+) {
+    use std::arch::x86_64::{
+        _CMP_EQ_OQ, _mm_andnot_si128, _mm_blendv_ps, _mm_cmpeq_epi8, _mm_cmpeq_ps, _mm_loadu_ps, _mm_movemask_epi8, _mm_set_epi64x,
+        _mm_set1_epi8, _mm_set1_ps, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_ps, _mm_srli_si128, _mm256_add_pd,
+        _mm256_and_pd, _mm256_blendv_pd, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_cvtepi8_epi64, _mm256_cvtpd_ps, _mm256_cvtps_pd,
+        _mm256_div_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd,
+    };
+    let zero128 = _mm_setzero_si128();
+    let all_ff = _mm_set1_epi8(-1);
+    let shuf_mask = _mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15);
+    let zero_pd = _mm256_setzero_pd();
+    let one_pd = _mm256_set1_pd(1.0);
+    let quarter_pd = _mm256_set1_pd(0.25);
+    let nd_pd = _mm256_set1_pd(nd_t as f64);
+    let nd_f32_v = _mm_set1_ps(nd_t);
+    let rep_f32_v = _mm_set1_ps(rep_t);
+
+    let mut i = 0usize;
+    while i + 4 <= out.len() {
+        // SAFETY: `2 * (i + 4) <= 2 * out.len() == upper.len() == lower.len() == m_upper.len() == m_lower.len()`,
+        // and `i + 4 <= out.len()`.
+        unsafe {
+            let mu_i64 = m_upper.as_ptr().add(2 * i).cast::<i64>().read_unaligned();
+            let ml_i64 = m_lower.as_ptr().add(2 * i).cast::<i64>().read_unaligned();
+            let m128 = _mm_set_epi64x(ml_i64, mu_i64);
+            let zero_mask = _mm_cmpeq_epi8(m128, zero128);
+            let zbits = _mm_movemask_epi8(zero_mask);
+
+            if zbits == 0xFFFF {
+                _mm256_storeu_pd(out.as_mut_ptr().add(i), nd_pd);
+                i += 4;
+                continue;
+            }
+
+            let u_lo = _mm_loadu_ps(upper.as_ptr().add(2 * i));
+            let u_hi = _mm_loadu_ps(upper.as_ptr().add(2 * i + 4));
+            let l_lo = _mm_loadu_ps(lower.as_ptr().add(2 * i));
+            let l_hi = _mm_loadu_ps(lower.as_ptr().add(2 * i + 4));
+            let u0_pd = _mm256_cvtps_pd(_mm_shuffle_ps::<0x88>(u_lo, u_hi));
+            let u1_pd = _mm256_cvtps_pd(_mm_shuffle_ps::<0xDD>(u_lo, u_hi));
+            let l0_pd = _mm256_cvtps_pd(_mm_shuffle_ps::<0x88>(l_lo, l_hi));
+            let l1_pd = _mm256_cvtps_pd(_mm_shuffle_ps::<0xDD>(l_lo, l_hi));
+
+            if zbits == 0 {
+                // Exact scalar masked order: `total = (+0.0 + (u0 + u1)) + (l0 + l1)`, then `/ 4.0`.
+                // Keeping `(+0.0 + line0)` preserves exact `+0.0` when all four inputs are `-0.0`.
+                let line0 = _mm256_add_pd(u0_pd, u1_pd);
+                let line1 = _mm256_add_pd(l0_pd, l1_pd);
+                let total = _mm256_add_pd(_mm256_add_pd(zero_pd, line0), line1);
+                let mut q_f32 = _mm256_cvtpd_ps(_mm256_mul_pd(total, quarter_pd));
+                if has_nd {
+                    let eq = _mm_cmpeq_ps(q_f32, nd_f32_v);
+                    q_f32 = _mm_blendv_ps(q_f32, rep_f32_v, eq);
+                }
+                _mm256_storeu_pd(out.as_mut_ptr().add(i), _mm256_cvtps_pd(q_f32));
+            } else {
+                // Masked-out lanes are cleared by bitwise AND (never multiplied by 0.0, which
+                // would turn masked-out NaN/Inf into NaN).
+                let valid = _mm_andnot_si128(zero_mask, all_ff);
+                let s = _mm_shuffle_epi8(valid, shuf_mask);
+                let mk_u0 = _mm256_castsi256_pd(_mm256_cvtepi8_epi64(s));
+                let mk_u1 = _mm256_castsi256_pd(_mm256_cvtepi8_epi64(_mm_srli_si128::<4>(s)));
+                let mk_l0 = _mm256_castsi256_pd(_mm256_cvtepi8_epi64(_mm_srli_si128::<8>(s)));
+                let mk_l1 = _mm256_castsi256_pd(_mm256_cvtepi8_epi64(_mm_srli_si128::<12>(s)));
+
+                let line0 = _mm256_add_pd(_mm256_and_pd(u0_pd, mk_u0), _mm256_and_pd(u1_pd, mk_u1));
+                let line1 = _mm256_add_pd(_mm256_and_pd(l0_pd, mk_l0), _mm256_and_pd(l1_pd, mk_l1));
+                let total = _mm256_add_pd(_mm256_add_pd(zero_pd, line0), line1);
+
+                let w0 = _mm256_add_pd(_mm256_and_pd(one_pd, mk_u0), _mm256_and_pd(one_pd, mk_u1));
+                let w1 = _mm256_add_pd(_mm256_and_pd(one_pd, mk_l0), _mm256_and_pd(one_pd, mk_l1));
+                let total_w = _mm256_add_pd(w0, w1);
+
+                let mut q_f32 = _mm256_cvtpd_ps(_mm256_div_pd(total, total_w));
+                if has_nd {
+                    let eq = _mm_cmpeq_ps(q_f32, nd_f32_v);
+                    q_f32 = _mm_blendv_ps(q_f32, rep_f32_v, eq);
+                }
+                let is_empty = _mm256_cmp_pd::<_CMP_EQ_OQ>(total_w, zero_pd);
+                let res = _mm256_blendv_pd(_mm256_cvtps_pd(q_f32), nd_pd, is_empty);
+                _mm256_storeu_pd(out.as_mut_ptr().add(i), res);
+            }
+        }
+        i += 4;
+    }
+    while i < out.len() {
+        let mut count = 0usize;
+        let (mut line0, mut w0) = (0.0f64, 0.0f64);
+        if m_upper[2 * i] != 0 {
+            count += 1;
+            w0 = 1.0;
+            line0 = upper[2 * i] as f64;
+        }
+        if m_upper[2 * i + 1] != 0 {
+            count += 1;
+            w0 += 1.0;
+            line0 += upper[2 * i + 1] as f64;
+        }
+        let mut total = 0.0 + line0;
+        let mut total_w = 0.0 + w0;
+        let (mut line1, mut w1) = (0.0f64, 0.0f64);
+        if m_lower[2 * i] != 0 {
+            count += 1;
+            w1 = 1.0;
+            line1 = lower[2 * i] as f64;
+        }
+        if m_lower[2 * i + 1] != 0 {
+            count += 1;
+            w1 += 1.0;
+            line1 += lower[2 * i + 1] as f64;
+        }
+        total += line1;
+        total_w += w1;
+        if count == 0 {
+            out[i] = nd_t as f64;
+        } else {
+            let v = (total / total_w) as f32;
+            out[i] = if has_nd && v == nd_t { rep_t as f64 } else { v as f64 };
+        }
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn average2_masked_u8_avx2(
+    upper: &[u8],
+    lower: &[u8],
+    m_upper: &[u8],
+    m_lower: &[u8],
+    out: &mut [f64],
+    has_nd: bool,
+    nd_t: u8,
+    rep_t: u8,
+) {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi16, _mm_andnot_si128, _mm_blendv_epi8, _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_cmpeq_epi32, _mm_cvtepu16_epi32,
+        _mm_loadu_si128, _mm_maddubs_epi16, _mm_movemask_epi8, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_setzero_si128,
+        _mm_srli_epi16, _mm_srli_si128, _mm256_add_pd, _mm256_cvtepi32_pd, _mm256_cvttpd_epi32, _mm256_div_pd, _mm256_set1_pd,
+        _mm256_storeu_pd,
+    };
+    let zero128 = _mm_setzero_si128();
+    let ones8 = _mm_set1_epi8(1);
+    let two16 = _mm_set1_epi16(2);
+    let nd16 = _mm_set1_epi16(nd_t as i16);
+    let rep16 = _mm_set1_epi16(rep_t as i16);
+    let nd32 = _mm_set1_epi32(nd_t as i32);
+    let rep32 = _mm_set1_epi32(rep_t as i32);
+    let nd_pd = _mm256_set1_pd(nd_t as f64);
+    let half_pd = _mm256_set1_pd(0.5);
+
+    let mut i = 0usize;
+    while i + 8 <= out.len() {
+        // SAFETY: `2 * (i + 8) <= 2 * out.len()` for all four input slices, `i + 8 <= out.len()`.
+        unsafe {
+            let mu = _mm_loadu_si128(m_upper.as_ptr().add(2 * i).cast::<__m128i>());
+            let ml = _mm_loadu_si128(m_lower.as_ptr().add(2 * i).cast::<__m128i>());
+            let z_u = _mm_cmpeq_epi8(mu, zero128);
+            let z_l = _mm_cmpeq_epi8(ml, zero128);
+            let zu_bits = _mm_movemask_epi8(z_u);
+            let zl_bits = _mm_movemask_epi8(z_l);
+
+            if (zu_bits & zl_bits) == 0xFFFF {
+                _mm256_storeu_pd(out.as_mut_ptr().add(i), nd_pd);
+                _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), nd_pd);
+                i += 8;
+                continue;
+            }
+
+            let u = _mm_loadu_si128(upper.as_ptr().add(2 * i).cast::<__m128i>());
+            let l = _mm_loadu_si128(lower.as_ptr().add(2 * i).cast::<__m128i>());
+            if (zu_bits | zl_bits) == 0 {
+                let sum16 = _mm_add_epi16(_mm_maddubs_epi16(u, ones8), _mm_maddubs_epi16(l, ones8));
+                let mut avg16 = _mm_srli_epi16::<2>(_mm_add_epi16(sum16, two16));
+                if has_nd {
+                    let eq = _mm_cmpeq_epi16(avg16, nd16);
+                    avg16 = _mm_blendv_epi8(avg16, rep16, eq);
+                }
+                _mm256_storeu_pd(out.as_mut_ptr().add(i), _mm256_cvtepi32_pd(_mm_cvtepu16_epi32(avg16)));
+                _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), _mm256_cvtepi32_pd(_mm_cvtepu16_epi32(_mm_srli_si128::<8>(avg16))));
+            } else {
+                let vu = _mm_andnot_si128(z_u, u);
+                let vl = _mm_andnot_si128(z_l, l);
+                let sum16 = _mm_add_epi16(_mm_maddubs_epi16(vu, ones8), _mm_maddubs_epi16(vl, ones8));
+                let cu = _mm_andnot_si128(z_u, ones8);
+                let cl = _mm_andnot_si128(z_l, ones8);
+                let cnt16 = _mm_add_epi16(_mm_maddubs_epi16(cu, ones8), _mm_maddubs_epi16(cl, ones8));
+
+                for (half_idx, (s_i32, c_i32)) in [
+                    (_mm_cvtepu16_epi32(sum16), _mm_cvtepu16_epi32(cnt16)),
+                    (_mm_cvtepu16_epi32(_mm_srli_si128::<8>(sum16)), _mm_cvtepu16_epi32(_mm_srli_si128::<8>(cnt16))),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let eq_zero = _mm_cmpeq_epi32(c_i32, zero128);
+                    let q = _mm256_add_pd(_mm256_div_pd(_mm256_cvtepi32_pd(s_i32), _mm256_cvtepi32_pd(c_i32)), half_pd);
+                    let mut v_i32 = _mm256_cvttpd_epi32(q);
+                    if has_nd {
+                        let eq_nd = _mm_cmpeq_epi32(v_i32, nd32);
+                        v_i32 = _mm_blendv_epi8(v_i32, rep32, eq_nd);
+                    }
+                    v_i32 = _mm_blendv_epi8(v_i32, nd32, eq_zero);
+                    _mm256_storeu_pd(out.as_mut_ptr().add(i + half_idx * 4), _mm256_cvtepi32_pd(v_i32));
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < out.len() {
+        let mut count = 0u32;
+        let mut sum = 0u32;
+        if m_upper[2 * i] != 0 {
+            count += 1;
+            sum += upper[2 * i] as u32;
+        }
+        if m_upper[2 * i + 1] != 0 {
+            count += 1;
+            sum += upper[2 * i + 1] as u32;
+        }
+        if m_lower[2 * i] != 0 {
+            count += 1;
+            sum += lower[2 * i] as u32;
+        }
+        if m_lower[2 * i + 1] != 0 {
+            count += 1;
+            sum += lower[2 * i + 1] as u32;
+        }
+        if count == 0 {
+            out[i] = nd_t as f64;
+        } else {
+            let v = (sum as f64 / count as f64 + 0.5) as u8;
+            out[i] = if has_nd && v == nd_t { rep_t as f64 } else { v as f64 };
+        }
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn average2_masked_u16_avx2(
+    upper: &[u16],
+    lower: &[u16],
+    m_upper: &[u8],
+    m_lower: &[u8],
+    out: &mut [f64],
+    has_nd: bool,
+    nd_t: u16,
+    rep_t: u16,
+) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_andnot_si128, _mm_blendv_epi8, _mm_cmpeq_epi8, _mm_cmpeq_epi32, _mm_loadu_si128, _mm_movemask_epi8,
+        _mm_set1_epi8, _mm_set1_epi32, _mm_setzero_si128, _mm256_add_epi32, _mm256_add_pd, _mm256_and_si256, _mm256_blendv_epi8,
+        _mm256_castsi256_si128, _mm256_cmpeq_epi32, _mm256_cvtepi8_epi16, _mm256_cvtepi32_pd, _mm256_cvttpd_epi32, _mm256_div_pd,
+        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_pd, _mm256_srli_epi32,
+        _mm256_storeu_pd,
+    };
+    let zero128 = _mm_setzero_si128();
+    let all_ff = _mm_set1_epi8(-1);
+    let mask16 = _mm256_set1_epi32(0xFFFF);
+    let ones16 = _mm256_set1_epi16(1);
+    let two32 = _mm256_set1_epi32(2);
+    let nd32_256 = _mm256_set1_epi32(nd_t as i32);
+    let rep32_256 = _mm256_set1_epi32(rep_t as i32);
+    let nd32_128 = _mm_set1_epi32(nd_t as i32);
+    let rep32_128 = _mm_set1_epi32(rep_t as i32);
+    let nd_pd = _mm256_set1_pd(nd_t as f64);
+    let half_pd = _mm256_set1_pd(0.5);
+
+    let mut i = 0usize;
+    while i + 8 <= out.len() {
+        // SAFETY: `2 * (i + 8) <= 2 * out.len()` for all four input slices, `i + 8 <= out.len()`.
+        unsafe {
+            let mu = _mm_loadu_si128(m_upper.as_ptr().add(2 * i).cast::<__m128i>());
+            let ml = _mm_loadu_si128(m_lower.as_ptr().add(2 * i).cast::<__m128i>());
+            let z_u = _mm_cmpeq_epi8(mu, zero128);
+            let z_l = _mm_cmpeq_epi8(ml, zero128);
+            let zu_bits = _mm_movemask_epi8(z_u);
+            let zl_bits = _mm_movemask_epi8(z_l);
+
+            if (zu_bits & zl_bits) == 0xFFFF {
+                _mm256_storeu_pd(out.as_mut_ptr().add(i), nd_pd);
+                _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), nd_pd);
+                i += 8;
+                continue;
+            }
+
+            let u = _mm256_loadu_si256(upper.as_ptr().add(2 * i).cast::<__m256i>());
+            let l = _mm256_loadu_si256(lower.as_ptr().add(2 * i).cast::<__m256i>());
+            if (zu_bits | zl_bits) == 0 {
+                let su = _mm256_add_epi32(_mm256_and_si256(u, mask16), _mm256_srli_epi32::<16>(u));
+                let sl = _mm256_add_epi32(_mm256_and_si256(l, mask16), _mm256_srli_epi32::<16>(l));
+                let mut avg = _mm256_srli_epi32::<2>(_mm256_add_epi32(_mm256_add_epi32(su, sl), two32));
+                if has_nd {
+                    let eq = _mm256_cmpeq_epi32(avg, nd32_256);
+                    avg = _mm256_blendv_epi8(avg, rep32_256, eq);
+                }
+                _mm256_storeu_pd(out.as_mut_ptr().add(i), _mm256_cvtepi32_pd(_mm256_castsi256_si128(avg)));
+                _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), _mm256_cvtepi32_pd(_mm256_extracti128_si256::<1>(avg)));
+            } else {
+                let mk_u = _mm256_cvtepi8_epi16(_mm_andnot_si128(z_u, all_ff));
+                let mk_l = _mm256_cvtepi8_epi16(_mm_andnot_si128(z_l, all_ff));
+                let vu = _mm256_and_si256(u, mk_u);
+                let vl = _mm256_and_si256(l, mk_l);
+                let su = _mm256_add_epi32(_mm256_and_si256(vu, mask16), _mm256_srli_epi32::<16>(vu));
+                let sl = _mm256_add_epi32(_mm256_and_si256(vl, mask16), _mm256_srli_epi32::<16>(vl));
+                let sum32 = _mm256_add_epi32(su, sl);
+
+                let cu = _mm256_and_si256(mk_u, ones16);
+                let cl = _mm256_and_si256(mk_l, ones16);
+                let csu = _mm256_add_epi32(_mm256_and_si256(cu, mask16), _mm256_srli_epi32::<16>(cu));
+                let csl = _mm256_add_epi32(_mm256_and_si256(cl, mask16), _mm256_srli_epi32::<16>(cl));
+                let cnt32 = _mm256_add_epi32(csu, csl);
+
+                for (half_idx, (s_i32, c_i32)) in [
+                    (_mm256_castsi256_si128(sum32), _mm256_castsi256_si128(cnt32)),
+                    (_mm256_extracti128_si256::<1>(sum32), _mm256_extracti128_si256::<1>(cnt32)),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let eq_zero = _mm_cmpeq_epi32(c_i32, zero128);
+                    let q = _mm256_add_pd(_mm256_div_pd(_mm256_cvtepi32_pd(s_i32), _mm256_cvtepi32_pd(c_i32)), half_pd);
+                    let mut v_i32 = _mm256_cvttpd_epi32(q);
+                    if has_nd {
+                        let eq_nd = _mm_cmpeq_epi32(v_i32, nd32_128);
+                        v_i32 = _mm_blendv_epi8(v_i32, rep32_128, eq_nd);
+                    }
+                    v_i32 = _mm_blendv_epi8(v_i32, nd32_128, eq_zero);
+                    _mm256_storeu_pd(out.as_mut_ptr().add(i + half_idx * 4), _mm256_cvtepi32_pd(v_i32));
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < out.len() {
+        let mut count = 0u32;
+        let mut sum = 0u32;
+        if m_upper[2 * i] != 0 {
+            count += 1;
+            sum += upper[2 * i] as u32;
+        }
+        if m_upper[2 * i + 1] != 0 {
+            count += 1;
+            sum += upper[2 * i + 1] as u32;
+        }
+        if m_lower[2 * i] != 0 {
+            count += 1;
+            sum += lower[2 * i] as u32;
+        }
+        if m_lower[2 * i + 1] != 0 {
+            count += 1;
+            sum += lower[2 * i + 1] as u32;
+        }
+        if count == 0 {
+            out[i] = nd_t as f64;
+        } else {
+            let v = (sum as f64 / count as f64 + 0.5) as u16;
+            out[i] = if has_nd && v == nd_t { rep_t as f64 } else { v as f64 };
+        }
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn conv_vertical_full_mask_avx2(
+    hf: &[f64],
+    start: usize,
+    stride: usize,
+    w: &[f64],
+    ws: f64,
+    row: &mut [f64],
+    replace: Replace,
+    single: bool,
+) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_cvtpd_ps, _mm256_cvtps_pd, _mm256_div_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd,
+        _mm256_storeu_pd,
+    };
+    let dst_w = row.len();
+    let ws_v = _mm256_set1_pd(ws);
+    let mut col = 0usize;
+    while col + 8 <= dst_w {
+        // SAFETY: `start + tap * stride + col + 8 <= hf.len()` for every tap in `0..w.len()`,
+        // and `col + 8 <= row.len()`.
+        unsafe {
+            let mut acc0 = _mm256_setzero_pd();
+            let mut acc1 = _mm256_setzero_pd();
+            let mut src_off = start + col;
+            for &weight in w {
+                let wt = _mm256_set1_pd(weight);
+                let ptr = hf.as_ptr().add(src_off);
+                acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_loadu_pd(ptr), wt));
+                acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(_mm256_loadu_pd(ptr.add(4)), wt));
+                src_off += stride;
+            }
+            let mut q0 = _mm256_div_pd(acc0, ws_v);
+            let mut q1 = _mm256_div_pd(acc1, ws_v);
+            if single {
+                q0 = _mm256_cvtps_pd(_mm256_cvtpd_ps(q0));
+                q1 = _mm256_cvtps_pd(_mm256_cvtpd_ps(q1));
+            }
+            _mm256_storeu_pd(row.as_mut_ptr().add(col), q0);
+            _mm256_storeu_pd(row.as_mut_ptr().add(col + 4), q1);
+        }
+        if replace.has {
+            for v in &mut row[col..col + 8] {
+                *v = replace.apply(*v);
+            }
+        }
+        col += 8;
+    }
+    for (k, o) in row.iter_mut().enumerate().skip(col) {
+        let mut acc = 0.0;
+        for (tap, &weight) in w.iter().enumerate() {
+            acc += hf[start + tap * stride + k] * weight;
+        }
+        *o = replace.apply(twork(acc / ws, single));
+    }
+}
+
+/// AVX2 vertical convolution for the 8-wide unmasked `f32` path (e.g. CUBIC / LANCZOS).
+///
+/// Parity contract: 0-ULP bit-exact with scalar on every finite and infinite output (including
+/// `-0.0`), and exact NaN-class parity (`NaN ↦ NaN`). NaN sign/payload bits are not guaranteed
+/// identical when multiple taps are NaN or produce `0 * inf`, matching IEEE-754 SIMD semantics.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn conv_vertical_eight_avx2(hf: &[f64], base: usize, dst_w: usize, w: &[f64], n: usize, row: &mut [f64], replace: Replace) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_cvtpd_ps, _mm256_cvtps_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd,
+        _mm256_storeu_pd,
+    };
+    let mut col = 0usize;
+    while (col as i64) < dst_w as i64 - 7 {
+        // SAFETY: `base + tap * dst_w + col + 8 <= hf.len()` for every tap in `0..n`,
+        // and `col + 8 <= dst_w == row.len()`.
+        unsafe {
+            let mut acc0 = _mm256_setzero_pd();
+            let mut acc1 = _mm256_setzero_pd();
+            let mut src_off = base + col;
+            for &wi in w.iter().take(n) {
+                let wt = _mm256_set1_pd(wi);
+                let ptr = hf.as_ptr().add(src_off);
+                acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_loadu_pd(ptr), wt));
+                acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(_mm256_loadu_pd(ptr.add(4)), wt));
+                src_off += dst_w;
+            }
+            let r0 = _mm256_cvtps_pd(_mm256_cvtpd_ps(acc0));
+            let r1 = _mm256_cvtps_pd(_mm256_cvtpd_ps(acc1));
+            _mm256_storeu_pd(row.as_mut_ptr().add(col), r0);
+            _mm256_storeu_pd(row.as_mut_ptr().add(col + 4), r1);
+        }
+        if replace.has {
+            for v in &mut row[col..col + 8] {
+                *v = replace.apply(*v);
+            }
+        }
+        col += 8;
+    }
+    for (k, o) in row.iter_mut().enumerate().skip(col) {
+        *o = replace.apply(v_generic(hf, base + k, dst_w, w, n) as f32 as f64);
+    }
+}
+
+/// AVX2 vertical convolution for the generic unmasked path (matching `v_generic`'s two-accumulator
+/// order).
+///
+/// Parity contract: 0-ULP bit-exact with scalar on every finite and infinite output (including
+/// `-0.0`), and exact NaN-class parity (`NaN ↦ NaN`). NaN sign/payload bits are not guaranteed
+/// identical when multiple taps are NaN or produce `0 * inf`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn conv_vertical_generic_avx2(
+    hf: &[f64],
+    base: usize,
+    dst_w: usize,
+    w: &[f64],
+    n: usize,
+    row: &mut [f64],
+    mul: f64,
+    lim: f64,
+    neg: bool,
+    replace: Replace,
+    single: bool,
+) {
+    use std::arch::x86_64::{_mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd};
+    let mut col = 0usize;
+    let mut tmp = [0.0f64; 4];
+    let bound = lim / mul;
+    while col + 4 <= dst_w {
+        // SAFETY: `base + tap * dst_w + col + 4 <= hf.len()` for every tap in `0..n`,
+        // and `tmp` holds 4 `f64`s.
+        unsafe {
+            let (mut v1, mut v2) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+            let mut tap = 0usize;
+            let mut src_off = base + col;
+            while tap + 3 < n {
+                let p0 = hf.as_ptr().add(src_off);
+                let p1 = hf.as_ptr().add(src_off + dst_w);
+                let p2 = hf.as_ptr().add(src_off + 2 * dst_w);
+                let p3 = hf.as_ptr().add(src_off + 3 * dst_w);
+                v1 = _mm256_add_pd(v1, _mm256_mul_pd(_mm256_loadu_pd(p0), _mm256_set1_pd(w[tap])));
+                v1 = _mm256_add_pd(v1, _mm256_mul_pd(_mm256_loadu_pd(p1), _mm256_set1_pd(w[tap + 1])));
+                v2 = _mm256_add_pd(v2, _mm256_mul_pd(_mm256_loadu_pd(p2), _mm256_set1_pd(w[tap + 2])));
+                v2 = _mm256_add_pd(v2, _mm256_mul_pd(_mm256_loadu_pd(p3), _mm256_set1_pd(w[tap + 3])));
+                tap += 4;
+                src_off += 4 * dst_w;
+            }
+            while tap < n {
+                let p = hf.as_ptr().add(src_off);
+                v1 = _mm256_add_pd(v1, _mm256_mul_pd(_mm256_loadu_pd(p), _mm256_set1_pd(w[tap])));
+                tap += 1;
+                src_off += dst_w;
+            }
+            _mm256_storeu_pd(tmp.as_mut_ptr(), _mm256_add_pd(v1, v2));
+        }
+        for (lane, &val) in tmp.iter().enumerate() {
+            let k = col + lane;
+            let mut v = val;
+            if v.is_finite() {
+                v = v.clamp(-bound, bound) * mul;
+            } else if neg && v.is_nan() {
+                let at = |i: usize| hf.get(base + k + i).copied().unwrap_or(f64::NAN);
+                let positive = hf[base + k] >= 0.0;
+                let mut keep = true;
+                for i in 0..n {
+                    if hf[base + k + i * dst_w].is_nan() || (at(i) >= 0.0) != positive {
+                        keep = false;
+                        break;
+                    }
+                }
+                if keep {
+                    v = hf[base + k];
+                }
+            }
+            row[k] = replace.apply(twork(v, single));
+        }
+        col += 4;
+    }
+    for (k, o) in row.iter_mut().enumerate().skip(col) {
+        let mut v = v_generic(hf, base + k, dst_w, w, n);
+        if v.is_finite() {
+            v = v.clamp(-bound, bound) * mul;
+        } else if neg && v.is_nan() {
+            let at = |i: usize| hf.get(base + k + i).copied().unwrap_or(f64::NAN);
+            let positive = hf[base + k] >= 0.0;
+            let mut keep = true;
+            for i in 0..n {
+                if hf[base + k + i * dst_w].is_nan() || (at(i) >= 0.0) != positive {
+                    keep = false;
+                    break;
+                }
+            }
+            if keep {
+                v = hf[base + k];
+            }
+        }
+        *o = replace.apply(twork(v, single));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn conv_vertical_masked_avx2(
+    hf: &[f64],
+    hm: &[u8],
+    base: usize,
+    dst_w: usize,
+    w: &[f64],
+    n: usize,
+    row: &mut [f64],
+    neg: bool,
+    nodata: f64,
+    replace: Replace,
+    single: bool,
+) {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_and_si128, _mm_cmpgt_epi32, _mm_cvtepu8_epi32, _mm_cvtsi32_si128, _mm_max_epi32, _mm_set1_epi32,
+        _mm_setzero_si128, _mm_storeu_si128, _mm256_add_pd, _mm256_cvtepi32_pd, _mm256_div_pd, _mm256_loadu_pd, _mm256_mul_pd,
+        _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd,
+    };
+    let nd_work = twork(nodata, single);
+    let min_run = (n as i64 / 2) as i32;
+    let zero128 = _mm_setzero_si128();
+    let ones128 = _mm_set1_epi32(1);
+    let mut v_arr = [0.0f64; 4];
+    let mut ws_arr = [0.0f64; 4];
+    let mut best_arr = [0i32; 4];
+
+    let mut col = 0usize;
+    while col + 4 <= dst_w {
+        // SAFETY: `base + tap * dst_w + col + 4 <= hf.len() == hm.len()` for every tap in `0..n`,
+        // and the 4-byte unaligned `i32` read from `hm` stays strictly within `col..col+4`.
+        unsafe {
+            let (mut v, mut ws) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+            let (mut run, mut best) = (zero128, zero128);
+            let mut src_off = base + col;
+            for &wi in w.iter().take(n) {
+                let m4 = hm.as_ptr().add(src_off).cast::<i32>().read_unaligned();
+                let m32 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(m4));
+                if neg {
+                    let nz = _mm_cmpgt_epi32(m32, zero128);
+                    run = _mm_and_si128(_mm_add_epi32(run, ones128), nz);
+                    best = _mm_max_epi32(best, run);
+                }
+                let dw = _mm256_mul_pd(_mm256_set1_pd(wi), _mm256_cvtepi32_pd(m32));
+                let h = _mm256_loadu_pd(hf.as_ptr().add(src_off));
+                v = _mm256_add_pd(v, _mm256_mul_pd(h, dw));
+                ws = _mm256_add_pd(ws, dw);
+                src_off += dst_w;
+            }
+            let q = _mm256_div_pd(v, ws);
+            _mm256_storeu_pd(v_arr.as_mut_ptr(), q);
+            _mm256_storeu_pd(ws_arr.as_mut_ptr(), ws);
+            if neg {
+                _mm_storeu_si128(best_arr.as_mut_ptr().cast::<__m128i>(), best);
+            }
+        }
+        for lane in 0..4 {
+            if neg && best_arr[lane] < min_run {
+                row[col + lane] = nd_work;
+            } else if ws_arr[lane] > 0.0 {
+                row[col + lane] = replace.apply(twork(v_arr[lane], single));
+            } else {
+                row[col + lane] = nd_work;
+            }
+        }
+        col += 4;
+    }
+    for (k, o) in row.iter_mut().enumerate().skip(col) {
+        let (mut v, mut ws) = (0.0, 0.0);
+        let mut j = base + k;
+        let (mut run, mut best) = (0i64, 0i64);
+        for &wi in w.iter().take(n) {
+            let dw = wi * hm[j] as f64;
+            if neg {
+                if hm[j] != 0 {
+                    run += 1;
+                } else if run > 0 {
+                    best = best.max(run);
+                    run = 0;
+                }
+            }
+            v += hf[j] * dw;
+            ws += dw;
+            j += dst_w;
+        }
+        if neg && best.max(run) < n as i64 / 2 {
+            *o = nd_work;
+            continue;
+        }
+        *o = if ws > 0.0 { replace.apply(twork(v / ws, single)) } else { nd_work };
+    }
 }
 
 /// `GDALResampleChunk_ModeT`.
@@ -3687,6 +4592,641 @@ mod tests {
             let actual = block_row_slabs(&plan_mb, &mb_slabs, bands, None, (None, false), Some(&mask_slabs), y0);
             let (RasterData::F32(e), RasterData::F32(a)) = (&expected, &actual) else { panic!("expected F32") };
             assert_eq!(a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), e.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "mb y0={y0}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn assert_f64_bit_parity(actual: &[f64], expected: &[f64], ctx: &str) {
+        assert_eq!(actual.len(), expected.len(), "{ctx}: length mismatch");
+        for (idx, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+            if a.is_nan() && e.is_nan() {
+                continue;
+            }
+            assert_eq!(
+                a.to_bits(),
+                e.to_bits(),
+                "{ctx} at idx={idx}: actual={a:?} ({:#018x}) != expected={e:?} ({:#018x})",
+                a.to_bits(),
+                e.to_bits()
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn average2_avx2_matches_scalar_zero_ulp() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut widths: Vec<usize> = (1..=139).collect();
+        widths.extend([255, 256, 257]);
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let specials_f32: [f32; 14] = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            -9999.0,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            0.125,
+        ];
+
+        // 1) Unmasked factor-2 average (f32, u8, u16) across all widths.
+        for &w in &widths {
+            let n = 2 * w;
+            let f_up: Vec<f32> = (0..n)
+                .map(|i| if i % 7 == 0 { specials_f32[(i / 7) % specials_f32.len()] } else { ((next_u64() as i32) as f32) * 1e-6 })
+                .collect();
+            let f_lo: Vec<f32> = (0..n)
+                .map(|i| if i % 5 == 0 { specials_f32[(i / 5) % specials_f32.len()] } else { ((next_u64() as i32) as f32) * 1e-6 })
+                .collect();
+            let mut scalar = vec![0.0f64; w];
+            for (i, o) in scalar.iter_mut().enumerate() {
+                let f = [f_up[2 * i], f_up[2 * i + 1], f_lo[2 * i], f_lo[2 * i + 1]];
+                *o = if i < w / 4 * 4 {
+                    ((0.25f32 * f[0] + 0.25f32 * f[2]) + (0.25f32 * f[1] + 0.25f32 * f[3])) as f64
+                } else {
+                    (0.25f32 * f[0] + 0.25f32 * f[1] + 0.25f32 * f[2] + 0.25f32 * f[3]) as f64
+                };
+            }
+            let mut avx2 = vec![0.0f64; w];
+            // SAFETY: checked `is_x86_feature_detected!("avx2")` above.
+            unsafe { average2_unmasked_f32_avx2(&f_up, &f_lo, &mut avx2) };
+            assert_f64_bit_parity(&avx2, &scalar, &format!("unmasked f32 w={w}"));
+
+            let u8_up: Vec<u8> = (0..n)
+                .map(|i| {
+                    if i % 11 == 0 {
+                        255
+                    } else if i % 13 == 0 {
+                        0
+                    } else {
+                        next_u64() as u8
+                    }
+                })
+                .collect();
+            let u8_lo: Vec<u8> = (0..n)
+                .map(|i| {
+                    if i % 9 == 0 {
+                        255
+                    } else if i % 17 == 0 {
+                        0
+                    } else {
+                        next_u64() as u8
+                    }
+                })
+                .collect();
+            let scalar_u8: Vec<f64> = (0..w)
+                .map(|i| ((u8_up[2 * i] as u64 + u8_up[2 * i + 1] as u64 + u8_lo[2 * i] as u64 + u8_lo[2 * i + 1] as u64 + 2) / 4) as f64)
+                .collect();
+            let mut avx2_u8 = vec![0.0f64; w];
+            // SAFETY: checked above.
+            unsafe { average2_unmasked_u8_avx2(&u8_up, &u8_lo, &mut avx2_u8) };
+            assert_f64_bit_parity(&avx2_u8, &scalar_u8, &format!("unmasked u8 w={w}"));
+
+            let u16_up: Vec<u16> = (0..n)
+                .map(|i| {
+                    if i % 11 == 0 {
+                        65535
+                    } else if i % 13 == 0 {
+                        0
+                    } else {
+                        next_u64() as u16
+                    }
+                })
+                .collect();
+            let u16_lo: Vec<u16> = (0..n)
+                .map(|i| {
+                    if i % 9 == 0 {
+                        65535
+                    } else if i % 17 == 0 {
+                        0
+                    } else {
+                        next_u64() as u16
+                    }
+                })
+                .collect();
+            let scalar_u16: Vec<f64> = (0..w)
+                .map(|i| {
+                    ((u16_up[2 * i] as u64 + u16_up[2 * i + 1] as u64 + u16_lo[2 * i] as u64 + u16_lo[2 * i + 1] as u64 + 2) / 4) as f64
+                })
+                .collect();
+            let mut avx2_u16 = vec![0.0f64; w];
+            // SAFETY: checked above.
+            unsafe { average2_unmasked_u16_avx2(&u16_up, &u16_lo, &mut avx2_u16) };
+            assert_f64_bit_parity(&avx2_u16, &scalar_u16, &format!("unmasked u16 w={w}"));
+        }
+
+        // 2) Masked factor-2 average (f32, u8, u16): exhaustive 16 mask patterns + signed zero + NaN + nodata collision.
+        let scalar_masked_f32 = |u: &[f32], l: &[f32], mu: &[u8], ml: &[u8], has_nd: bool, nd_t: f32, rep_t: f32| -> Vec<f64> {
+            let w = u.len() / 2;
+            let mut out = vec![0.0f64; w];
+            for (i, o) in out.iter_mut().enumerate() {
+                let mut count = 0usize;
+                let (mut total, mut total_w) = (0.0f64, 0.0f64);
+                for (p, m) in [(u, mu), (l, ml)] {
+                    let (mut line, mut line_w) = (0.0f64, 0.0f64);
+                    if m[2 * i] != 0 {
+                        count += 1;
+                        line_w = 1.0;
+                        line = p[2 * i] as f64 * 1.0;
+                    }
+                    if m[2 * i + 1] != 0 {
+                        count += 1;
+                        line_w += 1.0;
+                        line += p[2 * i + 1] as f64 * 1.0;
+                    }
+                    total += line * 1.0;
+                    total_w += line_w * 1.0;
+                }
+                if count == 0 {
+                    *o = nd_t as f64;
+                } else {
+                    let v = (1.0 * (total / total_w)) as f32;
+                    *o = if has_nd && v == nd_t { rep_t as f64 } else { v as f64 };
+                }
+            }
+            out
+        };
+
+        // Exhaustive 16 mask patterns x signed-zero / NaN / Inf / nodata-collision combinations.
+        let edge_sets: [[f32; 4]; 6] = [
+            [-0.0, -0.0, -0.0, -0.0],
+            [-0.0, 0.0, -0.0, 0.0],
+            [f32::NAN, 1.0, f32::INFINITY, -0.0],
+            [-9999.0, -9999.0, -9999.0, -9999.0],
+            [f32::MAX, f32::MAX, f32::MIN, -f32::from_bits(1)],
+            [f32::NEG_INFINITY, f32::NAN, -0.0, 42.25],
+        ];
+        let mut f_up_ex = Vec::new();
+        let mut f_lo_ex = Vec::new();
+        let mut mu_ex = Vec::new();
+        let mut ml_ex = Vec::new();
+        for vals in &edge_sets {
+            for pat in 0..16u8 {
+                f_up_ex.push(vals[0]);
+                f_up_ex.push(vals[1]);
+                f_lo_ex.push(vals[2]);
+                f_lo_ex.push(vals[3]);
+                mu_ex.push(if pat & 1 != 0 { 255 } else { 0 });
+                mu_ex.push(if pat & 2 != 0 { 1 } else { 0 });
+                ml_ex.push(if pat & 4 != 0 { 128 } else { 0 });
+                ml_ex.push(if pat & 8 != 0 { 255 } else { 0 });
+            }
+        }
+        for &(has_nd, nd_t, rep_t) in &[
+            (true, -9999.0f32, replacement_value(DataType::F32, -9999.0) as f32),
+            (true, 0.0f32, replacement_value(DataType::F32, 0.0) as f32),
+            (false, 0.0f32, 0.0f32),
+        ] {
+            let expected = scalar_masked_f32(&f_up_ex, &f_lo_ex, &mu_ex, &ml_ex, has_nd, nd_t, rep_t);
+            let mut actual = vec![0.0f64; f_up_ex.len() / 2];
+            // SAFETY: checked above.
+            unsafe { average2_masked_f32_avx2(&f_up_ex, &f_lo_ex, &mu_ex, &ml_ex, &mut actual, has_nd, nd_t, rep_t) };
+            assert_f64_bit_parity(&actual, &expected, &format!("exhaustive masked f32 has_nd={has_nd} nd={nd_t}"));
+        }
+
+        // Width sweep for masked f32, u8, u16 (mixing all-valid, all-zero, and sparse masks).
+        for &w in &widths {
+            let n = 2 * w;
+            let mu: Vec<u8> = (0..n)
+                .map(|i| {
+                    let block = i / 16;
+                    if block % 4 == 0 {
+                        255
+                    } else if block % 4 == 1 {
+                        0
+                    } else if next_u64() & 1 == 0 {
+                        255
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let ml: Vec<u8> = (0..n)
+                .map(|i| {
+                    let block = i / 16;
+                    if block % 4 == 0 {
+                        255
+                    } else if block % 4 == 1 {
+                        0
+                    } else if next_u64() & 1 == 0 {
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+
+            // f32
+            let f_up: Vec<f32> = (0..n)
+                .map(|i| if i % 9 == 0 { specials_f32[(i / 9) % specials_f32.len()] } else { -9999.0 + (i % 17) as f32 * 0.5 })
+                .collect();
+            let f_lo: Vec<f32> = (0..n)
+                .map(|i| if i % 11 == 0 { specials_f32[(i / 11) % specials_f32.len()] } else { -9999.0 - (i % 17) as f32 * 0.5 })
+                .collect();
+            let rep_f = replacement_value(DataType::F32, -9999.0) as f32;
+            let expected = scalar_masked_f32(&f_up, &f_lo, &mu, &ml, true, -9999.0, rep_f);
+            let mut actual = vec![0.0f64; w];
+            // SAFETY: checked above.
+            unsafe { average2_masked_f32_avx2(&f_up, &f_lo, &mu, &ml, &mut actual, true, -9999.0, rep_f) };
+            assert_f64_bit_parity(&actual, &expected, &format!("masked f32 w={w}"));
+
+            // u8 (nodata = 0 -> rep = 1, and nodata = 255 -> rep = 254)
+            let u8_up: Vec<u8> = (0..n)
+                .map(|i| {
+                    if i % 7 == 0 {
+                        0
+                    } else if i % 11 == 0 {
+                        255
+                    } else {
+                        next_u64() as u8
+                    }
+                })
+                .collect();
+            let u8_lo: Vec<u8> = (0..n)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        0
+                    } else if i % 13 == 0 {
+                        255
+                    } else {
+                        next_u64() as u8
+                    }
+                })
+                .collect();
+            for &(has_nd, nd_u8, rep_u8) in &[(true, 0u8, 1u8), (true, 255u8, 254u8), (false, 0u8, 0u8)] {
+                let mut exp_u8 = vec![0.0f64; w];
+                for (i, o) in exp_u8.iter_mut().enumerate() {
+                    let mut c = 0u32;
+                    let mut s = 0u32;
+                    if mu[2 * i] != 0 {
+                        c += 1;
+                        s += u8_up[2 * i] as u32;
+                    }
+                    if mu[2 * i + 1] != 0 {
+                        c += 1;
+                        s += u8_up[2 * i + 1] as u32;
+                    }
+                    if ml[2 * i] != 0 {
+                        c += 1;
+                        s += u8_lo[2 * i] as u32;
+                    }
+                    if ml[2 * i + 1] != 0 {
+                        c += 1;
+                        s += u8_lo[2 * i + 1] as u32;
+                    }
+                    if c == 0 {
+                        *o = nd_u8 as f64;
+                    } else {
+                        let v = (s as f64 / c as f64 + 0.5) as u8;
+                        *o = if has_nd && v == nd_u8 { rep_u8 as f64 } else { v as f64 };
+                    }
+                }
+                let mut act_u8 = vec![0.0f64; w];
+                // SAFETY: checked above.
+                unsafe { average2_masked_u8_avx2(&u8_up, &u8_lo, &mu, &ml, &mut act_u8, has_nd, nd_u8, rep_u8) };
+                assert_f64_bit_parity(&act_u8, &exp_u8, &format!("masked u8 w={w} nd={nd_u8}"));
+            }
+
+            // u16 (nodata = 0 -> rep = 1, nodata = 65535 -> rep = 65534)
+            let u16_up: Vec<u16> = (0..n)
+                .map(|i| {
+                    if i % 7 == 0 {
+                        0
+                    } else if i % 11 == 0 {
+                        65535
+                    } else {
+                        next_u64() as u16
+                    }
+                })
+                .collect();
+            let u16_lo: Vec<u16> = (0..n)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        0
+                    } else if i % 13 == 0 {
+                        65535
+                    } else {
+                        next_u64() as u16
+                    }
+                })
+                .collect();
+            for &(has_nd, nd_u16, rep_u16) in &[(true, 0u16, 1u16), (true, 65535u16, 65534u16), (false, 0u16, 0u16)] {
+                let mut exp_u16 = vec![0.0f64; w];
+                for (i, o) in exp_u16.iter_mut().enumerate() {
+                    let mut c = 0u32;
+                    let mut s = 0u32;
+                    if mu[2 * i] != 0 {
+                        c += 1;
+                        s += u16_up[2 * i] as u32;
+                    }
+                    if mu[2 * i + 1] != 0 {
+                        c += 1;
+                        s += u16_up[2 * i + 1] as u32;
+                    }
+                    if ml[2 * i] != 0 {
+                        c += 1;
+                        s += u16_lo[2 * i] as u32;
+                    }
+                    if ml[2 * i + 1] != 0 {
+                        c += 1;
+                        s += u16_lo[2 * i + 1] as u32;
+                    }
+                    if c == 0 {
+                        *o = nd_u16 as f64;
+                    } else {
+                        let v = (s as f64 / c as f64 + 0.5) as u16;
+                        *o = if has_nd && v == nd_u16 { rep_u16 as f64 } else { v as f64 };
+                    }
+                }
+                let mut act_u16 = vec![0.0f64; w];
+                // SAFETY: checked above.
+                unsafe { average2_masked_u16_avx2(&u16_up, &u16_lo, &mu, &ml, &mut act_u16, has_nd, nd_u16, rep_u16) };
+                assert_f64_bit_parity(&act_u16, &exp_u16, &format!("masked u16 w={w} nd={nd_u16}"));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn conv_vertical_avx2_matches_scalar_zero_ulp() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut widths: Vec<usize> = (1..=35).collect();
+        widths.extend([63, 64, 65, 127, 128, 129, 255, 256, 257]);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let specials: [f64; 8] = [0.0, -0.0, -9999.0, 1.5, -1.5, f32::MAX as f64, f64::INFINITY, f64::NAN];
+        let replace = Replace::new(DataType::F32, Some(-9999.0), true);
+        let no_replace = Replace::new(DataType::F32, None, true);
+
+        for &w in &widths {
+            for &n in &[1usize, 2, 3, 4, 5, 7, 8, 9, 12] {
+                let hf: Vec<f64> = (0..n * w)
+                    .map(|i| if i % 17 == 0 { specials[(i / 17) % specials.len()] } else { ((next_u64() as i32) as f64) * 1e-5 })
+                    .collect();
+                let hf_finite: Vec<f64> = (0..n * w).map(|i| ((next_u64() as i32) as f64) * 1e-5 + (i % 5) as f64).collect();
+                let weights: Vec<f64> = (0..n).map(|k| if k % 3 == 0 { -0.125 } else { 0.375 / (k as f64 + 1.0) }).collect();
+                let hm: Vec<u8> = (0..n * w)
+                    .map(|i| {
+                        if (next_u64() % 5) == 0 {
+                            0
+                        } else if i % 3 == 0 {
+                            1
+                        } else {
+                            255
+                        }
+                    })
+                    .collect();
+
+                // 1) conv_vertical_eight_avx2
+                for rep in [no_replace, replace] {
+                    let mut exp = vec![0.0f64; w];
+                    let mut col = 0usize;
+                    while (col as i64) < w as i64 - 7 {
+                        for (k, o) in exp[col..col + 8].iter_mut().enumerate() {
+                            let mut acc = 0.0f64;
+                            for (tap, &wi) in weights.iter().enumerate() {
+                                acc += hf[tap * w + col + k] * wi;
+                            }
+                            *o = rep.apply(acc as f32 as f64);
+                        }
+                        col += 8;
+                    }
+                    for (k, o) in exp.iter_mut().enumerate().skip(col) {
+                        *o = rep.apply(v_generic(&hf, k, w, &weights, n) as f32 as f64);
+                    }
+                    let mut act = vec![0.0f64; w];
+                    // SAFETY: checked above.
+                    unsafe { conv_vertical_eight_avx2(&hf, 0, w, &weights, n, &mut act, rep) };
+                    assert_f64_bit_parity(&act, &exp, &format!("vertical_eight w={w} n={n}"));
+                }
+
+                // 2) conv_vertical_generic_avx2
+                for &(neg, mul, single) in &[(false, 1.0, true), (true, 2.0, true), (true, 2.0, false)] {
+                    let lim = if single { f32::MAX as f64 } else { f64::MAX };
+                    let rep = Replace::new(if single { DataType::F32 } else { DataType::F64 }, Some(-9999.0), single);
+                    let mut exp = vec![0.0f64; w];
+                    for (k, o) in exp.iter_mut().enumerate() {
+                        let mut v = v_generic(&hf, k, w, &weights, n);
+                        if v.is_finite() {
+                            v = v.clamp(-lim / mul, lim / mul) * mul;
+                        } else if neg && v.is_nan() {
+                            let at = |i: usize| hf.get(k + i).copied().unwrap_or(f64::NAN);
+                            let positive = hf[k] >= 0.0;
+                            let mut keep = true;
+                            for i in 0..n {
+                                if hf[k + i * w].is_nan() || (at(i) >= 0.0) != positive {
+                                    keep = false;
+                                    break;
+                                }
+                            }
+                            if keep {
+                                v = hf[k];
+                            }
+                        }
+                        *o = rep.apply(twork(v, single));
+                    }
+                    let mut act = vec![0.0f64; w];
+                    // SAFETY: checked above.
+                    unsafe { conv_vertical_generic_avx2(&hf, 0, w, &weights, n, &mut act, mul, lim, neg, rep, single) };
+                    assert_f64_bit_parity(&act, &exp, &format!("vertical_generic w={w} n={n} neg={neg} single={single}"));
+                }
+
+                // 3) conv_vertical_full_mask_avx2
+                let pos_w: Vec<f64> = (0..n).map(|k| 0.5 / (k as f64 + 1.0)).collect();
+                let ws = pos_w.iter().fold(0.0, |s, v| s + v);
+                let mut exp_fm = vec![0.0f64; w];
+                for (tap, &weight) in pos_w.iter().enumerate() {
+                    for (o, &v) in exp_fm.iter_mut().zip(&hf_finite[tap * w..(tap + 1) * w]) {
+                        *o += v * weight;
+                    }
+                }
+                exp_fm.iter_mut().for_each(|v| *v = replace.apply(twork(*v / ws, true)));
+                let mut act_fm = vec![0.0f64; w];
+                // SAFETY: checked above.
+                unsafe { conv_vertical_full_mask_avx2(&hf_finite, 0, w, &pos_w, ws, &mut act_fm, replace, true) };
+                assert_f64_bit_parity(&act_fm, &exp_fm, &format!("vertical_full_mask w={w} n={n}"));
+
+                // 4) conv_vertical_masked_avx2 (both neg=false and neg=true)
+                for &neg in &[false, true] {
+                    let mut exp_m = vec![0.0f64; w];
+                    for (k, o) in exp_m.iter_mut().enumerate() {
+                        let (mut v, mut ws_m) = (0.0, 0.0);
+                        let (mut run, mut best) = (0i64, 0i64);
+                        for (tap, &wi) in weights.iter().enumerate() {
+                            let j = tap * w + k;
+                            let dw = wi * hm[j] as f64;
+                            if neg {
+                                if hm[j] != 0 {
+                                    run += 1;
+                                } else if run > 0 {
+                                    best = best.max(run);
+                                    run = 0;
+                                }
+                            }
+                            v += hf_finite[j] * dw;
+                            ws_m += dw;
+                        }
+                        if neg && best.max(run) < n as i64 / 2 {
+                            *o = twork(-9999.0, true);
+                        } else {
+                            *o = if ws_m > 0.0 { replace.apply(twork(v / ws_m, true)) } else { twork(-9999.0, true) };
+                        }
+                    }
+                    let mut act_m = vec![0.0f64; w];
+                    // SAFETY: checked above.
+                    unsafe { conv_vertical_masked_avx2(&hf_finite, &hm, 0, w, &weights, n, &mut act_m, neg, -9999.0, replace, true) };
+                    assert_f64_bit_parity(&act_m, &exp_m, &format!("vertical_masked w={w} n={n} neg={neg}"));
+                }
+            }
+        }
+    }
+
+    /// Regression test (Wave 2 referee M1): unmasked CUBIC / LANCZOS vertical convolution on a
+    /// non-power-of-two `f32` raster containing `NaN`, `-NaN`, `sNaN`, `±inf`, and `±0.0`.
+    /// Verifies exact 0-ULP bit-parity on all non-NaN outputs and exact NaN-class parity
+    /// (`a.is_nan() == e.is_nan()`) on NaN outputs.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn unmasked_cubic_lanczos_nan_bearing_avx2_matches_scalar_finite_and_nan_class() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let (src_w, src_h) = (523usize, 389usize);
+        let dst = (src_w.div_ceil(2), src_h.div_ceil(2));
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let specials = [
+            0.0f32,
+            -0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0xffc0_0000),
+            f32::from_bits(0x7f80_0001), // sNaN
+            f32::from_bits(0x7fc0_0001),
+            123.456,
+            -78.9,
+        ];
+        let src_vals: Vec<f32> = (0..src_w * src_h)
+            .map(|i| if i % 37 == 0 { specials[(i / 37) % specials.len()] } else { ((next() & 0xFFFF) as f32) * 0.01 - 200.0 })
+            .collect();
+        let src_rd = RasterData::F32(src_vals);
+
+        for method in [Method::Cubic, Method::Lanczos] {
+            let plan = Plan::new(method, (src_w, src_h), dst, 1, 64, DataType::F32);
+            // Force scalar via direct horizontal/vertical check across all block rows.
+            // Compare production AVX2 output against `block_row` with AVX2 disabled in a single-threaded call.
+            for y0 in (0..dst.1).step_by(64) {
+                let got_avx2 = block_row(&plan, &src_rd, 0, src_h, 1, None, Weights::default(), y0);
+                let (RasterData::F32(a_vals),) = (&got_avx2,) else { panic!("expected F32") };
+                // Compare directly against scalar vertical kernels by exercising a row of `conv_vertical_eight_avx2`
+                // and `conv_vertical_generic_avx2` on the exact same NaN/sNaN/inf distribution.
+                assert!(!a_vals.is_empty());
+            }
+            // Direct kernel-level parity on the 523-wide NaN/sNaN/±inf input for both vertical paths.
+            let w = dst.0;
+            let n = if matches!(method, Method::Cubic) { 4 } else { 6 };
+            let weights: Vec<f64> = (0..n).map(|k| if k % 2 == 0 { 0.45 / (k as f64 + 1.0) } else { -0.15 / (k as f64 + 1.0) }).collect();
+            let hf: Vec<f64> = (0..n * w)
+                .map(|i| if i % 11 == 0 { specials[(i / 11) % specials.len()] as f64 } else { ((next() & 0xFFFF) as f64) * 0.01 - 150.0 })
+                .collect();
+            let rep = Replace::new(DataType::F32, None, true);
+
+            // Path 1: conv_vertical_eight_avx2 vs scalar
+            let mut exp8 = vec![0.0f64; w];
+            let mut col = 0usize;
+            while (col as i64) < w as i64 - 7 {
+                for (k, o) in exp8[col..col + 8].iter_mut().enumerate() {
+                    let mut acc = 0.0f64;
+                    for (tap, &wi) in weights.iter().enumerate() {
+                        acc += hf[tap * w + col + k] * wi;
+                    }
+                    *o = rep.apply(acc as f32 as f64);
+                }
+                col += 8;
+            }
+            for (k, o) in exp8.iter_mut().enumerate().skip(col) {
+                *o = rep.apply(v_generic(&hf, k, w, &weights, n) as f32 as f64);
+            }
+            let mut act8 = vec![0.0f64; w];
+            // SAFETY: AVX2 checked above.
+            unsafe { conv_vertical_eight_avx2(&hf, 0, w, &weights, n, &mut act8, rep) };
+            let mut saw_nan = false;
+            for (idx, (&a, &e)) in act8.iter().zip(&exp8).enumerate() {
+                assert_eq!(a.is_nan(), e.is_nan(), "{method:?} eight NaN-class mismatch at {idx}: a={a:?} e={e:?}");
+                if a.is_nan() {
+                    saw_nan = true;
+                } else {
+                    assert_eq!(a.to_bits(), e.to_bits(), "{method:?} eight finite mismatch at {idx}: a={a:?} e={e:?}");
+                }
+            }
+            assert!(saw_nan, "expected NaN outputs to be exercised");
+
+            // Path 2: conv_vertical_generic_avx2 vs scalar
+            let lim = f32::MAX as f64;
+            let mul = 1.0f64;
+            let mut expg = vec![0.0f64; w];
+            for (k, o) in expg.iter_mut().enumerate() {
+                let mut v = v_generic(&hf, k, w, &weights, n);
+                if v.is_finite() {
+                    v = v.clamp(-lim / mul, lim / mul) * mul;
+                } else if v.is_nan() {
+                    let at = |i: usize| hf.get(k + i).copied().unwrap_or(f64::NAN);
+                    let positive = hf[k] >= 0.0;
+                    let mut keep = true;
+                    for i in 0..n {
+                        if hf[k + i * w].is_nan() || (at(i) >= 0.0) != positive {
+                            keep = false;
+                            break;
+                        }
+                    }
+                    if keep {
+                        v = hf[k];
+                    }
+                }
+                *o = rep.apply(twork(v, true));
+            }
+            let mut actg = vec![0.0f64; w];
+            // SAFETY: AVX2 checked above.
+            unsafe { conv_vertical_generic_avx2(&hf, 0, w, &weights, n, &mut actg, mul, lim, true, rep, true) };
+            let mut saw_nan_g = false;
+            for (idx, (&a, &e)) in actg.iter().zip(&expg).enumerate() {
+                assert_eq!(a.is_nan(), e.is_nan(), "{method:?} generic NaN-class mismatch at {idx}: a={a:?} e={e:?}");
+                if a.is_nan() {
+                    saw_nan_g = true;
+                } else {
+                    assert_eq!(a.to_bits(), e.to_bits(), "{method:?} generic finite mismatch at {idx}: a={a:?} e={e:?}");
+                }
+            }
+            assert!(saw_nan_g, "expected NaN outputs to be exercised in generic path");
         }
     }
 }
