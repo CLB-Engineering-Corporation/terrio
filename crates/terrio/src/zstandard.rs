@@ -269,7 +269,7 @@ pub(crate) mod pure {
             let mut slot = cell.borrow_mut();
             let ctx = slot.get_or_insert_with(zrip::DecompressContext::new);
             let r = ctx.decompress_into_with_limit(data, out, max);
-            if r.is_err() {
+            if matches!(r, Err(ref e) if !matches!(e, DecompressError::OutputTooSmall)) {
                 *slot = None;
             }
             r
