@@ -1913,6 +1913,17 @@ fn same_op_ignoring_dst(existing: &Op, probe_zero_dst: &Op) -> bool {
 }
 
 impl CompiledPlan {
+    /// Approximate per-worker scratch memory in bytes required to evaluate this plan.
+    pub(super) fn scratch_bytes(&self) -> usize {
+        match &self.body {
+            PlanBody::Direct(_) => 0,
+            PlanBody::Tile(prog) => {
+                std::mem::size_of::<TileScratch>()
+                    + TILE * (prog.num_f32 * 4 + prog.num_f64 * 8 + prog.num_i64 * 8 + prog.num_i128 * 16 + prog.num_bool)
+            }
+        }
+    }
+
     /// Attempts to compile `expr` into a fused single-pass plan. Returns `None` for any
     /// unsupported or statically invalid expression so callers fall back to [`Evaluator`].
     pub(super) fn compile(

@@ -559,7 +559,9 @@ pub fn calc_to_path(inputs: &[CalcPathInput], o: &CalcOptions, path: &str, optio
     };
 
     // Pre-compile fused band plans once across all strips.
-    let compiled: Vec<Option<fused::CompiledPlan>> = if unfused_forced() {
+    // Also disable fusion when `w <= 1` so a 1-pixel final strip cannot diverge on `A ** B`
+    // where `eval.rs` sees `b.len() == 1` and takes the scalar power fast path.
+    let compiled: Vec<Option<fused::CompiledPlan>> = if unfused_forced() || w <= 1 {
         vec![None; plan.band_count]
     } else {
         let input_names: Vec<&str> = named.iter().map(|i| i.name.as_str()).collect();
@@ -582,7 +584,11 @@ pub fn calc_to_path(inputs: &[CalcPathInput], o: &CalcOptions, path: &str, optio
     let out_bytes =
         if all_fused { plan.band_count * (2 * plan.out_type.size_bytes()) } else { plan.band_count * (8 + 2 * plan.out_type.size_bytes()) };
     let row = w * (3 * value_bytes + out_bytes);
-    let per_chunk = if all_fused { 32 * 1024 } else { chunk * 16 * (inputs.len() + 4) };
+    let per_chunk = if all_fused {
+        compiled.iter().flatten().map(fused::CompiledPlan::scratch_bytes).max().unwrap_or(0).max(32 * 1024)
+    } else {
+        chunk * 16 * (inputs.len() + 4)
+    };
     let threads = (budget / 3 / per_chunk.max(1)).clamp(1, 16);
     let rows = ((budget / 2 / row.max(1)) / chunk_rows * chunk_rows).max(chunk_rows);
 

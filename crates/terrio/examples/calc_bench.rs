@@ -121,6 +121,7 @@ fn bench_size(size: usize, iters: usize) {
         ms_ref / ms_fus
     );
     assert_eq!(diffs, 0);
+    drop((out_ref, out_fus));
 
     // 2. A + B (f32 -> f32, hide_nodata=true)
     let o_add_h = CalcOptions { calc: vec!["A + B".into()], output_type: Some(DataType::F32), hide_nodata: true, ..Default::default() };
@@ -135,6 +136,7 @@ fn bench_size(size: usize, iters: usize) {
         ms_ref / ms_fus
     );
     assert_eq!(diffs, 0);
+    drop((out_ref, out_fus));
 
     // 3. 3-step sequential chain (3 calc calls -> Byte)
     let (ms_chain_ref, out_chain_ref, ms_chain_fus, out_chain_fus) =
@@ -145,6 +147,7 @@ fn bench_size(size: usize, iters: usize) {
         ms_chain_ref / ms_chain_fus
     );
     assert_eq!(diffs, 0);
+    drop((out_chain_ref, out_chain_fus));
 
     // 4. Single fused expression (where((A-B) > 2.0, 3, where((A-B) > 0.5, 2, where((A-B) > 0.0, 1, 0))) -> Byte)
     let o_reclass = CalcOptions {
@@ -164,6 +167,7 @@ fn bench_size(size: usize, iters: usize) {
     );
     println!("  [cross-workload: 1-expr fused vs 3-step unfused chain] speedup={:5.2}x", ms_chain_ref / ms_rc_fus);
     assert_eq!(diffs, 0);
+    drop((out_rc_ref, out_rc_fus));
 }
 
 fn main() {
@@ -185,6 +189,7 @@ fn main() {
             "--iters" => {
                 i += 1;
                 iters = args.get(i).expect("--iters requires N").parse().expect("invalid --iters");
+                assert!(iters > 0, "--iters must be > 0");
             }
             other => {
                 eprintln!("unknown argument: {other}");
