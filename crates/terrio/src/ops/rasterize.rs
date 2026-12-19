@@ -411,6 +411,78 @@ pub(crate) fn burn_geometries<'a>(
     bufs.pop().unwrap_or_default()
 }
 
+/// The pixels [`rasterize`] would burn for `geometry` alone, with any value, on a north-up
+/// `geo_transform` grid of `cols` by `rows` pixels: as horizontal runs `(row, first, last)`,
+/// unordered and possibly overlapping. Without the dense mask a burn writes, a geometry costs
+/// memory for its runs only.
+pub(crate) fn burned_runs(
+    geometry: &Geometry,
+    geo_transform: [f64; 6],
+    (cols, rows): (usize, usize),
+    all_touched: bool,
+) -> Vec<(u32, u32, u32)> {
+    let [g0, g1, _, g3, _, g5] = geo_transform;
+    let inv = [-g0 / g1, 1.0 / g1, -g3 / g5, 1.0 / g5];
+    let mut shapes = Vec::new();
+    prepare_shape(geometry, MergeAlg::Replace, &inv, 0, &mut shapes);
+    let (nx, ny) = (cols as i32, rows as i32);
+    // Bands of rows burn in parallel, as `draw_shapes` burns them.
+    let band_rows = rows.div_ceil(crate::par::threads()).max(1);
+    let bands = crate::par::map_range_coarse(rows.div_ceil(band_rows), |i| {
+        let row0 = i * band_rows;
+        let nrows = band_rows.min(rows - row0);
+        let mut sink = RunSink { row0, rows: nrows, cols, runs: Vec::new() };
+        let mut scratch = ScanlineScratch::default();
+        for (_, s) in shapes.iter().filter(|(_, s)| s.touches(row0, nrows)) {
+            let p = &s.parts;
+            match s.geom_type {
+                GeometryType::Point | GeometryType::MultiPoint => image_point(&mut sink, nx, ny, p),
+                GeometryType::LineString | GeometryType::MultiLineString if all_touched => {
+                    image_line_all_touched(&mut sink, nx, ny, p, false, false)
+                }
+                GeometryType::LineString | GeometryType::MultiLineString => image_line(&mut sink, nx, ny, p),
+                _ => {
+                    if all_touched {
+                        image_line_all_touched(&mut sink, nx, ny, p, false, true);
+                    }
+                    filled_polygon(&mut sink, nx, ny, p, false, &mut scratch);
+                }
+            }
+        }
+        sink.runs
+    });
+    bands.concat()
+}
+
+/// Records what a replace-mode [`Burner`] of one band would write, as runs of pixels.
+struct RunSink {
+    row0: usize,
+    rows: usize,
+    cols: usize,
+    runs: Vec<(u32, u32, u32)>,
+}
+
+impl ScanlineSink for RunSink {
+    fn row0(&self) -> usize {
+        self.row0
+    }
+
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn point(&mut self, y: i32, x: i32) {
+        self.scanline(y, x, x);
+    }
+
+    fn scanline(&mut self, y: i32, x_start: i32, x_end: i32) {
+        let (x_start, x_end) = (x_start.max(0), x_end.min(self.cols as i32 - 1));
+        if x_start <= x_end && usize::try_from(y).is_ok_and(|y| y >= self.row0 && y < self.row0 + self.rows) {
+            self.runs.push((y as u32, x_start as u32, x_end as u32));
+        }
+    }
+}
+
 /// Inverse affine geotransform for world-to-pixel coordinate conversion.
 #[derive(Clone, Copy)]
 enum InvGeoTransform {
@@ -1177,7 +1249,7 @@ fn draw_shape<T: Pixel>(b: &mut Burner<T>, s: &Shape, nx: i32, ny: i32, all_touc
 }
 
 /// GDAL's `GDALdllImagePoint`.
-fn image_point<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts) {
+fn image_point(b: &mut impl ScanlineSink, nx: i32, ny: i32, p: &Parts) {
     for (&x, &y) in p.x.iter().zip(&p.y) {
         if 0.0 <= x && x < nx as f64 && 0.0 <= y && y < ny as f64 {
             b.point(y as i32, x as i32);
@@ -1194,7 +1266,7 @@ fn in_int_range(v: f64) -> bool {
 }
 
 /// GDAL's `GDALdllImageLine`: Bresenham, not burning the end of a segment unless it is the last.
-fn image_line<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts) {
+fn image_line(b: &mut impl ScanlineSink, nx: i32, ny: i32, p: &Parts) {
     let (nx64, ny64) = (i64::from(nx), i64::from(ny));
     let mut n = 0;
     for &size in &p.sizes {
