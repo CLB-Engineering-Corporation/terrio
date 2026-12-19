@@ -528,9 +528,9 @@ fn check_geo_transform(gt: &[f64; 6], what: &str) -> Result<()> {
 mod lazy_tests {
     use super::*;
     use crate::cog::WindowSource;
+    use crate::raster::RasterData;
     use crate::{DataType, Feature, LazyRaster, Raster, RasterConfig, Window};
     use std::sync::{Arc, Mutex};
-    use wbraster::raster::RasterData;
 
     type Reads = Arc<Mutex<Vec<(usize, Window, Vec<usize>)>>>;
 

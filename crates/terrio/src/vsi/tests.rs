@@ -324,7 +324,20 @@ fn parses_locations() {
     // A plain zip path is the file itself.
     assert_eq!(Node::parse("a.zip").unwrap(), Node::Local("a.zip".into()));
     assert!(Node::parse("/vsigzip/a.gz").is_err());
-    assert_eq!(Node::parse("s3://b").unwrap().join("x").join("y"), Node::S3 { bucket: "b".into(), key: "x/y".into() });
+    assert_eq!(Node::parse("s3://b").unwrap().join("x").unwrap().join("y").unwrap(), Node::S3 { bucket: "b".into(), key: "x/y".into() });
+    assert!(matches!(Node::parse("/vsisubfile/0_4,a.bin").unwrap().join("x"), Err(Error::Unsupported(_))));
+}
+
+/// Catches an S3 object or directory whose key holds a `?` named, in an error or a copy report's
+/// entry, with what follows the `?`, which terrio's other messages leave out of its name, while
+/// operational dataset paths (`child`, `sibling`) still preserve the full S3 key for I/O.
+#[test]
+fn s3_nodes_are_named_without_what_follows_a_query_in_their_key() {
+    let node = |key: &str| Node::S3 { bucket: "bucket".into(), key: key.into() };
+    assert_eq!(display_node(&node("dir?X-Amz-Signature=FAKE/sub")), "s3://bucket/dir?<redacted>");
+    assert_eq!(display_node(&node("dir/a b.tif")), "s3://bucket/dir/a b.tif");
+    assert_eq!(dataset::child("s3://bucket/dir?v=1", "zarr.json").unwrap(), "s3://bucket/dir?v=1/zarr.json");
+    assert_eq!(dataset::sibling("s3://bucket/dir?v=1/a.tif", "a.tfw").unwrap(), "s3://bucket/dir?v=1/a.tfw");
 }
 
 #[cfg(unix)]
@@ -466,7 +479,7 @@ fn tar_copy_reports_links_and_syncs_untimed_memory_by_content() {
         assert_eq!((report.copied, report.unchanged), (copied, unchanged));
         assert_eq!(report.errors.len(), 1);
     }
-    let Node::Mem(key) = memory.join("file.txt") else { unreachable!() };
+    let Ok(Node::Mem(key)) = memory.join("file.txt") else { unreachable!() };
     crate::memfs::write(Path::new(&key), b"edit").unwrap();
     let mut report = Report::default();
     copy_tar_reader(&mut &bytes[..], "", "t.tar", &memory, true, Some(&options), &mut report).unwrap();
@@ -584,11 +597,11 @@ fn move_replaces_an_existing_file_as_gdal_does() {
 fn object_names_encode_url_delimiters_and_windows_traversal_is_refused() {
     let node = Node::Url { base: "https://storage.googleapis.com/bucket".into(), query: String::new() };
     assert_eq!(
-        node.join("x#y?a% b.tif"),
+        node.join("x#y?a% b.tif").unwrap(),
         Node::Url { base: "https://storage.googleapis.com/bucket/x%23y%3Fa%25%20b.tif".into(), query: String::new() }
     );
     let html = Node::Url { base: "https://example.com/files".into(), query: String::new() };
-    assert_eq!(html.join("a%20b.tif"), Node::Url { base: "https://example.com/files/a%20b.tif".into(), query: String::new() });
+    assert_eq!(html.join("a%20b.tif").unwrap(), Node::Url { base: "https://example.com/files/a%20b.tif".into(), query: String::new() });
     for name in ["..\\escape", "nested/..\\escape", "C:escape", "\\absolute"] {
         assert!(unsafe_relative(name));
     }
@@ -1260,7 +1273,7 @@ fn zip64_holding(declared: u64, data: &[u8]) -> Vec<u8> {
 #[test]
 fn a_member_larger_than_the_memory_is_refused_unallocated() {
     if crate::usable_memory().is_none() {
-        return; // Nothing to refuse against: `usable_memory` reads `/proc`.
+        return; // Nothing to refuse against: `usable_memory` is unknown here.
     }
     let tmp = tempfile::tempdir().unwrap();
     let zip_path = tmp.path().join("big.zip");
@@ -1383,7 +1396,7 @@ fn declaring_server(len: u64) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(S
 #[test]
 fn a_remote_file_larger_than_the_memory_is_refused_after_its_first_response() {
     if crate::usable_memory().is_none() {
-        return; // Nothing to refuse against: `usable_memory` reads `/proc`.
+        return; // Nothing to refuse against: `usable_memory` is unknown here.
     }
     let declared = 1u64 << 50;
     let local = Memory::default().expect(declared).unwrap_err().to_string();
@@ -1418,6 +1431,29 @@ pub(crate) fn set_limit(resource: libc::__rlimit_resource_t, bytes: u64) {
     limit.rlim_cur = bytes;
     // SAFETY: as above.
     assert_eq!(unsafe { libc::setrlimit(resource, &limit) }, 0, "a soft limit of {bytes} bytes under a hard limit of {}", limit.rlim_max);
+}
+
+/// The calling process's resident-set soft limit, set for as long as the guard lives and restored
+/// to what it was when it drops, a failed assertion included.
+#[cfg(target_os = "linux")]
+pub(crate) struct RssLimit(libc::rlim_t);
+
+#[cfg(target_os = "linux")]
+impl RssLimit {
+    pub(crate) fn set(bytes: u64) -> Self {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `limit` is a valid rlimit, written by the call.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_RSS, &mut limit) }, 0);
+        set_limit(libc::RLIMIT_RSS, bytes);
+        Self(limit.rlim_cur)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RssLimit {
+    fn drop(&mut self) {
+        set_limit(libc::RLIMIT_RSS, self.0);
+    }
 }
 
 /// The address space the calling process has mapped (`VmSize`).
@@ -1761,4 +1797,102 @@ fn memory_path_reports_preserve_edge_spaces_and_select_the_same_file() {
     delete(&entry.name, false).unwrap();
     assert_eq!(read(&plain).unwrap(), b"keep");
     delete(root, true).unwrap();
+}
+
+#[test]
+fn subfile_stat_read_and_write_refusal() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("blob,1.bin");
+    fs::write(&path, b"0123456789abcdefghij").unwrap();
+    let p = s(&path);
+    let sub = format!("/vsisubfile/5_4,{p}");
+    assert_eq!(stat(&sub).unwrap().unwrap().size, Some(4));
+    assert_eq!(read(&sub).unwrap(), b"5678");
+    assert_eq!(read(&format!("/vsisubfile/5,{p}")).unwrap(), b"56789abcdefghij");
+    assert_eq!(read(&format!("/vsisubfile/5_100,{p}")).unwrap(), b"56789abcdefghij");
+    assert_eq!(read(&format!("/vsisubfile/2_8,/vsisubfile/5_12,{p}")).unwrap(), b"789abcde");
+    assert_eq!(read_limited(&sub, 4).unwrap(), b"5678");
+    assert!(matches!(read_limited(&sub, 3), Err(Error::DecodedLimitExceeded { resource: "VSI file", .. })));
+    assert!(matches!(read(&format!("/vsisubfile/25_5,{p}")), Err(Error::InvalidArgument(_))));
+    assert!(matches!(write(&sub, b"x"), Err(Error::Unsupported(_))));
+    assert!(matches!(delete(&sub, false), Err(Error::InvalidArgument(_))));
+    // Nested empty range (`/vsisubfile/4_2,/vsisubfile/2_4,...`) returns 0 bytes, never past offset 6.
+    let nested_empty = format!("/vsisubfile/4_2,/vsisubfile/2_4,{p}");
+    assert_eq!(stat(&nested_empty).unwrap().unwrap().size, Some(0));
+    assert_eq!(read(&nested_empty).unwrap(), b"");
+    // Excessive nesting depth is rejected without stack overflow.
+    let deep = format!("{}{p}", "/vsisubfile/0,".repeat(100));
+    assert!(matches!(read(&deep), Err(Error::InvalidArgument(_))));
+    // Also works on `/vsimem/` targets (including empty nested ranges).
+    let mem = "/vsimem/vsi-subfile-test.bin";
+    write(mem, b"0123456789").unwrap();
+    assert_eq!(read(&format!("/vsisubfile/3_4,{mem}")).unwrap(), b"3456");
+    assert_eq!(stat(&format!("/vsisubfile/3_4,{mem}")).unwrap().unwrap().size, Some(4));
+    assert_eq!(read(&format!("/vsisubfile/4_2,/vsisubfile/2_4,{mem}")).unwrap(), b"");
+    assert_eq!(stat(&format!("/vsisubfile/4_2,/vsisubfile/2_4,{mem}")).unwrap().unwrap().size, Some(0));
+    delete(mem, false).unwrap();
+}
+
+#[test]
+fn subfile_dataset_file_list_and_zip_seekable() {
+    let temp = tempfile::tempdir().unwrap();
+    let tif_path = temp.path().join("inner.tif");
+    let cfg = crate::raster::RasterConfig {
+        cols: 4,
+        rows: 4,
+        bands: 1,
+        x_min: 0.0,
+        y_min: 0.0,
+        cell_size: 1.0,
+        data_type: crate::raster::DataType::U8,
+        crs: crate::crs::SpatialRef::from_epsg(4326).unwrap().to_crs_info(),
+        ..Default::default()
+    };
+    let raster = crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(vec![7u8; 16])).unwrap();
+    crate::write_raster(&raster, tif_path.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+    let tif_bytes = fs::read(&tif_path).unwrap();
+
+    // Embedded GeoTIFF in a local container: `dataset_files::file_list` succeeds without sibling errors.
+    let container = temp.path().join("container.bin");
+    let mut blob = vec![b'P'; 512];
+    blob.extend_from_slice(&tif_bytes);
+    blob.extend_from_slice(&vec![b'S'; 256]);
+    fs::write(&container, &blob).unwrap();
+    let sub = format!("/vsisubfile/512_{},{}", tif_bytes.len(), s(&container));
+    let files = crate::dataset_files::file_list(&sub, None).unwrap();
+    assert_eq!(files.driver, "GTiff");
+    assert_eq!(files.files, vec![sub.clone()]);
+    assert!(!files.directory);
+
+    // Embedded GeoTIFF inside a ZIP archive member: `with_seekable` / `file_list` works without
+    // materializing the whole slice into memory.
+    let zip_path = temp.path().join("pack.zip");
+    {
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("payload.bin", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored))
+            .unwrap();
+        std::io::Write::write_all(&mut writer, &blob).unwrap();
+        writer.finish().unwrap();
+    }
+    let zip_sub = format!("/vsisubfile/512_{},/vsizip/{}/payload.bin", tif_bytes.len(), s(&zip_path));
+    assert!(dataset::tiff_has_transform(&zip_sub).unwrap());
+    let zip_files = crate::dataset_files::file_list(&zip_sub, None).unwrap();
+    assert_eq!(zip_files.driver, "GTiff");
+    assert_eq!(zip_files.files, vec![zip_sub]);
+    // Nested empty range over ZIP member returns 0 bytes, never past offset 6.
+    assert_eq!(read(&format!("/vsisubfile/4_2,/vsisubfile/2_4,/vsizip/{}/payload.bin", s(&zip_path))).unwrap(), b"");
+}
+
+#[cfg(unix)]
+#[test]
+fn subfile_refuses_fifo_in_prefix_and_with_seekable() {
+    let temp = tempfile::tempdir().unwrap();
+    let fifo = temp.path().join("pipe.fifo");
+    let status = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(status.success());
+    let sub = format!("/vsisubfile/0_4,{}", s(&fifo));
+    assert!(dataset::prefix(&sub, 4).is_err());
+    assert!(dataset::with_seekable(&sub, |_| Ok(())).is_err());
 }

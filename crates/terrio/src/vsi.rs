@@ -198,7 +198,7 @@ pub struct Report {
 
 /// The kind of an archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ArchiveKind {
+pub(crate) enum ArchiveKind {
     Zip,
     Tar,
     TarGz,
@@ -206,7 +206,7 @@ enum ArchiveKind {
 
 /// A location, parsed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Node {
+pub(crate) enum Node {
     Local(PathBuf),
     /// A `/vsimem/` path, without a trailing slash.
     Mem(String),
@@ -226,6 +226,13 @@ enum Node {
         archive: Box<Node>,
         kind: ArchiveKind,
         inner: String,
+    },
+    /// A byte range `[offset, offset + length)` (or `[offset, EOF)` when `length` is `None`) of
+    /// another node, as GDAL's `/vsisubfile/OFFSET[_LENGTH],PATH` names it.
+    Subfile {
+        source: Box<Node>,
+        offset: u64,
+        length: Option<u64>,
     },
 }
 
@@ -255,10 +262,35 @@ fn archive_end(s: &str, extensions: &[&str]) -> Option<(usize, usize)> {
 
 impl Node {
     fn parse(input: &str) -> Result<Node> {
+        Self::parse_with_depth(input, 0)
+    }
+
+    fn parse_with_depth(input: &str, depth: usize) -> Result<Node> {
         let original = input;
         let shown = listing::redact_url(input);
         if input.trim().is_empty() {
             return Err(Error::InvalidArgument("empty path".into()));
+        }
+        if input.starts_with("/vsisubfile/") {
+            let mut layers = Vec::new();
+            let mut cur = input;
+            while let Some(rest) = cur.strip_prefix("/vsisubfile/") {
+                if depth + layers.len() >= crate::vfs::MAX_SUBFILE_DEPTH {
+                    return Err(Error::InvalidArgument(format!(
+                        "'{shown}' is not a valid /vsisubfile/ location: nesting depth exceeds maximum ({})",
+                        crate::vfs::MAX_SUBFILE_DEPTH
+                    )));
+                }
+                let (offset, length, target) = crate::vfs::parse_subfile_spec(rest)
+                    .map_err(|reason| Error::InvalidArgument(format!("'{shown}' is not a valid /vsisubfile/ location: {reason}")))?;
+                layers.push((offset, length));
+                cur = target;
+            }
+            let mut node = Node::parse_with_depth(cur, depth + layers.len())?;
+            for (offset, length) in layers.into_iter().rev() {
+                node = Node::Subfile { source: Box::new(node), offset, length };
+            }
+            return Ok(node);
         }
         for (prefix, exts) in [("/vsizip/", ZIP_EXTENSIONS), ("/vsitar/", TAR_EXTENSIONS)] {
             let Some(rest) = input.strip_prefix(prefix) else { continue };
@@ -285,7 +317,7 @@ impl Node {
                 (_, ".tar") => ArchiveKind::Tar,
                 _ => ArchiveKind::TarGz,
             };
-            let archive = Node::parse(archive_path)?;
+            let archive = Node::parse_with_depth(archive_path, depth)?;
             let inner = inner.to_string();
             return Ok(Node::Archive { archive: Box::new(archive), kind, inner });
         }
@@ -326,16 +358,92 @@ impl Node {
                 let (base, query) = u.split_once('?').map_or((u.as_str(), ""), |(b, q)| (b, q));
                 Node::Url { base: base.trim_end_matches('/').to_string(), query: query.to_string() }
             }
-            crate::vfs::Location::Zip { .. } => unreachable!("parse_unarchived returns no archive"),
+            crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. } => {
+                return Err(Error::InvalidArgument(format!("'{shown}': invalid virtual prefix order")));
+            }
         })
     }
 
+    /// The "directory" `path` names in an object store terrio writes to (S3, Azure Blob Storage). `None`
+    /// for any other name: a local or archived path, a location terrio only reads, one whose bucket or
+    /// account is not valid, an S3 key with a query (a signed URL's), which would be part of the key, a URL with
+    /// a fragment, a user name or an escaped `?` or `#` (no Zarr key has one), one whose token would be sent
+    /// over plain HTTP, and any name with a `.` or `..` segment.
+    pub(crate) fn writable_prefix(path: &str) -> Option<Node> {
+        use crate::vfs::Location;
+        if !matches!(Location::parse(path), Location::S3 { .. } | Location::Url(_)) {
+            return None;
+        }
+        let node = Node::parse(path).ok()?;
+        let refused = match &node {
+            Node::S3 { key, .. } => key.contains(['?', '#']),
+            Node::Url { base, query } => {
+                listing::uri_decode(base).contains(['?', '#'])
+                    || query.contains('#')
+                    || base.split('/').nth(2).is_some_and(|host| host.contains('@'))
+                    || (!query.is_empty() && !base.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")))
+            }
+            _ => false,
+        };
+        // HTTP clients can normalize dot segments: the objects would go to a prefix other than the one listed.
+        let name = match &node {
+            Node::S3 { key, .. } => key.clone(),
+            Node::Url { base, .. } => listing::uri_decode(base),
+            _ => String::new(),
+        };
+        let dots = name.split('/').any(|part| matches!(part, "." | ".."));
+        (node.is_remote() && !refused && !dots && node.read_only_reason().is_none()).then_some(node)
+    }
+
+    /// Whether the "directory" of an object store holds anything; `None` when the store does not list it.
+    pub(crate) fn has_entries(&self) -> Result<Option<bool>> {
+        #[cfg(remote)]
+        {
+            self.directory().map_or(Ok(None), |dir| crate::http::store::has_entries(&dir))
+        }
+        #[cfg(not(remote))]
+        {
+            Err(Error::Unsupported(remote_disabled_message()))
+        }
+    }
+
+    /// Writes an object, replacing it.
+    pub(crate) fn put(&self, bytes: Vec<u8>) -> Result<()> {
+        #[cfg(remote)]
+        {
+            let remote = self.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?;
+            crate::http::store::put(&remote, crate::http::store::Payload::Bytes(bytes))
+        }
+        #[cfg(not(remote))]
+        {
+            let _ = bytes;
+            Err(Error::Unsupported(remote_disabled_message()))
+        }
+    }
+
+    /// Deletes an object, if there is one.
+    pub(crate) fn delete(&self) -> Result<()> {
+        #[cfg(remote)]
+        {
+            crate::http::store::delete(&self.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?)
+        }
+        #[cfg(not(remote))]
+        {
+            Err(Error::Unsupported(remote_disabled_message()))
+        }
+    }
+
+    /// The name messages give it, without credentials.
+    pub(crate) fn shown(&self) -> String {
+        listing::redact_url(&display_node(self)).into_owned()
+    }
+
     /// The node of a child.
-    fn join(&self, name: &str) -> Node {
+    pub(crate) fn join(&self, name: &str) -> Result<Node> {
         match self {
-            Node::Local(p) => Node::Local(name.split('/').fold(p.clone(), |p, c| p.join(c))),
-            Node::Mem(k) => Node::Mem(format!("{k}/{name}")),
-            Node::S3 { bucket, key } => Node::S3 { bucket: bucket.clone(), key: join_key(key, name) },
+            Node::Local(p) => Ok(Node::Local(name.split('/').fold(p.clone(), |p, c| p.join(c)))),
+            Node::Mem(k) => Ok(Node::Mem(format!("{k}/{name}"))),
+            Node::S3 { bucket, key } => Ok(Node::S3 { bucket: bucket.clone(), key: join_key(key, name) }),
             Node::Url { base, query } => {
                 let encoded;
                 let name = if listing::Api::for_url(base).is_object_store() {
@@ -344,14 +452,17 @@ impl Node {
                 } else {
                     name
                 };
-                Node::Url { base: format!("{base}/{name}"), query: query.clone() }
+                Ok(Node::Url { base: format!("{base}/{name}"), query: query.clone() })
             }
-            Node::Archive { archive, kind, inner } => Node::Archive { archive: archive.clone(), kind: *kind, inner: join_key(inner, name) },
+            Node::Archive { archive, kind, inner } => {
+                Ok(Node::Archive { archive: archive.clone(), kind: *kind, inner: join_key(inner, name) })
+            }
+            Node::Subfile { .. } => Err(Error::Unsupported("subfiles are not directories".into())),
         }
     }
 
     /// The last component of the path.
-    fn file_name(&self) -> String {
+    pub(crate) fn file_name(&self) -> String {
         let s = match self {
             Node::Local(p) => return p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string(),
             Node::Mem(k) => k.as_str(),
@@ -369,6 +480,7 @@ impl Node {
                 }
                 inner.as_str()
             }
+            Node::Subfile { source, .. } => return source.file_name(),
         };
         s.rsplit('/').next().unwrap_or_default().to_string()
     }
@@ -377,6 +489,7 @@ impl Node {
     fn read_only_reason(&self) -> Option<String> {
         match self {
             Node::Archive { .. } => Some("archives are read only".into()),
+            Node::Subfile { .. } => Some("subfiles are read only".into()),
             #[cfg(remote)]
             Node::Url { base, query } => crate::http::store::writable(&url_remote(base, query)).err().map(|e| e.to_string()),
             #[cfg(not(remote))]
@@ -407,7 +520,23 @@ impl Node {
     }
 
     fn is_remote(&self) -> bool {
-        matches!(self, Node::S3 { .. } | Node::Url { .. })
+        match self {
+            Node::S3 { .. } | Node::Url { .. } => true,
+            Node::Archive { archive, .. } => archive.is_remote(),
+            Node::Subfile { source, .. } => source.is_remote(),
+            Node::Local(_) | Node::Mem(_) => false,
+        }
+    }
+
+    fn flatten_subfile(&self) -> Result<(&Node, u64, Option<u64>)> {
+        let mut layers = Vec::new();
+        let mut cur = self;
+        while let Node::Subfile { source, offset, length } = cur {
+            layers.push((*offset, *length));
+            cur = source;
+        }
+        let (offset, length) = crate::vfs::compose_subfile_ranges(&layers)?;
+        Ok((cur, offset, length))
     }
 }
 
@@ -542,6 +671,15 @@ fn stat_node(node: &Node) -> Result<Option<Stat>> {
             }
             let prefix = format!("{inner}/");
             Ok(entries.iter().any(|e| e.name.starts_with(&prefix)).then(Stat::directory))
+        }
+        Node::Subfile { .. } => {
+            let (base, offset, length) = node.flatten_subfile()?;
+            let Some(inner) = stat_node(base)? else { return Ok(None) };
+            if inner.dir {
+                return Err(Error::InvalidArgument("subfile target is a directory".into()));
+            }
+            let size = inner.size.map(|total| crate::vfs::bounded_subfile_len(total, offset, length)).transpose()?;
+            Ok(Some(Stat { dir: false, size, modified: inner.modified, permissions: None, etag: None }))
         }
     }
 }
@@ -679,6 +817,7 @@ fn read_dir(node: &Node, recursive: bool, depth: Option<usize>) -> Result<Vec<En
                 }
             }
         }
+        Node::Subfile { .. } => return Err(Error::Unsupported("subfiles are not directories".into())),
     }
     out.retain(|e| e.name.split('/').count() <= max_depth);
     sort_entries(&mut out);
@@ -779,12 +918,16 @@ fn display_node(node: &Node) -> String {
     match node {
         Node::Local(p) => p.display().to_string(),
         Node::Mem(k) => k.clone(),
-        Node::S3 { bucket, key } => format!("s3://{bucket}/{key}"),
+        Node::S3 { bucket, key } => listing::redact_url(&format!("s3://{bucket}/{key}")).into_owned(),
         Node::Url { base, .. } => base.clone(),
         Node::Archive { archive, kind, inner } => {
             let prefix = if *kind == ArchiveKind::Zip { "/vsizip/" } else { "/vsitar/" };
             format!("{prefix}{}/{inner}", display_node(archive))
         }
+        Node::Subfile { source, offset, length } => match length {
+            Some(len) => format!("/vsisubfile/{offset}_{len},{}", display_node(source)),
+            None => format!("/vsisubfile/{offset},{}", display_node(source)),
+        },
     }
 }
 
@@ -866,6 +1009,26 @@ fn with_archive_reader<T>(archive: &Node, metadata_only: bool, f: impl FnOnce(&m
         #[cfg(not(remote))]
         Node::S3 { .. } | Node::Url { .. } => Err(Error::Unsupported(remote_disabled_message())),
         Node::Archive { .. } => Err(Error::Unsupported("archives inside archives are not supported".into())),
+        Node::Subfile { .. } => {
+            let (base, offset, length) = archive.flatten_subfile()?;
+            match base {
+                Node::Local(p) => {
+                    let mut cursor = crate::geotiff::FileCursor::new_subfile(
+                        std::fs::File::open(p).map_err(|e| io_context(e, &p.display().to_string()))?,
+                        offset,
+                        length,
+                    )?;
+                    f(&mut cursor)
+                }
+                #[cfg(remote)]
+                Node::S3 { .. } | Node::Url { .. } => {
+                    let remote = base.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?;
+                    let mut reader = crate::http::RangeReader::open_subfile(&remote, offset, length, crate::http::HttpOptions::from_env())?;
+                    f(&mut reader)
+                }
+                _ => Err(Error::Unsupported("unsupported archive subfile target".into())),
+            }
+        }
     }
 }
 
@@ -1320,6 +1483,109 @@ fn read_into(node: &Node, out: &mut dyn Sink) -> Result<u64> {
         #[cfg(not(remote))]
         Node::S3 { .. } | Node::Url { .. } => Err(Error::Unsupported(remote_disabled_message())),
         Node::Archive { archive, kind, inner } => read_member(archive, *kind, inner, out),
+        Node::Subfile { .. } => read_subfile(node, out),
+    }
+}
+
+/// Copies a `/vsisubfile/` byte range into `out`, reading only within `[offset, offset + length)`.
+fn read_subfile(node: &Node, out: &mut dyn Sink) -> Result<u64> {
+    let (base, offset, length) = node.flatten_subfile()?;
+    check_regular_source(base)?;
+    match base {
+        Node::Local(p) => {
+            let file = std::fs::File::open(p).map_err(|e| io_context(e, &p.display().to_string()))?;
+            let mut cursor = crate::geotiff::FileCursor::new_subfile(file, offset, length)?;
+            out.expect(cursor.len()?)?;
+            Ok(std::io::copy(&mut cursor, out)?)
+        }
+        Node::Mem(k) => {
+            let bytes = crate::memfs::read_shared(Path::new(k)).map_err(|e| io_context(e, k))?;
+            let total = bytes.as_ref().len() as u64;
+            let len = crate::vfs::bounded_subfile_len(total, offset, length)?;
+            let slice = &bytes.as_ref()[offset as usize..(offset + len) as usize];
+            out.expect(len)?;
+            out.write_all(slice)?;
+            Ok(len)
+        }
+        #[cfg(remote)]
+        Node::S3 { .. } | Node::Url { .. } => crate::http::download_subfile_to(
+            &base.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?,
+            offset,
+            length,
+            out,
+        ),
+        #[cfg(not(remote))]
+        Node::S3 { .. } | Node::Url { .. } => Err(Error::Unsupported(remote_disabled_message())),
+        Node::Archive { archive, kind, inner } => {
+            /// Streams an archive member through `out`, discarding the first `offset` bytes and
+            /// stopping as soon as `length` bytes have been written so the full member is never
+            /// buffered in memory.
+            struct SliceSink<'a> {
+                out: &'a mut dyn Sink,
+                offset: u64,
+                length: Option<u64>,
+                seen: u64,
+                written: u64,
+                stopped: bool,
+            }
+            impl Write for SliceSink<'_> {
+                fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                    if self.stopped {
+                        return Err(std::io::Error::other("subfile slice complete"));
+                    }
+                    let chunk_len = data.len() as u64;
+                    let start = self.seen;
+                    let end = start.saturating_add(chunk_len);
+                    self.seen = end;
+                    if end <= self.offset {
+                        return Ok(data.len());
+                    }
+                    let slice_start = self.offset.saturating_sub(start) as usize;
+                    let mut slice = &data[slice_start..];
+                    if let Some(limit) = self.length {
+                        let remaining = limit.saturating_sub(self.written);
+                        if remaining == 0 {
+                            self.stopped = true;
+                            return Err(std::io::Error::other("subfile slice complete"));
+                        }
+                        if slice.len() as u64 > remaining {
+                            slice = &slice[..remaining as usize];
+                        }
+                    }
+                    if !slice.is_empty() {
+                        self.out.write_all(slice)?;
+                        self.written += slice.len() as u64;
+                    }
+                    if self.length.is_some_and(|limit| self.written >= limit) {
+                        self.stopped = true;
+                        return Err(std::io::Error::other("subfile slice complete"));
+                    }
+                    Ok(data.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    self.out.flush()
+                }
+            }
+            impl Sink for SliceSink<'_> {
+                fn expect(&mut self, total: u64) -> Result<()> {
+                    let want = crate::vfs::bounded_subfile_len(total, self.offset, self.length)?;
+                    self.out.expect(want)
+                }
+            }
+            let mut slice_sink = SliceSink { out, offset, length, seen: 0, written: 0, stopped: false };
+            let result = read_member(archive, *kind, inner, &mut slice_sink);
+            if !slice_sink.stopped {
+                result?;
+                if slice_sink.seen < offset {
+                    return Err(Error::InvalidArgument(format!(
+                        "subfile offset {offset} is past the end of '{inner}' ({} bytes)",
+                        slice_sink.seen
+                    )));
+                }
+            }
+            Ok(slice_sink.written)
+        }
+        Node::Subfile { .. } => unreachable!("flatten_subfile unwraps nested subfiles"),
     }
 }
 
@@ -1336,7 +1602,6 @@ pub fn read(path: &str) -> Result<Vec<u8>> {
 /// Reads a file with a hard limit on retained bytes, stopping a streamed source
 /// as soon as the next write would exceed the limit. Archive members are bounded
 /// after decompression. Transport errors are preserved unless the limit fired.
-#[cfg(fs)]
 pub(crate) fn read_limited(path: &str, limit: usize) -> Result<Vec<u8>> {
     struct Bounded {
         bytes: Vec<u8>,
@@ -1391,13 +1656,7 @@ pub fn write(path: &str, bytes: &[u8]) -> Result<()> {
             }
             Ok(crate::memfs::write(Path::new(k), bytes)?)
         }
-        #[cfg(remote)]
-        _ => crate::http::store::put(
-            &node.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?,
-            crate::http::store::Payload::Bytes(bytes.to_vec()),
-        ),
-        #[cfg(not(remote))]
-        _ => Err(Error::Unsupported(remote_disabled_message())),
+        _ => node.put(bytes.to_vec()),
     }
 }
 
@@ -1541,6 +1800,7 @@ fn copy_file(src: &Node, dst: &Node, known_size: Option<u64>) -> Result<u64> {
         #[cfg(not(remote))]
         Node::S3 { .. } | Node::Url { .. } => Err(Error::Unsupported(remote_disabled_message())),
         Node::Archive { .. } => Err(Error::Unsupported("archives are read only".into())),
+        Node::Subfile { .. } => Err(Error::Unsupported("subfiles are read only".into())),
     }
 }
 
@@ -1566,6 +1826,106 @@ fn upload_spooled(remote: &crate::http::Remote, fill: impl FnOnce(&mut dyn Sink)
     Ok(n)
 }
 
+/// A file on its way to an object store: a local temporary file that a writer fills as any local file,
+/// in any order, then sent whole. The object is replaced only by a complete file, and the temporary
+/// file is removed when this is dropped, sent or not. It is in the directory `TERRIO_TMPDIR` or
+/// `CPL_TMPDIR` names, or else in the system's.
+pub(crate) struct RemoteFile {
+    #[cfg(remote)]
+    file: tempfile::NamedTempFile,
+    #[cfg(remote)]
+    object: crate::http::Remote,
+    /// Whether an existing object is kept ([`only_new_objects`]).
+    #[cfg(remote)]
+    only_new: bool,
+}
+
+thread_local! {
+    static ONLY_NEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `write`; with `only_new`, the store refuses each [`RemoteFile`] that this thread creates in it
+/// when its object is there by the time it is sent.
+pub(crate) fn only_new_objects<T>(only_new: bool, write: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ONLY_NEW.set(self.0);
+        }
+    }
+    let _restore = Restore(ONLY_NEW.replace(only_new));
+    write()
+}
+
+impl RemoteFile {
+    /// The file to write for `path`; `None` when `path` is not in an object store terrio writes to
+    /// ([`Node::writable_prefix`]).
+    ///
+    /// # Errors
+    /// When `path` names a bucket, a container or a "directory" (an upload to a bucket's own name would create
+    /// the bucket), or the temporary file cannot be created.
+    pub(crate) fn create(path: &str) -> Result<Option<Self>> {
+        let Some(node) = Node::writable_prefix(path) else { return Ok(None) };
+        #[cfg(remote)]
+        {
+            let directory = path.split(['?', '#']).next().is_some_and(|name| name.ends_with('/'));
+            let names_file = match &node {
+                Node::S3 { key, .. } => !key.is_empty(),
+                // `container/blob` after the account's endpoint.
+                Node::Url { base, .. } => {
+                    let base = base.strip_prefix(crate::http::azure_bearer_prefix()).unwrap_or(base);
+                    let endpoint = crate::vfs::custom_azure_endpoint();
+                    let path = endpoint.as_deref().and_then(|ep| base.strip_prefix(ep)?.strip_prefix('/'));
+                    path.or_else(|| base.splitn(4, '/').nth(3)).is_some_and(|path| path.contains('/'))
+                }
+                _ => false,
+            };
+            if directory || !names_file {
+                return Err(Error::InvalidArgument(format!("cannot write to '{}': it does not name a file", node.shown())));
+            }
+            let object = node.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?;
+            let dir = crate::config::get_any(&["TERRIO_TMPDIR", "CPL_TMPDIR"]).map_or_else(std::env::temp_dir, PathBuf::from);
+            let file = tempfile::NamedTempFile::new_in(&dir).map_err(|e| io_context(e, &dir.display().to_string()))?;
+            // The writers take their path as text.
+            if file.path().to_str().is_none() {
+                return Err(Error::InvalidArgument("the temporary directory's name is not UTF-8".into()));
+            }
+            Ok(Some(Self { file, object, only_new: ONLY_NEW.get() }))
+        }
+        // No location is writable without the `remote` feature.
+        #[cfg(not(remote))]
+        {
+            let _ = node;
+            Ok(None)
+        }
+    }
+
+    /// The local file to write.
+    pub(crate) fn path(&self) -> &str {
+        #[cfg(remote)]
+        {
+            self.file.path().to_str().unwrap_or_default()
+        }
+        #[cfg(not(remote))]
+        {
+            ""
+        }
+    }
+
+    /// Sends the finished file, replacing the object unless only new ones are written.
+    pub(crate) fn send(self) -> Result<()> {
+        #[cfg(remote)]
+        {
+            use crate::http::store;
+            store::put_file(&self.object, self.file.path(), self.only_new)
+        }
+        #[cfg(not(remote))]
+        {
+            Err(Error::Unsupported(remote_disabled_message()))
+        }
+    }
+}
+
 fn make_dir(node: &Node) -> Result<()> {
     match node {
         Node::Local(p) => Ok(std::fs::create_dir_all(p)?),
@@ -1578,6 +1938,7 @@ fn make_dir(node: &Node) -> Result<()> {
         // Directories in memory and in Azure are implied by the files below them.
         Node::Mem(_) | Node::S3 { .. } | Node::Url { .. } => Ok(()),
         Node::Archive { .. } => Err(Error::Unsupported("archives are read only".into())),
+        Node::Subfile { .. } => Err(Error::Unsupported("subfiles are read only".into())),
     }
 }
 
@@ -1637,6 +1998,7 @@ fn check_deletable(input: &str, node: &Node, operation: &str) -> Result<()> {
         }
         Node::S3 { .. } => node.read_only_reason().map_or(Ok(()), |r| refuse(&r)),
         Node::Archive { .. } => refuse("archives are read only"),
+        Node::Subfile { .. } => refuse("subfiles are read only"),
     }
 }
 
@@ -1694,7 +2056,7 @@ fn list_inner(path: &str, options: &ListOptions) -> Result<(bool, Vec<Entry>)> {
         && node.directory().is_some_and(|d| !crate::http::store::is_object_store(&d))
     {
         for e in entries.iter_mut().filter(|e| !e.is_dir() && e.size.is_none()) {
-            if let Some(remote) = node.join(&e.name).remote()
+            if let Some(remote) = node.join(&e.name)?.remote()
                 && let Ok(Some(s)) = crate::http::store::stat(&remote)
             {
                 e.size = s.size;
@@ -1829,6 +2191,44 @@ pub fn stat(path: &str) -> Result<Option<Entry>> {
     Ok(stat_input(path, &node, false)?.map(|s| s.entry(listing::redact_url(path).into_owned())))
 }
 
+/// Whether writing `path`, in the format of `driver` or else of its extension, would replace something.
+/// An object whose store refuses to tell (credentials that write but do not read) is an error: it would be
+/// replaced without notice. A Zarr store there is listed, as its writer does, and no object is read.
+/// A name that is not local and that no writer writes to is not looked for: its writer refuses it.
+pub fn output_exists(path: &str, driver: Option<crate::formats::RasterDriver>) -> Result<bool> {
+    use crate::formats::RasterDriver;
+    exists_at(path, driver.or_else(|| RasterDriver::for_extension(path)) == Some(RasterDriver::Zarr), false)
+}
+
+/// [`output_exists`] for an output that is one file whatever its name says (a vector dataset).
+/// An object is the exact key: objects below `path/` do not make it exist.
+pub fn file_output_exists(path: &str) -> Result<bool> {
+    exists_at(path, false, true)
+}
+
+/// `exact`: an object is only the exact key; otherwise a prefix with objects below it exists too.
+#[cfg_attr(not(remote), allow(unused_variables))]
+fn exists_at(path: &str, store: bool, exact: bool) -> Result<bool> {
+    if let Some(node) = Node::writable_prefix(path) {
+        if store {
+            return Ok(node.has_entries()? == Some(true));
+        }
+        #[cfg(remote)]
+        if let Some(remote) = node.remote() {
+            let hint = " (cannot tell whether the file exists: allow overwriting, or use credentials that can read)";
+            let found = crate::http::store::stat_or_refused(&remote, Some(hint))?.is_some();
+            if found || exact {
+                return Ok(found);
+            }
+        }
+    } else if crate::dataset::ensure_local_output(path).is_err() {
+        // A name no writer writes to is refused by its writer, not looked for. A local name that reads
+        // as an archive (`backup.zip`) is a local file, so it is looked for.
+        return Ok(false);
+    }
+    Ok(std::fs::symlink_metadata(path).is_ok() || stat(path)?.is_some())
+}
+
 /// Where a file or directory copied to `dst` goes: into `dst` when it is an existing directory
 /// (or ends with `/`), as `dst` otherwise.
 fn copy_target(src: &Node, dst_input: &str, dst: &Node) -> Result<Node> {
@@ -1905,7 +2305,7 @@ fn checked_child_target(root: &Node, name: &str, portable: bool) -> Result<Node>
     if unsafe_destination_name(root, name, portable) {
         return Err(Error::InvalidArgument("refusing unsafe path traversal in copy source".into()));
     }
-    let target = root.join(name);
+    let target = root.join(name)?;
     if let (Node::Local(root), Node::Local(path)) = (root, &target) {
         let root = std::fs::canonicalize(root).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -2049,7 +2449,7 @@ fn copy_tar_reader(
         for (at, _) in relative.match_indices('/') {
             let parent = &relative[..at];
             if made.insert(parent.to_string()) {
-                make_dir(&dst.join(parent))?;
+                make_dir(&dst.join(parent)?)?;
             }
         }
         let result = if info.is_dir() {
@@ -2161,7 +2561,7 @@ fn copy_tree(src: &Node, dst: &Node, skip_errors: bool, sync: Option<&SyncOption
     };
     let target_index: std::collections::HashMap<_, _> = target_entries.iter().map(|e| (e.name.as_str(), e)).collect();
     for e in &entries {
-        let from = src.join(&e.name);
+        let from = src.join(&e.name)?;
         if let Node::Local(path) = &from
             && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
             && e.is_dir()
@@ -2353,7 +2753,7 @@ pub fn delete(path: &str, recursive: bool) -> Result<Report> {
     }
     for e in &entries {
         if !e.is_dir() {
-            delete_file(&node.join(&e.name))?;
+            delete_file(&node.join(&e.name)?)?;
             report.deleted += 1;
         }
     }
@@ -2376,6 +2776,7 @@ fn delete_file(node: &Node) -> Result<()> {
         #[cfg(not(remote))]
         Node::S3 { .. } | Node::Url { .. } => Err(Error::Unsupported(remote_disabled_message())),
         Node::Archive { .. } => Err(Error::Unsupported("archives are read only".into())),
+        Node::Subfile { .. } => Err(Error::Unsupported("subfiles are read only".into())),
     }
 }
 
@@ -2549,7 +2950,7 @@ pub fn sync(src: &str, dst: &str, options: &SyncOptions) -> Result<Report> {
         report.copied += 1;
         return Ok(report);
     }
-    let target = if src.ends_with('/') { dst_node.clone() } else { dst_node.join(&src_node.file_name()) };
+    let target = if src.ends_with('/') { dst_node.clone() } else { dst_node.join(&src_node.file_name())? };
     if is_within(&target, &src_node) {
         return Err(Error::InvalidArgument(format!(
             "cannot synchronize '{}' into itself ('{}')",
@@ -2561,13 +2962,9 @@ pub fn sync(src: &str, dst: &str, options: &SyncOptions) -> Result<Report> {
     Ok(report)
 }
 
-/// Whether a location is remote (an object store or HTTP server, possibly inside an archive).
+/// Whether a location is remote (an object store or HTTP server, possibly inside an archive or subfile).
 pub fn is_remote(path: &str) -> bool {
-    match Node::parse(path) {
-        Ok(Node::Archive { archive, .. }) => archive.is_remote(),
-        Ok(n) => n.is_remote(),
-        Err(_) => false,
-    }
+    Node::parse(path).is_ok_and(|n| n.is_remote())
 }
 
 #[cfg(test)]

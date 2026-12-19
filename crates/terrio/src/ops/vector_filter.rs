@@ -9,9 +9,9 @@
 
 use crate::crs::{SpatialRef, Transformer};
 use crate::ops::sql::{Expression, Select, field_index};
+use crate::vector::{Coord, Feature, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result, VectorWriteOptions};
 use std::borrow::Cow;
-use wbvector::{Coord, Feature, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 /// Select named layers without silently dropping requests for missing names.
 /// Retains source order and moves the layers instead of cloning their features.
@@ -19,6 +19,13 @@ pub fn select_layers(layers: Vec<Layer>, names: &[String]) -> Result<Vec<Layer>>
     let available: Vec<&str> = layers.iter().map(|l| l.name.as_str()).collect();
     let selected = crate::dataset::layer_selection(names, &available, None, false)?;
     Ok(layers.into_iter().zip(selected).filter_map(|(layer, keep)| keep.then_some(layer)).collect())
+}
+
+/// Whether a geometry's bounding box intersects a rectangle `(min_x, min_y, max_x, max_y)`, boundary
+/// included. The corners may be in any order.
+pub(crate) fn bbox_intersects(g: &Geometry, rect: (f64, f64, f64, f64)) -> bool {
+    let (x0, y0, x1, y1) = crate::drivers::vector::corners_extent(rect);
+    g.bbox().is_some_and(|b| b.min_x <= x1 && b.max_x >= x0 && b.min_y <= y1 && b.max_y >= y0)
 }
 
 /// Opens selected operation inputs and resolves their styles. Readers validate against the
@@ -41,11 +48,15 @@ pub enum GeometryConversion {
     Any,
     /// Force every geometry to this type where it can be (`POINT`, `MULTIPOLYGON`...).
     To(GeometryType),
+    /// Drop the geometries (`NONE`): the layer has no geometry, and no CRS, which in OGR belongs
+    /// to a geometry field. A GeoParquet reader then leaves the geometry column unread (see
+    /// [`VectorTranslateOptions::reads_geometry`]).
+    NoGeometry,
 }
 
 impl GeometryConversion {
-    /// Parses an `-nlt` value such as `PROMOTE_TO_MULTI`, `MULTIPOLYGON` or `POINT25D` (heights
-    /// and measures suffixes are accepted and ignored).
+    /// Parses an `-nlt` value such as `PROMOTE_TO_MULTI`, `MULTIPOLYGON`, `POINT25D` (heights
+    /// and measures suffixes are accepted and ignored) or `NONE`.
     pub fn parse(s: &str) -> Result<Self> {
         let up = s.trim().to_ascii_uppercase();
         let base =
@@ -55,6 +66,7 @@ impl GeometryConversion {
             "PROMOTE_TO_MULTI" => Self::PromoteToMulti,
             "CONVERT_TO_LINEAR" | "CONVERT_TO_CURVE" => Self::Keep,
             "GEOMETRY" => Self::Any,
+            "NONE" => Self::NoGeometry,
             "POINT" => Self::To(GeometryType::Point),
             "LINESTRING" => Self::To(GeometryType::LineString),
             "POLYGON" => Self::To(GeometryType::Polygon),
@@ -108,14 +120,41 @@ pub struct VectorTranslateOptions {
 }
 
 impl VectorTranslateOptions {
+    /// Whether translating needs the geometries the reader decodes: `false` when `-nlt NONE`
+    /// drops them and no option uses them first (a spatial filter, exploding collections, a
+    /// geometry operation, a `-sql` statement). A GeoParquet reader then fetches no geometry
+    /// column chunk. A standalone `-where` clause cannot test the geometry (it refuses
+    /// `geometry` unless a field has that name), so one that names `geometry` or does not parse
+    /// keeps the geometry read only as a conservative guard.
+    pub fn reads_geometry(&self) -> bool {
+        self.geometry_type != Some(GeometryConversion::NoGeometry)
+            || self.spatial_filter.is_some()
+            || self.explode_collections
+            || self.geometry_op.is_some()
+            || self.sql.is_some()
+            || self.where_clause.as_deref().is_some_and(|w| match crate::ops::sql::Expression::parse(w) {
+                Ok(e) => e.fields().iter().any(|f| f.eq_ignore_ascii_case("geometry")),
+                Err(_) => true,
+            })
+    }
+
     /// The `-spat` rectangle for readers of `input` that use it to skip features (GeoPackage's
-    /// R-tree, GeoParquet's bounding boxes): when it is in the layer's CRS (no `-spat_srs` or
-    /// `-s_srs`) and applies to the layers as read (no `-sql`). [`translate`] still filters the
-    /// features by their geometries.
+    /// R-tree, GeoParquet's bounding boxes, a remote shapefile's `.qix`, the BBOX of OAPIF and
+    /// WFS requests): when it is in
+    /// the layer's CRS (no `-spat_srs` or `-s_srs`) and applies to the layers as read (no
+    /// `-sql`). [`translate`] still filters the features by their geometries.
     pub fn read_filter(&self, input: &str) -> Option<(f64, f64, f64, f64)> {
         use crate::formats::VectorDriver;
+        // A shapefile at a URL is read by range requests, with its `.qix` (see
+        // [`crate::drivers::vector::shapefile_remote`]); a local one is read whole, as before.
+        #[cfg(remote)]
+        let remote_shapefile = crate::drivers::vector::shapefile_remote::is_remote_shapefile(input);
+        #[cfg(not(remote))]
+        let remote_shapefile = false;
         let indexed = matches!(VectorDriver::for_extension(input), Some(VectorDriver::Parquet | VectorDriver::GPKG))
-            || crate::drivers::vector::oapif::service_target(input).is_some();
+            || remote_shapefile
+            || crate::drivers::vector::oapif::service_target(input).is_some()
+            || crate::drivers::vector::wfs::is_service(input);
         let plain = self.spatial_filter_srs.is_none() && self.src_srs.is_none() && self.sql.is_none();
         self.spatial_filter.filter(|_| indexed && plain)
     }
@@ -192,6 +231,17 @@ impl Translator {
     }
 
     fn with_limit(layer: &Layer, o: &VectorTranslateOptions, sql_limit: Option<usize>) -> Result<Self> {
+        #[cfg(not(feature = "vector-ops"))]
+        if let Some(op) = &o.geometry_op
+            && matches!(
+                op,
+                crate::ops::vector_geom::GeometryOp::Simplify { .. }
+                    | crate::ops::vector_geom::GeometryOp::ConvexHull
+                    | crate::ops::vector_geom::GeometryOp::ConcaveHull(_)
+            )
+        {
+            return Err(Error::disabled("vector-ops"));
+        }
         let mut src_srs = SpatialRef::from_layer(layer);
         if let Some(s) = &o.src_srs {
             src_srs = s.clone();
@@ -299,16 +349,25 @@ impl Translator {
             let layer_type = out.geom_type;
             let features = std::mem::take(&mut out.features);
             out.features.reserve(features.len());
-            for mut f in features {
+            for f in features {
                 if let GeometryOp::Simplify { tolerance } = op
                     && !o.strict_geometry_op
                 {
-                    if let Some(g) = &f.geometry
-                        && let Ok(simple) = crate::ops::simplify::simplify_preserve_topology(g, *tolerance)
+                    #[cfg(feature = "vector-ops")]
                     {
-                        f.geometry = Some(simple);
+                        let mut f = f;
+                        if let Some(g) = &f.geometry
+                            && let Ok(simple) = crate::ops::simplify::simplify_preserve_topology(g, *tolerance)
+                        {
+                            f.geometry = Some(simple);
+                        }
+                        out.features.push(f);
                     }
-                    out.features.push(f);
+                    #[cfg(not(feature = "vector-ops"))]
+                    {
+                        let _ = (f, tolerance);
+                        return Err(Error::disabled("vector-ops"));
+                    }
                 } else {
                     out.features.extend(op.apply_feature(f, layer_type)?);
                 }
@@ -317,15 +376,16 @@ impl Translator {
         }
         if let Some(conv) = o.geometry_type {
             for f in &mut out.features {
-                if let Some(g) = f.geometry.take() {
-                    f.geometry = Some(convert_geometry(g, conv));
-                }
+                // `NONE` drops the geometries; the other conversions convert them.
+                f.geometry =
+                    if conv == GeometryConversion::NoGeometry { None } else { f.geometry.take().map(|g| convert_geometry(g, conv)) };
             }
             out.geom_type = match conv {
                 GeometryConversion::To(t) => Some(t),
                 GeometryConversion::Any => None,
                 GeometryConversion::Keep => out.geom_type,
                 GeometryConversion::PromoteToMulti => out.geom_type.map(promote_type),
+                GeometryConversion::NoGeometry => None,
             };
         } else if o.explode_collections {
             out.geom_type = out.geom_type.map(single_type);
@@ -333,11 +393,16 @@ impl Translator {
         if let Some(s) = &o.src_srs {
             s.apply_to_layer(&mut out);
         }
-        if let Some(dst) = &o.dst_srs {
+        // Without geometries there is nothing to reproject, and a layer without a CRS succeeds
+        // (as `ogr2ogr -t_srs ... -nlt NONE` does, checked with GDAL 3.13.3).
+        if let Some(dst) = o.dst_srs.as_ref().filter(|_| o.geometry_type != Some(GeometryConversion::NoGeometry)) {
             out = crate::vector::reproject_layer_with_options(out, dst, &o.transform_options)?;
         }
         if let Some(a) = &o.assign_srs {
             a.apply_to_layer(&mut out);
+        }
+        if o.geometry_type == Some(GeometryConversion::NoGeometry) {
+            out.crs = None;
         }
         if let Some(name) = &o.layer_name {
             out.name = name.clone();
@@ -407,6 +472,9 @@ impl SpatialFilter {
         if b.max_x < self.bbox.0 || b.min_x > self.bbox.2 || b.max_y < self.bbox.1 || b.min_y > self.bbox.3 {
             return false;
         }
+        if g.is_curved() {
+            return self.intersects(&g.to_linear());
+        }
         match g {
             Geometry::Point(c) => self.contains(c.x, c.y),
             Geometry::MultiPoint(cs) => cs.iter().any(|c| self.contains(c.x, c.y)),
@@ -415,6 +483,11 @@ impl SpatialFilter {
             Geometry::Polygon { exterior, interiors } => self.polygon_intersects(exterior, interiors),
             Geometry::MultiPolygon(ps) => ps.iter().any(|(e, h)| self.polygon_intersects(e, h)),
             Geometry::GeometryCollection(gs) => gs.iter().any(|g| self.intersects(g)),
+            Geometry::CircularString(_)
+            | Geometry::CompoundCurve(_)
+            | Geometry::CurvePolygon { .. }
+            | Geometry::MultiCurve(_)
+            | Geometry::MultiSurface(_) => unreachable!("linearized above"),
         }
     }
 
@@ -464,18 +537,80 @@ fn point_in_ring(x: f64, y: f64, ring: &[(f64, f64)]) -> Inside {
     let mut inside = false;
     for i in 0..n {
         let (a, b) = (ring[i], ring[(i + 1) % n]);
-        if orientation(a, b, (x, y)) == 0.0 && x >= a.0.min(b.0) && x <= a.0.max(b.0) && y >= a.1.min(b.1) && y <= a.1.max(b.1) {
+        let o = orientation(a, b, (x, y));
+        if o == 0.0 && x >= a.0.min(b.0) && x <= a.0.max(b.0) && y >= a.1.min(b.1) && y <= a.1.max(b.1) {
             return Inside::Boundary;
         }
-        if (a.1 > y) != (b.1 > y) && x < (b.0 - a.0) * (y - a.1) / (b.1 - a.1) + a.0 {
+        // Horizontal ray to +infinity crosses edge (a, b) iff (x, y) lies strictly to its left,
+        // i.e. orientation(a, b, (x, y)) > 0 for an upward edge (b.y > a.y) and < 0 for downward.
+        if (a.1 > y) != (b.1 > y) && ((b.1 > a.1 && o > 0.0) || (a.1 > b.1 && o < 0.0)) {
             inside = !inside;
         }
     }
     if inside { Inside::In } else { Inside::Out }
 }
 
+/// Splits a finite nonzero `f64` into `(mantissa, exponent)` with `1.0 <= mantissa.abs() < 2.0`
+/// and `v == mantissa * 2^exponent`.
+fn split_f64(v: f64) -> (f64, i32) {
+    let bits = v.to_bits();
+    let sign = bits & (1u64 << 63);
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    if exp == 0 {
+        let (m, e) = split_f64(v * f64::from_bits((1023 + 54) << 52));
+        return (m, e - 54);
+    }
+    let m = f64::from_bits(sign | (1023u64 << 52) | (bits & ((1u64 << 52) - 1)));
+    (m, exp - 1023)
+}
+
+/// Exact sign (`-1.0`, `0.0`, or `1.0`) of `a * b - c * d` for finite `f64`s, avoiding both
+/// overflow and underflow across the full IEEE 754 binary64 range.
+fn diff_of_products_sign(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let z1 = a == 0.0 || b == 0.0;
+    let z2 = c == 0.0 || d == 0.0;
+    if z1 && z2 {
+        return 0.0;
+    }
+    if z1 {
+        return if (c < 0.0) == (d < 0.0) { -1.0 } else { 1.0 };
+    }
+    if z2 {
+        return if (a < 0.0) == (b < 0.0) { 1.0 } else { -1.0 };
+    }
+    let neg1 = (a < 0.0) != (b < 0.0);
+    let neg2 = (c < 0.0) != (d < 0.0);
+    if neg1 != neg2 {
+        return if neg1 { -1.0 } else { 1.0 };
+    }
+    let norm_prod = |u: f64, v: f64| {
+        let (mu, eu) = split_f64(u.abs());
+        let (mv, ev) = split_f64(v.abs());
+        let hi = mu * mv;
+        let lo = mu.mul_add(mv, -hi);
+        if hi >= 2.0 { (eu + ev + 1, hi * 0.5, lo * 0.5) } else { (eu + ev, hi, lo) }
+    };
+    let (e1, hi1, lo1) = norm_prod(a, b);
+    let (e2, hi2, lo2) = norm_prod(c, d);
+    let ord = e1.cmp(&e2).then_with(|| hi1.total_cmp(&hi2)).then_with(|| lo1.total_cmp(&lo2));
+    match (ord, neg1) {
+        (std::cmp::Ordering::Equal, _) => 0.0,
+        (std::cmp::Ordering::Greater, false) | (std::cmp::Ordering::Less, true) => 1.0,
+        (std::cmp::Ordering::Less, false) | (std::cmp::Ordering::Greater, true) => -1.0,
+    }
+}
+
 fn orientation(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
-    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+    if ![a.0, a.1, b.0, b.1, c.0, c.1].into_iter().all(f64::is_finite) {
+        return (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    }
+    let diff_pair = |u1: f64, u2: f64, o: f64| {
+        let (d1, d2) = (u1 - o, u2 - o);
+        if d1.is_finite() && d2.is_finite() { (d1, d2) } else { (u1 * 0.5 - o * 0.5, u2 * 0.5 - o * 0.5) }
+    };
+    let (dx1, dx2) = diff_pair(b.0, c.0, a.0);
+    let (dy1, dy2) = diff_pair(b.1, c.1, a.1);
+    diff_of_products_sign(dx1, dy2, dy1, dx2)
 }
 
 /// Whether two closed segments share a point.
@@ -497,6 +632,8 @@ pub fn explode(g: &Geometry) -> Vec<Geometry> {
         Geometry::MultiPoint(cs) => cs.iter().map(|c| Geometry::Point(c.clone())).collect(),
         Geometry::MultiLineString(ls) => ls.iter().map(|l| Geometry::LineString(l.clone())).collect(),
         Geometry::MultiPolygon(ps) => ps.iter().map(|(e, h)| Geometry::Polygon { exterior: e.clone(), interiors: h.clone() }).collect(),
+        Geometry::MultiCurve(cs) => cs.iter().cloned().map(crate::vector::Curve::into_geometry).collect(),
+        Geometry::MultiSurface(ss) => ss.iter().cloned().map(crate::vector::Surface::into_geometry).collect(),
         Geometry::GeometryCollection(gs) => gs.iter().flat_map(explode).collect(),
         g => vec![g.clone()],
     }
@@ -507,6 +644,8 @@ fn promote_type(t: GeometryType) -> GeometryType {
         GeometryType::Point => GeometryType::MultiPoint,
         GeometryType::LineString => GeometryType::MultiLineString,
         GeometryType::Polygon => GeometryType::MultiPolygon,
+        GeometryType::CircularString | GeometryType::CompoundCurve => GeometryType::MultiCurve,
+        GeometryType::CurvePolygon => GeometryType::MultiSurface,
         t => t,
     }
 }
@@ -516,24 +655,38 @@ fn single_type(t: GeometryType) -> GeometryType {
         GeometryType::MultiPoint => GeometryType::Point,
         GeometryType::MultiLineString => GeometryType::LineString,
         GeometryType::MultiPolygon => GeometryType::Polygon,
+        GeometryType::MultiCurve => GeometryType::CompoundCurve,
+        GeometryType::MultiSurface => GeometryType::CurvePolygon,
         t => t,
     }
 }
 
 /// Converts a geometry as `ogr2ogr -nlt` does (OGR's `forceTo`): conversions that cannot be made
-/// leave the geometry unchanged.
+/// leave the geometry unchanged. [`GeometryConversion::NoGeometry`] is not a conversion of one
+/// geometry: the caller drops the geometries (as [`translate`] does), and this returns `g`
+/// unchanged for it.
 pub fn convert_geometry(g: Geometry, conv: GeometryConversion) -> Geometry {
     use GeometryType as T;
     let target = match conv {
         GeometryConversion::Keep | GeometryConversion::Any => return g,
+        // `translate` removes the geometries before converting: one geometry is left as it is.
+        GeometryConversion::NoGeometry => return g,
         GeometryConversion::PromoteToMulti => match g.geom_type() {
-            T::Point | T::LineString | T::Polygon => promote_type(g.geom_type()),
+            T::Point | T::LineString | T::Polygon | T::CircularString | T::CompoundCurve | T::CurvePolygon => promote_type(g.geom_type()),
             _ => return g,
         },
         GeometryConversion::To(t) => t,
     };
     if g.geom_type() == target {
         return g;
+    }
+    if target.is_curved() || g.is_curved() {
+        let spec = crate::ops::vector_geom::GeometryTypeSpec {
+            base: Some(target),
+            z: crate::vector::geometry_dims(&g).0,
+            m: crate::vector::geometry_dims(&g).1,
+        };
+        return crate::ops::vector_geom::force_to(g, spec);
     }
     match (target, g) {
         (T::MultiPoint, Geometry::Point(c)) => Geometry::MultiPoint(vec![c]),
@@ -636,9 +789,35 @@ pub enum WriteMode {
     Append,
 }
 
+/// Refuses an append or overwrite of an object: it is replaced whole, and the other outputs are refused as
+/// `write_vector` does. A pipeline asks before it writes anything.
+pub(crate) fn check_write_mode(path: &str, options: &VectorWriteOptions, mode: WriteMode) -> Result<()> {
+    if mode == WriteMode::Create {
+        return Ok(());
+    }
+    crate::dataset::ensure_vector_output(path, options.driver.or_else(|| crate::formats::VectorDriver::for_extension(path)))?;
+    if crate::vsi::Node::writable_prefix(path).is_some() {
+        return Err(crate::Error::Unsupported(format!(
+            "cannot write to '{}': an object is replaced whole, not appended to or updated",
+            crate::vfs::shown_local_path(path)
+        )));
+    }
+    Ok(())
+}
+
 /// Writes layers, appending to or overwriting the layers of an existing output as `mode` says.
+///
+/// One append or overwrite of a file runs at a time: another started meanwhile fails, as it would
+/// drop the changes of the first (unless the folder is one where no lock file can be created).
 pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWriteOptions, mode: WriteMode) -> Result<()> {
-    if mode == WriteMode::Create || !std::path::Path::new(path).exists() {
+    if mode == WriteMode::Create {
+        return crate::write_vector(layers, path, options);
+    }
+    check_write_mode(path, options, mode)?;
+    // Before looking for the file, which another append may be creating.
+    #[cfg(fs)]
+    let _lock = crate::update_lock::UpdateLock::beside(path)?;
+    if !std::path::Path::new(path).exists() {
         return crate::write_vector(layers, path, options);
     }
 
@@ -673,7 +852,7 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
     // Tile archives get the layers' features added to their tiles.
     #[cfg(all(feature = "tiles", fs))]
     if matches!(driver, Some(crate::formats::VectorDriver::MBTiles | crate::formats::VectorDriver::PMTiles)) {
-        return crate::tiles::update_vector(path, layers, &options.tiles, mode == WriteMode::Overwrite);
+        return crate::tiles::update_vector_locked(path, layers, &options.tiles, mode == WriteMode::Overwrite);
     }
     let mut existing = crate::open_vector(path, &Default::default())?;
     existing.resolve_styles();
@@ -719,7 +898,7 @@ fn append_features(target: &mut Layer, src: &Layer) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{FieldDef, FieldType};
+    use crate::vector::{FieldDef, FieldType};
 
     #[cfg(feature = "xlsx")]
     #[test]
@@ -735,6 +914,76 @@ mod tests {
             assert!(matches!(result, Err(crate::Error::Unsupported(m)) if m.contains("XLSX")));
             assert_eq!(std::fs::read(path).unwrap(), before);
         }
+    }
+
+    /// Appends started together each add their features or fail: none is reported done and lost,
+    /// also when the file is not there yet.
+    #[cfg(fs)]
+    #[test]
+    fn appends_at_the_same_time_lose_no_features() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut layer = Layer::new("a");
+        layer.add_field(FieldDef::new("id", FieldType::Integer));
+        layer.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Integer(1)] });
+        let options = VectorWriteOptions::default();
+        for (round, name) in ["a.geojson", "a.csv", "a.shp"].iter().cycle().take(30).enumerate() {
+            let path = dir.path().join(format!("{round}{name}"));
+            let path = path.to_str().unwrap();
+            let existing = round % 2;
+            if existing == 1 {
+                write_vector_with_mode(std::slice::from_ref(&layer), path, &options, WriteMode::Create).unwrap();
+            }
+            let start = std::sync::Barrier::new(4);
+            let append = || {
+                start.wait();
+                write_vector_with_mode(std::slice::from_ref(&layer), path, &options, WriteMode::Append)
+            };
+            let results: Vec<_> = std::thread::scope(|s| {
+                let runs: Vec<_> = (0..4).map(|_| s.spawn(append)).collect();
+                runs.into_iter().map(|run| run.join().unwrap()).collect()
+            });
+            for error in results.iter().filter_map(|r| r.as_ref().err()) {
+                assert!(error.to_string().contains("is being updated by another"), "{path}: {error}");
+            }
+            let done = results.iter().filter(|r| r.is_ok()).count();
+            assert!(done > 0, "{path}");
+            let written = crate::open_vector(path, &Default::default()).unwrap().layers[0].features.len();
+            assert_eq!(written, existing + done, "{path}");
+        }
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().contains("terrio-lock")));
+    }
+
+    /// The lock is the file's, whatever the symbolic link it is updated through. A lock file left by a run
+    /// that was killed does not stop an update, nor does a place where none can be made.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_is_refused_while_another_holds_the_file() {
+        use crate::update_lock::UpdateLock;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.geojson").to_string_lossy().into_owned();
+        let link = dir.path().join("link.geojson").to_string_lossy().into_owned();
+        let layers = [Layer::new("a")];
+        crate::write_vector(&layers, &path, &Default::default()).unwrap();
+        std::os::unix::fs::symlink("a.geojson", &link).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let held = UpdateLock::beside(&path).unwrap().unwrap();
+        for mode in [WriteMode::Append, WriteMode::Overwrite] {
+            let error = write_vector_with_mode(&layers, &link, &Default::default(), mode).unwrap_err().to_string();
+            assert!(error.contains("is being updated by another"), "{error}");
+        }
+        // Tile archives take the same lock, before they read the file.
+        #[cfg(feature = "tiles")]
+        {
+            let error = crate::tiles::update_vector(&path, &layers, &Default::default(), false).unwrap_err().to_string();
+            assert!(error.contains("is being updated by another"), "{error}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(held);
+        std::fs::write(dir.path().join(".a.geojson.terrio-lock"), "").unwrap();
+        write_vector_with_mode(&layers, &link, &Default::default(), WriteMode::Append).unwrap();
+        // No lock file can be made: the update runs without one.
+        assert!(UpdateLock::beside(dir.path().join("none/a.geojson").to_str().unwrap()).unwrap().is_none());
+        assert!(UpdateLock::beside("/dev/null").unwrap().is_none());
     }
 
     #[test]
@@ -852,6 +1101,48 @@ mod tests {
         assert_eq!(names, vec!["f2", "f1"]);
 
         assert!(translate(&[l], &VectorTranslateOptions { select: Some(vec!["nope".into()]), ..Default::default() }).is_err());
+    }
+
+    /// `-nlt NONE`, as ogr2ogr: no geometry, no geometry type and no CRS, the fields kept; the
+    /// geometry is read only when an option uses it first.
+    #[test]
+    fn no_geometry_drops_geometries_and_crs() {
+        for name in ["NONE", "none", "NoneZ"] {
+            assert_eq!(GeometryConversion::parse(name).unwrap(), GeometryConversion::NoGeometry);
+        }
+        let mut l = layer();
+        l.set_crs_epsg(Some(4326));
+        let o = VectorTranslateOptions { geometry_type: Some(GeometryConversion::NoGeometry), ..Default::default() };
+        assert!(!o.reads_geometry());
+        let out = translate(std::slice::from_ref(&l), &o).unwrap();
+        assert_eq!(out[0].len(), l.len());
+        assert!(out[0].features.iter().all(|f| f.geometry.is_none()));
+        assert!(out[0].geom_type.is_none() && out[0].crs.is_none());
+        assert_eq!(out[0].schema.len(), l.schema.len());
+        let mut t = Translator::new(&l, &o).unwrap();
+        assert!(t.schema().geom_type.is_none() && t.schema().crs.is_none());
+        assert!(t.apply(l.clone()).unwrap().features.iter().all(|f| f.geometry.is_none()));
+
+        // A reprojection target has nothing to reproject, also from a layer without a CRS.
+        let unknown = layer();
+        let to = VectorTranslateOptions { dst_srs: Some(crate::crs::SpatialRef::parse("EPSG:3857").unwrap()), ..o.clone() };
+        assert!(crate::vector::reproject_layer_with_options(unknown.clone(), to.dst_srs.as_ref().unwrap(), &to.transform_options).is_err());
+        let out = translate(std::slice::from_ref(&unknown), &to).unwrap();
+        assert!(out[0].crs.is_none() && out[0].features.iter().all(|f| f.geometry.is_none()));
+        assert!(Translator::new(&unknown, &to).unwrap().apply(unknown.clone()).is_ok());
+
+        // Exploding collections counts the parts of each geometry before dropping it.
+        let o = VectorTranslateOptions { explode_collections: true, ..o };
+        assert!(o.reads_geometry());
+        assert_eq!(translate(std::slice::from_ref(&l), &o).unwrap()[0].len(), l.len() + 1);
+        let o = VectorTranslateOptions { explode_collections: false, spatial_filter: Some((0.0, 0.0, 1.0, 1.0)), ..o };
+        assert!(o.reads_geometry());
+        assert_eq!(translate(std::slice::from_ref(&l), &o).unwrap()[0].len(), 3);
+
+        // A WHERE clause that tests the geometry needs it read.
+        let o = VectorTranslateOptions { spatial_filter: None, where_clause: Some("geometry IS NOT NULL".into()), ..o };
+        assert!(o.reads_geometry());
+        assert!(!VectorTranslateOptions { where_clause: Some("v > 1".into()), ..o }.reads_geometry());
     }
 
     #[test]

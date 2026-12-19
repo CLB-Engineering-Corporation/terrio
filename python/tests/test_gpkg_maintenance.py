@@ -215,3 +215,68 @@ connection.close()
             raise
     assert child.returncode == 0, error
     terrio.gpkg_repack(path)
+
+
+def test_import_interlis_gpkg(tmp_path):
+    xtf = tmp_path / "a.xtf"
+    xtf.write_text(
+        '<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T BID="b">'
+        '<M.T.Person TID="p"/><M.T.Parcel TID="a"><Owner REF="p"/></M.T.Parcel>'
+        "</M.T></DATASECTION></TRANSFER>"
+    )
+    report = terrio.import_interlis_gpkg(xtf, tmp_path / "a.gpkg", epsg=9377)
+    assert (report["tables"], report["relations"], report["dangling"]) == (2, 1, 0)
+    assert terrio.validate_gpkg(tmp_path / "a.gpkg")["valid"]
+
+
+def test_import_interlis_gpkg_with_models(tmp_path):
+    xtf = tmp_path / "a.xtf"
+    xtf.write_text(
+        '<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T BID="b">'
+        '<M.T.A TID="1"><N>7</N></M.T.A><M.T.A TID="2"><N>x</N></M.T.A>'
+        "</M.T></DATASECTION></TRANSFER>"
+    )
+    (tmp_path / "m.ili").write_text(
+        'INTERLIS 2.3;\nMODEL M (en) AT "u" VERSION "1" =\n'
+        " TOPIC T = CLASS A = N : 0 .. 99; END A; END T;\nEND M.\n"
+    )
+    report = terrio.import_interlis_gpkg(xtf, tmp_path / "a.gpkg", models=[str(tmp_path / "m.ili")])
+    assert report["text_columns"][0]["column"] == "N"
+    assert report["text_columns"][0]["example"] == "x"
+
+
+def test_import_interlis_ili2db(tmp_path):
+    xtf = tmp_path / "a.xtf"
+    xtf.write_text(
+        '<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3">'
+        '<HEADERSECTION VERSION="2.3" SENDER="s">'
+        '<MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION>'
+        '<DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>'
+    )
+    (tmp_path / "m.ili").write_text(
+        'INTERLIS 2.3;\nMODEL M (en) AT "u" VERSION "1" =\n'
+        ' TOPIC T =\n /** Las cajas */\n !!@ ili2db.dispName="Caja"\n'
+        " CLASS C = Nota : MANDATORY TEXT*20;\n"
+        "  Calc (TRANSIENT) : TEXT := Nota; UNIQUE Nota; END C; END T;\nEND M.\n"
+    )
+    report = terrio.import_interlis_gpkg(
+        xtf, tmp_path / "a.gpkg", models=[str(tmp_path / "m.ili")], ili2db=True
+    )
+    assert report["tables"] == 1
+    with closing(sqlite3.connect(tmp_path / "a.gpkg")) as db:
+        columns = [(r[1], r[2], r[3]) for r in db.execute("PRAGMA table_info(t_c)")]
+        assert columns == [
+            ("T_Id", "INTEGER", 1),
+            ("T_basket", "INTEGER", 1),
+            ("nota", "TEXT(20)", 1),
+        ]
+        query = "SELECT * FROM T_ILI2DB_CLASSNAME"
+        assert db.execute(query).fetchall() == [("M.T.C", "t_c")]
+        query = "SELECT setting FROM T_ILI2DB_TABLE_PROP WHERE tag LIKE '%dispName'"
+        assert db.execute(query).fetchall() == [("Caja",)]
+        query = "SELECT description FROM gpkg_contents WHERE table_name = 't_c'"
+        assert db.execute(query).fetchall() == [("Las cajas",)]
+        content = db.execute("SELECT filename, content FROM T_ILI2DB_MODEL")
+        assert content.fetchall() == [("m.ili", (tmp_path / "m.ili").read_bytes().decode())]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]

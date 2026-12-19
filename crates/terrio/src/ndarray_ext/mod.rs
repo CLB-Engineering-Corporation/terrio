@@ -24,15 +24,15 @@ pub use float::{BandLayout, FloatElement};
 pub use owned::ArrayError;
 
 pub use crate::pixel::RasterElement;
+use crate::raster::DataType;
 use crate::{Error, Raster, Result};
 use ndarray::{ArrayView2, ArrayView3, ArrayViewMut2, ArrayViewMut3, Axis};
-use wbraster::DataType;
 
 mod sealed {
     /// The types `RasterArrayExt` is implemented for.
     pub trait Viewed {}
 
-    impl Viewed for wbraster::Raster {}
+    impl Viewed for crate::raster::Raster {}
 
     /// The types `FloatElement` is implemented for.
     pub trait Floating {}

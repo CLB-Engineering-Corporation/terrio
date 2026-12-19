@@ -60,15 +60,15 @@ fn missing_best_grid_can_be_refused_and_outside_area_is_reported() {
     // diagnostic must not turn that independently valid point into a failure.
     assert!(t.transform(0.0, 0.0).is_ok());
     assert!(t.check_policy().is_err());
-    let raster = wbraster::Raster::from_data(
-        wbraster::RasterConfig {
+    let raster = terrio::raster::Raster::from_data(
+        terrio::raster::RasterConfig {
             cols: 4,
             rows: 4,
             bands: 1,
             x_min: 600000.0,
             y_min: 200000.0,
             cell_size: 10.0,
-            crs: wbraster::CrsInfo::from_epsg(21781),
+            crs: terrio::raster::CrsInfo::from_epsg(21781),
             ..Default::default()
         },
         vec![1.0; 16],
@@ -106,15 +106,15 @@ fn missing_best_grid_can_be_refused_and_outside_area_is_reported() {
     assert!(boundary.transform(2600000.0, 1200000.0).is_err());
     drop(boundary);
     let wide = terrio::RasterDataset::new(
-        wbraster::Raster::from_data(
-            wbraster::RasterConfig {
+        terrio::raster::Raster::from_data(
+            terrio::raster::RasterConfig {
                 cols: 8,
                 rows: 8,
                 bands: 1,
                 x_min: -1e6,
                 y_min: -1e6,
                 cell_size: 375000.0,
-                crs: wbraster::CrsInfo::from_epsg(21781),
+                crs: terrio::raster::CrsInfo::from_epsg(21781),
                 ..Default::default()
             },
             vec![1.0; 64],
@@ -145,7 +145,7 @@ fn missing_best_grid_can_be_refused_and_outside_area_is_reported() {
     // The source and target share a CRS; only the extent/cutline need a datum shift.
     // Their transforms must still enforce ONLY_BEST.
     let mut target_source = source.clone();
-    target_source.raster.crs = wbraster::CrsInfo::from_epsg(2056);
+    target_source.raster.crs = terrio::raster::CrsInfo::from_epsg(2056);
     let extent_options = terrio::ops::warp::WarpOptions {
         dst_srs: Some(dst.clone()),
         transform_options: options.transform_options.clone(),
@@ -271,4 +271,34 @@ fn promoted_vector_heights_match_gdal_and_keep_geometry_dimensions() {
             }
         }
     }
+}
+
+#[test]
+fn reused_transformer_stays_quiet_on_error_and_warns_on_later_success() {
+    terrio::crs::set_grid_search_paths(Some(vec![]));
+    terrio::crs::set_network_enabled(Some(false));
+    let _ = terrio::warnings::take();
+
+    let src = SpatialRef::parse("EPSG:25832").unwrap();
+    let dst = SpatialRef::parse("EPSG:31467").unwrap();
+    let t = Transformer::new(&src, &dst).unwrap();
+
+    // First vertex triggers a missing-grid fallback; second vertex fails (NaN).
+    let failing = terrio::Geometry::from_wkt("LINESTRING (565000 5935000, 0 0)").unwrap();
+    let mut failing_nan = failing.clone();
+    if let terrio::Geometry::LineString(ref mut cs) = failing_nan {
+        cs[1].x = f64::NAN;
+    }
+    assert!(t.transform_geometry(&failing_nan).is_err());
+    assert!(terrio::warnings::take().is_empty(), "failed call must not emit missing-grid warning");
+
+    // A later valid geometry on the same transformer still emits the missing-grid warning once.
+    let valid = terrio::Geometry::from_wkt("POINT (565000 5935000)").unwrap();
+    assert!(t.transform_geometry(&valid).is_ok());
+    let warns = terrio::warnings::take();
+    assert!(warns.iter().any(|w| w.contains("missing grid")), "expected missing-grid warning on later success: {warns:?}");
+
+    // Subsequent valid calls do not repeat the already-emitted warning.
+    assert!(t.transform_geometry(&valid).is_ok());
+    assert!(terrio::warnings::take().is_empty());
 }

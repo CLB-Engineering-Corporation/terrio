@@ -115,6 +115,34 @@ impl std::fmt::Display for SpatialRef {
     }
 }
 
+/// A CRS described in one value: what the bindings report about it. See [`SpatialRef::summary`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrsSummary {
+    /// The EPSG code, when known.
+    pub epsg: Option<u32>,
+    /// The ESRI code, when known.
+    pub esri: Option<u32>,
+    /// The authority and code, as [`SpatialRef::authority`] gives them.
+    pub authority: Option<(&'static str, u32)>,
+    /// The CRS's name. When the name or WKT has an embedded NUL, the name of the CRS rebuilt from
+    /// its EPSG code or WKT; if neither rebuild works, the name cut at the NUL.
+    pub name: Option<String>,
+    /// The WKT definition. When the name or WKT has an embedded NUL, the WKT of the rebuilt CRS; if
+    /// neither rebuild works, the file WKT (each name cut at its NUL).
+    pub wkt: Option<String>,
+    /// The PROJ string; for a WKT definition with a PROJ4 extension, that extension. Cut at a NUL.
+    pub proj4: Option<String>,
+    /// The PROJJSON, for a known CRS that can be written as one; of the rebuilt CRS when the name or
+    /// WKT has an embedded NUL, and `None` if neither rebuild works.
+    pub projjson: Option<String>,
+    /// Whether the CRS is geographic.
+    pub is_geographic: bool,
+    /// Whether nothing is known about the CRS.
+    pub is_unknown: bool,
+    /// The coordinate-system axes, each text cut at a NUL.
+    pub axes: Vec<AxisInfo>,
+}
+
 impl SpatialRef {
     fn as_core(&self) -> terrio_crs::SpatialRef {
         self.clone().into()
@@ -358,6 +386,78 @@ impl SpatialRef {
     pub fn axis_order(&self) -> AxisOrder {
         self.as_core().axis_order()
     }
+    /// The axes of this CRS's coordinate system, in authority or definition order (see the
+    /// standalone engine's `SpatialRef::axes`).
+    ///
+    /// ```
+    /// use terrio::crs::SpatialRef;
+    ///
+    /// let axes = SpatialRef::from_epsg(4326)?.axes();
+    /// assert_eq!(axes.len(), 2);
+    /// assert_eq!(axes[0].abbrev, "Lat");
+    /// assert_eq!(axes[1].abbrev, "Lon");
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
+    pub fn axes(&self) -> Vec<AxisInfo> {
+        self.as_core().axes()
+    }
+    /// The coordinate-system axes for a parsed CRS together with its original `definition` string,
+    /// preserving longitude-first axis order for `OGC:CRS84` aliases.
+    pub fn axes_for_definition(&self, definition: &str) -> Vec<AxisInfo> {
+        self.as_core().axes_for_definition(definition)
+    }
+
+    /// Describes the CRS in one value. `definition` is the text the CRS was parsed from, if any: it
+    /// decides which PROJ string is reported (the extension of a WKT definition) and the axis
+    /// order of aliases such as `OGC:CRS84`. A name or WKT with an embedded NUL is rebuilt from
+    /// the CRS's EPSG code, else from its WKT, as the R bindings do, so that neither holds a NUL: a
+    /// name ends at it, and one outside the WKT's quoted names is dropped.
+    pub fn summary(&self, definition: Option<&str>) -> CrsSummary {
+        let (mut name, mut wkt) = (self.name(), self.to_wkt());
+        // The CRS whose name, WKT and PROJJSON are reported: a rebuilt one for a NUL, none when
+        // no rebuild works (then no PROJJSON, which would hold the whole name).
+        let mut described = Some(self.clone());
+        let has_nul = |t: &Option<String>| t.as_deref().is_some_and(|t| t.contains('\0'));
+        if !self.is_unknown() && (has_nul(&name) || has_nul(&wkt)) {
+            let info = self.to_crs_info();
+            let rebuilt = info
+                .epsg
+                .and_then(|code| Self::from_epsg(code).ok())
+                .or_else(|| info.wkt.as_deref().and_then(|w| Self::parse_literal(w).ok()));
+            if let Some(r) = rebuilt {
+                (name, wkt) = (r.name(), r.to_wkt());
+                described = Some(r);
+            } else {
+                described = None;
+                // Neither rebuild works: the file WKT (`to_file_wkt` cuts each name at its NUL).
+                wkt = info.wkt;
+            }
+            // Whichever CRS is reported, neither its name nor its WKT holds a NUL.
+            name = name.map(|n| n.split('\0').next().unwrap_or_default().to_owned());
+            wkt = wkt.map(|w| terrio_crs::wkt_for_files(&w).into_owned());
+        }
+        let mut axes = definition.map_or_else(|| self.axes(), |d| self.axes_for_definition(d));
+        // The texts of the axes end at a NUL too.
+        for text in axes.iter_mut().flat_map(|a| [&mut a.name, &mut a.abbrev, &mut a.direction, &mut a.unit_name]) {
+            text.truncate(text.find('\0').unwrap_or(text.len()));
+        }
+        let wkt_given = definition.is_some_and(|d| d.contains(['[', '(']) && !d.trim_start().starts_with('+'));
+        CrsSummary {
+            epsg: self.epsg,
+            esri: self.esri,
+            authority: self.authority(),
+            name,
+            wkt,
+            // A PROJ string ends at a NUL too, so that no value of the summary holds one.
+            proj4: (if wkt_given { self.proj4_or_extension() } else { self.proj4.clone() })
+                .map(|p| p.split('\0').next().unwrap_or_default().to_owned()),
+            projjson: if self.is_unknown() { None } else { described.and_then(|d| d.to_projjson().ok()) },
+            is_geographic: self.is_geographic(),
+            is_unknown: self.is_unknown(),
+            axes,
+        }
+    }
+
     /// The parameters of the CRS's conversion, as its PROJ string has them, with PROJ's defaults
     /// (see the standalone engine's `SpatialRef::projection_params`). `None` for a CRS terrio
     /// can't read, or reads only through wbprojection's WKT parser.
@@ -416,6 +516,16 @@ impl SpatialRef {
     pub fn same_as(&self, other: &Self) -> bool {
         self.as_core().same_as(&other.as_core())
     }
+    /// Whether these definitions are semantically equivalent (GDAL 3.12.1 `OSRIsSameEx`),
+    /// optionally ignoring axis order.
+    pub fn is_same(&self, other: &Self, ignore_axis_order: bool) -> bool {
+        self.as_core().is_same(&other.as_core(), ignore_axis_order)
+    }
+    /// Whether two literal CRS definition strings are semantically equivalent (GDAL 3.12.1
+    /// `OSRIsSameEx`), optionally ignoring axis order.
+    pub fn is_same_definitions(a: &str, b: &str, ignore_axis_order: bool) -> Result<bool> {
+        terrio_crs::SpatialRef::is_same_definitions(a, b, ignore_axis_order).map_err(Into::into)
+    }
     /// The ESRI authority only when retained parameters agree with its registry definition.
     pub(crate) fn trusted_esri(&self) -> Option<u32> {
         self.as_core().trusted_esri()
@@ -424,10 +534,11 @@ impl SpatialRef {
         let core: terrio_crs::SpatialRef = self.into();
         core.with_esri().into()
     }
+    #[cfg(feature = "crs-fallback")]
     pub(crate) fn to_wbp(&self) -> Result<wbprojection::Crs> {
         self.as_core().to_wbp().map_err(Into::into)
     }
-    pub(crate) fn from_raster_crs(c: &wbraster::CrsInfo) -> Self {
+    pub(crate) fn from_raster_crs(c: &crate::raster::CrsInfo) -> Self {
         // A raster's WKT is a file's text, or terrio's (`to_crs_info`, without a NUL): it ends
         // at its first NUL, as GDAL reads it, and one the NUL cuts inside a name or a node is no
         // CRS (`file_wkt`).
@@ -462,9 +573,9 @@ impl SpatialRef {
     /// name with a NUL (from a PROJJSON name) is cut there, as PROJ 9.8.1 gives such a name, so
     /// that it reads back as this CRS. A cut name can change what the CRS is identified as by
     /// name, as in PROJ.
-    pub fn to_crs_info(&self) -> wbraster::CrsInfo {
+    pub fn to_crs_info(&self) -> crate::raster::CrsInfo {
         let wkt = self.to_file_wkt();
-        wbraster::CrsInfo { epsg: self.epsg, wkt, proj4: self.proj4.clone() }
+        crate::raster::CrsInfo { epsg: self.epsg, wkt, proj4: self.proj4.clone() }
     }
 
     /// The CRS a vector layer declares. Its WKT is read up to its first NUL, as GDAL reads a
@@ -473,7 +584,7 @@ impl SpatialRef {
     /// NULs is the text before them. WKT terrio wrote, by [`SpatialRef::apply_to_layer`] or to
     /// any file, has no NUL (a name with one, from a PROJJSON name, is cut there, as PROJ 9.8.1
     /// gives the name), so it reads back as the CRS. A raster's CRS is read so too.
-    pub fn from_layer(layer: &wbvector::Layer) -> Self {
+    pub fn from_layer(layer: &crate::vector::Layer) -> Self {
         let wkt = layer.crs_wkt().and_then(file_wkt);
         let mut s = Self { epsg: layer.crs_epsg(), wkt, ..Default::default() };
         if s.epsg.is_none()
@@ -488,7 +599,7 @@ impl SpatialRef {
     /// (see [`SpatialRef::to_crs_info`]): a name with a NUL (from a PROJJSON name) is cut there,
     /// as PROJ 9.8.1 gives the name, so that [`SpatialRef::from_layer`] and a file written from
     /// the layer read back as this CRS.
-    pub fn apply_to_layer(&self, layer: &mut wbvector::Layer) {
+    pub fn apply_to_layer(&self, layer: &mut crate::vector::Layer) {
         layer.set_crs_epsg(self.epsg);
         layer.set_crs_wkt(self.to_file_wkt());
     }
@@ -531,24 +642,24 @@ pub fn escape_nul(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// A raster CRS known only by its EPSG code, as the raster model stores it: the code and the WKT
 /// of terrio's EPSG registry, which GDAL 3.13 writes for the code. Drivers use it in place of
-/// `wbraster::CrsInfo::from_epsg`, whose generated WKT describes some codes otherwise (MGA zones
+/// `crate::raster::CrsInfo::from_epsg`, whose generated WKT describes some codes otherwise (MGA zones
 /// without their false northing, US-foot State Plane CRSs in metres, Web Mercator on the
 /// ellipsoid) and drops the EPSG authority and datum names. A code the registry does not know
 /// has no WKT, as with wbraster's constructor. The enabled `wbprojection-fallback` retains codes known only to
 /// wbprojection. Like wbraster 0.2.1's constructor, `proj4` is absent for a code-only CRS.
-pub(crate) fn epsg_crs_info(code: u32) -> wbraster::CrsInfo {
-    wbraster::CrsInfo { epsg: Some(code), wkt: SpatialRef::from_epsg(code).ok().and_then(|s| s.wkt), proj4: None }
+pub(crate) fn epsg_crs_info(code: u32) -> crate::raster::CrsInfo {
+    crate::raster::CrsInfo { epsg: Some(code), wkt: SpatialRef::from_epsg(code).ok().and_then(|s| s.wkt), proj4: None }
 }
 
 /// The WKT of a raster CRS: the registry's (see [`epsg_crs_info`]) in place of the WKT
-/// `wbraster::CrsInfo::from_epsg` generates for its EPSG code, as wbraster's readers and callers
+/// `crate::raster::CrsInfo::from_epsg` generates for its EPSG code, as wbraster's readers and callers
 /// building rasters store it, otherwise the stored WKT (which a file holds) unchanged.
-pub(crate) fn raster_crs_wkt(c: &wbraster::CrsInfo) -> Option<String> {
+pub(crate) fn raster_crs_wkt(c: &crate::raster::CrsInfo) -> Option<String> {
     let (Some(code), Some(wkt)) = (c.epsg, c.wkt.as_deref()) else { return c.wkt.clone() };
     let Some(registry) = epsg_crs_info(code).wkt else { return c.wkt.clone() };
     // As a file's text, up to its first NUL (a tag padded with NULs is still the registry's WKT).
     let wkt = terrio_crs::until_nul(wkt);
-    let same = registry == wkt || wbprojection::to_ogc_wkt(code).is_ok_and(|generated| generated == wkt);
+    let same = registry == wkt || crate::crs_fallback::model_epsg_wkt(code).is_some_and(|generated| generated == wkt);
     if same { Some(registry) } else { c.wkt.clone() }
 }
 
@@ -593,6 +704,10 @@ impl From<terrio_crs::TransformOptions> for TransformOptions {
     }
 }
 impl TransformOptions {
+    /// Validates option values, rejecting non-finite coordinate epochs.
+    pub fn validate(&self) -> Result<()> {
+        terrio_crs::TransformOptions::from(self).validate().map_err(Into::into)
+    }
     /// Parse dedicated coordinate-operation options, rejecting unknown keys.
     pub fn from_strict_options<K: AsRef<str>, V: AsRef<str>>(items: &[(K, V)]) -> Result<Self> {
         terrio_crs::TransformOptions::from_strict_options(items).map(Into::into).map_err(Into::into)
@@ -610,7 +725,7 @@ pub use terrio_crs::geokeys;
 pub use terrio_crs::{AUTHORITIES, CrsEntry, CrsKind, CrsQuery, EPSG_VERSION, check_authorities};
 /// The order of a CRS's first two axes and the parameters of its conversion: see
 /// [`SpatialRef::axis_order`] and [`SpatialRef::projection_params`].
-pub use terrio_crs::{AxisOrder, ProjParams};
+pub use terrio_crs::{AxisInfo, AxisOrder, ProjParams};
 
 /// Recognized boolean PROJ parameters, normalized by the shared CRS parser.
 pub fn proj_boolean_parameters(definition: &str) -> Result<Vec<(String, bool)>> {
@@ -634,8 +749,20 @@ pub fn list_crs(query: &CrsQuery) -> Vec<CrsEntry> {
     terrio_crs::list_crs(query)
 }
 
+/// Looks up a single registry CRS by authority (`EPSG`, `ESRI`, `IAU_2015`, whatever its case)
+/// and code, including deprecated CRSs, without scanning or building entries for the rest of
+/// the catalog (see [`terrio_crs::lookup_crs`]).
+pub fn lookup_crs(authority: &str, code: u32) -> Option<CrsEntry> {
+    initialize();
+    terrio_crs::lookup_crs(authority, code)
+}
+
 /// A coordinate transformer backed by the shared standalone engine.
-pub struct Transformer(terrio_crs::Transformer);
+pub struct Transformer {
+    inner: terrio_crs::Transformer,
+    geocentric: bool,
+    promote_to_3d: bool,
+}
 impl Transformer {
     /// Create a transformer with default coordinate-operation options.
     pub fn new(src: &SpatialRef, dst: &SpatialRef) -> Result<Self> {
@@ -644,63 +771,122 @@ impl Transformer {
     /// Create a transformer with coordinate epochs and operation-selection policy.
     pub fn with_options(src: &SpatialRef, dst: &SpatialRef, opts: &TransformOptions) -> Result<Self> {
         initialize();
+        let geocentric = src.is_geocentric() || dst.is_geocentric();
         terrio_crs::Transformer::with_options(&src.as_core(), &dst.as_core(), &opts.into())
-            .map(|t| Self(t.with_warning_handler(crate::warnings::warn)))
+            .map(|t| Self { inner: t.with_warning_handler(crate::warnings::warn), geocentric, promote_to_3d: opts.promote_to_3d })
             .map_err(Into::into)
     }
     /// This transformer, as GDAL's warper runs its reverse transformation (see
     /// [`terrio_crs::Transformer::with_reverse_degree_division`]).
     pub(crate) fn with_reverse_degree_division(self) -> Self {
-        Self(self.0.with_reverse_degree_division())
+        Self { inner: self.inner.with_reverse_degree_division(), geocentric: self.geocentric, promote_to_3d: self.promote_to_3d }
     }
     /// Transform an x/y coordinate pair.
     pub fn transform(&self, x: f64, y: f64) -> Result<(f64, f64)> {
-        self.0.transform(x, y).map_err(Into::into)
+        self.inner.transform(x, y).map_err(Into::into)
     }
     /// Transform points in place, stopping at the first that fails (see
     /// [`terrio_crs::Transformer::transform_slice`]).
     pub fn transform_slice(&self, xy: &mut [(f64, f64)]) -> Result<()> {
-        self.0.transform_slice(xy).map_err(Into::into)
+        self.inner.transform_slice(xy).map_err(Into::into)
     }
     /// Transform points in place, setting those that fail to `(NaN, NaN)` as PROJ's
     /// `proj_trans_generic` marks them, and return how many there were (see
     /// [`terrio_crs::Transformer::transform_slice_or_nan`]).
     pub fn transform_slice_or_nan(&self, xy: &mut [(f64, f64)]) -> Result<usize> {
-        self.0.transform_slice_or_nan(xy).map_err(Into::into)
+        self.inner.transform_slice_or_nan(xy).map_err(Into::into)
     }
     /// The transformer of the other direction, with the same options, the coordinate epochs
     /// swapped and Terrio's warning sink (see [`terrio_crs::Transformer::inverse`]).
     pub fn inverse(&self) -> Result<Self> {
-        self.0.inverse().map(Self).map_err(Into::into)
+        self.inner.inverse().map(|inner| Self { inner, geocentric: self.geocentric, promote_to_3d: self.promote_to_3d }).map_err(Into::into)
     }
     /// Transform an x/y/z coordinate.
     pub fn transform_3d(&self, x: f64, y: f64, z: f64) -> Result<(f64, f64, f64)> {
-        self.0.transform_3d(x, y, z).map_err(Into::into)
+        self.inner.transform_3d(x, y, z).map_err(Into::into)
     }
     /// Transform a coordinate with its observation epoch.
     pub fn transform_4d(&self, x: f64, y: f64, z: f64, t: f64) -> Result<(f64, f64, f64)> {
-        self.0.transform_4d(x, y, z, t).map_err(Into::into)
+        self.inner.transform_4d(x, y, z, t).map_err(Into::into)
+    }
+    pub(crate) fn transform_geometry_unchecked(&self, geometry: &crate::Geometry) -> Result<crate::Geometry> {
+        let mut out = geometry.clone();
+        crate::vector::map_coords(&mut out, &mut |c| {
+            if self.geocentric || self.promote_to_3d {
+                let keep_z = self.geocentric || c.z.is_some();
+                let (x, y, z) = self.transform_3d(c.x, c.y, c.z.unwrap_or(0.0))?;
+                c.x = x;
+                c.y = y;
+                if keep_z {
+                    c.z = Some(z);
+                }
+            } else if let Some(z) = c.z {
+                let (x, y, z) = self.transform_3d(c.x, c.y, z)?;
+                c.x = x;
+                c.y = y;
+                c.z = Some(z);
+            } else {
+                let (x, y) = self.transform(c.x, c.y)?;
+                c.x = x;
+                c.y = y;
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+    /// Transforms every coordinate (including circular-arc control points) of `geometry`,
+    /// returning the transformed geometry.
+    ///
+    /// Preserves curve types, measures, and 2D/3D dimensionality (geocentric endpoints retain
+    /// output Z; `promote_to_3d` transforms heights while keeping 2D geometries 2D). Emits any
+    /// new transformation warnings and enforces strict coordinate-operation policy.
+    pub fn transform_geometry(&self, geometry: &crate::Geometry) -> Result<crate::Geometry> {
+        let before = self.inner.diagnostic_snapshot();
+        let out = match self.transform_geometry_unchecked(geometry) {
+            Ok(out) => out,
+            Err(err) => {
+                self.inner.restore_diagnostics_on_error(before);
+                return Err(err);
+            }
+        };
+        // Every coordinate call above propagates `ONLY_BEST=YES` / `ALLOW_BALLPARK=NO` directly;
+        // avoid `check_policy()` here so a concurrent failing call on a shared `Transformer`
+        // cannot spuriously fail this call via shared diagnostic bits.
+        self.flush_warnings();
+        Ok(out)
     }
     /// The coordinate operation [`Transformer::transform_3d`] uses for a point (see the
     /// standalone engine's `Transformer::operation_at`); `None` when it needs none.
     pub fn operation_at(&self, x: f64, y: f64, z: f64) -> Result<Option<CoordinateOperation>> {
-        self.0.operation_at(x, y, z).map_err(Into::into)
+        self.inner.operation_at(x, y, z).map_err(Into::into)
     }
     /// Transform a bounding box, densifying its edges.
     pub fn transform_bounds(&self, bounds: (f64, f64, f64, f64)) -> Result<(f64, f64, f64, f64)> {
-        self.0.transform_bounds(bounds).map_err(Into::into)
+        self.inner.transform_bounds(bounds).map_err(Into::into)
     }
     /// Transform bounds with `densify` interior points per edge, including interior poles.
     pub fn transform_bounds_densified(&self, bounds: (f64, f64, f64, f64), densify: usize) -> Result<(f64, f64, f64, f64)> {
-        self.0.transform_bounds_densified(bounds, densify).map_err(Into::into)
+        self.inner.transform_bounds_densified(bounds, densify).map_err(Into::into)
     }
     /// Emit new diagnostics on this thread through Terrio's warning sink.
     pub fn flush_warnings(&self) {
-        self.0.flush_warnings();
+        self.inner.flush_warnings();
+    }
+    /// Snapshot currently recorded diagnostic bits before a compound operation.
+    pub(crate) fn diagnostic_snapshot(&self) -> u8 {
+        self.inner.diagnostic_snapshot()
+    }
+    /// Restore diagnostic bits to `before` when a compound operation aborts with an error.
+    pub(crate) fn restore_diagnostics_on_error(&self, before: u8) {
+        self.inner.restore_diagnostics_on_error(before);
+    }
+    /// Suppress warnings on a one-shot transformer that is being dropped after an error.
+    pub(crate) fn suppress_warnings_on_drop(&self) {
+        self.inner.suppress_warnings_on_drop();
     }
     /// Check strict coordinate-operation failures recorded by workers.
     pub fn check_policy(&self) -> Result<()> {
-        self.0.check_policy().map_err(Into::into)
+        self.inner.check_policy().map_err(Into::into)
     }
 }
 
@@ -791,7 +977,14 @@ impl terrio_crs::network::GridTransport for GridTransport {
             .map_err(transport_error)
     }
     fn download(&self, url: &str, path: &std::path::Path) -> std::io::Result<()> {
-        crate::http::download(&crate::http::Remote::Url(url.to_string()), path).map_err(transport_error)
+        // Refuse a grid larger than the engine accepts before any of its body is written.
+        let check = |_: &[u8], len: u64| {
+            if len > terrio_crs::network::MAX_GRID_DOWNLOAD_BYTES {
+                return Err(Error::Http(format!("grid is larger than {} bytes", terrio_crs::network::MAX_GRID_DOWNLOAD_BYTES)));
+            }
+            Ok(())
+        };
+        crate::http::download_checked(&crate::http::Remote::Url(url.to_string()), path, &check).map_err(transport_error)
     }
 }
 
@@ -874,7 +1067,7 @@ mod nul_tests {
     #[test]
     fn a_raster_wkt_padded_with_nuls_is_identified() {
         let wkt = "PROJCS[\"WGS_1984_UTM_Zone_31N\",GEOGCS[\"GCS_WGS_1984\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"False_Easting\",500000.0],PARAMETER[\"False_Northing\",0.0],PARAMETER[\"Central_Meridian\",3.0],PARAMETER[\"Scale_Factor\",0.9996],PARAMETER[\"Latitude_Of_Origin\",0.0],UNIT[\"Meter\",1.0]]\0\0";
-        let info = wbraster::CrsInfo { epsg: None, wkt: Some(wkt.to_string()), proj4: None };
+        let info = crate::raster::CrsInfo { epsg: None, wkt: Some(wkt.to_string()), proj4: None };
         assert_eq!(super::SpatialRef::from_raster_crs(&info).epsg, Some(32631));
     }
 
@@ -924,8 +1117,103 @@ mod nul_tests {
             None
         );
         assert_eq!(super::file_wkt("A[\"a\"\"b\0c\"]"), None);
-        let mut layer = wbvector::Layer::new("p");
+        let mut layer = crate::vector::Layer::new("p");
         layer.set_crs_wkt(Some(format!("{derived}\0\0")));
         assert_eq!(super::SpatialRef::from_layer(&layer).wkt.as_deref(), Some(derived));
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::SpatialRef;
+
+    #[test]
+    fn summary_of_authority_crs_reports_codes_axes_and_projjson() {
+        let crs = SpatialRef::from_epsg(4326).unwrap();
+        let s = crs.summary(Some("EPSG:4326"));
+        assert_eq!((s.epsg, s.esri, s.authority), (Some(4326), None, Some(("EPSG", 4326))));
+        // An authority code keeps no PROJ string, as `crs_info` reported before.
+        assert_eq!(s.proj4, None);
+        assert_eq!(s.name.as_deref(), Some("WGS 84"));
+        assert!(s.wkt.is_some() && s.projjson.is_some());
+        assert!(s.is_geographic && !s.is_unknown);
+        assert_eq!(s.axes, crs.axes_for_definition("EPSG:4326"));
+        assert_eq!(crs.summary(None).axes, crs.axes());
+    }
+
+    #[test]
+    fn summary_of_unknown_crs_is_empty() {
+        let s = SpatialRef::default().summary(None);
+        assert!(s.is_unknown && s.name.is_none() && s.wkt.is_none() && s.projjson.is_none());
+        assert_eq!((s.epsg, s.esri, s.authority), (None, None, None));
+    }
+
+    #[test]
+    fn summary_of_wkt_with_embedded_nul_is_truncated() {
+        let data: serde_json::Value = serde_json::from_str(include_str!("../../terrio-crs/tests/data/wkt1_proj_reads.json")).unwrap();
+        let crs = SpatialRef::from_projjson(data["mollweide_projjson"]["projjson"].as_str().unwrap()).unwrap();
+        assert!(crs.to_wkt().is_some_and(|w| w.contains('\0')));
+        let s = crs.summary(None);
+        assert_eq!(s.name.as_deref(), Some("Moll"));
+        let wkt = s.wkt.unwrap();
+        assert!(!wkt.contains('\0'));
+        assert!(wkt.starts_with(r#"PROJCRS["Moll",BASEGEOGCRS["unknown",DATUM["World Geodetic System 1984""#), "{wkt}");
+        assert!(wkt.contains(r#"METHOD["Mollweide"]"#), "{wkt}");
+    }
+
+    #[test]
+    fn summary_without_a_rebuild_still_ends_at_the_nul() {
+        // No EPSG code, and the WKT before the NUL doesn't parse, so neither rebuild works.
+        let crs = SpatialRef { wkt: Some("not wkt\0tail".into()), ..SpatialRef::default() };
+        let s = crs.summary(None);
+        assert!(!s.is_unknown, "the CRS should keep its WKT");
+        assert!(s.name.as_deref().is_none_or(|n| !n.contains('\0')), "{:?}", s.name);
+        assert!(s.wkt.as_deref().is_none_or(|w| !w.contains('\0')), "{:?}", s.wkt);
+        assert_eq!(s.projjson, None, "a PROJJSON would hold the whole name");
+        // A NUL inside a quoted name cuts the name, not the WKT.
+        let crs = SpatialRef { wkt: Some("NOT_A_CRS[\"Moll\0weide\",1]".into()), ..SpatialRef::default() };
+        assert_eq!(crs.summary(None).wkt.as_deref(), Some(r#"NOT_A_CRS["Moll",1]"#));
+    }
+
+    #[test]
+    fn summary_opens_no_file_named_by_the_stored_wkt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.prj");
+        std::fs::write(&path, "EPSG:32633").unwrap();
+        let path = path.to_str().unwrap();
+        assert_eq!(SpatialRef::parse(path).unwrap().epsg, Some(32633), "a path `parse` reads");
+        let crs = SpatialRef { wkt: Some(format!("{path}\0")), ..SpatialRef::default() };
+        let s = crs.summary(None);
+        assert_eq!((s.wkt.as_deref(), s.projjson), (Some(path), None));
+    }
+
+    #[test]
+    fn summary_of_wkt_with_proj4_extension_keeps_extension() {
+        let wkt = r#"GEOGCS["unknown",DATUM["unknown",SPHEROID["clrk80ign",6378249.2,293.466021293627]],PRIMEM["Paris",2.33722917],UNIT["degree",0.0174532925199433],EXTENSION["PROJ4","+proj=longlat +ellps=clrk80ign +pm=2d20'14.025""E +no_defs +type=crs"]]"#;
+        let crs = SpatialRef::parse(wkt).unwrap();
+        let s = crs.summary(Some(wkt));
+        assert_eq!(s.proj4, crs.proj4_or_extension());
+        assert!(s.proj4.is_some_and(|p| p.contains("+pm=")));
+    }
+
+    #[test]
+    fn summary_axes_end_at_a_nul_in_their_names() {
+        let mut json: serde_json::Value = serde_json::from_str(&SpatialRef::from_epsg(4326).unwrap().to_projjson().unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("id");
+        json["name"] = "custom".into();
+        let axis = &mut json["coordinate_system"]["axis"][0];
+        (axis["name"], axis["abbreviation"]) = ("Geodetic\0 latitude".into(), "La\0t".into());
+        let text = json.to_string();
+        let crs = SpatialRef::from_projjson(&text).unwrap();
+        for definition in [None, Some(text.as_str())] {
+            let axes = crs.summary(definition).axes;
+            assert_eq!((axes.len(), axes[0].name.as_str(), axes[0].abbrev.as_str()), (2, "Geodetic", "La"));
+        }
+    }
+
+    #[test]
+    fn summary_of_proj4_with_embedded_nul_ends_at_it() {
+        let crs = SpatialRef { epsg: None, wkt: None, proj4: Some("+proj=longlat +datum=WGS84\0 +no_defs".into()), esri: None };
+        assert_eq!(crs.summary(None).proj4.as_deref(), Some("+proj=longlat +datum=WGS84"));
     }
 }

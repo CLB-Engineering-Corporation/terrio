@@ -2,22 +2,25 @@
 //! Each reads and writes files the way GDAL does, so that both tools exchange them losslessly.
 
 use crate::formats::RasterDriver;
-use crate::{RasterDataset, Result};
+use crate::{Raster, RasterDataset, Result};
 use std::path::Path;
-use wbraster::Raster;
 
 pub(crate) mod aaigrid;
+pub(crate) mod aig;
 pub(crate) mod area_matched;
 #[cfg(any(feature = "netcdf-hdf5", feature = "zarr"))]
 mod cf;
 pub(crate) mod common;
 pub(crate) mod declared_header;
+pub(crate) mod dted;
 mod ehdr;
-mod envi;
+pub(crate) mod envi;
 mod ers;
+pub(crate) mod esri_ascii_legacy;
 pub(crate) mod gdal_overview;
 #[cfg(feature = "sqlite")]
 pub(crate) mod gpkg;
+pub(crate) mod grass_ascii;
 #[cfg(feature = "grib")]
 pub(crate) mod grib;
 mod gsbg;
@@ -31,16 +34,22 @@ pub(crate) mod hdf5_write;
 pub(crate) mod hdfeos;
 #[cfg(feature = "hecras")]
 pub mod hecras;
-mod hfa;
+pub(crate) mod hfa;
 pub(crate) mod hgt;
+#[cfg(feature = "zarr")]
+mod icechunk;
 #[cfg(feature = "jp2")]
 pub(crate) mod jp2;
+pub(crate) mod jpeg;
+pub(crate) mod jxl_encoder;
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) mod netcdf;
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) mod netcdf_write;
 pub(crate) mod nodata;
-mod png;
+pub(crate) mod options;
+pub(crate) mod pcraster;
+pub(crate) mod png;
 mod rst;
 mod saga;
 #[cfg(feature = "sqlite")]
@@ -49,15 +58,27 @@ pub(crate) mod sqlite;
 pub(crate) mod sqlite_edit;
 #[cfg(feature = "sqlite")]
 pub(crate) mod sqlite_repack;
+pub(crate) mod surfer_legacy;
 mod tiff_lzw;
 pub(crate) mod vector;
+#[cfg(feature = "webp")]
 pub(crate) mod webp;
 pub(crate) mod wkt;
+pub(crate) mod world_file;
 mod xyz;
 #[cfg(feature = "zarr")]
 pub(crate) mod zarr;
 #[cfg(feature = "zarr")]
 mod zarr_store;
+
+/// The outcome of an in-memory lazy open: a row-streaming raster, or the caller's buffer handed
+/// back for the eager reader.
+pub(crate) enum LazyOpen {
+    /// The stream is read lazily, by rows.
+    Lazy(crate::LazyRaster),
+    /// The stream is left to the eager reader; this is the original buffer, not a copy.
+    Eager(Vec<u8>),
+}
 
 /// Reads a raster with one of terrio's own drivers. `None` when none of them handles the file.
 pub(crate) fn read(path: &str) -> Option<Result<RasterDataset>> {
@@ -109,8 +130,9 @@ fn read_own(path: &str) -> Option<Result<RasterDataset>> {
         RasterDriver::AAIGrid => aaigrid::read(p),
         RasterDriver::XYZ => xyz::read(p),
         RasterDriver::PNG => png::read(p),
-        RasterDriver::JPEG => png::read_jpeg(p),
+        RasterDriver::JPEG => jpeg::read(p),
         RasterDriver::GTiff if by_extension.is_none() => crate::geotiff::read_geotiff(p),
+        #[cfg(feature = "webp")]
         RasterDriver::WEBP => webp::read(p),
         #[cfg(feature = "jp2")]
         RasterDriver::JP2 => jp2::read(p),
@@ -198,6 +220,22 @@ pub(crate) fn check_recognised(driver: RasterDriver, path: &str) -> Result<()> {
 /// Opens a raster of a raw layout (the samples at fixed offsets in a data file) for its header.
 type RawOpener = fn(&Path) -> Result<common::RawRaster>;
 
+/// The labelled raw driver, ENVI or EHdr, that reads a local data file by the header beside it,
+/// whatever driver its name points to: [`raw_opener`] opens the file with it, and the allow-list
+/// identifies the file by it (`formats::identify`).
+pub(crate) fn labelled_raw_driver(path: &str) -> Option<RasterDriver> {
+    let p = Path::new(path);
+    // Labelled raw rasters (a data file with a `.hdr`) use many extensions; the formats with
+    // extensions of their own are never sniffed as such.
+    if !matches!(RasterDriver::for_extension(path), None | Some(RasterDriver::ENVI | RasterDriver::EHdr | RasterDriver::HFA)) {
+        return None;
+    }
+    if envi::is_envi(p) {
+        return Some(RasterDriver::ENVI);
+    }
+    ehdr::is_ehdr(p).then_some(RasterDriver::EHdr)
+}
+
 /// The raw-layout driver (EHdr, ENVI, ERS, GSBG, RST, SAGA, SRTMHGT) that reads a local file,
 /// found as `read_own` finds a file's driver: `None` when another driver reads it, so that a
 /// raster read whole and read by window are read by the same driver. The drivers found by a file's
@@ -206,14 +244,10 @@ type RawOpener = fn(&Path) -> Result<common::RawRaster>;
 fn raw_opener(path: &str) -> Option<RawOpener> {
     let p = Path::new(path);
     let by_extension = RasterDriver::for_extension(path);
-    // Labelled raw rasters (a data file with a `.hdr`) use many extensions; the formats with
-    // extensions of their own are never sniffed as such.
-    let raw_candidate = matches!(by_extension, None | Some(RasterDriver::ENVI | RasterDriver::EHdr | RasterDriver::HFA));
-    if raw_candidate && envi::is_envi(p) {
-        return Some(envi::open_recognised);
-    }
-    if raw_candidate && ehdr::is_ehdr(p) {
-        return Some(ehdr::open_recognised);
+    match labelled_raw_driver(path) {
+        Some(RasterDriver::ENVI) => return Some(envi::open_recognised),
+        Some(RasterDriver::EHdr) => return Some(ehdr::open_recognised),
+        _ => {}
     }
     #[cfg(feature = "zarr")]
     if zarr::is_zarr(p) {
@@ -262,19 +296,15 @@ pub(crate) fn open_raw(path: &str) -> Option<Result<common::RawRaster>> {
 }
 
 /// Opens a raster read by window with one of terrio's own drivers (raw layouts such as SRTM tiles
-/// and EHdr, ENVI or SAGA grids, read row by row; Zarr stores, local or remote, read chunk by
-/// chunk; JPEG 2000 by tile and resolution level; GRIB by message). `None` when none of them
-/// reads the file so.
+/// and EHdr, ENVI or SAGA grids, read row by row; ERDAS Imagine by tile and overview; Zarr stores,
+/// local or remote, read chunk by chunk; JPEG 2000 by tile and resolution level; GRIB by message).
+/// `None` when none of them reads the file so.
 pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     if let Some(result) = open_raw(path) {
-        return Some(result.and_then(|mut raw| {
-            if raw.header.driver == RasterDriver::EHdr
-                && let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(path)
-            {
-                raw.attach_ovr(&p)?;
-            }
-            Ok(raw.into_lazy())
-        }));
+        return Some(result.map(common::RawRaster::into_lazy));
+    }
+    if let Some(result) = hfa::open_lazy(path) {
+        return Some(result);
     }
     #[cfg(feature = "zarr")]
     if let Some(result) = zarr::open_lazy(path) {
@@ -288,12 +318,18 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     if let Some(result) = grib::open_lazy(path) {
         return Some(result);
     }
+    if let Some(result) = png::open_lazy_png(path) {
+        return Some(result);
+    }
+    if let Some(result) = jpeg::open_lazy(path) {
+        return Some(result);
+    }
     None
 }
 
-/// Whether a name starts with a GDAL driver prefix (`NETCDF:`), case-insensitively.
-#[allow(dead_code)]
-fn has_prefix(name: &str, prefix: &str) -> bool {
+/// Whether a name starts with a prefix (a GDAL driver's, `NETCDF:`), case-insensitively, as GDAL's
+/// `STARTS_WITH_CI`.
+pub(crate) fn has_prefix(name: &str, prefix: &str) -> bool {
     name.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
 }
 
@@ -303,7 +339,7 @@ pub(crate) fn open_in_place(path: &str) -> Option<Result<RasterDataset>> {
     #[cfg(feature = "zarr")]
     return zarr::open_named(path);
     #[cfg(not(feature = "zarr"))]
-    has_prefix(path, "ZARR:").then(|| Err(crate::Error::disabled("zarr")))
+    (has_prefix(path, "ZARR:") || has_prefix(path, "ICECHUNK:")).then(|| Err(crate::Error::disabled("zarr")))
 }
 
 /// Opens a subdataset named as GDAL names them (`NETCDF:"file.nc":variable`,
@@ -321,7 +357,7 @@ pub(crate) fn open_subdataset(path: &str) -> Option<Result<RasterDataset>> {
     #[cfg(feature = "sqlite")]
     if let Some((file, table)) = gpkg::parse_subdataset(path) {
         return Some(crate::vfs::resolve(&file).and_then(|local| {
-            let mut ds = gpkg::read_bytes(std::fs::read(local.as_str())?, Some(&table))?;
+            let mut ds = gpkg::read_bytes(sqlite_edit::read_consistent(Path::new(local.as_str()))?, Some(&table), Some(local.as_str()))?;
             nodata::apply_pam(local.as_str(), &mut ds);
             Ok(ds)
         }));
@@ -345,6 +381,127 @@ pub(crate) fn open_subdataset(path: &str) -> Option<Result<RasterDataset>> {
     None
 }
 
+/// Opens a netCDF variable or an HDF5 dataset to be read by window: a window is read from the
+/// chunks (or the rows of a contiguous variable) it covers alone. A subdataset name
+/// (`NETCDF:"file.nc":variable`, `HDF5:"file.h5"://dataset`, whose file, if remote, is downloaded
+/// whole once for the native path; an eligible GDAL fallback may fetch it again), or the name of a
+/// local file with a netCDF or HDF5 extension (its first variable or dataset).
+///
+/// Returns `None` for other paths and when an ordinary local window probe fails, delegating to the
+/// caller's whole-read path (and any optional GDAL fallback). Returns `Some` for remote selectors
+/// (falling back to the native whole read on the single downloaded copy, including on error), for
+/// resource-limit refusals (`Some(Err(_))`), and for variables that cannot be read by window (read
+/// whole directly).
+#[cfg(feature = "netcdf-hdf5")]
+pub(crate) fn open_lazy_netcdf_hdf5(path: &str) -> Option<Result<crate::LazyRaster>> {
+    enum Kind {
+        Hdf5,
+        NetCdf,
+    }
+    let (kind, file, selected) = if let Some((file, dataset)) = hdf5::parse_subdataset(path) {
+        (Kind::Hdf5, file, Some(dataset))
+    } else if let Some((file, variable)) = netcdf::parse_subdataset(path) {
+        (Kind::NetCdf, file, Some(variable))
+    } else {
+        let kind = match RasterDriver::for_extension(path) {
+            Some(RasterDriver::HDF5) => Kind::Hdf5,
+            Some(RasterDriver::NetCDF) => Kind::NetCdf,
+            _ => return None,
+        };
+        if !Path::new(path).is_file() {
+            return None;
+        }
+        (kind, path.to_string(), None)
+    };
+    // A failure to open for windows (a file the pure reader refuses, a driver that is not built or
+    // not allowed) leaves a local file to the whole read, as before: its own fallbacks (GDAL's,
+    // when built) and its errors apply. A remote file, downloaded for this open, is not downloaded
+    // again for that: the whole read of the copy gives the result.
+    let remote = !matches!(crate::vfs::Location::parse(&file), crate::vfs::Location::Local(_));
+    let local = match crate::vfs::resolve(&file) {
+        Ok(local) => std::sync::Arc::new(local),
+        Err(e) if remote => return Some(whole_fallback(path, Err(e))),
+        Err(_) => return None,
+    };
+    let driver = if matches!(kind, Kind::Hdf5) { RasterDriver::HDF5 } else { RasterDriver::NetCDF };
+    let p = local.path().to_path_buf();
+    enum LazyAttempt {
+        Opened(crate::LazyRaster),
+        WholeFailed(crate::Error),
+        Fallback,
+    }
+    let attempt = match driver.ensure_built() {
+        Err(_) => LazyAttempt::Fallback,
+        Ok(()) => {
+            let keep = Box::new(std::sync::Arc::clone(&local));
+            match kind {
+                Kind::Hdf5 => match hdf5::open_lazy(&p, &file, selected.as_deref(), keep) {
+                    Ok(hdf5::Opened::Window(mut ds, mut w)) => {
+                        if let Some(pam) = nodata::apply_pam(&p.to_string_lossy(), &mut ds) {
+                            w.add_input(pam.to_string_lossy().into_owned());
+                        }
+                        LazyAttempt::Opened(crate::LazyRaster::from_source(*ds, w))
+                    }
+                    Ok(hdf5::Opened::Whole(mut ds)) => {
+                        nodata::apply_pam(&p.to_string_lossy(), &mut ds);
+                        LazyAttempt::Opened((*ds).into())
+                    }
+                    Ok(hdf5::Opened::WholeFailed(e)) => LazyAttempt::WholeFailed(e),
+                    Err(e) if e.is_resource_refusal() => LazyAttempt::WholeFailed(e),
+                    Err(_) => LazyAttempt::Fallback,
+                },
+                Kind::NetCdf => match netcdf::open_lazy(&p, &file, selected.as_deref(), keep) {
+                    Ok(netcdf::Opened::Window(mut ds, mut w)) => {
+                        if let Some(pam) = nodata::apply_pam(&p.to_string_lossy(), &mut ds) {
+                            w.add_input(pam.to_string_lossy().into_owned());
+                        }
+                        LazyAttempt::Opened(crate::LazyRaster::from_source(*ds, w))
+                    }
+                    Ok(netcdf::Opened::Whole(mut ds)) => {
+                        nodata::apply_pam(&p.to_string_lossy(), &mut ds);
+                        LazyAttempt::Opened((*ds).into())
+                    }
+                    Ok(netcdf::Opened::WholeFailed(e)) => LazyAttempt::WholeFailed(e),
+                    Err(e) if e.is_resource_refusal() => LazyAttempt::WholeFailed(e),
+                    Err(_) => LazyAttempt::Fallback,
+                },
+            }
+        }
+    };
+    match attempt {
+        LazyAttempt::Opened(raster) => Some(Ok(raster)),
+        LazyAttempt::WholeFailed(e) => Some(whole_fallback(path, Err(e))),
+        LazyAttempt::Fallback if !remote => None,
+        LazyAttempt::Fallback => {
+            // As `open_subdataset` reads it, from the copy.
+            let whole = match kind {
+                Kind::Hdf5 => hdf5::read(&p, &file, selected.as_deref()),
+                Kind::NetCdf => netcdf::read(&p, selected.as_deref()),
+            };
+            Some(whole_fallback(
+                path,
+                whole.map(|mut ds| {
+                    nodata::apply_pam(&p.to_string_lossy(), &mut ds);
+                    ds.into()
+                }),
+            ))
+        }
+    }
+}
+
+/// The result of a whole read of a subdataset of a remote file, as `open_raster` gives it: GDAL
+/// reads what terrio's drivers refuse, when GDAL is built in. GDAL is given the name as it was
+/// given, not the downloaded copy, which is deleted when this returns: the names of a geolocated
+/// raster's arrays (`X_DATASET`, `Y_DATASET`) must stay valid, and it reads the file again, as it
+/// does after `open_raster`'s own refusal.
+fn whole_fallback(path: &str, result: Result<crate::LazyRaster>) -> Result<crate::LazyRaster> {
+    #[cfg(feature = "gdal")]
+    let result = crate::dataset::gdal_fallback(path, result, |p| crate::gdal_backend::open_raster(p).map(crate::LazyRaster::from));
+    #[cfg(not(feature = "gdal"))]
+    let _ = path;
+    result
+}
+
 /// Writes rasters into one netCDF-4 file, each in its group (see `netcdf_write::groups_to_bytes`).
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) fn write_netcdf_groups(rasters: &[(&str, &RasterDataset)], path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
@@ -356,8 +513,8 @@ pub(crate) fn write_netcdf_groups(rasters: &[(&str, &RasterDataset)], path: &str
 /// `options` (`FORMAT`, `COMPRESS`, `ZLEVEL`, `CHUNKING`).
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) fn netcdf_groups_to_bytes(rasters: &[(&str, &RasterDataset)], options: &crate::RasterWriteOptions) -> Result<Vec<u8>> {
-    // The first of an option given twice, as in `write`.
-    let co = |key: &str| options.creation_options.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    // The last of an option given twice, as in `CreationOptions::get`.
+    let co = |key: &str| options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
     let o = netcdf_write::Options {
         format: co("FORMAT"),
         compress: co("COMPRESS").or(options.compression.as_deref()),
@@ -404,39 +561,147 @@ pub(crate) fn write(
     let p = Path::new(path);
     #[cfg_attr(not(any(feature = "netcdf-hdf5", feature = "sqlite", feature = "zarr")), allow(unused_variables))]
     let compression = options.compression.as_deref();
-    let co = |key: &str| options.creation_options.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    let mut co = options::CreationOptions::new(&options.creation_options);
+    // `common::georeferenced` inspects `GEOREFERENCED` (which `ops::create` and `keep_unreferenced`
+    // also inject internally for unreferenced rasters), so mark it consumed across drivers.
+    co.allow(&["GEOREFERENCED"]);
     let georeferenced = common::georeferenced(&options.creation_options);
-    Some(match driver {
-        RasterDriver::ENVI => envi::write(r, nodata, p),
-        RasterDriver::EHdr => ehdr::write(r, nodata, p),
-        RasterDriver::AAIGrid => aaigrid::write(r, nodata, p),
-        RasterDriver::ERS => ers::write(r, nodata, p),
-        RasterDriver::GSBG => gsbg::write(r, nodata, p),
-        RasterDriver::SRTMHGT => hgt::write(r, nodata, p),
-        RasterDriver::SAGA => saga::write(r, nodata, p),
-        RasterDriver::XYZ => xyz::write(r, p),
-        RasterDriver::RST => rst::write(r, nodata, p),
-        RasterDriver::PNG => png::write(r, nodata, p, co("ZLEVEL"), georeferenced),
-        RasterDriver::JPEG => png::write_jpeg(r, p, co("QUALITY"), georeferenced),
-        RasterDriver::WEBP => webp::write(r, nodata, p, &options.creation_options),
+    let pam_color_table = if r.bands == 1 && common::pam_supports_color_table(driver, 1) { options.color_table.as_slice() } else { &[] };
+    let png_color_table = if r.bands == 1 { options.color_table.as_slice() } else { &[] };
+    let result = match driver {
+        RasterDriver::ENVI => {
+            co.warn_unknown(driver.name());
+            envi::write(r, nodata, p)
+        }
+        RasterDriver::EHdr => {
+            co.warn_unknown(driver.name());
+            ehdr::write(r, nodata, p)
+        }
+        RasterDriver::AAIGrid => {
+            co.warn_unknown(driver.name());
+            aaigrid::write(r, nodata, p)
+                .and_then(|()| common::write_pam_with_bands(p, None, None, r.bands, &r.metadata, &options.band_metadata, pam_color_table))
+        }
+        RasterDriver::ERS => {
+            co.warn_unknown(driver.name());
+            ers::write(r, nodata, p, &options.band_metadata, pam_color_table)
+        }
+        RasterDriver::GSBG => {
+            co.warn_unknown(driver.name());
+            gsbg::write(r, nodata, p, &options.band_metadata, pam_color_table)
+        }
+        RasterDriver::SRTMHGT => {
+            co.warn_unknown(driver.name());
+            hgt::write(r, nodata, p)
+        }
+        RasterDriver::SAGA => {
+            co.warn_unknown(driver.name());
+            saga::write(r, nodata, p)
+        }
+        RasterDriver::XYZ => {
+            co.warn_unknown(driver.name());
+            xyz::write(r, p, &options.band_metadata, pam_color_table)
+        }
+        RasterDriver::RST => {
+            co.warn_unknown(driver.name());
+            rst::write(r, nodata, p, &options.band_metadata, pam_color_table)
+        }
+        RasterDriver::PNG => {
+            let zlevel = co.get("ZLEVEL");
+            co.warn_unknown(driver.name());
+            png::write(r, nodata, p, zlevel, georeferenced, &options.band_metadata, png_color_table)
+        }
+        RasterDriver::JPEG => {
+            let quality = co.get("QUALITY");
+            co.warn_unknown(driver.name());
+            jpeg::write(r, p, quality, georeferenced, &options.band_metadata)
+        }
+        #[cfg(feature = "webp")]
+        RasterDriver::WEBP => {
+            co.allow(&["QUALITY", "LOSSLESS", "EXACT"]);
+            co.warn_unknown(driver.name());
+            webp::write(r, nodata, p, &options.creation_options, &options.band_metadata)
+        }
         #[cfg(feature = "grib")]
-        RasterDriver::GRIB => grib::write::write(r, nodata, p, options),
+        RasterDriver::GRIB => {
+            const GRIB_BAND_OPTIONS: &[&str] = &[
+                "DATA_ENCODING",
+                "NBITS",
+                "DECIMAL_SCALE_FACTOR",
+                "DISCIPLINE",
+                "IDS",
+                "IDS_CENTER",
+                "IDS_SUBCENTER",
+                "IDS_MASTER_TABLE",
+                "IDS_SIGNF_REF_TIME",
+                "IDS_REF_TIME",
+                "IDS_PROD_STATUS",
+                "IDS_TYPE",
+                "INPUT_UNIT",
+                "SPATIAL_DIFFERENCING_ORDER",
+                "PDS_PDTN",
+                "PDS_TEMPLATE_NUMBERS",
+                "PDS_TEMPLATE_ASSEMBLED_VALUES",
+            ];
+            co.allow(&["APPEND_SUBDATASET", "WRITE_SUBGRIDS"]);
+            co.allow(GRIB_BAND_OPTIONS);
+            // Per-band overrides (`BAND_<n>_<KEY>`) parsed by `grib::write::Options::band`.
+            co.allow_band_options(GRIB_BAND_OPTIONS);
+            co.warn_unknown(driver.name());
+            grib::write::write(r, nodata, p, options)
+        }
         #[cfg(feature = "jp2")]
         RasterDriver::JP2 => {
-            jp2::write(r, nodata, p, georeferenced, options.geo_transform, &options.band_metadata, &options.creation_options)
+            co.allow(&["QUALITY", "REVERSIBLE", "WRITE_METADATA"]);
+            co.warn_unknown(driver.name());
+            jp2::write(
+                r,
+                nodata,
+                p,
+                georeferenced,
+                options.geo_transform,
+                &options.band_metadata,
+                pam_color_table,
+                &options.creation_options,
+            )
         }
         #[cfg(feature = "zarr")]
-        RasterDriver::Zarr => zarr::write_with(r, nodata, p, compression, &options.creation_options, &options.band_metadata),
+        RasterDriver::Zarr => {
+            co.allow(&[
+                "FORMAT",
+                "COMPRESS",
+                "BLOCKSIZE",
+                "ZLIB_LEVEL",
+                "GZIP_LEVEL",
+                "ZSTD_LEVEL",
+                "BLOSC_CNAME",
+                "BLOSC_CLEVEL",
+                "BLOSC_SHUFFLE",
+                "BLOSC_BLOCKSIZE",
+                "BLOSC_NUM_THREADS",
+                "LZ4_ACCELERATION",
+                "SHARD_SIZE",
+                "GEOREFERENCING_CONVENTION",
+                "OVERVIEW_LEVELS",
+                "OVERVIEW_RESAMPLING",
+                "MULTISCALES_LAYOUT",
+                "MULTISCALES_LEVEL_NAMES",
+            ]);
+            co.warn_unknown(driver.name());
+            zarr::write_with(r, nodata, p, compression, &options.creation_options, &options.band_metadata)
+        }
         #[cfg(feature = "netcdf-hdf5")]
         RasterDriver::NetCDF => {
             let o = netcdf_write::Options {
-                format: co("FORMAT"),
-                compress: co("COMPRESS").or(compression),
-                zlevel: co("ZLEVEL"),
-                chunking: co("CHUNKING"),
-                group: co("GROUP"),
+                format: co.get("FORMAT"),
+                compress: co.get("COMPRESS").or(compression),
+                zlevel: co.get("ZLEVEL"),
+                chunking: co.get("CHUNKING"),
+                group: co.get("GROUP"),
             };
-            let append = co("APPEND_SUBDATASET").is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"));
+            let append =
+                co.get("APPEND_SUBDATASET").is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"));
+            co.warn_unknown(driver.name());
             if append && p.exists() {
                 // The file's rasters, then this one in its group: the file written again.
                 (|| {
@@ -458,19 +723,42 @@ pub(crate) fn write(
             }
         }
         #[cfg(feature = "sqlite")]
-        RasterDriver::GPKG => gpkg::write(r, nodata, p, compression.or(co("TILE_FORMAT")), co("RASTER_TABLE")),
+        RasterDriver::GPKG => {
+            let tile_format = compression.or(co.get("TILE_FORMAT"));
+            let raster_table = co.get("RASTER_TABLE");
+            co.warn_unknown(driver.name());
+            gpkg::write(r, nodata, p, tile_format, raster_table)
+        }
         #[cfg(feature = "tiles")]
         RasterDriver::MBTiles | RasterDriver::PMTiles => {
             let ds = RasterDataset::with_driver(r.clone(), driver, nodata.is_some());
             crate::tiles::write_raster(&ds, path, driver, options)
         }
+        // Legacy writers ported from wbraster read the nodata sentinel directly from `r.nodata`.
+        RasterDriver::AIG => {
+            co.warn_unknown(driver.name());
+            aig::write(r, path).map_err(Into::into)
+        }
+        RasterDriver::DTED => {
+            co.warn_unknown(driver.name());
+            dted::write(r, path).map_err(Into::into)
+        }
         // Formats without a CRS of their own: GDAL's sidecar holds it.
-        RasterDriver::PCRaster | RasterDriver::GRASSASCIIGrid => {
-            let format = driver.to_wb().ok_or_else(|| crate::Error::Unsupported(format!("the {} driver cannot write", driver.name())));
-            format.and_then(|format| r.write(path, format).map_err(Into::into)).and_then(|()| common::write_pam(p, &r.crs))
+        RasterDriver::PCRaster => {
+            co.warn_unknown(driver.name());
+            pcraster::write(r, path).map_err(Into::into).and_then(|()| {
+                common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
+            })
+        }
+        RasterDriver::GRASSASCIIGrid => {
+            co.warn_unknown(driver.name());
+            grass_ascii::write(r, path).map_err(Into::into).and_then(|()| {
+                common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
+            })
         }
         _ => return None,
-    })
+    };
+    Some(result)
 }
 
 #[cfg(all(test, remote))]
@@ -563,8 +851,10 @@ mod content_allow_list_tests {
 
     fn assert_refused(outcomes: &[std::result::Result<&'static str, String>], driver: &str, what: &str) {
         for (i, o) in outcomes.iter().enumerate() {
-            // By its content ("holds GSBG data, and the GSBG driver..."), or by its name (`x.grd`).
-            let refused = o.as_ref().is_err_and(|e| e.contains(&format!("the {driver} driver is not allowed (allowed: ")));
+            // By its content ("holds GSBG data, and the GSBG driver...", the driver's upper-case name
+            // when the allow-list's identification finds it), or by its name (`x.grd`).
+            let names = [driver.to_string(), crate::formats::canonical_driver_name(driver)];
+            let refused = o.as_ref().is_err_and(|e| names.iter().any(|d| e.contains(&format!("the {d} driver is not allowed (allowed: "))));
             assert!(refused, "{what}, open #{i}: {o:?}");
         }
     }
@@ -651,17 +941,17 @@ mod content_allow_list_tests {
             path.to_str().unwrap().to_string()
         };
         // A Zarr store in a directory named for GTiff.
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 4,
             rows: 3,
             bands: 1,
             x_min: 10.0,
             y_min: 47.0,
             cell_size: 0.5,
-            data_type: wbraster::DataType::U8,
+            data_type: crate::raster::DataType::U8,
             ..Default::default()
         };
-        let raster = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8((0..12).collect())).unwrap();
+        let raster = crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8((0..12).collect())).unwrap();
         let store = dir.path().join("s.zarr");
         crate::write_raster(&raster, store.to_str().unwrap(), &Default::default()).unwrap();
         let zarr = dir.path().join("z.tif");
@@ -698,18 +988,18 @@ mod content_allow_list_tests {
     #[test]
     fn the_wbraster_fallback_reads_only_allowed_drivers() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 4,
             rows: 3,
             bands: 1,
             x_min: 10.0,
             y_min: 47.0,
             cell_size: 0.5,
-            data_type: wbraster::DataType::F32,
+            data_type: crate::raster::DataType::F32,
             ..Default::default()
         };
-        let data = wbraster::raster::RasterData::F32((0..12u8).map(f32::from).collect());
-        let raster = wbraster::Raster::from_data_native(cfg, data).unwrap();
+        let data = crate::raster::RasterData::F32((0..12u8).map(f32::from).collect());
+        let raster = crate::raster::Raster::from_data_native(cfg, data).unwrap();
         let map = dir.path().join("p.map");
         crate::write_raster(&raster, map.to_str().unwrap(), &Default::default()).unwrap();
         let path = dir.path().join("p.geojson");
@@ -728,5 +1018,27 @@ mod content_allow_list_tests {
         let csf = RasterDriver::for_extension("p.map").unwrap().name();
         assert_refused(&[open("GeoJSON")], csf, "a CSF raster named p.geojson");
         assert_eq!(open(&format!("GeoJSON,{csf}")), Ok(csf));
+    }
+}
+
+/// A build without the `webp` feature names it for WebP files, read from a path or from memory,
+/// and for WebP writes.
+#[cfg(all(test, not(feature = "webp"), not(target_family = "wasm")))]
+mod webp_disabled_tests {
+    #[test]
+    fn webp_files_are_refused_by_a_build_without_webp() {
+        let disabled = |e: crate::Error| assert!(e.to_string().contains("built without the `webp` feature"), "{e}");
+        // The header of a 1 x 1 lossless WebP: refused before it is decoded.
+        let bytes = b"RIFF\x1a\0\0\0WEBPVP8L\x0d\0\0\0\x2f\0\0\0\x10\x07\x10\x11\x11\x88\x88\xfe\x07\0".to_vec();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.webp");
+        std::fs::write(&path, &bytes).unwrap();
+        disabled(crate::open_raster(path.to_str().unwrap()).unwrap_err());
+        disabled(crate::memory::open_raster_bytes(bytes, "x.webp").unwrap_err());
+        let config = crate::RasterConfig { cols: 1, rows: 1, bands: 3, data_type: crate::DataType::U8, ..Default::default() };
+        let raster = crate::Raster::from_data(config, vec![0.0; 3]).unwrap();
+        let out = dir.path().join("out.webp");
+        disabled(crate::write_raster(&raster, out.to_str().unwrap(), &Default::default()).unwrap_err());
+        assert!(!out.exists());
     }
 }

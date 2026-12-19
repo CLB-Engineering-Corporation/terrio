@@ -7,9 +7,10 @@ name: perf matrix
 # request's time against the base and against GDAL, measured on the same machine. Started by a
 # maintainer's comment on a pull request:
 #
-#   /perf-matrix                                   every format, one sample per tool (--quick)
+#   /perf-matrix                                   every format but the vector writes, vector-ops, mcp, mcp-vector and the real data, one sample per tool (--quick)
 #   /perf-matrix geoparquet --only geoarrow        one format; options of `perf_matrix.py run`
 #   /perf-matrix zarr --access window band --quick
+#   /perf-matrix counts                            bytes and requests of the COUNT_CASES HTTP reads against the base build (perf_matrix.py counts)
 #
 # or from the Actions tab (pull request number and the same arguments). The trusted `prepare` job caches the base branch's
 # fixtures and build. The `run` jobs, one per format in parallel, execute pull request code with read-only repository and
@@ -92,10 +93,14 @@ jobs:
           [[ "$args" =~ ^[A-Za-z0-9_.\ -]*$ ]] || { echo "Arguments may hold letters, digits, _ . - and spaces"; exit 1; }
           read -ra words <<< "$args"
           case "${words[0]:-}" in
-            geotiff|zarr|geoparquet|flatgeobuf|geopackage) formats=${words[0]}; rest=("${words[@]:1}") ;;
-            "" ) formats="geotiff zarr geoparquet flatgeobuf geopackage"; rest=(--quick) ;;
-            -*) formats="geotiff zarr geoparquet flatgeobuf geopackage"; rest=("${words[@]}") ;;
-            *) echo "The first word is a format: geotiff, zarr, geoparquet, flatgeobuf or geopackage"; exit 1 ;;
+            geotiff|zarr|geoparquet|flatgeobuf|geopackage|shapefile|geojson|geojsonseq|csv|geopackage-tiles|grib|netcdf|hdf5|jpeg2000|geotiff-write|zarr-write|zarr-convert|geoparquet-write|flatgeobuf-write|geopackage-write|warp|terrain|rasterize|zonal|vectorize|vector-ops|cli|cli-vector|mcp|mcp-vector|geotiff-real|geoparquet-real|osm|warped-vrt) formats=${words[0]}; rest=("${words[@]:1}") ;;
+            counts) formats=counts; rest=("${words[@]:1}")
+              [[ "${rest[*]}" =~ ^(--timeout\ ([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*))?$ ]] || { echo "/perf-matrix counts takes only --timeout SECONDS"; exit 1; } ;;
+            "" ) formats="geotiff zarr geoparquet flatgeobuf geopackage shapefile geojson geojsonseq csv geopackage-tiles grib netcdf hdf5 jpeg2000 geotiff-write zarr-write warp terrain rasterize zonal vectorize cli cli-vector"; rest=(--quick) ;;
+            # Options alone go to the read formats, whose options they are; a write format or an
+            # operation is named.
+            -*) formats="geotiff zarr geoparquet flatgeobuf geopackage shapefile geojson geojsonseq csv geopackage-tiles grib netcdf hdf5 jpeg2000"; rest=("${words[@]}") ;;
+            *) echo "The first word is a format: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv, geopackage-tiles, grib, netcdf, hdf5, jpeg2000, geotiff-write, zarr-write, zarr-convert, geoparquet-write, flatgeobuf-write, geopackage-write, warp, terrain, rasterize, zonal, vectorize, vector-ops, cli, cli-vector, mcp, mcp-vector, geotiff-real, geoparquet-real, osm or warped-vrt"; exit 1 ;;
           esac
           for w in "${rest[@]}"; do
             case "$w" in --out|--dir|--base|--format|--allow-battery) echo "$w is set by the workflow"; exit 1 ;; esac
@@ -118,9 +123,10 @@ jobs:
         with:
           micromamba-binary-path: ${{ runner.temp }}/micromamba-bin/micromamba
           environment-name: perf
-          # The GDAL of the matrix's published runs; pyogrio and PyArrow for GeoParquet and FlatGeobuf,
-          # zarr-python for the Zarr fixtures.
-          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet pyogrio pyarrow zarr>=3 numpy pip maturin
+          # The GDAL of the matrix's published runs and its GRIB, JPEG 2000 (GRIB's JPEG 2000
+          # messages), netCDF and HDF5 plugins; pyogrio and PyArrow for the vector formats, zarr-python
+          # for the Zarr fixtures, affine for terrio.rio (installed with --no-deps).
+          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet libgdal-grib=3.13.3 libgdal-jp2openjpeg=3.13.3 libgdal-netcdf=3.13.3 libgdal-hdf5=3.13.3 pyogrio pyarrow zarr>=3 numpy>=1.21 affine>=2.3 pip maturin
           # Not cached: a cache saved after the pull request's code ran could carry its changes.
           cache-environment: false
       - name: Restore the fixtures
@@ -134,7 +140,12 @@ jobs:
         shell: micromamba-shell {0}
         env:
           FORMATS: ${{ steps.req.outputs.formats }}
-        run: for f in $FORMATS; do python base/scripts/perf_matrix.py fixtures --format "$f" --dir "$RUNNER_TEMP/matrix"; done
+        run: |
+          if [ "$FORMATS" = counts ]; then  # the fixtures of the formats of its cases
+            FORMATS=$(python -c 'import sys; sys.path[:0] = ["base/scripts"]; from perf_matrix import COUNT_CASES; print(*dict.fromkeys(c[0] for c in COUNT_CASES))') && [ -n "$FORMATS" ] \
+              || { echo "/perf-matrix counts needs a base branch whose scripts/perf_matrix.py has COUNT_CASES"; exit 1; }
+          fi
+          for f in $FORMATS; do python base/scripts/perf_matrix.py fixtures --format "$f" --dir "$RUNNER_TEMP/matrix"; done
       - if: steps.fixtures.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
@@ -199,9 +210,10 @@ jobs:
         with:
           micromamba-binary-path: ${{ runner.temp }}/micromamba-bin/micromamba
           environment-name: perf
-          # The GDAL of the matrix's published runs; pyogrio and PyArrow for GeoParquet and FlatGeobuf,
-          # zarr-python for the Zarr fixtures.
-          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet pyogrio pyarrow zarr>=3 numpy pip maturin
+          # The GDAL of the matrix's published runs and its GRIB, JPEG 2000 (GRIB's JPEG 2000
+          # messages), netCDF and HDF5 plugins; pyogrio and PyArrow for the vector formats, zarr-python
+          # for the Zarr fixtures, affine for terrio.rio (installed with --no-deps).
+          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet libgdal-grib=3.13.3 libgdal-jp2openjpeg=3.13.3 libgdal-netcdf=3.13.3 libgdal-hdf5=3.13.3 pyogrio pyarrow zarr>=3 numpy>=1.21 affine>=2.3 pip maturin
           # Not cached: a cache saved after the pull request's code ran could carry its changes.
           cache-environment: false
       - name: Restore the prepared fixtures
@@ -232,8 +244,13 @@ jobs:
         run: |
           mkdir -p out
           read -ra args <<< "$ARGS"
-          python base/scripts/perf_matrix.py run --format "$FORMAT" "${args[@]}" --dir "$RUNNER_TEMP/matrix" \
-            --base "$RUNNER_TEMP/terrio-base" --out "out/$FORMAT.jsonl" > "out/$FORMAT.log" 2>&1 || { tail -n 20 "out/$FORMAT.log"; exit 1; }
+          if [ "$FORMAT" = counts ]; then  # the counts table is the report
+            python base/scripts/perf_matrix.py counts "${args[@]}" --dir "$RUNNER_TEMP/matrix" --base "$RUNNER_TEMP/terrio-base" \
+              --out out/counts > out/counts.txt 2> out/counts.log || { tail -n 20 out/counts.log; exit 1; }
+          else
+            python base/scripts/perf_matrix.py run --format "$FORMAT" "${args[@]}" --dir "$RUNNER_TEMP/matrix" \
+              --base "$RUNNER_TEMP/terrio-base" --out "out/$FORMAT.jsonl" > "out/$FORMAT.log" 2>&1 || { tail -n 20 "out/$FORMAT.log"; exit 1; }
+          fi
       - name: Write the report
         if: always()
         shell: micromamba-shell {0}
@@ -241,14 +258,21 @@ jobs:
           FORMAT: ${{ matrix.format }}
         run: |
           mkdir -p out
+          if [ -f "out/$FORMAT.jsonl" ]; then
+            python base/scripts/perf_matrix.py report "out/$FORMAT.jsonl" > "out/$FORMAT.txt"
+          elif [ ! -s "out/$FORMAT.txt" ]; then  # `counts` wrote its table there
+            echo "The run failed before any result: see the run's log." > "out/$FORMAT.txt"
+          fi
           {
             echo "#### $FORMAT"
             echo
-            echo '```text'
-            if [ -f "out/$FORMAT.jsonl" ]; then python base/scripts/perf_matrix.py report "out/$FORMAT.jsonl"; else echo "The run failed before any result: see the run's log."; fi
-            echo '```'
-          } > "out/$FORMAT.md"
-          cat "out/$FORMAT.md" >> "$GITHUB_STEP_SUMMARY"
+            fence='```'
+            while grep -Fq "$fence" "out/$FORMAT.txt"; do fence+='`'; done
+            echo "${fence}text"
+            cat "out/$FORMAT.txt"
+            echo
+            echo "$fence"
+          } >> "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -283,27 +307,96 @@ jobs:
         run: |
           [[ "$PR" =~ ^[0-9]+$ ]] || exit 1
           [[ "$HEAD_SHA$BASE_SHA" =~ ^[0-9a-f]*$ ]] || exit 1
-          {
-            echo "### Performance matrix: ${HEAD_SHA:0:8} against base ${BASE_SHA:0:8}"
-            echo
-            echo "\`$FORMATS ${ARGS}\` on GitHub runners, one per format, GDAL 3.13.3 ([run]($RUN_URL)). base: this build's time / the base branch's (<1 faster); x: its time / GDAL's."
-            for f in $FORMATS; do
-              echo
-              echo "#### $f"
-              echo
-              if [ -f "out/$f.md" ]; then
-                # Artifacts come from PR code. Keep all their Markdown inside a fence selected here.
-                fence='```'
-                while grep -Fq "$fence" "out/$f.md"; do fence+='`'; done
-                echo "${fence}text"
-                cat "out/$f.md"
-                echo
-                echo "$fence"
-              else
-                echo "Failed before writing a report: see the run."
-              fi
-            done
-          } > perf.md
-          # A comment holds at most 65536 characters; invalid UTF-8 from the cut is dropped.
-          head -c 60000 perf.md | iconv -c -f UTF-8 -t UTF-8 > body.md
-          gh pr comment "$PR" --body-file body.md
+          rm -f body-*.md
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          # GitHub issue comments hold at most 65536 characters; pack formats into
+          # one or more comments under 60000 characters so no format is dropped.
+          limit = 60_000
+          head = os.environ["HEAD_SHA"][:8]
+          base = os.environ["BASE_SHA"][:8]
+          formats = os.environ["FORMATS"].split()
+          spec = " ".join(p for p in (os.environ["FORMATS"].strip(), os.environ["ARGS"].strip()) if p)
+          run_url = os.environ["RUN_URL"]
+
+          def header(idx: int, total: int) -> str:
+              part = f" ({idx}/{total})" if total > 1 else ""
+              if idx == 1 and formats == ["counts"]:
+                  return (
+                      f"### Performance matrix{part}: {head} against base {base}\n\n"
+                      f"`{spec}` on a GitHub runner ([run]({run_url})): the bytes and requests of the "
+                      f"COUNT_CASES reads over HTTP, this build against the base branch's, terrio alone.\n"
+                  )
+              if idx == 1:
+                  return (
+                      f"### Performance matrix{part}: {head} against base {base}\n\n"
+                      f"`{spec}` on GitHub runners, one per format, GDAL 3.13.3 ([run]({run_url})). "
+                      f"base: this build's time / the base branch's (<1 faster); x: its time / GDAL's.\n"
+                  )
+              return (
+                  f"### Performance matrix{part}: {head} against base {base}\n\n"
+                  f"Continuation of `{spec}` ([run]({run_url})).\n"
+              )
+
+          max_parts = max(99, len(formats))
+          max_hdr = max(len(header(1, max_parts)), len(header(max_parts, max_parts)))
+          section_budget = limit - max_hdr
+
+          sections: list[str] = []
+          for f in formats:
+              p = Path("out") / f"{f}.txt"
+              if p.is_file() and not p.is_symlink():
+                  raw = p.read_bytes().decode("utf-8", errors="replace").replace("\r\n", "\n")
+                  if raw and not raw.endswith("\n"):
+                      raw += "\n"
+                  # Artifacts come from PR code. Keep all their Markdown inside a fence selected here.
+                  longest = max((len(m.group(0)) for m in re.finditer(r"`+", raw)), default=0)
+                  fence = "`" * max(3, longest + 1)
+                  prefix = f"\n#### {f}\n\n{fence}text\n"
+                  suffix = f"{fence}\n"
+                  notice = f"\n... [truncated; full report in the perf-matrix-{f} artifact]\n"
+                  avail = section_budget - len(prefix) - len(suffix)
+                  if avail < len(notice):
+                      raw = f"Report omitted: contains an unusually long run of backticks; see the perf-matrix-{f} artifact.\n"
+                      fence = "```"
+                      prefix = f"\n#### {f}\n\n{fence}text\n"
+                      suffix = f"{fence}\n"
+                  elif len(raw) > avail:
+                      keep = avail - len(notice)
+                      cut = raw[:keep]
+                      nl = cut.rfind("\n")
+                      if nl > 0:
+                          cut = cut[:nl]
+                      raw = cut + notice
+                  sections.append(f"{prefix}{raw}{suffix}")
+              else:
+                  sections.append(f"\n#### {f}\n\nFailed before writing a report: see the run.\n")
+
+          chunks: list[list[str]] = []
+          cur: list[str] = []
+          cur_len = max_hdr
+          for sec in sections:
+              if cur and cur_len + len(sec) > limit:
+                  chunks.append(cur)
+                  cur = []
+                  cur_len = max_hdr
+              cur.append(sec)
+              cur_len += len(sec)
+          if cur or not chunks:
+              chunks.append(cur)
+
+          total = len(chunks)
+          for i, ch in enumerate(chunks, 1):
+              body = header(i, total) + "".join(ch)
+              assert len(body) <= limit, f"comment {i}/{total} exceeds {limit} chars ({len(body)})"
+              Path(f"body-{i:03d}.md").write_text(body, encoding="utf-8")
+          PY
+          shopt -s nullglob
+          bodies=(body-*.md)
+          (( ${#bodies[@]} > 0 )) || exit 1
+          for body in "${bodies[@]}"; do
+            gh pr comment "$PR" --body-file "$body"
+          done

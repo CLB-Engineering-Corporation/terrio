@@ -37,10 +37,10 @@
 use super::common;
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
+use crate::raster::Raster;
+use crate::raster::RasterData;
 use crate::{BandMetadata, Error, RasterDataset, Result};
 use std::path::Path;
-use wbraster::Raster;
-use wbraster::raster::RasterData;
 
 mod vp8;
 
@@ -59,6 +59,12 @@ fn option<'a>(options: &'a [(String, String)], key: &str) -> Option<&'a str> {
 /// Encodes a raster as a lossless or lossy WebP file, as GDAL's `WEBPDataset::CreateCopy` checks and
 /// imports it (see the module documentation for the options).
 pub(crate) fn encode(r: &Raster, options: &[(String, String)]) -> Result<Vec<u8>> {
+    encode_with_bands(r, options).map(|(bytes, _)| bytes)
+}
+
+/// Encodes a raster as WebP and returns the encoded bytes alongside the actual number of bands
+/// written (3 when a fourth alpha band is opaque everywhere and omitted, matching libwebp).
+fn encode_with_bands(r: &Raster, options: &[(String, String)]) -> Result<(Vec<u8>, usize)> {
     if !matches!(r.bands, 3 | 4) {
         return Err(Error::Unsupported(format!("WEBP driver doesn't support {} bands. Must be 3 (RGB) or 4 (RGBA) bands.", r.bands)));
     }
@@ -109,27 +115,36 @@ pub(crate) fn encode(r: &Raster, options: &[(String, String)]) -> Result<Vec<u8>
             px[3] = alpha.map_or(255, |a| a[i]);
         }
     }
+    let written_bands = if alpha.is_some() { 4 } else { 3 };
     if !lossless {
         // Preserve the historical acceptance of NaN QUALITY with the default quality.
-        return encode_lossy(pixels, r.cols, r.rows, if quality.is_nan() { 75.0 } else { quality as f32 });
+        let bytes = encode_lossy(pixels, r.cols, r.rows, if quality.is_nan() { 75.0 } else { quality as f32 })?;
+        return Ok((bytes, written_bands));
     }
     let color = if channels == 4 { image_webp::ColorType::Rgba8 } else { image_webp::ColorType::Rgb8 };
     let mut out = Vec::new();
     image_webp::WebPEncoder::new(&mut out)
         .encode(&pixels, r.cols as u32, r.rows as u32, color)
         .map_err(|e| Error::InvalidData(format!("WebP: {e}")))?;
-    Ok(out)
+    Ok((out, written_bands))
 }
 
 /// Writes a WebP file, its world file and its CRS sidecar (with the nodata value, which
 /// GDAL keeps in its `.aux.xml` too).
-pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, options: &[(String, String)]) -> Result<()> {
-    let bytes = encode(r, options)?;
+pub(crate) fn write(
+    r: &Raster,
+    nodata: Option<f64>,
+    path: &Path,
+    options: &[(String, String)],
+    band_metadata: &[BandMetadata],
+) -> Result<()> {
+    let (bytes, written_bands) = encode_with_bands(r, options)?;
     let georeferenced = common::georeferenced(options);
     common::write_replacing(path, bytes)?;
-    super::png::remove_stale_world_file(r, path, georeferenced)?;
-    super::png::write_world_file(r, path, georeferenced)?;
-    common::write_pam_with(path, Some(&r.crs), nodata, r.bands)
+    super::world_file::remove_stale_world_file(r, path, georeferenced)?;
+    super::world_file::write_world_file(r, path, georeferenced)?;
+    let band_metadata = &band_metadata[..band_metadata.len().min(written_bands)];
+    common::write_pam_with_bands(path, Some(&r.crs), nodata, written_bands, &r.metadata, band_metadata, &[])
 }
 
 /// Encodes opaque RGB with VP8 and keeps any transparency in a separate ALPH chunk.
@@ -202,6 +217,59 @@ fn encode_alpha(alpha: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
     Ok(chunk)
 }
 
+/// Verifies embedded VP8, VP8L, and ANMF frame headers (including sub-chunks inside ANMF)
+/// stay within the declared WebP canvas dimensions before `image-webp` allocates frame planes.
+pub(crate) fn validate_frames(b: &[u8], canvas_w: u32, canvas_h: u32) -> Result<()> {
+    validate_chunks(b.get(12..).unwrap_or(&[]), canvas_w, canvas_h, true)
+}
+
+fn validate_chunks(chunks: &[u8], canvas_w: u32, canvas_h: u32, allow_anmf: bool) -> Result<()> {
+    let mut off = 0usize;
+    while off + 8 <= chunks.len() {
+        let tag = &chunks[off..off + 4];
+        let len = u32::from_le_bytes([chunks[off + 4], chunks[off + 5], chunks[off + 6], chunks[off + 7]]) as usize;
+        let Some(end) = off.checked_add(8).and_then(|s| s.checked_add(len)) else {
+            return Err(Error::InvalidData("tile image: WebP chunk length overflows".into()));
+        };
+        if end > chunks.len() {
+            break;
+        }
+        let payload = &chunks[off + 8..end];
+        let check = |fw: u32, fh: u32| -> Result<()> {
+            if fw == 0 || fh == 0 || fw > canvas_w || fh > canvas_h {
+                return Err(Error::ResourceLimit(format!(
+                    "tile image: WebP embedded frame {fw}x{fh} exceeds canvas {canvas_w}x{canvas_h}"
+                )));
+            }
+            Ok(())
+        };
+        match tag {
+            b"VP8 " if payload.len() >= 10 && payload[3..6] == [0x9d, 0x01, 0x2a] => {
+                let fw = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3fff);
+                let fh = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3fff);
+                check(fw, fh)?;
+            }
+            b"VP8L" if payload.len() >= 5 && payload[0] == 0x2f => {
+                let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+                check((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)?;
+            }
+            b"ANMF" if allow_anmf && payload.len() >= 16 => {
+                let fw = (u32::from(payload[6]) | (u32::from(payload[7]) << 8) | (u32::from(payload[8]) << 16)) + 1;
+                let fh = (u32::from(payload[9]) | (u32::from(payload[10]) << 8) | (u32::from(payload[11]) << 16)) + 1;
+                check(fw, fh)?;
+                validate_chunks(&payload[16..], canvas_w, canvas_h, false)?;
+            }
+            _ => {}
+        }
+        let padded = len.saturating_add(len & 1);
+        let Some(next) = off.checked_add(8).and_then(|s| s.checked_add(padded)) else {
+            break;
+        };
+        off = next;
+    }
+    Ok(())
+}
+
 /// Reads a WebP file, lossless or lossy, as GDAL's WEBP driver reads it.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     let bytes = std::fs::read(path)?;
@@ -210,7 +278,7 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     let (cols, rows) = (w as usize, h as usize);
     let bands = if decoder.has_alpha() { 4 } else { 3 };
     // What the header declares, before the image is decoded (see `crate::declared`).
-    crate::declared::check(cols, rows, bands, wbraster::DataType::U8, false)?;
+    crate::declared::check(cols, rows, bands, crate::raster::DataType::U8, false)?;
     let lossy = decoder.is_lossy();
     // The sizes come from the header: allocated fallibly.
     let size = decoder.output_buffer_size().ok_or_else(|| webp_err(path, "image too large"))?;
@@ -223,7 +291,7 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
             data[b * n + i] = *value;
         }
     }
-    let gt = super::png::read_world_file(path);
+    let gt = super::world_file::read_world_file(path);
     let raster =
         common::make_raster(cols, rows, bands, RasterData::U8(data), gt.unwrap_or(common::NO_GEOTRANSFORM), Default::default(), None)?;
     let mut ds = RasterDataset::with_driver(raster, RasterDriver::WEBP, false);
@@ -411,7 +479,7 @@ mod tests {
         v[3 * n..].iter_mut().enumerate().for_each(|(i, a)| *a = if i % 2 == 0 { 255 } else { 77 });
         let gt = [500000.0, 10.0, 0.0, 4100000.0, 0.0, -10.0];
         let r = common::make_raster(5, 3, 4, RasterData::U8(v.clone()), gt, Default::default(), None).unwrap();
-        write(&r, None, &p, &[]).unwrap();
+        write(&r, None, &p, &[], &[]).unwrap();
         let ds = read(&p).unwrap();
         assert_eq!((ds.raster.cols, ds.raster.rows, ds.raster.bands), (5, 3, 4));
         let RasterData::U8(got) = &ds.raster.data else { panic!("Byte bands") };
@@ -448,5 +516,224 @@ mod tests {
         assert_eq!(back.driver, RasterDriver::WEBP);
         let RasterData::U8(got) = &back.raster.data else { panic!("Byte bands") };
         assert_eq!(got, &v);
+    }
+
+    #[test]
+    fn pam_metadata_is_limited_to_encoded_bands() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = 4 * 4;
+        // Opaque 4-band RGBA is encoded as 3-band RGB: band 4 metadata must not be written to PAM.
+        let mut opaque = vec![100u8; 4 * n];
+        opaque[3 * n..].fill(255);
+        let r_opaque = common::make_raster(4, 4, 4, RasterData::U8(opaque), common::NO_GEOTRANSFORM, Default::default(), None).unwrap();
+        let only_b4_meta = vec![
+            BandMetadata::default(),
+            BandMetadata::default(),
+            BandMetadata::default(),
+            BandMetadata { categories: vec!["alpha_cat".into()], ..Default::default() },
+        ];
+        let p_opaque = dir.path().join("opaque.webp");
+        write(&r_opaque, None, &p_opaque, &[], &only_b4_meta).unwrap();
+        assert!(!dir.path().join("opaque.webp.aux.xml").exists());
+        let ds = crate::open_raster(p_opaque.to_str().unwrap()).unwrap();
+        assert_eq!(ds.raster.bands, 3);
+
+        // With band 1 and band 4 metadata, opaque 4-band keeps only band 1 in PAM.
+        let b1_and_b4_meta = vec![
+            BandMetadata { categories: vec!["red_cat".into()], ..Default::default() },
+            BandMetadata::default(),
+            BandMetadata::default(),
+            BandMetadata { categories: vec!["alpha_cat".into()], ..Default::default() },
+        ];
+        let p_opaque2 = dir.path().join("opaque_b1.webp");
+        write(&r_opaque, None, &p_opaque2, &[], &b1_and_b4_meta).unwrap();
+        let aux = std::fs::read_to_string(dir.path().join("opaque_b1.webp.aux.xml")).unwrap();
+        assert!(aux.contains("band=\"1\""), "{aux}");
+        assert!(!aux.contains("band=\"4\""), "{aux}");
+        assert!(!aux.contains("alpha_cat"), "{aux}");
+
+        // Transparent 4-band RGBA writes all 4 bands and keeps band 4 metadata in PAM.
+        let mut trans = vec![100u8; 4 * n];
+        trans[3 * n..].fill(255);
+        trans[3 * n] = 128;
+        let r_trans = common::make_raster(4, 4, 4, RasterData::U8(trans), common::NO_GEOTRANSFORM, Default::default(), None).unwrap();
+        let p_trans = dir.path().join("trans.webp");
+        write(&r_trans, None, &p_trans, &[], &b1_and_b4_meta).unwrap();
+        let ds_trans = crate::open_raster(p_trans.to_str().unwrap()).unwrap();
+        assert_eq!(ds_trans.raster.bands, 4);
+        assert_eq!(ds_trans.band_categories(1), ["red_cat"]);
+        assert_eq!(ds_trans.band_categories(4), ["alpha_cat"]);
+    }
+
+    fn subrect_rgb_spread(pixels: &[u8], cols: usize, channels: usize, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>) -> u8 {
+        let mut min_ch = [255u8; 3];
+        let mut max_ch = [0u8; 3];
+        for y in ys {
+            for x in xs.clone() {
+                let off = (y * cols + x) * channels;
+                for c in 0..3 {
+                    min_ch[c] = min_ch[c].min(pixels[off + c]);
+                    max_ch[c] = max_ch[c].max(pixels[off + c]);
+                }
+            }
+        }
+        (0..3).map(|c| max_ch[c] - min_ch[c]).max().unwrap()
+    }
+
+    fn interleaved_rgb_spread(pixels: &[u8], cols: usize, rows: usize, channels: usize) -> u8 {
+        subrect_rgb_spread(pixels, cols, channels, 0..cols, 0..rows)
+    }
+
+    #[test]
+    fn lossy_flat_colors_decode_uniformly_without_checkerboard() {
+        let (cols, rows) = (256, 256);
+        let n = cols * rows;
+        let flat_raster = |r: u8, g: u8, b: u8| {
+            let mut v = Vec::with_capacity(3 * n);
+            v.extend(std::iter::repeat_n(r, n));
+            v.extend(std::iter::repeat_n(g, n));
+            v.extend(std::iter::repeat_n(b, n));
+            raster(cols, rows, 3, v)
+        };
+
+        // Reported flat colour at QUALITY 50, 75, 90, 100: uniform output and compact size.
+        let reported = flat_raster(90, 140, 200);
+        for quality in ["50", "75", "90", "100"] {
+            let bytes = encode(&reported, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
+            let (pixels, has_alpha) = decode(&bytes);
+            assert!(!has_alpha);
+            assert_eq!(interleaved_rgb_spread(&pixels, cols, rows, 3), 0, "QUALITY={quality}");
+            assert!(bytes.len() <= 220, "QUALITY={quality} produced {} bytes", bytes.len());
+        }
+
+        // Extremes and seeded pseudo-random colours across qualities where UV or Y2 oscillated.
+        let mut colours =
+            vec![(0, 0, 0), (255, 255, 255), (255, 0, 0), (0, 255, 0), (0, 0, 255), (128, 128, 128), (1, 1, 1), (254, 254, 254)];
+        let mut state = 1u64;
+        for _ in 0..20 {
+            let mut next = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 56) as u8
+            };
+            colours.push((next(), next(), next()));
+        }
+        let small_n = 64 * 64;
+        for &(r, g, b) in &colours {
+            let mut v = Vec::with_capacity(3 * small_n);
+            v.extend(std::iter::repeat_n(r, small_n));
+            v.extend(std::iter::repeat_n(g, small_n));
+            v.extend(std::iter::repeat_n(b, small_n));
+            let rast = raster(64, 64, 3, v);
+            for quality in ["50", "55", "75", "90", "91", "92", "100"] {
+                let bytes = encode(&rast, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
+                let (pixels, _) = decode(&bytes);
+                assert_eq!(interleaved_rgb_spread(&pixels, 64, 64, 3), 0, "colour=({r},{g},{b}) QUALITY={quality}");
+            }
+        }
+
+        // Semi-transparent flat RGBA: uniform RGB and exact alpha.
+        let mut rgba = Vec::with_capacity(4 * small_n);
+        rgba.extend(std::iter::repeat_n(90, small_n));
+        rgba.extend(std::iter::repeat_n(140, small_n));
+        rgba.extend(std::iter::repeat_n(200, small_n));
+        rgba.extend(std::iter::repeat_n(128, small_n));
+        let rast_rgba = raster(64, 64, 4, rgba);
+        for quality in ["50", "75", "90"] {
+            let bytes = encode(&rast_rgba, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
+            let (pixels, has_alpha) = decode(&bytes);
+            assert!(has_alpha);
+            assert_eq!(interleaved_rgb_spread(&pixels, 64, 64, 4), 0, "RGBA QUALITY={quality}");
+            assert!(pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 128), "RGBA alpha QUALITY={quality}");
+        }
+    }
+
+    #[test]
+    fn lossy_flat_region_next_to_texture_has_no_checkerboard() {
+        let (cols, rows) = (256, 256);
+        let n = cols * rows;
+        let mut v = vec![0u8; 3 * n];
+        for y in 0..rows {
+            for x in 0..cols {
+                let i = y * cols + x;
+                if x < cols / 2 {
+                    v[i] = 40;
+                    v[n + i] = 90;
+                    v[2 * n + i] = 140;
+                } else {
+                    let fx = x as f64 / cols as f64;
+                    let fy = y as f64 / rows as f64;
+                    v[i] = (128.0 + 90.0 * (2.0 * std::f64::consts::PI * (3.0 * fx + 2.0 * fy)).sin()) as u8;
+                    v[n + i] = (128.0 + 80.0 * (2.0 * std::f64::consts::PI * (5.0 * fx - 4.0 * fy)).cos()) as u8;
+                    v[2 * n + i] = (128.0 + 70.0 * (2.0 * std::f64::consts::PI * (2.0 * fx + 7.0 * fy)).sin()) as u8;
+                }
+            }
+        }
+        let rast = raster(cols, rows, 3, v);
+        for quality in ["50", "75", "90"] {
+            let bytes = encode(&rast, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
+            let (pixels, _) = decode(&bytes);
+            let spread = subrect_rgb_spread(&pixels, cols, 3, 16..cols / 2 - 16, 16..rows - 16);
+            assert_eq!(spread, 0, "lake flat interior spread at QUALITY={quality}");
+        }
+
+        // Sparse low-amplitude impulses at low base quantizers (where Y2 DC quant < 64 and
+        // `has_ac` triggers half-up DC rounding) must not introduce macroblock alternation.
+        let mut sparse = Vec::with_capacity(3 * n);
+        sparse.extend(std::iter::repeat_n(90, n));
+        sparse.extend(std::iter::repeat_n(140, n));
+        sparse.extend(std::iter::repeat_n(200, n));
+        for y in (2..rows).step_by(16) {
+            for x in (2..cols).step_by(16) {
+                let i = y * cols + x;
+                sparse[i] = 96;
+                sparse[n + i] = 146;
+                sparse[2 * n + i] = 206;
+            }
+        }
+        let sparse_rast = raster(cols, rows, 3, sparse);
+        for quality in ["75", "80", "90"] {
+            let bytes = encode(&sparse_rast, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
+            let (pixels, _) = decode(&bytes);
+            let mut min_ch = [255u8; 3];
+            let mut max_ch = [0u8; 3];
+            for y in (8..rows).step_by(16) {
+                for x in (8..cols).step_by(16) {
+                    let off = (y * cols + x) * 3;
+                    for c in 0..3 {
+                        min_ch[c] = min_ch[c].min(pixels[off + c]);
+                        max_ch[c] = max_ch[c].max(pixels[off + c]);
+                    }
+                }
+            }
+            let spread = (0..3).map(|c| max_ch[c] - min_ch[c]).max().unwrap();
+            assert_eq!(spread, 0, "sparse-impulse macroblock centres spread at QUALITY={quality}");
+        }
+    }
+
+    #[test]
+    fn geotiff_webp_flat_color_has_no_checkerboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (512, 512);
+        let n = cols * rows;
+        let mut v = Vec::with_capacity(3 * n);
+        v.extend(std::iter::repeat_n(90, n));
+        v.extend(std::iter::repeat_n(140, n));
+        v.extend(std::iter::repeat_n(200, n));
+        let ds = RasterDataset::with_driver(raster(cols, rows, 3, v), RasterDriver::GTiff, false);
+        let options = crate::RasterWriteOptions {
+            driver: Some(RasterDriver::GTiff),
+            creation_options: co(&[("COMPRESS", "WEBP"), ("TILED", "YES"), ("BLOCKXSIZE", "256"), ("BLOCKYSIZE", "256")]),
+            ..Default::default()
+        };
+        let path = dir.path().join("flat_webp.tif");
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+        let back = crate::open_raster(path.to_str().unwrap()).unwrap();
+        let RasterData::U8(got) = &back.raster.data else { panic!("expected U8 bands") };
+        for b in 0..3 {
+            let band = &got[b * n..(b + 1) * n];
+            let min = *band.iter().min().unwrap();
+            let max = *band.iter().max().unwrap();
+            assert_eq!(max - min, 0, "GeoTIFF WEBP band {b} spread");
+        }
     }
 }

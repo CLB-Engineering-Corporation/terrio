@@ -19,9 +19,10 @@
 //! assert_eq!(e.fields(), vec!["pop_est", "continent"]);
 //! ```
 
+use crate::ops::vector_filter::GeometryConversion;
+use crate::vector::{Feature, FieldValue, Layer, Schema};
 use crate::{Error, Result};
 use std::cmp::Ordering;
-use wbvector::{Feature, FieldValue, Layer, Schema};
 
 mod grouped;
 mod select;
@@ -59,8 +60,9 @@ pub fn query(layers: &[Layer], statement: &str) -> Result<Layer> {
 /// the row groups whose column statistics exclude it and decodes the other columns of matching
 /// rows only; feature IDs stay the file's. Remotely (with the `remote` feature), the filter
 /// columns of the row groups kept are fetched together, then the other columns of the groups with
-/// matching rows. Other queries, archives and other formats read their layers whole, as
-/// [`crate::open_vector`] does.
+/// matching rows. On a GeoPackage on disk, the reader streams the table a page at a time and
+/// decodes the geometries of matching rows only. Other queries, archives, other formats and
+/// GeoPackages at a URL read their layers whole, as [`crate::open_vector`] does.
 ///
 /// ```no_run
 /// let result = terrio::ops::sql::query_path(
@@ -71,42 +73,163 @@ pub fn query(layers: &[Layer], statement: &str) -> Result<Layer> {
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn query_path(path: &str, statement: &str, options: &crate::VectorOpenOptions) -> Result<Layer> {
-    #[cfg(feature = "parquet")]
-    if let Some(layer) = filtered_parquet_layer(path, statement, options)? {
-        return query(&[layer], statement);
-    }
-    query(&crate::open_vector(path, options)?.into_resolved_layers(), statement)
+    query_path_with(path, statement, options, None)
 }
 
-/// The layer a single-layer query with a WHERE clause reads from a GeoParquet file, its rows
-/// already filtered; `None` when the query or the file is not one, or the reader cannot evaluate
-/// the clause (spatial functions, unknown fields), which then applies to the layer read whole.
-#[cfg(feature = "parquet")]
-fn filtered_parquet_layer(path: &str, statement: &str, options: &crate::VectorOpenOptions) -> Result<Option<Layer>> {
+/// [`query`], with the geometries of the result converted as `ogr2ogr -sql ... -nlt` converts
+/// them (see [`GeometryConversion`]). As in GDAL's OGR SQL dialect (checked with GDAL 3.13.3), a
+/// query keeps the layer's geometry without naming it; [`GeometryConversion::NoGeometry`]
+/// (`-nlt NONE`) drops it.
+///
+/// ```
+/// use terrio::ops::vector_filter::GeometryConversion;
+/// use terrio::{FieldDef, FieldType, FieldValue, Geometry, Layer};
+/// let mut layer = Layer::new("t");
+/// layer.add_field(FieldDef::new("a", FieldType::Integer));
+/// layer.add_feature(Some(Geometry::point(1.0, 2.0)), &[("a", FieldValue::Integer(1))]).unwrap();
+/// let kept = terrio::ops::sql::query_with(&[layer.clone()], "SELECT a FROM t", None)?;
+/// assert!(kept.features[0].geometry.is_some());
+/// let dropped = terrio::ops::sql::query_with(&[layer], "SELECT a FROM t", Some(GeometryConversion::NoGeometry))?;
+/// assert!(dropped.features[0].geometry.is_none() && dropped.geom_type.is_none());
+/// # Ok::<(), terrio::Error>(())
+/// ```
+pub fn query_with(layers: &[Layer], statement: &str, geometry_type: Option<GeometryConversion>) -> Result<Layer> {
+    convert_result(query(layers, statement)?, geometry_type)
+}
+
+/// [`query_path`], with the geometries of the result converted as [`query_with`] converts them.
+/// A GeoParquet file, local or remote, is read with the columns the query names only, and the
+/// geometry column when the result holds the geometry or the query refers to it: with
+/// [`GeometryConversion::NoGeometry`], an attribute query fetches no geometry column chunk.
+///
+/// ```no_run
+/// use terrio::ops::vector_filter::GeometryConversion;
+/// let parcels = terrio::ops::sql::query_path_with(
+///     "https://example.com/parcels.parquet",
+///     "SELECT foglio, particella FROM parcels WHERE foglio = '0001'",
+///     &Default::default(),
+///     Some(GeometryConversion::NoGeometry),
+/// )?;
+/// # Ok::<(), terrio::Error>(())
+/// ```
+pub fn query_path_with(
+    path: &str,
+    statement: &str,
+    options: &crate::VectorOpenOptions,
+    geometry_type: Option<GeometryConversion>,
+) -> Result<Layer> {
+    #[cfg(any(feature = "parquet", feature = "sqlite"))]
+    if let Some(layer) = filtered_layer(path, statement, options, geometry_type != Some(GeometryConversion::NoGeometry))? {
+        return convert_result(query(&[layer], statement)?, geometry_type);
+    }
+    query_with(&crate::open_vector(path, options)?.into_resolved_layers(), statement, geometry_type)
+}
+
+/// A query's result with its geometries converted (see [`query_with`]).
+fn convert_result(layer: Layer, geometry_type: Option<GeometryConversion>) -> Result<Layer> {
+    if geometry_type.is_none() {
+        return Ok(layer);
+    }
+    let options = super::vector_filter::VectorTranslateOptions { geometry_type, ..Default::default() };
+    let mut out = super::vector_filter::translate_owned(vec![layer], &options)?;
+    Ok(out.remove(0))
+}
+
+/// The layer a single-layer query with a WHERE clause reads from a GeoParquet file or a
+/// GeoPackage, its rows already filtered; `None` when the query or the file is not one, or the
+/// reader cannot evaluate the clause (spatial functions, unknown fields), which then applies to
+/// the layer read whole. A GeoParquet file is read with the columns the query names only (see
+/// [`Select::reads`]), with or without a WHERE clause, and without its geometry column when the
+/// result does not hold the geometry (`keep_geometry` false, or a summary) and the query does
+/// not refer to it.
+#[cfg(any(feature = "parquet", feature = "sqlite"))]
+fn filtered_layer(path: &str, statement: &str, options: &crate::VectorOpenOptions, keep_geometry: bool) -> Result<Option<Layer>> {
     let Ok(select) = Select::parse(statement) else { return Ok(None) };
-    let Some(filter) = select.filter.as_ref().filter(|_| select.joins.is_empty()) else { return Ok(None) };
-    // Local files qualify, and remote ones: their predicate pass fetches the filter columns of
-    // the row groups together.
+    if !select.joins.is_empty() {
+        return Ok(None);
+    }
+    // Names qualified by the layer's name or alias are bound as the query binds them.
+    let filter = select.filter.as_ref().map(|f| Expression(select::normalize(f.0.clone(), &select)));
+    let reads = select.reads();
+    // GeoParquet files qualify on disk and remote (their predicate pass fetches the filter
+    // columns of the row groups together); GeoPackages on disk only: a URL's table, read by
+    // range requests a prefetch at a time, takes longer than the download it would replace.
     let location = crate::vfs::Location::parse(path);
     #[cfg(remote)]
     let remote = location.remote().is_some();
     #[cfg(not(remote))]
     let remote = false;
-    if crate::formats::VectorDriver::for_extension(&location.file_name()) != Some(crate::formats::VectorDriver::Parquet)
-        || !(remote || std::path::Path::new(path).is_file())
+    let driver = crate::formats::VectorDriver::for_extension(&location.file_name());
+    let gpkg = driver == Some(crate::formats::VectorDriver::GPKG);
+    if !driver.is_some_and(|d| {
+        matches!(d, crate::formats::VectorDriver::Parquet | crate::formats::VectorDriver::GPKG) && crate::stream::can_read_stream(d)
+    }) || !((remote && !gpkg) || std::path::Path::new(path).is_file())
     {
         return Ok(None);
     }
-    let readers = crate::stream::open_layers(path, options, crate::stream::DEFAULT_CHUNK)?;
+    // Without a WHERE clause, only a GeoParquet file the query reads part of is read here: some of
+    // its fields, or not its geometry.
+    let partial = !reads.all_fields || !(reads.geometry && keep_geometry);
+    if filter.is_none() && (gpkg || !partial) {
+        return Ok(None);
+    }
+    // A GeoPackage with a hot journal is read whole, as before: the stream reads the file's pages
+    // as they are. So is one the stream fails to open, whatever the error (a write-ahead log,
+    // say): the whole read reports what is wrong with it. So is a GeoParquet file the stream
+    // fails to open for a query without a WHERE clause, which the whole read used to take (with
+    // GDAL as a fallback where it is built in).
+    #[cfg(feature = "sqlite")]
+    if gpkg && crate::drivers::sqlite_edit::has_hot_journal(std::path::Path::new(path))? {
+        return Ok(None);
+    }
+    let readers = match crate::stream::open_layers(path, options, crate::stream::DEFAULT_CHUNK) {
+        Err(_) if gpkg || filter.is_none() => return Ok(None),
+        readers => readers?,
+    };
     let Some(mut reader) = readers.into_iter().find(|r| r.layer().name.eq_ignore_ascii_case(&select.from)) else {
         return Ok(None);
     };
     // Only a clause the reader cannot bind falls back to the whole read; read errors surface.
-    if filter.bind(&reader.layer().schema).is_err() {
-        return Ok(None);
+    if let Some(filter) = &filter {
+        if filter.bind(&reader.layer().schema).is_err() {
+            return Ok(None);
+        }
+        reader.filter_attributes(filter)?;
     }
-    reader.filter_attributes(filter)?;
+    narrow_to_reads(&mut reader, &reads, reads.geometry && keep_geometry)?;
     reader.read_all().map(Some)
+}
+
+/// Narrows `reader` to the fields a query reads (all with `*`), and leaves its geometry unread
+/// unless `geometry` is set or the query refers to it, when its source can (a GeoParquet file).
+/// Names resolve as the query binds them: `geometry` and `FID` are the geometry and the feature
+/// id unless a field has that name (matched without case, as the binder matches it). A name
+/// that is none of these leaves the reader as it is, for the query to report.
+#[cfg(any(feature = "parquet", feature = "sqlite"))]
+fn narrow_to_reads(reader: &mut crate::stream::FeatureReader, reads: &Reads, mut geometry: bool) -> Result<()> {
+    let schema = &reader.layer().schema;
+    let mut fields = Vec::new();
+    for name in &reads.names {
+        let pseudo = |special: &str| name.eq_ignore_ascii_case(special) && field_index(schema, name).is_none();
+        if pseudo("geometry") {
+            geometry = true;
+        } else if !pseudo("FID") {
+            if crate::stream::field_indices(schema, std::slice::from_ref(name)).is_err() {
+                return Ok(());
+            }
+            fields.push(name.clone());
+        }
+    }
+    // Sources that cannot skip columns (a GeoPackage) return `false` and are read whole: the
+    // query selects its fields and geometry from the full rows.
+    if !reads.all_fields {
+        let keep = crate::stream::field_indices(schema, &fields)?;
+        reader.narrow(&keep)?;
+    }
+    if !geometry {
+        reader.skip_geometry()?;
+    }
+    Ok(())
 }
 
 /// A parsed expression, not yet bound to a layer's fields.
@@ -207,7 +330,7 @@ enum Value {
     Float(f64),
     Text(String),
     Blob(Vec<u8>),
-    Geometry(Box<wbvector::Geometry>),
+    Geometry(Box<crate::vector::Geometry>),
 }
 
 impl Value {
@@ -252,7 +375,7 @@ impl Value {
 }
 
 /// The result of evaluating a predicate, following OGR SQL: a truth value plus a null flag.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Truth {
     value: bool,
     null: bool,
@@ -270,7 +393,7 @@ impl Expression {
     /// Parses an expression. Standalone binding supports attributes only.
     pub fn parse(text: &str) -> Result<Self> {
         let tokens = tokenize(text)?;
-        let mut p = Parser { tokens, pos: 0 };
+        let mut p = Parser { tokens, pos: 0, depth: 0 };
         let e = p.expr()?;
         if p.pos < p.tokens.len() {
             return Err(syntax(format!("unexpected '{}'", p.tokens[p.pos])));
@@ -366,7 +489,7 @@ impl Select {
     /// Parses a `SELECT` statement.
     pub fn parse(text: &str) -> Result<Self> {
         let tokens = tokenize(text)?;
-        let mut p = Parser { tokens, pos: 0 };
+        let mut p = Parser { tokens, pos: 0, depth: 0 };
         p.expect_keyword("SELECT")?;
         let distinct = p.eat_keyword("DISTINCT");
         let mut columns = Vec::new();
@@ -456,6 +579,42 @@ impl Select {
             strict_output_names: false,
         })
     }
+
+    /// What a query of one layer reads from it (see [`Reads`]). Joined layers are not counted:
+    /// the caller reads a query with joins whole.
+    fn reads(&self) -> Reads {
+        let field = |name: &str| Expr::Field(select::primary_name(name, self).to_owned());
+        let mut expressions = Vec::new();
+        let mut all_fields = false;
+        for item in &self.items {
+            match item {
+                select::Item::Star(_) => all_fields = true,
+                select::Item::Column(e, _) => expressions.push(select::normalize(e.clone(), self)),
+                select::Item::Aggregate(_, name, _, _) => expressions.extend(name.as_deref().map(field)),
+            }
+        }
+        expressions.extend(self.filter.as_ref().map(|f| select::normalize(f.0.clone(), self)));
+        expressions.extend(self.order_by.as_ref().map(|(name, _)| field(name)));
+        expressions.extend(self.group_by.iter().map(|name| field(name)));
+        let mut names = Vec::new();
+        for e in &expressions {
+            collect_fields(e, &mut names);
+        }
+        let summary = self.items.iter().any(|i| matches!(i, select::Item::Aggregate(..)));
+        let geometry = !summary && !self.distinct && self.group_by.is_empty();
+        Reads { names: names.into_iter().map(str::to_owned).collect(), all_fields, geometry }
+    }
+}
+
+/// What a query of one layer reads from it (see [`Select::reads`]).
+struct Reads {
+    /// The names the query refers to: fields, and `geometry` or `FID`, as written.
+    names: Vec<String>,
+    /// Whether it reads every field (`*`).
+    all_fields: bool,
+    /// Whether the result holds the layer's geometry, which OGR SQL selects without the query
+    /// naming it, except in DISTINCT, GROUP BY and summary queries.
+    geometry: bool,
 }
 
 fn syntax(msg: String) -> Error {
@@ -683,10 +842,21 @@ fn truth(e: &Expr, f: &Feature) -> Truth {
             if v == Value::Null {
                 return NULL_TRUTH;
             }
-            let found = list.iter().any(|x| compare_predicate(&v, &eval(x, f)) == Some(Ordering::Equal));
-            Truth::of(found != *negated)
+            let mut saw_null = false;
+            for x in list {
+                let item = eval(x, f);
+                if item == Value::Null {
+                    saw_null = true;
+                } else if compare_predicate(&v, &item) == Some(Ordering::Equal) {
+                    return Truth::of(!*negated);
+                }
+            }
+            if saw_null { NULL_TRUTH } else { Truth::of(*negated) }
         }
         Expr::Between { expr, low, high, negated } => {
+            // Verified against GDAL v3.13.3 OGRSQL (`ogr/swq.cpp` `SWQ_BETWEEN`): if the value or
+            // either bound is NULL, both `BETWEEN` and `NOT BETWEEN` evaluate to NULL (unlike
+            // SQLite/ISO SQL where `1 BETWEEN 2 AND NULL` is FALSE).
             let v = eval(expr, f);
             match (compare_predicate(&v, &eval(low, f)), compare_predicate(&v, &eval(high, f))) {
                 (Some(lo), Some(hi)) => Truth::of((lo != Ordering::Less && hi != Ordering::Greater) != *negated),
@@ -911,9 +1081,15 @@ fn tokenize(text: &str) -> Result<Vec<Token>> {
     Ok(out)
 }
 
+/// Maximum expression nesting and operator-chain depth accepted by the SQL parser (bounded to
+/// stay safely within default native and WebAssembly call stacks during recursive parsing,
+/// evaluation, and drop).
+const MAX_DEPTH: usize = 128;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 const RESERVED: &[&str] = &[
@@ -922,6 +1098,30 @@ const RESERVED: &[&str] = &[
 ];
 
 impl Parser {
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_DEPTH {
+            return Err(syntax(format!("expression nesting depth exceeds {MAX_DEPTH}")));
+        }
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
+    }
+
+    fn with_chain<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let saved = self.depth;
+        let out = f(self);
+        self.depth = saved;
+        out
+    }
+
+    fn step_depth(&mut self) -> Result<()> {
+        if self.depth >= MAX_DEPTH {
+            return Err(syntax(format!("expression nesting depth exceeds {MAX_DEPTH}")));
+        }
+        self.depth += 1;
+        Ok(())
+    }
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -969,22 +1169,28 @@ impl Parser {
 
     fn expr(&mut self) -> Result<Expr> {
         let mut left = self.and()?;
-        while self.eat_keyword("OR") {
-            left = Expr::Binary(BinOp::Or, Box::new(left), Box::new(self.and()?));
-        }
-        Ok(left)
+        self.with_chain(|p| {
+            while p.eat_keyword("OR") {
+                p.step_depth()?;
+                left = Expr::Binary(BinOp::Or, Box::new(left), Box::new(p.and()?));
+            }
+            Ok(left)
+        })
     }
 
     fn and(&mut self) -> Result<Expr> {
         let mut left = self.not()?;
-        while self.eat_keyword("AND") {
-            left = Expr::Binary(BinOp::And, Box::new(left), Box::new(self.not()?));
-        }
-        Ok(left)
+        self.with_chain(|p| {
+            while p.eat_keyword("AND") {
+                p.step_depth()?;
+                left = Expr::Binary(BinOp::And, Box::new(left), Box::new(p.not()?));
+            }
+            Ok(left)
+        })
     }
 
     fn not(&mut self) -> Result<Expr> {
-        if self.eat_keyword("NOT") { Ok(Expr::Not(Box::new(self.not()?))) } else { self.comparison() }
+        if self.eat_keyword("NOT") { self.with_depth(|p| Ok(Expr::Not(Box::new(p.not()?)))) } else { self.comparison() }
     }
 
     fn comparison(&mut self) -> Result<Expr> {
@@ -1051,42 +1257,50 @@ impl Parser {
 
     fn additive(&mut self) -> Result<Expr> {
         let mut left = self.multiplicative()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Op("+")) => BinOp::Add,
-                Some(Token::Op("-")) => BinOp::Sub,
-                Some(Token::Op("||")) => BinOp::Concat,
-                _ => return Ok(left),
-            };
-            self.pos += 1;
-            left = Expr::Binary(op, Box::new(left), Box::new(self.multiplicative()?));
-        }
+        self.with_chain(|p| {
+            loop {
+                let op = match p.peek() {
+                    Some(Token::Op("+")) => BinOp::Add,
+                    Some(Token::Op("-")) => BinOp::Sub,
+                    Some(Token::Op("||")) => BinOp::Concat,
+                    _ => return Ok(left),
+                };
+                p.step_depth()?;
+                p.pos += 1;
+                left = Expr::Binary(op, Box::new(left), Box::new(p.multiplicative()?));
+            }
+        })
     }
 
     fn multiplicative(&mut self) -> Result<Expr> {
         let mut left = self.unary()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Op("*")) => BinOp::Mul,
-                Some(Token::Op("/")) => BinOp::Div,
-                Some(Token::Op("%")) => BinOp::Mod,
-                _ => return Ok(left),
-            };
-            self.pos += 1;
-            left = Expr::Binary(op, Box::new(left), Box::new(self.unary()?));
-        }
+        self.with_chain(|p| {
+            loop {
+                let op = match p.peek() {
+                    Some(Token::Op("*")) => BinOp::Mul,
+                    Some(Token::Op("/")) => BinOp::Div,
+                    Some(Token::Op("%")) => BinOp::Mod,
+                    _ => return Ok(left),
+                };
+                p.step_depth()?;
+                p.pos += 1;
+                left = Expr::Binary(op, Box::new(left), Box::new(p.unary()?));
+            }
+        })
     }
 
     fn unary(&mut self) -> Result<Expr> {
         if self.eat(&Token::Op("-")) {
-            return Ok(match self.unary()? {
-                Expr::Literal(Value::Int(i)) => Expr::Literal(Value::Int(-i)),
-                Expr::Literal(Value::Float(x)) => Expr::Literal(Value::Float(-x)),
-                e => Expr::Neg(Box::new(e)),
+            return self.with_depth(|p| {
+                Ok(match p.unary()? {
+                    Expr::Literal(Value::Int(i)) => Expr::Literal(Value::Int(-i)),
+                    Expr::Literal(Value::Float(x)) => Expr::Literal(Value::Float(-x)),
+                    e => Expr::Neg(Box::new(e)),
+                })
             });
         }
         if self.eat(&Token::Op("+")) {
-            return self.unary();
+            return self.with_depth(Self::unary);
         }
         self.primary()
     }
@@ -1098,25 +1312,28 @@ impl Parser {
             Some(Token::Str(s)) => Ok(Expr::Literal(Value::Text(s))),
             Some(Token::Quoted(s)) => Ok(Expr::Field(s)),
             Some(Token::LParen) => {
-                let e = self.expr()?;
+                let e = self.with_depth(Self::expr)?;
                 if !self.eat(&Token::RParen) {
                     return Err(syntax("expected ')'".into()));
                 }
                 Ok(e)
             }
             Some(Token::Ident(s)) if self.eat(&Token::LParen) => {
-                let mut args = Vec::new();
-                if !self.eat(&Token::RParen) {
-                    loop {
-                        args.push(self.expr()?);
-                        if self.eat(&Token::RParen) {
-                            break;
-                        }
-                        if !self.eat(&Token::Comma) {
-                            return Err(syntax("expected ',' or ')' in function".into()));
+                let args = self.with_depth(|p| {
+                    let mut args = Vec::new();
+                    if !p.eat(&Token::RParen) {
+                        loop {
+                            args.push(p.expr()?);
+                            if p.eat(&Token::RParen) {
+                                break;
+                            }
+                            if !p.eat(&Token::Comma) {
+                                return Err(syntax("expected ',' or ')' in function".into()));
+                            }
                         }
                     }
-                }
+                    Ok(args)
+                })?;
                 let name = s.to_ascii_uppercase();
                 spatial::validate_arity(&name, args.len())?;
                 Ok(Expr::Call(name, args))
@@ -1134,7 +1351,7 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{FieldDef, FieldType};
+    use crate::vector::{FieldDef, FieldType};
 
     fn schema() -> Schema {
         let mut s = Schema::new();
@@ -1212,5 +1429,62 @@ mod tests {
         let s = Select::parse("select * from \"my layer\"").unwrap();
         assert!(s.columns.is_empty());
         assert_eq!(s.from, "my layer");
+    }
+
+    #[test]
+    fn three_valued_in_and_between_with_null_match_ogr_sql() {
+        let f = feature(Some("A"), Some(1), 1.0);
+        let eval_truth = |expr: &str| {
+            let bound = Expression::parse(expr).unwrap().bind(&schema()).unwrap();
+            truth(&bound.0, &f)
+        };
+        // IN / NOT IN with NULL in the list (GDAL 3.13.3 OGRSQL and ISO SQL):
+        assert_eq!(eval_truth("pop IN (1, NULL)"), Truth::of(true));
+        assert_eq!(eval_truth("pop IN (2, NULL)"), NULL_TRUTH);
+        assert_eq!(eval_truth("pop NOT IN (1, NULL)"), Truth::of(false));
+        assert_eq!(eval_truth("pop NOT IN (2, NULL)"), NULL_TRUTH);
+        assert!(!check("pop NOT IN (2, NULL)", &f));
+        assert!(!check("NOT (pop IN (2, NULL))", &f));
+        // BETWEEN / NOT BETWEEN with NULL bound (GDAL 3.13.3 OGRSQL returns NULL for both):
+        assert_eq!(eval_truth("pop BETWEEN 2 AND NULL"), NULL_TRUTH);
+        assert_eq!(eval_truth("pop NOT BETWEEN 2 AND NULL"), NULL_TRUTH);
+        assert_eq!(eval_truth("pop BETWEEN NULL AND 0"), NULL_TRUTH);
+        assert_eq!(eval_truth("pop NOT BETWEEN NULL AND 0"), NULL_TRUTH);
+        assert!(!check("pop BETWEEN 2 AND NULL", &f));
+        assert!(!check("pop NOT BETWEEN 2 AND NULL", &f));
+        // Non-NULL incomparable operands (blob vs text) must not be treated as NULL list items
+        // (verified against GDAL 3.13.3 OGRSQL: `raw NOT IN ('a', 'b')` is TRUE, while
+        // `raw NOT IN ('a', NULL)` is NULL).
+        let mut blob_schema = Schema::new();
+        blob_schema.add_field(FieldDef::new("raw", FieldType::Blob));
+        let mut blob_feature = Feature::new();
+        blob_feature.attributes = vec![FieldValue::Blob(vec![0xde, 0xad, 0xbe, 0xef])];
+        let eval_blob = |expr: &str| {
+            let bound = Expression::parse(expr).unwrap().bind(&blob_schema).unwrap();
+            truth(&bound.0, &blob_feature)
+        };
+        assert_eq!(eval_blob("raw IN ('a', 'b')"), Truth::of(false));
+        assert_eq!(eval_blob("raw NOT IN ('a', 'b')"), Truth::of(true));
+        assert_eq!(eval_blob("NOT (raw IN ('a', 'b'))"), Truth::of(true));
+        assert_eq!(eval_blob("raw IN ('a', NULL)"), NULL_TRUTH);
+        assert_eq!(eval_blob("raw NOT IN ('a', NULL)"), NULL_TRUTH);
+    }
+
+    #[test]
+    fn deeply_nested_sql_expressions_are_rejected() {
+        let parens = format!("{}pop = 1{}", "(".repeat(512), ")".repeat(512));
+        assert!(Expression::parse(&parens).unwrap_err().to_string().contains("depth"));
+        let nots = format!("{}pop = 1", "NOT ".repeat(512));
+        assert!(Expression::parse(&nots).unwrap_err().to_string().contains("depth"));
+        let unary = format!("{}1 = 1", "-".repeat(512));
+        assert!(Expression::parse(&unary).unwrap_err().to_string().contains("depth"));
+        let flat_add = format!("1{} = 0", " + 1".repeat(512));
+        assert!(Expression::parse(&flat_add).unwrap_err().to_string().contains("depth"));
+        let flat_mul = format!("1{} = 0", " * 1".repeat(512));
+        assert!(Expression::parse(&flat_mul).unwrap_err().to_string().contains("depth"));
+        let flat_and = format!("pop = 1{}", " AND pop = 1".repeat(512));
+        assert!(Expression::parse(&flat_and).unwrap_err().to_string().contains("depth"));
+        let flat_or = format!("pop = 1{}", " OR pop = 1".repeat(512));
+        assert!(Expression::parse(&flat_or).unwrap_err().to_string().contains("depth"));
     }
 }

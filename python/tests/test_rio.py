@@ -32,7 +32,14 @@ from terrio.rio.errors import (
     UnsupportedOperation,
     WindowError,
 )
-from terrio.rio.io import _EXTENSIONS, DatasetWriter, ZipMemoryFile, get_writer_for_driver
+from terrio.rio.io import (
+    _EXTENSIONS,
+    BufferedDatasetWriter,
+    DatasetWriter,
+    ZipMemoryFile,
+    get_writer_for_driver,
+)
+from terrio.rio.sample import sample_gen
 from terrio.rio.windows import Window
 
 T = rio.transform.from_origin(500000, 4100000, 30, 30)
@@ -144,6 +151,41 @@ def test_sample_index_xy(dem):
         blocks = list(ds.block_windows(1))
         assert blocks[0] == ((0, 0), Window(0, 0, 64, 32))
         assert len(blocks) == 7 * 5
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("batch, max_read", [(1 << 16, 1 << 24), (100, 1 << 24), (1 << 16, 0)])
+def test_sample_reads_each_block_once_in_any_order(dem, monkeypatch, masked, batch, max_read):
+    monkeypatch.setattr("terrio.rio.sample.BATCH", batch)
+    monkeypatch.setattr("terrio.rio.sample.MAX_READ", max_read)
+    path, data = dem
+    rng = np.random.default_rng(0)
+    # Some are outside the raster, and some are there twice.
+    rows, cols = rng.integers(-5, 210, 500), rng.integers(-5, 310, 500)
+    with rio.open(path) as ds:
+        reads = []
+
+        class Counted:
+            def __getattr__(self, name):
+                return getattr(ds, name)
+
+            def read(self, indexes, window, masked):
+                reads.append(window)
+                return ds.read(indexes, window=window, masked=masked)
+
+        points = (ds.xy(row, col) for row, col in zip(rows, cols, strict=True))
+        values = list(sample_gen(Counted(), points, masked=masked))
+        if batch > 500 and max_read:
+            assert len(reads) == 7 * 5  # the file's blocks
+        blocks = [(w.row_off // 32, w.col_off // 64) for w in reads[:35]]
+        assert batch < 500 or blocks == sorted(blocks)
+        for row, col, value in zip(rows, cols, values, strict=True):
+            inside = 0 <= row < ds.height and 0 <= col < ds.width
+            assert np.ma.getdata(value).tolist() == (
+                data[:, row, col].tolist() if inside else [-9999, -9999]
+            )
+            assert isinstance(value, np.ma.MaskedArray) == masked
+            assert value.base is None or value.base.size == value.size  # not its whole block
 
 
 def test_write_roundtrip_profiles(tmp_path):
@@ -270,14 +312,15 @@ def test_shutil_copy_writes_jpeg_2000_by_extension_and_by_driver_name(tmp_path, 
 def test_each_driver_of_the_extension_table_writes_when_terrio_writes_the_extension():
     """`driver_from_extension` names the driver that `open(..., "w")` and `shutil.copy` write with
     when none is given: each name in its table is accepted by `get_writer_for_driver` when a raster
-    driver of this build writes files with that extension, and refused when none does (`.img`
-    without the `gdal` feature). `.jp2`'s `JP2OpenJPEG` was refused."""
+    driver of this build writes pixel files with that extension, and refused when none does (`.img`
+    without the `gdal` feature, and `.vrt` which references existing files rather than taking pixel
+    writes). `.jp2`'s `JP2OpenJPEG` was refused."""
     rasters = [d for d in terrio.drivers() if d["kind"] == "raster"]
     for ext, driver in _EXTENSIONS.items():
         claiming = [d for d in rasters if ext[1:] in d["extensions"]]
         assert claiming, ext
-        if any(d["write"] for d in claiming):
-            assert get_writer_for_driver(driver) is DatasetWriter, (ext, driver)
+        if any(d["write"] for d in claiming) and driver != "VRT":
+            assert issubclass(get_writer_for_driver(driver), DatasetWriter), (ext, driver)
         else:
             with pytest.raises(DriverCapabilityError):
                 get_writer_for_driver(driver)
@@ -304,7 +347,8 @@ def test_a_name_no_raster_driver_writes_is_refused_before_writing(tmp_path, driv
 )
 def test_padded_driver_names_are_resolved_before_writing(tmp_path, driver, canonical):
     """All writer entry points apply the same native driver-name normalization."""
-    assert get_writer_for_driver(driver) is DatasetWriter
+    expected_cls = BufferedDatasetWriter if canonical in {"JP2", "COG"} else DatasetWriter
+    assert get_writer_for_driver(driver) is expected_cls
     source = str(tmp_path / "src.tif")
     for writer in (rio.open, DatasetWriter):
         with writer(source, "w", driver=driver, **JP2_PROFILE) as dst:
@@ -665,6 +709,19 @@ def test_crs():
         _ = g.linear_units_factor
 
 
+@pytest.mark.parametrize("code", [np.int64(4326), np.int32(4326), np.uint16(4326)])
+def test_crs_reads_numpy_integer_as_epsg_code(code):
+    # File attributes, such as a NetCDF `crs` attribute, come back as NumPy integers.
+    assert rio.CRS.from_user_input(code).to_string() == "EPSG:4326"
+    assert rio.CRS.from_epsg(4326) == code
+
+
+@pytest.mark.parametrize("value", [True, np.bool_(True)])
+def test_crs_refuses_boolean_as_epsg_code(value):
+    with pytest.raises(CRSError, match="CRS is invalid"):
+        rio.CRS.from_user_input(value)
+
+
 def test_features():
     geoms = [
         {
@@ -825,6 +882,23 @@ def test_warp_merge_mask(dem, tmp_path):
         }
         masked, transform = rio.mask.mask(ds, [poly], crop=True)
         assert masked.shape[0] == 2 and transform.c == 500300
+
+
+def test_reproject_of_a_band_window_runs_without_affine_matmul(dem, monkeypatch):
+    # affine 2, which the requirement allows, has no `@` for transforms.
+    path, data = dem
+    with rio.open(path) as ds:
+        # A destination over a part of the source, so that only a window of it is read.
+        t = Affine(T.a, 0.0, T.c + 40 * T.a, 0.0, T.e, T.f + 30 * T.e)
+        expected = np.zeros((20, 25), "int16")
+        warp.reproject(ds.read(1), expected, src_transform=ds.transform, src_crs=ds.crs,
+                       dst_transform=t, dst_crs=ds.crs)  # fmt: skip
+        monkeypatch.delattr(Affine, "__matmul__", raising=False)
+        monkeypatch.delattr(Affine, "__rmatmul__", raising=False)
+        dst = np.zeros((20, 25), "int16")
+        warp.reproject(rio.band(ds, 1), dst, dst_transform=t, dst_crs=ds.crs)
+    np.testing.assert_array_equal(dst, expected)
+    assert (dst != 0).any()
 
 
 def test_rotated_destination_grids(dem):

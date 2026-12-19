@@ -44,7 +44,7 @@ pub struct Args {
     #[arg(long, conflicts_with = "projwin")]
     extent: Option<String>,
     /// Compute over this window, aligned on the first input's pixels.
-    #[arg(long, num_args = 4, value_names = ["ULX", "ULY", "LRX", "LRY"], allow_negative_numbers = true)]
+    #[arg(action = clap::ArgAction::Set, long, num_args = 4, value_names = ["ULX", "ULY", "LRX", "LRY"], allow_negative_numbers = true)]
     projwin: Option<Vec<f64>>,
     /// Process every band of this input, giving one output band each.
     #[arg(long = "allBands", alias = "all-bands", value_name = "NAME")]
@@ -69,7 +69,7 @@ pub struct Args {
 /// Rewrites gdal_calc.py's input options (`-A path`, `--A_band n`) into terrio's (`--input
 /// A=path`, `--input-band A=n`) when the subcommand is `calc`.
 pub fn rewrite_args(args: Vec<OsString>) -> Vec<OsString> {
-    if args.iter().skip(1).find_map(|a| a.to_str().filter(|&s| s != "--json-usage")) != Some("calc") {
+    if !matches!(super::command_words(&args).as_slice(), [(_, "calc"), ..]) {
         return args;
     }
     let strs: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();

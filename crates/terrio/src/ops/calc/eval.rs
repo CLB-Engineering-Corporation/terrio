@@ -18,9 +18,10 @@
 use super::expr::{BinOp, CmpOp, Expr, UnaryOp};
 use crate::{Error, Result};
 use half::f16;
+use std::borrow::Cow;
 
 /// A NumPy data type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DType {
     /// `bool`.
     Bool,
@@ -61,7 +62,7 @@ impl DType {
         matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
     }
 
-    fn bits(self) -> u32 {
+    pub(super) fn bits(self) -> u32 {
         match self {
             Self::Bool | Self::U8 | Self::I8 => 8,
             Self::U16 | Self::I16 | Self::F16 => 16,
@@ -147,7 +148,7 @@ impl DType {
 }
 
 /// NumPy's promotion of two types.
-pub(super) fn promote(a: DType, b: DType) -> DType {
+fn promote(a: DType, b: DType) -> DType {
     use DType::*;
     if a == b {
         return a;
@@ -242,6 +243,11 @@ impl Arr {
         }
     }
 
+    /// [`cast`](Self::cast), borrowing the array when it already has type `dt`.
+    fn cast_ref(&self, dt: DType) -> Cow<'_, Arr> {
+        if dt == self.dt { Cow::Borrowed(self) } else { Cow::Owned(self.cast(dt)) }
+    }
+
     /// Converts to another type (NumPy's `astype`).
     pub(crate) fn cast(&self, dt: DType) -> Arr {
         if dt == self.dt {
@@ -260,7 +266,7 @@ impl Arr {
 }
 
 /// Wraps an integer around to an integer type's range.
-pub(super) fn wrap(v: i128, dt: DType) -> i128 {
+fn wrap(v: i128, dt: DType) -> i128 {
     match dt {
         DType::Bool => (v != 0) as i128,
         DType::U8 => v as u8 as i128,
@@ -312,14 +318,14 @@ impl Val {
         Val::Arr(Arr { dt, data })
     }
 
-    pub(super) fn is_weak(&self) -> bool {
+    fn is_weak(&self) -> bool {
         !matches!(self, Val::Arr(_))
     }
 
     /// The value as an array, weak scalars taking NumPy's default types.
-    pub(super) fn strong(&self) -> Result<Arr> {
-        Ok(match self {
-            Val::Arr(a) => a.clone(),
+    pub(super) fn strong(&self) -> Result<Cow<'_, Arr>> {
+        let a = match self {
+            Val::Arr(a) => return Ok(Cow::Borrowed(a)),
             Val::Int(i) => {
                 if *i >= i64::MIN as i128 && *i <= i64::MAX as i128 {
                     Arr { dt: DType::I64, data: Data::I(vec![*i]) }
@@ -330,24 +336,26 @@ impl Val {
                 }
             }
             Val::Float(f) => Arr { dt: DType::F64, data: Data::F(vec![*f]) },
-        })
+        };
+        Ok(Cow::Owned(a))
     }
 
     /// The value converted to `dt`. Weak integers outside the type's range are an error when
     /// `strict`, and wrap around otherwise.
-    pub(super) fn to(&self, dt: DType, strict: bool) -> Result<Arr> {
-        match self {
-            Val::Arr(a) => Ok(a.cast(dt)),
+    pub(super) fn to(&self, dt: DType, strict: bool) -> Result<Cow<'_, Arr>> {
+        let a = match self {
+            Val::Arr(a) => return Ok(a.cast_ref(dt)),
             Val::Int(i) if dt.is_int() || dt == DType::Bool => {
                 let (lo, hi) = dt.range();
                 if strict && dt != DType::Bool && (*i < lo || *i > hi) {
                     return Err(Error::InvalidArgument(format!("Python integer {i} out of bounds for {}", dt.name())));
                 }
-                Ok(Arr { dt: DType::I64, data: Data::I(vec![*i]) }.cast(dt))
+                Arr { dt: DType::I64, data: Data::I(vec![*i]) }.cast(dt)
             }
-            Val::Int(i) => Ok(Arr { dt, data: Data::F(vec![round_float(*i as f64, dt)]) }),
-            Val::Float(f) => Ok(Arr { dt: DType::F64, data: Data::F(vec![*f]) }.cast(dt)),
-        }
+            Val::Int(i) => Arr { dt, data: Data::F(vec![round_float(*i as f64, dt)]) },
+            Val::Float(f) => Arr { dt: DType::F64, data: Data::F(vec![*f]) }.cast(dt),
+        };
+        Ok(Cow::Owned(a))
     }
 }
 
@@ -395,8 +403,14 @@ fn at<T: Copy>(v: &[T], i: usize) -> T {
 }
 
 fn map2<T: Copy, U: Copy, R>(a: &[T], b: &[U], f: impl Fn(T, U) -> R) -> Result<Vec<R>> {
-    let n = bcast(a.len(), b.len())?;
-    Ok((0..n).map(|i| f(at(a, i), at(b, i))).collect())
+    bcast(a.len(), b.len())?;
+    // A loop per broadcast case, without a length test per element.
+    Ok(match (a, b) {
+        _ if a.len() == b.len() => a.iter().zip(b).map(|(x, y)| f(*x, *y)).collect(),
+        ([x], _) => b.iter().map(|y| f(*x, *y)).collect(),
+        (_, [y]) => a.iter().map(|x| f(*x, *y)).collect(),
+        _ => unreachable!("checked by bcast"),
+    })
 }
 
 /// Floating-point arithmetic in a given precision.
@@ -418,7 +432,17 @@ pub(super) trait Fl:
     fn powf(self, o: Self) -> Self;
     fn atan2(self, o: Self) -> Self;
     fn hypot(self, o: Self) -> Self;
-    fn unary(self, f: &str) -> Option<Self>;
+    /// The function named `f` applied to each value of `a` in this precision, converted with `to`
+    /// and back by `out`, into `results`; `None` for an unknown name. Each function has a loop of its
+    /// own, without a call through a pointer per element.
+    fn map_unary<S: Copy, R>(f: &str, a: &[S], to: impl Fn(S) -> Self, out: impl Fn(Self) -> R, results: &mut impl Extend<R>)
+    -> Option<()>;
+}
+
+/// `g` on each value of `a`, converted with `to` and back with `out`, into `results`.
+#[inline(always)]
+fn each_unary<S: Copy, T, R>(a: &[S], to: impl Fn(S) -> T, g: impl Fn(T) -> T, out: impl Fn(T) -> R, results: &mut impl Extend<R>) {
+    results.extend(a.iter().map(|v| out(g(to(*v)))));
 }
 
 macro_rules! impl_fl {
@@ -448,35 +472,41 @@ macro_rules! impl_fl {
             fn hypot(self, o: Self) -> Self {
                 <$t>::hypot(self, o)
             }
-            fn unary(self, f: &str) -> Option<Self> {
+            fn map_unary<S: Copy, R>(
+                f: &str,
+                a: &[S],
+                to: impl Fn(S) -> Self,
+                out: impl Fn(Self) -> R,
+                results: &mut impl Extend<R>,
+            ) -> Option<()> {
                 const PI: $t = $pi;
                 Some(match f {
-                    "sqrt" => self.sqrt(),
-                    "exp" => self.exp(),
-                    "exp2" => self.exp2(),
-                    "expm1" => self.exp_m1(),
-                    "log" => self.ln(),
-                    "log10" => self.log10(),
-                    "log2" => self.log2(),
-                    "log1p" => self.ln_1p(),
-                    "sin" => self.sin(),
-                    "cos" => self.cos(),
-                    "tan" => self.tan(),
-                    "arcsin" => self.asin(),
-                    "arccos" => self.acos(),
-                    "arctan" => self.atan(),
-                    "sinh" => self.sinh(),
-                    "cosh" => self.cosh(),
-                    "tanh" => self.tanh(),
-                    "arcsinh" => self.asinh(),
-                    "arccosh" => self.acosh(),
-                    "arctanh" => self.atanh(),
-                    "cbrt" => self.cbrt(),
-                    "degrees" => self * (180.0 / PI),
-                    "radians" => self * (PI / 180.0),
-                    "rint" => self.round_ties_even(),
-                    "fabs" => self.abs(),
-                    "reciprocal" => 1.0 / self,
+                    "sqrt" => each_unary(a, to, |x: $t| x.sqrt(), out, results),
+                    "exp" => each_unary(a, to, |x: $t| x.exp(), out, results),
+                    "exp2" => each_unary(a, to, |x: $t| x.exp2(), out, results),
+                    "expm1" => each_unary(a, to, |x: $t| x.exp_m1(), out, results),
+                    "log" => each_unary(a, to, |x: $t| x.ln(), out, results),
+                    "log10" => each_unary(a, to, |x: $t| x.log10(), out, results),
+                    "log2" => each_unary(a, to, |x: $t| x.log2(), out, results),
+                    "log1p" => each_unary(a, to, |x: $t| x.ln_1p(), out, results),
+                    "sin" => each_unary(a, to, |x: $t| x.sin(), out, results),
+                    "cos" => each_unary(a, to, |x: $t| x.cos(), out, results),
+                    "tan" => each_unary(a, to, |x: $t| x.tan(), out, results),
+                    "arcsin" => each_unary(a, to, |x: $t| x.asin(), out, results),
+                    "arccos" => each_unary(a, to, |x: $t| x.acos(), out, results),
+                    "arctan" => each_unary(a, to, |x: $t| x.atan(), out, results),
+                    "sinh" => each_unary(a, to, |x: $t| x.sinh(), out, results),
+                    "cosh" => each_unary(a, to, |x: $t| x.cosh(), out, results),
+                    "tanh" => each_unary(a, to, |x: $t| x.tanh(), out, results),
+                    "arcsinh" => each_unary(a, to, |x: $t| x.asinh(), out, results),
+                    "arccosh" => each_unary(a, to, |x: $t| x.acosh(), out, results),
+                    "arctanh" => each_unary(a, to, |x: $t| x.atanh(), out, results),
+                    "cbrt" => each_unary(a, to, |x: $t| x.cbrt(), out, results),
+                    "degrees" => each_unary(a, to, |x: $t| x * (180.0 / PI), out, results),
+                    "radians" => each_unary(a, to, |x: $t| x * (PI / 180.0), out, results),
+                    "rint" => each_unary(a, to, |x: $t| x.round_ties_even(), out, results),
+                    "fabs" => each_unary(a, to, |x: $t| x.abs(), out, results),
+                    "reciprocal" => each_unary(a, to, |x: $t| 1.0 / x, out, results),
                     _ => return None,
                 })
             }
@@ -593,7 +623,7 @@ pub(super) fn fbin_t<T: Fl>(op: Fbin, a: T, b: T) -> T {
 }
 
 fn float_binary(op: Fbin, a: &Arr, b: &Arr, dt: DType) -> Result<Arr> {
-    let (a, b) = (a.cast(dt), b.cast(dt));
+    let (a, b) = (a.cast_ref(dt), b.cast_ref(dt));
     // NumPy computes powers by a scalar 2, 0.5, -1 or 1 as a square, a square root, a
     // reciprocal or a copy.
     if op == Fbin::Pow && b.len() == 1 && matches!(b.floats()[0], 2.0 | 0.5 | -1.0 | 1.0) {
@@ -611,8 +641,30 @@ fn float_binary(op: Fbin, a: &Arr, b: &Arr, dt: DType) -> Result<Arr> {
         };
         return Ok(Arr { dt, data: Data::F(a.floats().iter().map(|x| f(*x)).collect()) });
     }
-    let v = map2(&a.floats(), &b.floats(), |x, y| fbin(dt, x, y, fbin_t::<f64>, fbin_t::<f32>, op))?;
+    let (a, b) = (a.floats(), b.floats());
+    let v = match dt {
+        DType::F64 => float_map(op, &a, &b, |x| x, |r| r)?,
+        DType::F32 => float_map(op, &a, &b, |x| x as f32, |r| r as f64)?,
+        _ => float_map(op, &a, &b, |x| x as f32, |r| f16::from_f32(r).to_f64())?,
+    };
     Ok(Arr { dt, data: Data::F(v) })
+}
+
+/// `op` on each pair of values in type `T`, converted with `to` and back with `from`. The four
+/// arithmetic operators have a loop each, without a test of `op` per element.
+fn float_map<T: Fl>(op: Fbin, a: &[f64], b: &[f64], to: impl Fn(f64) -> T, from: impl Fn(T) -> f64) -> Result<Vec<f64>> {
+    macro_rules! each {
+        ($f:expr) => {
+            map2(a, b, |x, y| from($f(to(x), to(y))))
+        };
+    }
+    match op {
+        Fbin::Add => each!(|x: T, y: T| x + y),
+        Fbin::Sub => each!(|x: T, y: T| x - y),
+        Fbin::Mul => each!(|x: T, y: T| x * y),
+        Fbin::Div => each!(|x: T, y: T| x / y),
+        _ => each!(|x, y| fbin_t(op, x, y)),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -631,62 +683,132 @@ enum Ibin {
     Max,
 }
 
-pub(super) fn int_pow(mut base: i128, mut exp: i128) -> i128 {
-    let mut r: i128 = 1;
-    while exp > 0 {
-        if exp & 1 == 1 {
+/// Integer arithmetic in `i64` or `i128`: wrapping, with division and remainder defined for
+/// every pair but a zero divisor (`MIN / -1` wraps).
+trait Int:
+    Copy
+    + Ord
+    + std::ops::BitAnd<Output = Self>
+    + std::ops::BitOr<Output = Self>
+    + std::ops::BitXor<Output = Self>
+    + std::ops::Shr<u32, Output = Self>
+{
+    const ZERO: Self;
+    const ONE: Self;
+    fn from_i128(v: i128) -> Self;
+    fn to_i128(self) -> i128;
+    fn wrapping_add(self, o: Self) -> Self;
+    fn wrapping_sub(self, o: Self) -> Self;
+    fn wrapping_mul(self, o: Self) -> Self;
+    fn wrapping_div(self, o: Self) -> Self;
+    fn wrapping_rem(self, o: Self) -> Self;
+}
+
+macro_rules! impl_int {
+    ($t:ty) => {
+        impl Int for $t {
+            const ZERO: Self = 0;
+            const ONE: Self = 1;
+            #[inline(always)]
+            fn from_i128(v: i128) -> Self {
+                v as $t
+            }
+            #[inline(always)]
+            fn to_i128(self) -> i128 {
+                self as i128
+            }
+            #[inline(always)]
+            fn wrapping_add(self, o: Self) -> Self {
+                <$t>::wrapping_add(self, o)
+            }
+            #[inline(always)]
+            fn wrapping_sub(self, o: Self) -> Self {
+                <$t>::wrapping_sub(self, o)
+            }
+            #[inline(always)]
+            fn wrapping_mul(self, o: Self) -> Self {
+                <$t>::wrapping_mul(self, o)
+            }
+            #[inline(always)]
+            fn wrapping_div(self, o: Self) -> Self {
+                <$t>::wrapping_div(self, o)
+            }
+            #[inline(always)]
+            fn wrapping_rem(self, o: Self) -> Self {
+                <$t>::wrapping_rem(self, o)
+            }
+        }
+    };
+}
+impl_int!(i64);
+impl_int!(i128);
+
+fn int_pow<T: Int>(mut base: T, mut exp: T) -> T {
+    let mut r = T::ONE;
+    while exp > T::ZERO {
+        if exp & T::ONE == T::ONE {
             r = r.wrapping_mul(base);
         }
         base = base.wrapping_mul(base);
-        exp >>= 1;
+        exp = exp >> 1;
     }
     r
 }
 
+/// Python's floored division and modulo on integers, NumPy's 0 for a zero divisor.
+#[inline(always)]
+fn int_floordiv<T: Int>(x: T, y: T) -> T {
+    if y == T::ZERO {
+        return T::ZERO;
+    }
+    let q = x.wrapping_div(y);
+    if x.wrapping_rem(y) != T::ZERO && ((x < T::ZERO) != (y < T::ZERO)) { q.wrapping_sub(T::ONE) } else { q }
+}
+
+#[inline(always)]
+fn int_mod<T: Int>(x: T, y: T) -> T {
+    if y == T::ZERO {
+        return T::ZERO;
+    }
+    let r = x.wrapping_rem(y);
+    if r != T::ZERO && ((r < T::ZERO) != (y < T::ZERO)) { r.wrapping_add(y) } else { r }
+}
+
 fn int_binary(op: Ibin, a: &Arr, b: &Arr, dt: DType) -> Result<Arr> {
-    let (a, b) = (a.cast(dt), b.cast(dt));
+    let (a, b) = (a.cast_ref(dt), b.cast_ref(dt));
     let (av, bv) = (a.ints(), b.ints());
     if op == Ibin::Pow && bv.iter().any(|e| *e < 0) {
         return Err(Error::InvalidArgument("integers to negative integer powers are not allowed".into()));
     }
-    let v = map2(&av, &bv, |x, y| {
-        let r = match op {
-            Ibin::Add => x.wrapping_add(y),
-            Ibin::Sub => x.wrapping_sub(y),
-            Ibin::Mul => x.wrapping_mul(y),
-            Ibin::FloorDiv => {
-                if y == 0 {
-                    0
-                } else {
-                    let q = x / y;
-                    if x % y != 0 && ((x < 0) != (y < 0)) { q - 1 } else { q }
-                }
-            }
-            Ibin::Mod => {
-                if y == 0 {
-                    0
-                } else {
-                    let r = x % y;
-                    if r != 0 && ((r < 0) != (y < 0)) { r + y } else { r }
-                }
-            }
-            Ibin::Fmod => {
-                if y == 0 {
-                    0
-                } else {
-                    x % y
-                }
-            }
-            Ibin::Pow => int_pow(x, y),
-            Ibin::And => x & y,
-            Ibin::Or => x | y,
-            Ibin::Xor => x ^ y,
-            Ibin::Min => x.min(y),
-            Ibin::Max => x.max(y),
-        };
-        wrap(r, dt)
-    })?;
+    // The values of every integer type but uint64 fit in `i64`. Wrapping addition, subtraction,
+    // multiplication and powers in `i64` agree with `i128`'s modulo 2^64, so wrapping them to the
+    // type gives the same result; division, remainder, minimum, maximum and bitwise operations are
+    // exact. `i64` avoids `i128`'s division routines.
+    let v = if dt == DType::U64 { int_map::<i128>(op, &av, &bv, dt)? } else { int_map::<i64>(op, &av, &bv, dt)? };
     Ok(Arr { dt, data: Data::I(v) })
+}
+
+/// `op` on each pair of values in `T`, wrapped to `dt`, with a loop per operation.
+fn int_map<T: Int>(op: Ibin, a: &[i128], b: &[i128], dt: DType) -> Result<Vec<i128>> {
+    macro_rules! each {
+        ($f:expr) => {
+            map2(a, b, |x, y| wrap($f(T::from_i128(x), T::from_i128(y)).to_i128(), dt))
+        };
+    }
+    match op {
+        Ibin::Add => each!(|x: T, y: T| x.wrapping_add(y)),
+        Ibin::Sub => each!(|x: T, y: T| x.wrapping_sub(y)),
+        Ibin::Mul => each!(|x: T, y: T| x.wrapping_mul(y)),
+        Ibin::FloorDiv => each!(int_floordiv::<T>),
+        Ibin::Mod => each!(int_mod::<T>),
+        Ibin::Fmod => each!(|x: T, y: T| if y == T::ZERO { T::ZERO } else { x.wrapping_rem(y) }),
+        Ibin::Pow => each!(int_pow::<T>),
+        Ibin::And => each!(|x: T, y: T| x & y),
+        Ibin::Or => each!(|x: T, y: T| x | y),
+        Ibin::Xor => each!(|x: T, y: T| x ^ y),
+        Ibin::Min => each!(|x: T, y: T| x.min(y)),
+        Ibin::Max => each!(|x: T, y: T| x.max(y)),
+    }
 }
 
 fn bool_binary(op: Ibin, a: &Arr, b: &Arr) -> Result<Arr> {
@@ -848,7 +970,7 @@ impl Val {
     pub(crate) fn into_arr(self) -> Arr {
         match self {
             Val::Arr(a) => a,
-            v => v.strong().unwrap_or(Arr { dt: DType::F64, data: Data::F(vec![f64::NAN]) }),
+            v => v.strong().map(Cow::into_owned).unwrap_or(Arr { dt: DType::F64, data: Data::F(vec![f64::NAN]) }),
         }
     }
 }
@@ -888,7 +1010,7 @@ fn logical(vals: &[Val], f: impl Fn(&[bool]) -> bool) -> Result<Val> {
 }
 
 /// The value of a named constant.
-pub(super) fn constant(name: &str) -> Option<Val> {
+fn constant(name: &str) -> Option<Val> {
     Some(match name {
         "pi" => Val::Float(std::f64::consts::PI),
         "e" => Val::Float(std::f64::consts::E),
@@ -898,6 +1020,12 @@ pub(super) fn constant(name: &str) -> Option<Val> {
         "euler_gamma" => Val::Float(0.577_215_664_901_532_9),
         _ => return None,
     })
+}
+
+#[cold]
+#[inline(never)]
+fn undefined_name(name: &str) -> Error {
+    Error::InvalidArgument(format!("name '{name}' is not defined"))
 }
 
 /// Evaluates expressions over named arrays.
@@ -915,29 +1043,56 @@ impl Evaluator<'_> {
             Expr::Bool(b) => Val::scalar(DType::Bool, Data::B(vec![*b])),
             Expr::Name(n) => match (self.lookup)(n).or_else(|| constant(n)) {
                 Some(v) => v,
-                None => return Err(Error::InvalidArgument(format!("name '{n}' is not defined"))),
+                None => return Err(undefined_name(n)),
             },
             Expr::Unary(op, x) => unary_op(*op, &self.eval(x)?)?,
-            Expr::Binary(op, a, b) => binary(*op, &self.eval(a)?, &self.eval(b)?)?,
-            Expr::Compare(first, rest) => {
-                let mut left = self.eval(first)?;
-                let mut acc: Option<Val> = None;
-                for (op, r) in rest {
-                    let right = self.eval(r)?;
-                    let c = Val::Arr(compare(*op, &left, &right)?);
-                    acc = Some(match acc {
-                        None => c,
-                        Some(prev) => logical(&[prev, c], |t| t[0] && t[1])?,
-                    });
-                    left = right;
-                }
-                acc.expect("at least one comparison")
-            }
-            Expr::And(items) => logical(&items.iter().map(|x| self.eval(x)).collect::<Result<Vec<_>>>()?, |t| t.iter().all(|b| *b))?,
-            Expr::Or(items) => logical(&items.iter().map(|x| self.eval(x)).collect::<Result<Vec<_>>>()?, |t| t.iter().any(|b| *b))?,
+            Expr::Binary(op, a, b) => self.eval_binary(*op, a, b)?,
+            Expr::Compare(first, rest) => self.eval_compare(first, rest)?,
+            Expr::And(items) => self.eval_logical(items, |t| t.iter().all(|b| *b))?,
+            Expr::Or(items) => self.eval_logical(items, |t| t.iter().any(|b| *b))?,
             Expr::Not(x) => logical(&[self.eval(x)?], |t| !t[0])?,
             Expr::Call(name, args, kwargs) => self.call(name, args, kwargs)?,
         })
+    }
+
+    /// Unwinds left-associative binary chains iteratively so long chains do not recurse O(N) deep
+    /// on the call stack.
+    #[inline(never)]
+    fn eval_binary(&self, op: BinOp, a: &Expr, b: &Expr) -> Result<Val> {
+        let mut chain = vec![(op, b)];
+        let mut cur = a;
+        while let Expr::Binary(op2, a2, b2) = cur {
+            chain.push((*op2, b2));
+            cur = a2;
+        }
+        let mut acc = self.eval(cur)?;
+        for (op, rhs) in chain.into_iter().rev() {
+            let r = self.eval(rhs)?;
+            acc = binary(op, &acc, &r)?;
+        }
+        Ok(acc)
+    }
+
+    #[inline(never)]
+    fn eval_compare(&self, first: &Expr, rest: &[(CmpOp, Expr)]) -> Result<Val> {
+        let mut left = self.eval(first)?;
+        let mut acc: Option<Val> = None;
+        for (op, r) in rest {
+            let right = self.eval(r)?;
+            let c = Val::Arr(compare(*op, &left, &right)?);
+            acc = Some(match acc {
+                None => c,
+                Some(prev) => logical(&[prev, c], |t| t[0] && t[1])?,
+            });
+            left = right;
+        }
+        Ok(acc.expect("at least one comparison"))
+    }
+
+    #[inline(never)]
+    fn eval_logical(&self, items: &[Expr], reduce: fn(&[bool]) -> bool) -> Result<Val> {
+        let vals = items.iter().map(|x| self.eval(x)).collect::<Result<Vec<_>>>()?;
+        logical(&vals, reduce)
     }
 
     fn call(&self, name: &str, args: &[Expr], kwargs: &[(String, Expr)]) -> Result<Val> {
@@ -994,16 +1149,15 @@ impl Evaluator<'_> {
                 nargs(1..=1)?;
                 let a = vals[0].strong()?;
                 let dt = a.dt.float_of();
-                let a = a.cast(dt);
-                let v: Vec<f64> = a
-                    .floats()
-                    .iter()
-                    .map(|x| match dt {
-                        DType::F64 => x.unary(canonical).expect("known function"),
-                        DType::F32 => (*x as f32).unary(canonical).expect("known function") as f64,
-                        _ => f16::from_f32((*x as f32).unary(canonical).expect("known function")).to_f64(),
-                    })
-                    .collect();
+                let a = a.cast_ref(dt);
+                let a = a.floats();
+                let mut v = Vec::with_capacity(a.len());
+                match dt {
+                    DType::F64 => f64::map_unary(canonical, &a, |x| x, |r| r, &mut v),
+                    DType::F32 => f32::map_unary(canonical, &a, |x| x as f32, |r| r as f64, &mut v),
+                    _ => f32::map_unary(canonical, &a, |x| x as f32, |r| f16::from_f32(r).to_f64(), &mut v),
+                }
+                .expect("known function");
                 Ok(Val::scalar(dt, Data::F(v)))
             }
             "floor" | "ceil" | "trunc" | "fix" => {
@@ -1022,7 +1176,7 @@ impl Evaluator<'_> {
                                 .collect(),
                         ),
                     },
-                    _ => a,
+                    _ => a.into_owned(),
                 }))
             }
             "round" => {
@@ -1037,19 +1191,10 @@ impl Evaluator<'_> {
                 let a = vals[0].strong()?;
                 Ok(Val::Arr(match &a.data {
                     Data::F(v) => {
-                        let dt = a.dt;
-                        let r = |x: f64| -> f64 {
-                            if decimals == 0 {
-                                return x.round_ties_even();
-                            }
-                            let f = round_float(10f64.powi(decimals.unsigned_abs() as i32), dt);
-                            let y = if decimals > 0 { round_float(x * f, dt) } else { round_float(x / f, dt) };
-                            let y = y.round_ties_even();
-                            if decimals > 0 { y / f } else { y * f }
-                        };
-                        Arr { dt, data: Data::F(v.iter().map(|x| round_float(r(*x), dt)).collect()) }
+                        let r = Round::new(decimals, a.dt);
+                        Arr { dt: a.dt, data: Data::F(v.iter().map(|x| r.apply(*x)).collect()) }
                     }
-                    _ if decimals >= 0 => a,
+                    _ if decimals >= 0 => a.into_owned(),
                     _ => {
                         let exp = decimals.unsigned_abs();
                         let v = if let Ok(exp_u32) = u32::try_from(exp)
@@ -1060,15 +1205,19 @@ impl Evaluator<'_> {
                                 .map(|&x| {
                                     let q = x.div_euclid(p);
                                     let r = x.rem_euclid(p);
+                                    let half = p / 2;
+                                    let round_up = r > half || (r == half && q.rem_euclid(2) != 0);
                                     let scaled =
-                                        q.checked_add(i128::from(r > p - r)).and_then(|v| v.checked_mul(p)).ok_or_else(int_overflow)?;
+                                        q.checked_add(i128::from(round_up)).and_then(|v| v.checked_mul(p)).ok_or_else(int_overflow)?;
                                     Ok(wrap(scaled, a.dt))
                                 })
                                 .collect::<Result<Vec<_>>>()?
                         } else {
                             vec![0; a.ints().len()]
                         };
-                        Arr { dt: a.dt, data: Data::I(v) }
+                        // Booleans stay booleans (`wrap` gave each as 0 or 1).
+                        let data = if a.dt == DType::Bool { Data::B(v.iter().map(|x| *x != 0).collect()) } else { Data::I(v) };
+                        Arr { dt: a.dt, data }
                     }
                 }))
             }
@@ -1076,7 +1225,7 @@ impl Evaluator<'_> {
                 nargs(1..=1)?;
                 let a = vals[0].strong()?;
                 Ok(Val::Arr(match &a.data {
-                    Data::B(_) => a,
+                    Data::B(_) => a.into_owned(),
                     Data::I(v) => Arr { dt: a.dt, data: Data::I(v.iter().map(|x| wrap(x.abs(), a.dt)).collect()) },
                     Data::F(v) => Arr { dt: a.dt, data: Data::F(v.iter().map(|x| x.abs()).collect()) },
                 }))
@@ -1111,20 +1260,20 @@ impl Evaluator<'_> {
                 nargs(1..=1)?;
                 let v = &vals[0];
                 let a = v.strong()?;
-                let a = if a.dt == DType::Bool { a.cast(DType::I8) } else { a };
+                let a = if a.dt == DType::Bool { Cow::Owned(a.cast(DType::I8)) } else { a };
                 arith(Ibin::Mul, &a, &a, a.dt).map(Val::Arr)
             }
             "negative" => {
                 nargs(1..=1)?;
-                unary_op(UnaryOp::Neg, &Val::Arr(vals[0].strong()?))
+                unary_op(UnaryOp::Neg, &Val::Arr(vals[0].strong()?.into_owned()))
             }
             "positive" => {
                 nargs(1..=1)?;
-                Ok(Val::Arr(vals[0].strong()?))
+                Ok(Val::Arr(vals[0].strong()?.into_owned()))
             }
             "invert" | "bitwise_not" => {
                 nargs(1..=1)?;
-                unary_op(UnaryOp::Invert, &Val::Arr(vals[0].strong()?))
+                unary_op(UnaryOp::Invert, &Val::Arr(vals[0].strong()?.into_owned()))
             }
             "isnan" | "isinf" | "isfinite" | "signbit" => {
                 nargs(1..=1)?;
@@ -1181,7 +1330,8 @@ impl Evaluator<'_> {
                     }
                     v => v.clone(),
                 };
-                let (a, lo, hi) = (vals[0].to(dt, false)?, bound(&vals[1]).to(dt, false)?, bound(&vals[2]).to(dt, false)?);
+                let (lo, hi) = (bound(&vals[1]), bound(&vals[2]));
+                let (a, lo, hi) = (vals[0].to(dt, false)?, lo.to(dt, false)?, hi.to(dt, false)?);
                 let m = arith(Ibin::Max, &a, &lo, dt)?;
                 arith(Ibin::Min, &m, &hi, dt).map(Val::Arr)
             }
@@ -1227,7 +1377,7 @@ impl Evaluator<'_> {
                     _ => BinOp::BitXor,
                 };
                 let (a, b) = if vals[0].is_weak() && vals[1].is_weak() {
-                    (Val::Arr(vals[0].strong()?), Val::Arr(vals[1].strong()?))
+                    (Val::Arr(vals[0].strong()?.into_owned()), Val::Arr(vals[1].strong()?.into_owned()))
                 } else {
                     (vals[0].clone(), vals[1].clone())
                 };
@@ -1253,6 +1403,86 @@ impl Evaluator<'_> {
             }
             _ => Err(Error::InvalidArgument(format!("unknown function '{name}'"))),
         }
+    }
+}
+
+/// NumPy's `round(x, decimals)` of floats of type `dt` (`npy_round` with its scaling), rounded to
+/// the type's precision; the powers of 10 are computed once.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Round {
+    decimals: i128,
+    dt: DType,
+    /// `10^(|decimals| - 300)`, for the decimals above 308.
+    f2: f64,
+    /// `10^|decimals|` in `f64`, and rounded to `dt`.
+    f: f64,
+    f_dt: f64,
+}
+
+impl Round {
+    pub(super) fn new(decimals: i128, dt: DType) -> Self {
+        let abs = decimals.unsigned_abs();
+        let (mut f2, mut f, mut f_dt) = (1.0, 1.0, 1.0);
+        if decimals > 308 && abs <= 325 {
+            f2 = 10f64.powi((abs - 300) as i32);
+        } else if decimals != 0 && abs <= 308 {
+            f = 10f64.powi(abs as i32);
+            f_dt = round_float(f, dt);
+        }
+        Self { decimals, dt, f2, f, f_dt }
+    }
+
+    /// `x` rounded.
+    #[inline]
+    pub(super) fn apply(&self, x: f64) -> f64 {
+        let (decimals, dt) = (self.decimals, self.dt);
+        let r = |x: f64| -> f64 {
+            if !x.is_finite() || decimals == 0 {
+                return x.round_ties_even();
+            }
+            let abs = decimals.unsigned_abs();
+            if decimals > 0 {
+                if abs > 325 {
+                    return x;
+                }
+                if abs > 308 {
+                    let f1 = 1e300;
+                    let f2 = self.f2;
+                    let y = (x * f1) * f2;
+                    if !y.is_finite() {
+                        return x;
+                    }
+                    return (y.round_ties_even() / f2) / f1;
+                }
+                let f_dt = self.f_dt;
+                if f_dt.is_finite() {
+                    let y = round_float(x * f_dt, dt);
+                    if !y.is_finite() {
+                        return x;
+                    }
+                    y.round_ties_even() / f_dt
+                } else {
+                    let f = self.f;
+                    let y = x * f;
+                    if !y.is_finite() {
+                        return x;
+                    }
+                    y.round_ties_even() / f
+                }
+            } else {
+                if abs > 308 {
+                    return 0.0_f64.copysign(x);
+                }
+                let f_dt = self.f_dt;
+                if f_dt.is_finite() {
+                    round_float(x / f_dt, dt).round_ties_even() * f_dt
+                } else {
+                    let f = self.f;
+                    (x / f).round_ties_even() * f
+                }
+            }
+        };
+        round_float(r(x), dt)
     }
 }
 
@@ -1293,6 +1523,7 @@ mod tests {
         let Val::Arr(r) = eval(s, a, b).unwrap() else { panic!("{s}: not an array") };
         assert_eq!(r.dt, dt, "{s}");
         let got: Vec<f64> = r.floats().into_owned();
+        assert_eq!(got.len(), expected.len(), "{s}");
         for (g, e) in got.iter().zip(expected) {
             assert!(g == e || g.is_nan() && e.is_nan(), "{s}: {got:?} != {expected:?}");
         }
@@ -1341,6 +1572,99 @@ mod tests {
         assert_eq!(eval("7 // 2 + pi * 0", &u8a, &u8a).unwrap(), Val::Float(3.0));
     }
 
+    /// `round` of booleans with negative decimals gives booleans held as booleans, which `where`
+    /// can select between (it panicked when they were held as integers).
+    #[test]
+    fn round_of_booleans_with_negative_decimals_stays_boolean() {
+        let a = arr(DType::U8, &[0.0, 7.0]);
+        let Val::Arr(r) = eval("round(A > 0, -1)", &a, &a).unwrap() else { panic!() };
+        assert_eq!(r, Arr { dt: DType::Bool, data: Data::B(vec![false, false]) });
+        let Val::Arr(r) = eval("where(A > 0, round(A > 0, -1), True)", &a, &a).unwrap() else { panic!() };
+        assert_eq!(r, Arr { dt: DType::Bool, data: Data::B(vec![true, false]) });
+    }
+
+    /// Each floating-point function applies its own function, in the precision NumPy uses:
+    /// float64 for float64, float32 for float32, float16 (computed in float32) for 8-bit integers.
+    #[test]
+    fn float_functions_apply_their_function_in_each_precision() {
+        type F = (&'static str, fn(f64) -> f64, fn(f32) -> f32);
+        let cases: [F; 26] = [
+            ("sqrt", f64::sqrt, f32::sqrt),
+            ("exp", f64::exp, f32::exp),
+            ("exp2", f64::exp2, f32::exp2),
+            ("expm1", f64::exp_m1, f32::exp_m1),
+            ("log", f64::ln, f32::ln),
+            ("log10", f64::log10, f32::log10),
+            ("log2", f64::log2, f32::log2),
+            ("log1p", f64::ln_1p, f32::ln_1p),
+            ("sin", f64::sin, f32::sin),
+            ("cos", f64::cos, f32::cos),
+            ("tan", f64::tan, f32::tan),
+            ("arcsin", f64::asin, f32::asin),
+            ("arccos", f64::acos, f32::acos),
+            ("arctan", f64::atan, f32::atan),
+            ("sinh", f64::sinh, f32::sinh),
+            ("cosh", f64::cosh, f32::cosh),
+            ("tanh", f64::tanh, f32::tanh),
+            ("arcsinh", f64::asinh, f32::asinh),
+            ("arccosh", f64::acosh, f32::acosh),
+            ("arctanh", f64::atanh, f32::atanh),
+            ("cbrt", f64::cbrt, f32::cbrt),
+            ("degrees", |x| x * (180.0 / std::f64::consts::PI), |x| x * (180.0 / std::f32::consts::PI)),
+            ("radians", |x| x * (std::f64::consts::PI / 180.0), |x| x * (std::f32::consts::PI / 180.0)),
+            ("rint", f64::round_ties_even, f32::round_ties_even),
+            ("fabs", f64::abs, f32::abs),
+            ("reciprocal", |x| 1.0 / x, |x| 1.0 / x),
+        ];
+        let x = [0.3, 0.75, 2.5, 7.0];
+        let x32: Vec<f64> = x.iter().map(|v| *v as f32 as f64).collect();
+        let small = [0.0, 1.0, 2.0, 7.0];
+        for (name, f, g) in cases {
+            let e = format!("{name}(A)");
+            check(&e, &arr(DType::F64, &x), &arr(DType::F64, &x), DType::F64, &x.map(f));
+            let want32: Vec<f64> = x32.iter().map(|v| g(*v as f32) as f64).collect();
+            check(&e, &arr(DType::F32, &x32), &arr(DType::F32, &x32), DType::F32, &want32);
+            let want16: Vec<f64> = small.iter().map(|v| f16::from_f32(g(*v as f32)).to_f64()).collect();
+            check(&e, &arr(DType::U8, &small), &arr(DType::U8, &small), DType::F16, &want16);
+        }
+    }
+
+    /// Integer arithmetic wraps around and divides as NumPy does at the limits of each type,
+    /// int64 and uint64 included (computed in `i64`, except uint64 in `i128`).
+    #[test]
+    fn integer_arithmetic_wraps_and_divides_at_the_type_limits() {
+        let ints = |dt: DType, v: &[i128]| Val::Arr(Arr { dt, data: Data::I(v.to_vec()) });
+        let exact = |s: &str, a: &Val, b: &Val, dt: DType, expected: &[i128]| {
+            let Val::Arr(r) = eval(s, a, b).unwrap() else { panic!("{s}: not an array") };
+            assert_eq!(r.dt, dt, "{s}");
+            assert_eq!(r.data, Data::I(expected.to_vec()), "{s}");
+        };
+        let (min, max) = (i64::MIN as i128, i64::MAX as i128);
+        let a = ints(DType::I64, &[min, max, -7, 7]);
+        let b = ints(DType::I64, &[-1, 2, 2, -2]);
+        exact("A // B", &a, &b, DType::I64, &[min, max / 2, -4, -4]);
+        exact("A % B", &a, &b, DType::I64, &[0, 1, 1, -1]);
+        exact("fmod(A, B)", &a, &b, DType::I64, &[0, 1, -1, 1]);
+        exact("A * B", &a, &b, DType::I64, &[min, -2, -14, -14]);
+        exact("A + B", &a, &b, DType::I64, &[max, min + 1, -5, 5]);
+        exact("A - B", &a, &b, DType::I64, &[min + 1, max - 2, -9, 9]);
+        exact("A ** 2", &a, &b, DType::I64, &[0, 1, 49, 49]);
+        exact("A // 0", &a, &b, DType::I64, &[0, 0, 0, 0]);
+        exact("minimum(A, B) ^ maximum(A, B)", &a, &b, DType::I64, &[min ^ -1, max ^ 2, -7 ^ 2, 7 ^ -2]);
+        let u = u64::MAX as i128;
+        let a = ints(DType::U64, &[u, 10, u - 1]);
+        let b = ints(DType::U64, &[3, 3, u]);
+        exact("A // B", &a, &b, DType::U64, &[u / 3, 3, 0]);
+        exact("A % B", &a, &b, DType::U64, &[0, 1, u - 1]);
+        exact("A * B", &a, &b, DType::U64, &[u - 2, 30, 2]);
+        exact("A + B", &a, &b, DType::U64, &[2, 13, u - 2]);
+        exact("A ** 3", &a, &b, DType::U64, &[u, 1000, u - 7]);
+        let a = ints(DType::U32, &[u32::MAX as i128, 5]);
+        exact("A * 2", &a, &a, DType::U32, &[u32::MAX as i128 - 1, 10]);
+        exact("A ** 3", &a, &a, DType::U32, &[u32::MAX as i128, 125]);
+        exact("A - 6", &a, &a, DType::U32, &[u32::MAX as i128 - 6, u32::MAX as i128]);
+    }
+
     #[test]
     fn promotion_table() {
         use DType::*;
@@ -1352,5 +1676,29 @@ mod tests {
         assert_eq!(promote(U8, F16), F16);
         assert_eq!(promote(I32, F32), F64);
         assert_eq!(promote(Bool, U16), U16);
+    }
+
+    #[test]
+    fn round_handles_large_decimals_and_integer_ties_to_even() {
+        let f64a = arr(DType::F64, &[1.5, -2.5]);
+        let f32a = arr(DType::F32, &[1.5, -2.5]);
+        let i32a = arr(DType::I32, &[5.0, 15.0, 25.0, 35.0, -5.0, -15.0, -25.0]);
+        // Large positive/negative decimals do not overflow to NaN or truncate u128 to i32.
+        check("round(A, 400)", &f64a, &f64a, DType::F64, &[1.5, -2.5]);
+        check("round(A, -400)", &f64a, &f64a, DType::F64, &[0.0, 0.0]);
+        check("round(A, 3000000000)", &f64a, &f64a, DType::F64, &[1.5, -2.5]);
+        check("round(A, 40)", &f32a, &f32a, DType::F32, &[1.5, -2.5]);
+        check("round(A, -40)", &f32a, &f32a, DType::F32, &[0.0, 0.0]);
+        // Small-magnitude f64 at 309 decimals and coarse F16 rounding above midpoint.
+        let tiny = arr(DType::F64, &[1.25e-309]);
+        let Val::Arr(res) = eval("round(A, 309)", &tiny, &tiny).unwrap() else { panic!() };
+        assert!((res.floats()[0] - 1.0e-309).abs() <= 1e-320, "got {}", res.floats()[0]);
+        let f16a = arr(DType::F16, &[40_000.0, 60_000.0]);
+        check("round(A, -5)", &f16a, &f16a, DType::F16, &[0.0, f64::INFINITY]);
+        // Narrow-float intermediate rounding matches NumPy for in-range scales (f32(2.675) -> 2.68).
+        let f32_tie = arr(DType::F32, &[2.675]);
+        check("round(A, 2)", &f32_tie, &f32_tie, DType::F32, &[2.68f32 as f64]);
+        // Integer negative decimals use ties-to-even, matching NumPy and float round().
+        check("round(A, -1)", &i32a, &i32a, DType::I32, &[0.0, 20.0, 20.0, 40.0, 0.0, -20.0, -20.0]);
     }
 }

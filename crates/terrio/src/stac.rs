@@ -39,11 +39,11 @@ use crate::crs::SpatialRef;
 use crate::formats::{RasterDriver, VectorDriver};
 use crate::info::{Info, InfoOptions, Subdataset};
 use crate::ops::vrt::SourceRead;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Dataset, Error, RasterDataset, Result, VectorDataset};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
+use std::collections::{BTreeMap, HashMap};
 
 /// The most items read by default, as in GDAL's STACIT driver.
 pub const DEFAULT_MAX_ITEMS: usize = 1000;
@@ -105,7 +105,7 @@ fn fetch_as(loc: &str, link: bool) -> Result<(Vec<u8>, String)> {
 /// Preserve provider authentication for relative Azure targets, only while the wire origin
 /// remains the configured store. Rebase same-origin path redirects within that endpoint.
 #[cfg(remote)]
-fn azure_document_location(location: &str, remote: &crate::http::Remote, response: &str) -> Option<String> {
+pub(crate) fn azure_document_location(location: &str, remote: &crate::http::Remote, response: &str) -> Option<String> {
     let rest = location.strip_prefix("az://").or_else(|| location.strip_prefix("/vsiaz/"))?;
     let crate::http::Remote::Url(asked) = remote else { return None };
     let asked = asked.strip_prefix(crate::http::azure_bearer_prefix()).unwrap_or(asked);
@@ -148,6 +148,15 @@ fn fetch_link_document(loc: &str, link: bool) -> Result<(Value, String)> {
 /// Identifies STAC metadata as GDAL 3.13.3's STACIT/STACTA drivers do, including JSONC.
 fn has_stac_marker(bytes: &[u8]) -> bool {
     String::from_utf8_lossy(bytes).contains("\"stac_version\"") || crate::stacta::names_tiled_assets(bytes)
+}
+
+/// Whether a document's text has what STAC metadata needs: its marker, asset templates, or an
+/// escaped ASCII character, which could spell them.
+fn may_hold_stac(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    has_stac_marker(bytes)
+        || text.contains("\"asset_templates\"")
+        || text.match_indices("\\u00").any(|(i, _)| matches!(text.as_bytes().get(i + 4), Some(b'2'..=b'7')))
 }
 
 /// Checks declared asset credentials before any later metadata error can trigger a fallback.
@@ -351,13 +360,9 @@ fn post_request(source: &str) -> Request {
     Request { url: url.to_string(), body: Some(Value::Object(body)), headers: Vec::new() }
 }
 
-/// Whether a location is on the local file system: a local path, or a zip archive held in one.
+/// Whether a location is on the local file system: a local path, or an archive or subfile held in one.
 fn local_backed(loc: &crate::vfs::Location) -> bool {
-    match loc {
-        crate::vfs::Location::Local(_) => true,
-        crate::vfs::Location::Zip { archive, .. } => local_backed(archive),
-        _ => false,
-    }
+    loc.is_local_backed()
 }
 
 /// Whether `href`, resolved from a document at `doc_loc`, names local files although the document
@@ -366,7 +371,12 @@ fn local_backed(loc: &crate::vfs::Location) -> bool {
 /// back to whoever opened it.
 pub(crate) fn names_local_files(doc_loc: &str, href: &str) -> bool {
     let parse = crate::vfs::Location::parse;
-    !local_backed(&parse(doc_loc)) && local_backed(&parse(href))
+    !local_backed(&parse(asset_location(doc_loc))) && local_backed(&parse(asset_location(href)))
+}
+
+/// The backing filename of a supported subdataset selector, or the ordinary asset location.
+fn asset_location(href: &str) -> &str {
+    crate::ops::vrt::subdataset_parts(href).ok().flatten().map_or(href, |(_, file, _)| file)
 }
 
 /// Remote-document provenance retained by deferred raster reads. The original credential
@@ -385,6 +395,19 @@ pub(crate) struct AssetReadPolicy {
 // on another thread must carry the policy explicitly; copying config alone is insufficient.
 thread_local! {
     static ASSET_READ_POLICY: std::cell::RefCell<Option<AssetReadPolicy>> = const { std::cell::RefCell::new(None) };
+    static DOCUMENT_READ_OBSERVER: std::cell::RefCell<Option<AssetReadPolicy>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Observe redirects of caller-selected document transport without granting its contents access.
+pub(crate) struct DocumentReadScope {
+    previous: Option<AssetReadPolicy>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for DocumentReadScope {
+    fn drop(&mut self) {
+        DOCUMENT_READ_OBSERVER.with(|p| *p.borrow_mut() = self.previous.take());
+    }
 }
 
 pub(crate) struct AssetReadScope {
@@ -402,6 +425,37 @@ impl Drop for AssetReadScope {
 impl AssetReadPolicy {
     pub(crate) fn current() -> Option<Self> {
         ASSET_READ_POLICY.with(|p| p.borrow().clone())
+    }
+
+    #[cfg(remote)]
+    pub(crate) fn document_observer() -> Option<Self> {
+        DOCUMENT_READ_OBSERVER.with(|p| p.borrow().clone())
+    }
+
+    /// The caller chose this transport, but every redirect crossing constrains later sources.
+    pub(crate) fn observe_transport(&self) -> DocumentReadScope {
+        let previous = DOCUMENT_READ_OBSERVER.with(|p| p.replace(Some(self.clone())));
+        DocumentReadScope { previous, _thread: std::marker::PhantomData }
+    }
+
+    /// The provenance of a directly selected remote document. Its own transport is chosen by
+    /// the caller; datasets named by its contents must obey the remote asset policy.
+    /// An inherited document keeps its original origin and credential requirements.
+    pub(crate) fn for_document(document: &str) -> Result<Option<Self>> {
+        if Self::current().is_some() {
+            return Self::nested(document);
+        }
+        if local_backed(&crate::vfs::Location::parse(document)) {
+            return Ok(None);
+        }
+        let cloud = cloud_aliases(document);
+        Ok(Some(Self {
+            document: document.to_string(),
+            same_origin_allowed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!(cloud.0 || cloud.1 || cloud.2))),
+            #[cfg(remote)]
+            source: document.to_string(),
+            credentialed: Default::default(),
+        }))
     }
 
     /// A policy for the asset document `document`, credentials already seen as `credentialed`.
@@ -422,7 +476,7 @@ impl AssetReadPolicy {
             Some(Name::Mosaic { source, .. }) => Some(source),
             None => crate::stacta::document_location(href).transpose()?,
         };
-        let href = selected.as_deref().unwrap_or(href);
+        let href = asset_location(selected.as_deref().unwrap_or(href));
         let inherited = Self::current();
         // A nested document must not replace the original catalog's origin and thereby turn
         // a cross-origin authenticated read into a same-origin exemption.
@@ -453,6 +507,12 @@ impl AssetReadPolicy {
             source: href.to_string(),
             credentialed: required,
         }))
+    }
+
+    /// Whether a read under this policy used the user's credentials.
+    #[cfg(all(remote, feature = "zarr"))]
+    pub(crate) fn is_credentialed(&self) -> bool {
+        self.credentialed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn check_consent(&self) -> Result<()> {
@@ -496,8 +556,13 @@ impl AssetReadPolicy {
     #[cfg(remote)]
     pub(crate) fn observe_response(&self, requested: &str, response: &str) {
         if crate::vfs::url_origin(requested) != crate::vfs::url_origin(response) {
-            self.same_origin_allowed.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.observe_cross_origin();
         }
+    }
+
+    #[cfg(remote)]
+    pub(crate) fn observe_cross_origin(&self) {
+        self.same_origin_allowed.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn enter_nested(path: &str) -> Result<Option<AssetReadScope>> {
@@ -542,6 +607,22 @@ impl AssetReadContext {
         });
         Ok(scope)
     }
+
+    /// Runs `f`, a blocking leaf, with the options of the snapshot alone.
+    #[cfg(all(remote, feature = "zarr"))]
+    pub(crate) fn as_opened<T>(&self, f: impl FnOnce() -> T) -> T {
+        crate::config::with_thread_options(self.options.clone(), f)
+    }
+
+    /// Enters the snapshot of an open for a read of the calling thread, whose consent is the one
+    /// that counts.
+    #[cfg(all(remote, feature = "zarr"))]
+    pub(crate) fn enter_for_read(&self) -> Result<AssetReadContextScope> {
+        const CONSENT: &str = "TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS";
+        let mut options = self.options.clone();
+        options.insert(CONSENT.to_string(), Some(crate::config::get(CONSENT).unwrap_or_default()));
+        Self { policy: self.policy.clone(), options }.enter()
+    }
 }
 
 pub(crate) fn with_asset_read<T>(document: &str, href: &str, read: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -573,6 +654,7 @@ pub(crate) fn check_asset_access(doc_loc: &str, href: &str) -> Result<()> {
 }
 
 fn check_asset_access_with_origin(doc_loc: &str, href: &str, same_origin_allowed: bool) -> Result<()> {
+    let href = asset_location(href);
     #[cfg(not(remote))]
     let _ = same_origin_allowed;
     let redact = crate::vsi::listing::redact_url;
@@ -633,7 +715,7 @@ fn check_declared_assets(doc: &Value, location: &str, checked: &mut std::collect
 pub(crate) fn keep_remote_refusal<T>(location: &str, result: Result<T>) -> Result<T> {
     result.map_err(|error| {
         if local_backed(&crate::vfs::Location::parse(location))
-            || matches!(error, Error::InvalidArgument(_) | Error::Http(_))
+            || matches!(error, Error::InvalidArgument(_) | Error::Http(_) | Error::Tls(_))
             || error.is_resource_refusal()
         {
             error
@@ -652,14 +734,8 @@ fn same_http_asset_origin(document: &str, href: &str) -> bool {
     if cloud.0 || cloud.1 || cloud.2 {
         return false;
     }
-    fn backing(location: &crate::vfs::Location) -> &crate::vfs::Location {
-        match location {
-            crate::vfs::Location::Zip { archive, .. } => backing(archive),
-            other => other,
-        }
-    }
     let (document, asset) = (crate::vfs::Location::parse(document), crate::vfs::Location::parse(href));
-    match (backing(&document), backing(&asset)) {
+    match (document.backing(), asset.backing()) {
         (crate::vfs::Location::Url(from), crate::vfs::Location::Url(to)) => {
             #[cfg(remote)]
             let (from, to) = (
@@ -674,8 +750,16 @@ fn same_http_asset_origin(document: &str, href: &str) -> bool {
 
 fn cloud_aliases(href: &str) -> (bool, bool, bool) {
     let mut provider = href;
-    while let Some(rest) = provider.strip_prefix("/vsizip/") {
-        provider = rest.strip_prefix('{').unwrap_or(rest);
+    loop {
+        if let Some(rest) = provider.strip_prefix("/vsizip/") {
+            provider = rest.strip_prefix('{').unwrap_or(rest);
+        } else if let Some((_, target)) = provider.strip_prefix("/vsisubfile/").and_then(|r| r.split_once(',')) {
+            provider = target;
+        } else if let Some(rest) = provider.strip_prefix("/vsicurl/") {
+            provider = rest;
+        } else {
+            break;
+        }
     }
     #[cfg(remote)]
     let marked_azure = provider.starts_with(crate::http::azure_bearer_prefix());
@@ -691,15 +775,10 @@ fn cloud_aliases(href: &str) -> (bool, bool, bool) {
 /// A backing object, including one inside nested zip archives, that would use ambient auth.
 #[cfg(remote)]
 fn asset_uses_credentials_with_origin(doc_loc: &str, href: &str, same_origin_allowed: bool) -> bool {
+    let href = asset_location(href);
     use crate::vfs::Location;
-    fn backing(location: &Location) -> &Location {
-        match location {
-            Location::Zip { archive, .. } => backing(archive),
-            other => other,
-        }
-    }
     let location = Location::parse(href);
-    let object = backing(&location);
+    let object = location.backing();
     let aliases = cloud_aliases(href);
     let s3 = matches!(object, Location::S3 { .. }) || aliases.0;
     let (gs, az) = (aliases.1, aliases.2);
@@ -821,11 +900,18 @@ fn profile_section_has_credentials(path: &std::path::Path, section: Option<&str>
 }
 
 /// An href resolved against the location of the document holding it.
+///
+/// Windows path rules (both separators, drive-letter and `\\server\share` hrefs as absolute paths,
+/// `\data\a.tif` as rooted) apply on Windows, and to a base written in a Windows form (`C:\...`,
+/// `\\server\share\...`, `\\?\...`) wherever it is read. Off Windows, a POSIX base keeps `\` as an
+/// ordinary name character and joins Windows-form hrefs under its own directory. Empty, `.` and
+/// `..` segments of the base collapse as on the filesystem, and `..` never climbs above the base's
+/// root: `/`, a drive, a share or a verbatim volume.
 pub(crate) fn resolve_href(base: &str, href: &str) -> String {
     if href.contains("://") || href.starts_with("/vsi") {
         return href.to_string();
     }
-    if base.contains("://") {
+    if base.contains("://") && !is_windows_drive_path(base) {
         let base_no_q = base.split(['?', '#']).next().unwrap_or(base);
         let (scheme, rest) = base_no_q.split_once("://").unwrap_or(("https", base_no_q));
         let (authority, base_path) = match rest.find('/') {
@@ -874,88 +960,77 @@ pub(crate) fn resolve_href(base: &str, href: &str) -> String {
         } else {
             format!("{scheme}://{authority}/{}{href_tail}", parts.join("/"))
         };
-    } else if href.starts_with('/') || is_windows_drive_path(href) || href.starts_with(r"\\") || std::path::Path::new(href).is_absolute() {
+    }
+    // A query or fragment is dropped from the base; the `?` of a verbatim prefix (`\\?\`) is not one.
+    let base_clean = match base.strip_prefix(r"\\?\") {
+        Some(after) => &base[..4 + after.find(['?', '#']).unwrap_or(after.len())],
+        None => base.split(['?', '#']).next().unwrap_or(base),
+    };
+    // Windows path rules apply on Windows, and to a base written in a Windows form wherever it is
+    // read. A POSIX base read elsewhere keeps `\` as a name character and joins Windows-form hrefs
+    // under its own directory, as before.
+    let windows_base =
+        base_clean.starts_with(r"\\") || is_windows_drive_path(base_clean) || (cfg!(windows) && base_clean.starts_with("//"));
+    let windows_rules = cfg!(windows) || windows_base;
+    if href.starts_with('/')
+        || std::path::Path::new(href).is_absolute()
+        || (windows_rules && (is_windows_drive_path(href) || href.starts_with(r"\\")))
+    {
         return href.to_string();
     }
-    if let Some(after_prefix) = base.strip_prefix(r"\\?\") {
-        let rest = after_prefix.split(['?', '#']).next().unwrap_or(after_prefix);
-        let dir = match rest.rfind(['/', '\\']) {
-            Some(i) => &rest[..i],
-            None => "",
-        };
-        let mut parts: Vec<&str> = if dir.is_empty() { Vec::new() } else { dir.split(['/', '\\']).collect() };
-        let root_len = if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("UNC")) { 3 } else { 1 };
-        for seg in href.split(['/', '\\']) {
-            match seg {
-                "." | "" => {}
-                ".." if parts.len() > root_len && parts.last() != Some(&"..") => {
-                    parts.pop();
-                }
-                ".." if parts.len() <= root_len => {}
-                s => parts.push(s),
-            }
-        }
-        return format!(r"\\?\{}", parts.join(r"\"));
-    }
-    let base_clean = base.split(['?', '#']).next().unwrap_or(base);
-    if let Some(rest) = base_clean.strip_prefix(r"\\") {
-        let dir = match rest.rfind(['/', '\\']) {
-            Some(i) => &rest[..i],
-            None => "",
-        };
-        let mut parts: Vec<&str> = if dir.is_empty() { Vec::new() } else { dir.split(['/', '\\']).collect() };
-        for seg in href.split(['/', '\\']) {
-            match seg {
-                "." | "" => {}
-                ".." if parts.len() > 2 && parts.last() != Some(&"..") => {
-                    parts.pop();
-                }
-                ".." if parts.len() <= 2 => {}
-                s => parts.push(s),
-            }
-        }
-        return format!(r"\\{}", parts.join(r"\"));
-    }
-    let split_backslash = cfg!(windows) || is_windows_drive_path(base_clean);
-    let dir = if split_backslash {
-        match base_clean.rfind(['/', '\\']) {
-            Some(i) => &base_clean[..i],
-            None => "",
-        }
-    } else {
-        match base_clean.rfind('/') {
-            Some(i) => &base_clean[..i],
-            None => "",
-        }
+    let separators: &[char] = if windows_rules { &['/', '\\'] } else { &['/'] };
+    let dir = match base_clean.rfind(separators) {
+        Some(i) => &base_clean[..i],
+        None => "",
     };
-    let mut parts: Vec<&str> = if dir.is_empty() {
-        Vec::new()
-    } else if split_backslash {
-        dir.split(['/', '\\']).collect()
+    // The base's prefix, the rest of its directory, how many leading segments of that rest form
+    // its root (which `..` never leaves), and the separator the result is joined with.
+    let (prefix, rest, root_len, joiner) = if let Some(rest) = dir.strip_prefix(r"\\?\") {
+        // A verbatim path keeps its volume (`\\?\C:`) or its share (`\\?\UNC\server\share`).
+        let unc = rest.split(separators).next().is_some_and(|p| p.eq_ignore_ascii_case("UNC"));
+        (r"\\?\", rest, if unc { 3 } else { 1 }, r"\")
+    } else if let Some(rest) = dir.strip_prefix(r"\\").or_else(|| if windows_base { dir.strip_prefix("//") } else { None }) {
+        // A UNC path keeps its server and share.
+        (r"\\", rest, 2, r"\")
+    } else if is_windows_drive_path(base_clean) {
+        ("", dir, 1, "/")
+    } else if base_clean.starts_with('/') || (windows_rules && base_clean.starts_with('\\')) {
+        // A rooted path without a drive: its root is the leading separator itself.
+        ("/", dir.trim_start_matches(separators), 0, "/")
     } else {
-        dir.split('/').collect()
+        ("", dir, 0, "/")
     };
-    let has_root = is_windows_drive_path(base_clean) || base_clean.starts_with('/');
-    fn apply<'a>(parts: &mut Vec<&'a str>, seg: &'a str, has_root: bool) {
-        match seg {
-            "." | "" => {}
-            ".." if parts.len() > 1 && parts.last() != Some(&"..") => {
-                parts.pop();
-            }
-            ".." if has_root && parts.len() == 1 => {}
-            s => parts.push(s),
+    let mut segments = rest.split(separators);
+    let mut parts: Vec<&str> = segments.by_ref().take(root_len).collect();
+    let root_len = parts.len();
+    // A rooted href without a drive (`\data\a.tif`) starts at the base's root, as Windows resolves it.
+    let href_rooted = windows_rules && href.starts_with('\\');
+    let prefix = if href_rooted && prefix.is_empty() && root_len == 0 { "/" } else { prefix };
+    let clamped = root_len > 0 || prefix == "/";
+    if !href_rooted {
+        // Empty, `.` and `..` segments of the base collapse as they would on the filesystem.
+        for seg in segments {
+            push_segment(&mut parts, seg, root_len, clamped);
         }
     }
-    if split_backslash {
-        for seg in href.split(['/', '\\']) {
-            apply(&mut parts, seg, has_root);
-        }
-    } else {
-        for seg in href.split('/') {
-            apply(&mut parts, seg, has_root);
-        }
+    for seg in href.split(separators) {
+        push_segment(&mut parts, seg, root_len, clamped);
     }
-    parts.join("/")
+    format!("{prefix}{}", parts.join(joiner))
+}
+
+/// Appends one segment of a relative path to `parts`. The first `root_len` segments are never
+/// removed. When the path is `clamped` (it has a root), `..` at the root is dropped; otherwise it
+/// is kept, as in `../a.tif`.
+fn push_segment<'a>(parts: &mut Vec<&'a str>, seg: &'a str, root_len: usize, clamped: bool) {
+    match seg {
+        "." | "" => {}
+        ".." if parts.len() > root_len && parts.last() != Some(&"..") => {
+            parts.pop();
+        }
+        ".." if clamped => {}
+        s => parts.push(s),
+    }
 }
 
 /// Whether `path` starts with a Windows drive prefix such as `C:/` or `C:\`.
@@ -1327,7 +1402,7 @@ fn read_pages(mut doc: Value, mut cur: Request, max_items: usize, out: &mut Item
 }
 
 /// The footprints of items as a vector layer, read as GDAL reads STAC GeoJSON.
-fn footprints(items: &[(Value, String)], name: &str) -> Result<wbvector::Layer> {
+fn footprints(items: &[(Value, String)], name: &str) -> Result<crate::vector::Layer> {
     let features: Vec<&Value> = items.iter().map(|(v, _)| v).collect();
     let fc = json!({"type": "FeatureCollection", "features": features});
     let bytes = serde_json::to_vec(&fc).map_err(bad)?;
@@ -1517,11 +1592,22 @@ struct AssetItem {
 }
 
 impl AssetItem {
-    /// Opens the item's file, its href signed now if it is to be signed.
-    fn open(&self) -> Result<LazyRaster> {
+    /// Opens the item's file, its href signed now if it is to be signed, an eager-only file
+    /// bounded by `eager_budget` when one is given ([`LazyRaster::open_with_eager_budget`]).
+    fn open(&self, eager_budget: Option<&crate::declared::EagerBudget>) -> Result<LazyRaster> {
         check_asset_access(&self.document, &self.href)?;
         let href = if self.sign { signed(self.href.clone())? } else { self.href.clone() };
-        with_asset_read(&self.document, &href, || LazyRaster::open(&href))
+        with_asset_read(&self.document, &href, || match eager_budget {
+            Some(budget) => LazyRaster::open_with_eager_budget(&href, budget),
+            None => LazyRaster::open(&href),
+        })
+    }
+
+    /// [`AssetItem::open`], with the hold of `eager_budget` an eager-only file keeps while open.
+    fn open_held(&self, eager_budget: Option<&crate::declared::EagerBudget>) -> Result<(LazyRaster, Option<crate::declared::EagerHold>)> {
+        let r = self.open(eager_budget)?;
+        let hold = eager_budget.and_then(|budget| budget.hold_for(&r));
+        Ok((r, hold))
     }
 }
 
@@ -1818,13 +1904,64 @@ struct Mosaic {
     geo_transform: [f64; 6],
     data_type: DataType,
     nodata: Option<f64>,
+    /// The budget the eager-only items' files are opened under, carried from
+    /// [`LazyRaster::open_with_eager_budget`]: those open together stay within it.
+    eager_budget: Option<crate::declared::EagerBudget>,
+    /// What each eager item open in `items` holds of `eager_budget`, by index, released when its
+    /// file closes.
+    held: HashMap<usize, crate::declared::EagerHold>,
 }
 
 impl Mosaic {
+    /// Closes item `i`'s file, releasing what it holds of the eager budget.
+    fn close(&mut self, i: usize) {
+        self.items[i].1 = None;
+        self.held.remove(&i);
+        self.open.retain(|j| *j != i);
+    }
+
+    /// Opens the files of the items `batch` (indices into `items`) not yet open under `budget`,
+    /// one at a time, rather than in the batch's parallel reads, so that each eager one is opened
+    /// within what the others leave of the budget and holds its bytes of it while open. One the
+    /// budget refuses closes the open items outside the batch (and the batch's later ones) to make
+    /// room, and is opened again. When it still does not fit beside the batch's earlier eager
+    /// items, the batch ends before it. Returns how many of `batch` are open, at least one.
+    fn open_within_budget(&mut self, batch: &[usize], budget: &crate::declared::EagerBudget) -> Result<usize> {
+        for (k, &i) in batch.iter().enumerate() {
+            if self.items[i].1.is_some() {
+                continue;
+            }
+            let others: Vec<usize> = self.open.iter().copied().filter(|j| !batch[..k].contains(j)).collect();
+            let item = self.items[i].0.clone();
+            let (opened, refused) = crate::declared::EagerBudget::watch_refusals(|| {
+                crate::declared::open_to_keep(
+                    budget,
+                    !others.is_empty(),
+                    || others.iter().for_each(|&j| self.close(j)),
+                    |budget| item.open(Some(budget)),
+                )
+            });
+            match opened {
+                Ok((r, hold)) => {
+                    self.items[i].1 = Some(r);
+                    if let Some(hold) = hold {
+                        self.held.insert(i, hold);
+                    }
+                    self.open.push_back(i);
+                }
+                Err(Error::ResourceLimit(_)) if refused && batch[..k].iter().any(|j| self.held.contains_key(j)) => return Ok(k),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(batch.len())
+    }
+
     /// Reads the items of `jobs` (an item's index and what to read of it, in drawing order) with
     /// `read`, `at_once` at a time, and hands each result to `draw` in that order. A file is
     /// opened at its first read and stays open for the next windows, whether or not its batch
-    /// failed.
+    /// failed. Under an eager budget, a batch's files are opened before its reads, one at a time
+    /// ([`Mosaic::open_within_budget`]), and a batch is cut short where its eager files do not
+    /// fit in the budget together.
     fn read_items<J: Sync, T: Send>(
         &mut self,
         jobs: &[(usize, J)],
@@ -1833,42 +1970,61 @@ impl Mosaic {
         mut draw: impl FnMut(&J, &AssetItem, T) -> Result<()>,
     ) -> Result<()> {
         let at_once = at_once.max(1);
-        for batch in jobs.chunks(at_once) {
-            let slots: Vec<std::sync::Mutex<Option<LazyRaster>>> =
-                batch.iter().map(|(i, _)| std::sync::Mutex::new(self.items[*i].1.take())).collect();
+        let mut start = 0;
+        while start < jobs.len() {
+            let mut end = (start + at_once).min(jobs.len());
+            if let Some(budget) = self.eager_budget.clone() {
+                let indices: Vec<usize> = jobs[start..end].iter().map(|(i, _)| *i).collect();
+                end = start + self.open_within_budget(&indices, &budget)?;
+            }
+            let batch = &jobs[start..end];
+            start = end;
+            type Slot = (Option<LazyRaster>, Option<crate::declared::EagerHold>);
+            let slots: Vec<std::sync::Mutex<Slot>> =
+                batch.iter().map(|(i, _)| std::sync::Mutex::new((self.items[*i].1.take(), self.held.remove(i)))).collect();
             let items = &self.items;
+            let budget = self.eager_budget.as_ref();
             let fetched = crate::par::map_waiting(batch.len(), at_once, |k| {
                 let (i, job) = &batch[k];
                 let item = &items[*i].0;
                 let mut slot = slots[k].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if slot.is_none() {
-                    *slot = Some(item.open()?);
+                let (raster, hold) = &mut *slot;
+                if raster.is_none() {
+                    let (r, h) = item.open_held(budget)?;
+                    (*raster, *hold) = (Some(r), h);
                 }
-                let r = slot.as_mut().ok_or_else(|| bad("unreachable"))?;
+                let r = raster.as_mut().ok_or_else(|| bad("unreachable"))?;
                 match read(job, item, r) {
                     // A signed URL whose token expired since the file was opened: open it again,
-                    // signed anew, and read once more.
+                    // signed anew, and read once more. Closed first, so that it fits again in
+                    // what it held of an eager budget.
                     Err(Error::Http(_)) if item.sign => {
-                        *r = item.open()?;
-                        read(job, item, r)
+                        (*raster, *hold) = (None, None);
+                        let (r, h) = item.open_held(budget)?;
+                        *hold = h;
+                        read(job, item, raster.insert(r))
                     }
                     result => result,
                 }
             });
             for ((i, _), slot) in batch.iter().zip(slots) {
-                self.items[*i].1 = slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (raster, hold) = slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.open.retain(|j| j != i);
-                if self.items[*i].1.is_some() {
+                if raster.is_some() {
                     self.open.push_back(*i);
+                    if let Some(hold) = hold {
+                        self.held.insert(*i, hold);
+                    }
                 }
+                self.items[*i].1 = raster;
             }
             // Beyond the bound, the file read most recently before this batch closes: every window
             // reads its items in the same order, so the earliest read are the next needed, and those
             // kept open stay the same from window to window. Never below a batch.
             while self.open.len() > self.max_open.max(at_once) {
                 let k = self.open.len() - batch.len() - 1;
-                if let Some(j) = self.open.remove(k) {
-                    self.items[j].1 = None;
+                if let Some(&j) = self.open.get(k) {
+                    self.close(j);
                 }
             }
             for ((i, job), value) in batch.iter().zip(fetched?) {
@@ -1960,6 +2116,8 @@ impl WindowSource for Mosaic {
                     width: sw,
                     height: sh,
                     row0: 0,
+                    col0: 0,
+                    stride: sw,
                     src_type: sub.raster.data_type,
                     src_rect: [-(c.src.x as f64), -(c.src.y as f64), item.width as f64, item.height as f64],
                     dst_rect: c.dst_rect,
@@ -2116,7 +2274,13 @@ fn mosaic_band(bands: &Value, raster_bands: &Value, i: usize, count: usize, item
 }
 
 /// Opens the one mosaic of grouped assets (GDAL's `STACITDataset::SetupDataset()`).
-fn open_mosaic(source: &str, groups: Groups, resolution: Option<&str>, kept: &str) -> Result<LazyRaster> {
+fn open_mosaic(
+    source: &str,
+    groups: Groups,
+    resolution: Option<&str>,
+    kept: &str,
+    eager_budget: Option<&crate::declared::EagerBudget>,
+) -> Result<LazyRaster> {
     let group_count: usize = groups.values().flat_map(|a| a.values()).map(|g| g.by_crs.len()).sum();
     if group_count == 0 {
         return Err(bad(format!("no compatible asset found in '{source}'")));
@@ -2167,7 +2331,7 @@ fn open_mosaic(source: &str, groups: Groups, resolution: Option<&str>, kept: &st
     let (w, h) = (w as usize, h as usize);
     // The first item tells the band count, data type and nodata value.
     let first_href = items[0].href.clone();
-    let first = items[0].open()?;
+    let (first, first_hold) = items[0].open_held(eager_budget)?;
     let (bands, data_type, nodata) = (first.band_count(), first.data_type(), first.nodata());
     let first_header = first.header();
     let band_metadata =
@@ -2181,7 +2345,7 @@ fn open_mosaic(source: &str, groups: Groups, resolution: Option<&str>, kept: &st
             metadata.push((format!("BAND_{}_NAME", i + 1), name.to_string()));
         }
     }
-    let raster = wbraster::Raster {
+    let raster = crate::raster::Raster {
         cols: w,
         rows: h,
         bands,
@@ -2198,13 +2362,16 @@ fn open_mosaic(source: &str, groups: Groups, resolution: Option<&str>, kept: &st
     let mut header = RasterDataset::with_driver(raster, RasterDriver::STACIT, nodata.is_some());
     header.band_metadata = band_metadata;
     let mut items: Vec<(AssetItem, Option<LazyRaster>)> = items.into_iter().map(|i| (i, None)).collect();
-    if let Some(slot) = items.iter_mut().find(|(i, _)| i.href == first_href) {
-        slot.1 = Some(first);
+    let first_index = items.iter().position(|(i, _)| i.href == first_href);
+    if let Some(k) = first_index {
+        items[k].1 = Some(first);
     }
     let at_once = items_at_once(items.iter().map(|(i, _)| i.href.as_str()));
-    let open = items.iter().position(|(_, r)| r.is_some()).into_iter().collect();
+    let open = first_index.into_iter().collect();
+    let held = first_index.zip(first_hold).into_iter().collect();
     let geo_transform = [xmin, rx, 0.0, ymax, 0.0, -ry];
-    let mosaic = Mosaic { items, at_once, open, max_open: max_open_items(), geo_transform, data_type, nodata };
+    let eager_budget = eager_budget.cloned();
+    let mosaic = Mosaic { items, at_once, open, max_open: max_open_items(), geo_transform, data_type, nodata, eager_budget, held };
     Ok(LazyRaster::from_source(header, Box::new(mosaic)))
 }
 
@@ -2216,6 +2383,11 @@ pub(crate) fn may_be_stac(path: &str) -> bool {
     // A protocol request owns its response regardless of the endpoint's extension.
     #[cfg(remote)]
     if crate::drivers::vector::wfs::is_feature_request(path) {
+        return false;
+    }
+    // A named VRT owns its bounded, provenance-aware reader even beneath API-like paths.
+    // Explicit STAC selectors are handled separately, before document probing.
+    if crate::dataset::is_vrt_location(path) {
         return false;
     }
     let base = path.split(['?', '#']).next().unwrap_or(path).to_ascii_lowercase();
@@ -2255,8 +2427,14 @@ fn probe(path: &str) -> Option<Result<Probe>> {
     }
     let (bytes, location) = match fetch_document(path) {
         Ok(b) => b,
+        #[cfg(remote)]
+        Err(e) if crate::http::is_over_cap(&e) => return Some(open_over_limit(path, &loc).unwrap_or(Err(e))),
         Err(e) => return Some(Err(e)),
     };
+    // The tree of a large GeoJSON document takes many times its size: none is built to find no STAC.
+    if !loc.is_local() && !may_hold_stac(&bytes) {
+        return Some(open_other(bytes, &loc));
+    }
     match parse_document(&bytes, &location) {
         Ok(v) if crate::stacta::is_stacta(&v) && kind(&v) == Some(Kind::Item) => {
             crate::stacta::Item::parse(&bytes, &location, path).map(|item| Ok(Probe::Stacta(Box::new(item))))
@@ -2270,8 +2448,53 @@ fn probe(path: &str) -> Option<Result<Probe>> {
             Some(Err(Error::InvalidArgument(format!("STAC: invalid remote JSON document; GDAL pointer fallback is disabled ({error})"))))
         }
         _ if loc.is_local() => None,
-        _ => Some(crate::memory::open_bytes(bytes, &loc.file_name()).map(|ds| Probe::Other(Box::new(ds)))),
+        _ => Some(open_other(bytes, &loc)),
     }
+}
+
+/// Opens a remote `.json` or `.geojson` file over the default size limit from a temporary copy, as
+/// GDAL's GeoJSON driver, which has no such limit, opens one of any size. `None`, for the limit to
+/// stand, when an option sets it, or when the first bytes, as many as [`probe`] reads of a local
+/// file, show STAC or no JSON object: a page or an archive under such a name is not copied.
+#[cfg(remote)]
+fn open_over_limit(path: &str, loc: &crate::vfs::Location) -> Option<Result<Probe>> {
+    let name = loc.file_name().to_ascii_lowercase();
+    if crate::http::json_max_size_set().is_some() || !(name.ends_with(".json") || name.ends_with(".geojson")) {
+        return None;
+    }
+    let (head, _) = crate::http::head_and_len(&loc.remote()?, 65536).ok()?;
+    let text = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&head).trim_ascii_start();
+    if !text.starts_with(b"{") || has_stac_marker(&head) {
+        return None;
+    }
+    Some(crate::vfs::resolve(path).and_then(|local| {
+        let open = || {
+            crate::formats::check_allowed(local.as_str(), None)?;
+            // Not `open_native`: it would probe the copy for STAC as a local document, whose links may
+            // lead to local files, and the server may have sent other bytes than those judged above.
+            crate::dataset::open_local(local.as_str(), &crate::VectorOpenOptions::default())
+        };
+        crate::dataset::typed_lists_of(open)
+            .map(|ds| Probe::Other(Box::new(ds)))
+            .map_err(|e| crate::dataset::naming_resolved_dataset(e, path, &local))
+    }))
+}
+
+/// Opens a remote document that is not STAC metadata by its content.
+fn open_other(bytes: Vec<u8>, loc: &crate::vfs::Location) -> Result<Probe> {
+    // Reuse the closed-map XML inspection so long prologs, case variants and
+    // malformed roots cannot spill a remote VRT into the file-enabled GDAL opener.
+    if crate::drivers::vector::citygml::is_xml_prefix(&bytes) {
+        let inspected = crate::drivers::vector::citygml::decode_xml(&bytes)
+            .and_then(|text| crate::catalog::virtual_bytes(text.as_bytes(), &loc.file_name()));
+        match inspected {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(Error::InvalidArgument("STAC: remote VRT content requires a .vrt location".into())),
+            Err(error) if error.is_resource_refusal() => return Err(error),
+            Err(error) => return Err(Error::InvalidArgument(format!("STAC: remote XML document refused ({error})"))),
+        }
+    }
+    crate::memory::open_bytes(bytes, &loc.file_name()).map(|ds| Probe::Other(Box::new(ds)))
 }
 
 /// The footprints layer of a STAC document.
@@ -2342,6 +2565,7 @@ pub(crate) fn open_vector(path: &str, options: &crate::VectorOpenOptions) -> Opt
         result.and_then(|dataset| match dataset {
             Dataset::Vector(mut vector) => {
                 vector.layers = crate::dataset::select_layers(vector.layers, path, options)?;
+                vector.layers = crate::drivers::vector::keep_in_filter(vector.layers, vector.driver, options);
                 vector.layers.iter_mut().for_each(|layer| options.keep_range(layer));
                 Ok(Dataset::Vector(vector))
             }
@@ -2439,13 +2663,22 @@ fn search_request(source: &str, filters: &Filters) -> Request {
 
 /// Opens a `STAC:` asset or `STACIT:` mosaic lazily. `None` when `path` is neither.
 pub(crate) fn open_lazy(path: &str) -> Option<Result<LazyRaster>> {
+    open_lazy_with_eager_budget(path, None)
+}
+
+/// Like [`open_lazy`], forwarding `eager_budget` to a `STAC:` asset and to each item a `STACIT:`
+/// mosaic opens, bounding each eager-only file.
+pub(crate) fn open_lazy_with_eager_budget(path: &str, eager_budget: Option<&crate::declared::EagerBudget>) -> Option<Result<LazyRaster>> {
     if let Some(r) = crate::stacta::open_lazy(path) {
         return Some(r);
     }
     Some(match parse_name(path)? {
-        Name::Asset { item, asset } => {
-            asset_target(&item, &asset).and_then(|(href, item)| with_asset_read(&item, &href, || LazyRaster::open(&href)))
-        }
+        Name::Asset { item, asset } => asset_target(&item, &asset).and_then(|(href, item)| {
+            with_asset_read(&item, &href, || match eager_budget {
+                Some(budget) => LazyRaster::open_with_eager_budget(&href, budget),
+                None => LazyRaster::open(&href),
+            })
+        }),
         Name::Mosaic { source, filters } => (|| {
             filters.check()?;
             let mut request = search_request(&source, &filters);
@@ -2459,7 +2692,7 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<LazyRaster>> {
             }
             let items = load_items_from(doc, &request, max)?;
             let groups = group_assets(&items.items, &filters);
-            open_mosaic(&source, groups, filters.resolution.as_deref(), &filters.kept_options())
+            open_mosaic(&source, groups, filters.resolution.as_deref(), &filters.kept_options(), eager_budget)
         })(),
     })
 }
@@ -2594,6 +2827,8 @@ mod tests {
             geo_transform: [0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
             data_type: DataType::U8,
             nodata: None,
+            eager_budget: None,
+            held: Default::default(),
         };
         let result = mosaic.read(0, Window::new(0, 0, usize::MAX, 2), &[1]);
         assert!(result.is_err_and(|error| error.is_resource_refusal()));
@@ -2631,7 +2866,7 @@ mod tests {
         let mut items = Vec::new();
         for (k, (base, hole)) in [(100, 7), (200, 2), (300, 5), (400, 1)].into_iter().enumerate() {
             let x0 = 500000.0 + 20.0 * k as f64;
-            let cfg = wbraster::RasterConfig {
+            let cfg = crate::raster::RasterConfig {
                 cols: 8,
                 rows: 4,
                 bands: 1,
@@ -2640,11 +2875,11 @@ mod tests {
                 cell_size: 10.0,
                 nodata: 0.0,
                 data_type: DataType::U16,
-                crs: wbraster::CrsInfo::from_epsg(32613),
+                crs: crate::raster::CrsInfo::from_epsg(32613),
                 ..Default::default()
             };
             let values = (0..32).map(|i| if i % 8 == hole { 0.0 } else { (base + i % 8) as f64 }).collect();
-            let raster = wbraster::Raster::from_data_native(cfg, RasterData::from_f64_vec(DataType::U16, values)).unwrap();
+            let raster = crate::raster::Raster::from_data_native(cfg, RasterData::from_f64_vec(DataType::U16, values)).unwrap();
             let path = dir.path().join(format!("{k}.tif")).to_string_lossy().into_owned();
             crate::write_raster_dataset(&RasterDataset::new(raster, true), &path, &Default::default()).unwrap();
             let item = json!({
@@ -2663,10 +2898,20 @@ mod tests {
         sorted.sort_by(|a, b| a.datetime.cmp(&b.datetime));
         let read_kept_open = |at_once: usize, max_open: usize| {
             // The first item open, as `open_mosaic` leaves it: its tiles size the batches.
-            let items = sorted.iter().enumerate().map(|(k, i)| (i.clone(), (k == 0).then(|| i.open().unwrap()))).collect();
+            let items = sorted.iter().enumerate().map(|(k, i)| (i.clone(), (k == 0).then(|| i.open(None).unwrap()))).collect();
             let gt = [500000.0, 10.0, 0.0, 4400000.0, 0.0, -10.0];
             let open = Default::default();
-            let mut m = Mosaic { items, at_once, open, max_open, geo_transform: gt, data_type: DataType::U16, nodata: Some(0.0) };
+            let mut m = Mosaic {
+                items,
+                at_once,
+                open,
+                max_open,
+                geo_transform: gt,
+                data_type: DataType::U16,
+                nodata: Some(0.0),
+                eager_budget: None,
+                held: Default::default(),
+            };
             let v = m.read(0, Window::new(0, 0, 14, 4), &[1]).unwrap().to_f64_vec();
             // Twice: the second read reopens what the first closed.
             assert_eq!(m.read(0, Window::new(0, 0, 14, 4), &[1]).unwrap().to_f64_vec(), v);
@@ -2691,6 +2936,126 @@ mod tests {
         // Fewer files kept open than items: the least recently read close, and the mosaic is the same.
         assert_eq!(read_kept_open(1, 2), one);
         assert_eq!(read_kept_open(3, 2), one);
+    }
+
+    /// A 4 x 4 8-bit grayscale Adam7-interlaced PNG of `value`, which terrio reads eagerly.
+    fn interlaced_png(value: u8) -> Vec<u8> {
+        use std::io::Write;
+        fn chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+            out.extend((data.len() as u32).to_be_bytes());
+            out.extend(kind);
+            out.extend(data);
+            let mut crc = 0xffff_ffffu32;
+            for &b in kind.iter().chain(data) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+                }
+            }
+            out.extend((!crc).to_be_bytes());
+        }
+        // The scanlines of Adam7's passes 1, 4, 5, 6 (two) and 7 (two) of a 4 x 4 image, each
+        // after its filter byte (none).
+        let mut raw = Vec::new();
+        for width in [1, 1, 2, 2, 2, 4, 4] {
+            raw.push(0);
+            raw.extend(std::iter::repeat_n(value, width));
+        }
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&raw).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(b"IHDR", &[0, 0, 0, 4, 0, 0, 0, 4, 8, 0, 0, 0, 1], &mut png);
+        chunk(b"IDAT", &z.finish().unwrap(), &mut png);
+        chunk(b"IEND", &[], &mut png);
+        png
+    }
+
+    /// The eager items a mosaic keeps open together stay within its eager budget: under a budget
+    /// that fits one item, each item read closes the one held before, read one at a time or
+    /// several at once, and the mosaic is the one read without a budget.
+    #[test]
+    fn eager_budget_bounds_the_eager_items_a_mosaic_holds_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut features = Vec::new();
+        for k in 0..4u8 {
+            let path = dir.path().join(format!("{k}.png"));
+            std::fs::write(&path, interlaced_png(10 * (k + 1))).unwrap();
+            let x0 = 500000.0 + 40.0 * f64::from(k);
+            features.push(json!({
+                "type": "Feature", "stac_version": "1.0.0", "id": k.to_string(), "stac_extensions": ["proj"],
+                "properties": {"datetime": format!("2023-07-0{}T00:00:00Z", k + 1), "proj:epsg": 32613,
+                               "proj:shape": [4, 4], "proj:transform": [10.0, 0.0, x0, 0.0, -10.0, 4400000.0]},
+                "assets": {"data": {"href": path.to_string_lossy()}},
+            }));
+        }
+        let doc = dir.path().join("items.json");
+        std::fs::write(&doc, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
+        let name = format!("STACIT:\"{}\":asset=data", doc.display());
+        let first = LazyRaster::open(&dir.path().join("0.png").to_string_lossy()).unwrap();
+        assert!(!first.is_lazy(), "an interlaced PNG is read eagerly");
+        let one = u64::try_from(crate::declared::lazy_declared_bytes(&first)).unwrap();
+        let expected: Vec<f64> = (0..4).flat_map(|_| (1..=4).flat_map(|k| [10.0 * f64::from(k); 4])).collect();
+        let open = |budget: &crate::declared::EagerBudget| open_lazy_with_eager_budget(&name, Some(budget)).unwrap().unwrap();
+        // Room for all: each stays open, holding its bytes until the mosaic closes.
+        let roomy = crate::declared::EagerBudget::new(8 * one, "TEST_BUDGET");
+        let mut r = open(&roomy);
+        assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), expected);
+        assert_eq!(roomy.available(), 4 * one);
+        drop(r);
+        assert_eq!(roomy.available(), 8 * one);
+        // Room for one and a half: each item closes the one held before it, twice over.
+        let tight = crate::declared::EagerBudget::new(one + one / 2, "TEST_BUDGET");
+        let mut r = open(&tight);
+        assert_eq!(tight.available(), one / 2, "the first item is held from the open");
+        for _ in 0..2 {
+            assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), expected);
+            assert_eq!(tight.available(), one / 2);
+        }
+        assert_eq!(tight.peak(), one);
+        drop(r);
+        assert_eq!(tight.available(), one + one / 2);
+        // Several read at once (as remote items are): each batch is cut where its eager items do
+        // not fit together, at two items under room for two and a half.
+        let groups = group_assets(
+            &features.iter().map(|f| (f.clone(), doc.to_string_lossy().into_owned())).collect::<Vec<_>>(),
+            &Filters::default(),
+        );
+        let (_, mut assets) = groups.into_iter().next().unwrap();
+        let (_, group) = assets.pop_first().unwrap();
+        let (_, sorted) = group.by_crs.into_iter().next().unwrap();
+        let pair = crate::declared::EagerBudget::new(2 * one + one / 2, "TEST_BUDGET");
+        let mut m = Mosaic {
+            items: sorted.into_iter().map(|i| (i, None)).collect(),
+            at_once: 3,
+            open: Default::default(),
+            max_open: 100,
+            geo_transform: [500000.0, 10.0, 0.0, 4400000.0, 0.0, -10.0],
+            data_type: DataType::U8,
+            nodata: None,
+            eager_budget: Some(pair.clone()),
+            held: Default::default(),
+        };
+        let read_items = |m: &mut Mosaic| {
+            let jobs: Vec<(usize, ())> = (0..4).map(|i| (i, ())).collect();
+            let mut values = Vec::new();
+            m.read_items(
+                &jobs,
+                3,
+                |_, _, r| r.read(),
+                |_, _, ds| {
+                    values.push(ds.raster.data.to_f64_vec()[0]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            values
+        };
+        assert_eq!(read_items(&mut m), [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(pair.peak(), 2 * one);
+        assert_eq!(pair.available(), one / 2, "the last batch's two items stay open");
+        assert_eq!(m.held.len(), 2);
+        drop(m);
+        assert_eq!(pair.available(), 2 * one + one / 2);
     }
 
     /// Assets without the proj metadata that places them are left out with one warning that
@@ -2864,6 +3229,27 @@ mod tests {
             assert!(seen.lock().unwrap().iter().all(|(request, _)| !request.contains("/private.tif")));
         });
         crate::http::clear_path_specific_options(Some(&format!("{base}/private.tif")));
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn subdataset_sources_check_the_backing_locations_and_credentials() {
+        let document = "https://catalog.example/root.vrt";
+        crate::config::with_options(&[("GDAL_HTTP_HEADERS", ""), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")], || {
+            for prefix in ["NETCDF", "HDF5", "ZARR", "GPKG"] {
+                let remote = format!("{prefix}:\"https://public.example/source.nc\":Band1");
+                let local = format!("{prefix}:\"/private/source.nc\":Band1");
+                assert!(check_asset_access(document, &remote).is_ok(), "public subdatasets must remain readable");
+                assert!(check_asset_access(document, &local).is_err(), "local subdatasets must remain forbidden");
+                let policy = AssetReadPolicy::for_tests(document, false);
+                let _scope = policy.enter().unwrap();
+                assert!(AssetReadPolicy::nested(&remote).unwrap().is_some());
+                crate::config::with_options(&[("GDAL_HTTP_HEADERS", "X-Key: synthetic")], || {
+                    let error = check_asset_access(document, &remote).unwrap_err().to_string();
+                    assert!(error.contains("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS"), "{error}");
+                });
+            }
+        });
     }
 
     #[cfg(remote)]
@@ -3290,6 +3676,26 @@ mod tests {
         );
     }
 
+    /// A TLS failure on a remote document keeps its own variant, like an HTTP failure, instead of
+    /// being rewrapped as a native-reader refusal.
+    #[test]
+    fn remote_tls_failure_keeps_its_variant() {
+        for (error, expected) in [
+            (Error::Http("https://catalog.example/item.json: status 503".into()), "HTTP"),
+            (Error::Tls("certificate expired".into()), "TLS"),
+        ] {
+            let result: Result<()> = keep_remote_refusal("https://catalog.example/item.json", Err(error));
+            let kept = result.unwrap_err();
+            let variant = match &kept {
+                Error::Http(_) => "HTTP",
+                Error::Tls(_) => "TLS",
+                other => panic!("{other}"),
+            };
+            assert_eq!(variant, expected, "{kept}");
+            assert!(!kept.to_string().contains("pointer fallback"), "{kept}");
+        }
+    }
+
     #[test]
     fn remote_refusal_redacts_signed_asset_diagnostics() {
         let error =
@@ -3426,6 +3832,7 @@ mod tests {
                 escaped["assets"]["public"] = json!({"href": format!("{catalog}/public.tif")});
                 let escaped = serde_json::to_string(&escaped).unwrap().replace("stac_version", "\\u0073tac_version");
                 assert!(!has_stac_marker(escaped.as_bytes()));
+                assert!(may_hold_stac(escaped.as_bytes()));
                 assert!(matches!(parse_document(escaped.as_bytes(), &item), Err(Error::InvalidArgument(_))));
                 for asset in ["data", "vsi", "zip"] {
                     let name = format!("STAC:\"{item}\":{asset}");
@@ -3482,7 +3889,13 @@ mod tests {
         crate::config::with_options(
             &[("GDAL_HTTP_HEADERS", "X-Api-Key: test-key"), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")],
             || {
-                for href in ["gs://private/a.tif", "/vsigs/private/a.tif", "/vsizip/{gs://private/a.zip}/a.tif"] {
+                for href in [
+                    "gs://private/a.tif",
+                    "/vsigs/private/a.tif",
+                    "/vsizip/{gs://private/a.zip}/a.tif",
+                    "/vsisubfile/0,gs://private/a.tif",
+                    "/vsisubfile/0,/vsicurl/gs://private/a.tif",
+                ] {
                     assert!(matches!(check_asset_access(doc, href), Err(Error::InvalidArgument(_))), "{href}");
                 }
                 assert!(check_asset_access(doc, "https://catalog.example/a.tif").is_ok());
@@ -3493,7 +3906,13 @@ mod tests {
             crate::config::with_options(
                 &[(key, value), ("AZURE_STORAGE_ACCOUNT", "testaccount"), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")],
                 || {
-                    for href in ["az://private/a.tif", "/vsiaz/private/a.tif", "/vsizip/{az://private/a.zip}/a.tif"] {
+                    for href in [
+                        "az://private/a.tif",
+                        "/vsiaz/private/a.tif",
+                        "/vsizip/{az://private/a.zip}/a.tif",
+                        "/vsisubfile/0,az://private/a.tif",
+                        "/vsisubfile/0,/vsicurl/az://private/a.tif",
+                    ] {
                         assert!(matches!(check_asset_access(doc, href), Err(Error::InvalidArgument(_))), "{href}");
                         crate::config::with_options(&[("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "YES")], || {
                             assert!(check_asset_access(doc, href).is_ok());
@@ -3601,6 +4020,107 @@ mod tests {
         assert!(parse_document(&stac, "https://catalog.example/item.json").is_ok());
     }
 
+    /// A remote document's features are filtered before their range is taken, as a local file's are.
+    #[cfg(remote)]
+    #[test]
+    fn remote_geojson_and_stac_keep_the_spatial_filter() {
+        let feature = |x: i32, extra: &str| {
+            format!(r#"{{"type":"Feature",{extra}"geometry":{{"type":"Point","coordinates":[{x},0]}},"properties":{{"x":{x}}}}}"#)
+        };
+        let collection = |extra: &str| {
+            let features: Vec<String> = (0..10).map(|x| feature(x, extra)).collect();
+            format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for extra in ["", r#""stac_version":"1.0.0","id":"i","assets":{},"links":[],"#] {
+            let local = dir.path().join("points.geojson");
+            std::fs::write(&local, collection(extra)).unwrap();
+            let (server, _) = crate::http::test_server(collection(extra).into_bytes());
+            for path in [local.to_str().unwrap().to_string(), format!("{server}/points.geojson")] {
+                for (skip_features, max_features, expected) in
+                    [(0, None, vec![4.0, 5.0, 6.0, 7.0]), (1, Some(2), vec![5.0, 6.0]), (0, Some(1), vec![4.0])]
+                {
+                    let spatial_filter = Some((4.0, -1.0, 7.0, 1.0));
+                    let options = crate::VectorOpenOptions { spatial_filter, skip_features, max_features, ..Default::default() };
+                    let read = crate::open_vector(&path, &options).unwrap();
+                    let kept: Vec<f64> =
+                        read.layers[0].features.iter().map(|f| f.geometry.as_ref().unwrap().bbox().unwrap().min_x).collect();
+                    assert_eq!(kept, expected, "{path} {extra} {skip_features} {max_features:?}");
+                }
+            }
+        }
+    }
+
+    /// An ordinary document over the default limit opens; the limit stands for STAC, for what is
+    /// no JSON object, and when an option sets it.
+    #[cfg(remote)]
+    #[test]
+    fn remote_geojson_over_the_default_limit_opens_and_stac_does_not() {
+        let document = |start: &str| {
+            let mut bytes = start.as_bytes().to_vec();
+            bytes.resize(bytes.len() + (100 << 20), b' ');
+            bytes.extend_from_slice(
+                br#""features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"l":[1,2]}}]}"#,
+            );
+            bytes
+        };
+        let (server, _) = crate::http::test_server(document(r#"{"type":"FeatureCollection","#));
+        let path = format!("{server}/points.geojson?token=secret");
+        let small = br#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"l":[1,2]}}]}"#;
+        let (small_server, _) = crate::http::test_server(small.to_vec());
+        let expected = crate::open_vector(&format!("{small_server}/points.geojson?token=secret"), &Default::default()).unwrap();
+        let read = crate::open_vector(&path, &Default::default()).unwrap();
+        assert_eq!(format!("{read:?}"), format!("{expected:?}"));
+        assert_eq!(crate::list_layers(&path).unwrap(), ["points"]);
+        for option in ["TERRIO_JSON_MAX_SIZE", "CPL_JSON_MAX_SIZE"] {
+            crate::config::with_options(&[(option, "100MB")], || {
+                assert!(crate::http::is_over_cap(&crate::open_vector(&path, &Default::default()).unwrap_err()));
+            });
+        }
+        for start in [r#"{"type":"FeatureCollection","stac_version":"1.0.0","#, "<VRTDataset>", "<!DOCTYPE html>", "PK", ""] {
+            let (server, seen) = crate::http::test_server(document(start));
+            let error = crate::open_vector(&format!("{server}/items.json"), &Default::default()).unwrap_err();
+            assert!(crate::http::is_over_cap(&error), "{error}");
+            // Refused by its first bytes, not once it is copied.
+            let last = |range: &Option<String>| range.as_deref()?.rsplit_once('-')?.1.parse::<u64>().ok();
+            assert!(seen.lock().unwrap().iter().all(|range| last(range).is_some_and(|end| end < 1 << 20)), "{start}");
+        }
+        // An error of the copy names the file at its URL, without the query.
+        let (server, _) = crate::http::test_server(document("{"));
+        let error = crate::open_vector(&format!("{server}/points.geojson?token=secret"), &Default::default()).unwrap_err().to_string();
+        let local = std::env::temp_dir().to_string_lossy().into_owned();
+        assert!(error.contains(&format!("{server}/points.geojson")) && !error.contains("secret") && !error.contains(&local), "{error}");
+    }
+
+    /// A server that shows an ordinary document and then sends a STAC catalog linking to a local
+    /// file does not have that file read.
+    #[cfg(remote)]
+    #[test]
+    fn a_copy_over_the_limit_is_not_probed_as_a_local_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private.json");
+        let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "private-item", "assets": {}, "links": [],
+            "geometry": {"type": "Point", "coordinates": [1, 2]}, "properties": {"datetime": null, "note": "private-note"}});
+        std::fs::write(&private, item.to_string()).unwrap();
+        let mut shown = br#"{"type":"FeatureCollection","#.to_vec();
+        shown.resize(100 << 20, b' ');
+        shown.extend_from_slice(br#""features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{}}]}"#);
+        let mut sent = shown.clone();
+        let catalog = json!([{"rel": "item", "href": private.to_str().unwrap()}]);
+        let catalog = format!(r#""type":"Catalog","stac_version":"1.0.0","id":"c","description":"d","links":{catalog},"#);
+        sent[20_000..20_000 + catalog.len()].copy_from_slice(catalog.as_bytes());
+        let (server, _) = crate::http::test_server_swapping(shown, sent);
+        let path = format!("{server}/points.geojson");
+        let opened = [
+            format!("{:?}", crate::open_vector(&path, &Default::default())),
+            format!("{:?}", crate::open(&path)),
+            format!("{:?}", crate::list_layers(&path)),
+        ];
+        assert!(opened.iter().all(|opened| !opened.contains("private-item") && !opened.contains("private-note")), "{opened:?}");
+        // The catalog is read as the plain document it is.
+        assert!(opened[0].contains("stac_version"), "{opened:?}");
+    }
+
     /// Ordinary JSON retains its native error and does not acquire STAC credential policy.
     #[cfg(remote)]
     #[test]
@@ -3622,6 +4142,40 @@ mod tests {
             ],
             || assert!(super::open(&format!("{server}/data.json")).unwrap().is_ok()),
         );
+    }
+
+    /// Uninspectable XML cannot establish that an opaque byte fallback is safe.
+    #[cfg(remote)]
+    #[test]
+    fn remote_non_stac_xml_refuses_unknown_or_malformed_encodings() {
+        for bytes in
+            [br#"<?xml version="1.0" encoding="unknown-encoding"?><kml/>"#.as_slice(), b"\xff\xfe<\0k\0m\0l\0/\0>\0\x00".as_slice()]
+        {
+            let (server, _) = crate::http::test_server(bytes.to_vec());
+            let error = super::open(&format!("{server}/collections/points.json")).unwrap().map(|_| ()).unwrap_err();
+            assert!(matches!(error, Error::InvalidArgument(_)), "{error}");
+            assert!(error.to_string().contains("remote XML document refused"), "{error}");
+        }
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn remote_non_stac_xml_keeps_supported_utf16_readers() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document><Placemark><Point><coordinates>1,2,0</coordinates></Point></Placemark></Document></kml>"#;
+        for little in [true, false] {
+            let mut bytes = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
+            bytes.extend(xml.encode_utf16().flat_map(|unit| if little { unit.to_le_bytes() } else { unit.to_be_bytes() }));
+            let (server, _) = crate::http::test_server(bytes);
+            let Dataset::Vector(vector) = crate::open(&format!("{server}/collections/points.kml")).unwrap() else {
+                panic!("expected vector data")
+            };
+            assert_eq!(vector.layers[0].features.len(), 1);
+            let json = crate::drivers::vector::geojson::to_string(&vector.layers[0], &Default::default()).unwrap();
+            let json: Value = serde_json::from_str(&json).unwrap();
+            let point = &json["features"][0]["geometry"]["coordinates"];
+            assert_eq!(point[0].as_f64(), Some(1.0));
+            assert_eq!(point[1].as_f64(), Some(2.0));
+        }
     }
 
     #[cfg(remote)]
@@ -4384,6 +4938,68 @@ mod tests {
         assert_eq!(resolve_href(r"\\server\share\unit\out\c.vrt", "../library/a.tif"), r"\\server\share\unit\library\a.tif");
         assert_eq!(resolve_href(r"\\server\share\out\c.vrt", "../../outside.tif"), r"\\server\share\outside.tif");
         assert_eq!(resolve_href(r"C:/runs/unit\c.vrt", r"D:\other\a.tif"), r"D:\other\a.tif");
+        // Empty and `.` segments of the base are not directories for `..` to leave.
+        assert_eq!(resolve_href(r"C:\runs\unit\out\\c.vrt", "../library/a.tif"), "C:/runs/unit/library/a.tif");
+        assert_eq!(resolve_href(r"C:\runs\.\out\c.vrt", "../../a.tif"), "C:/a.tif");
+        // A rooted href without a drive is relative to the root of the base's drive.
+        assert_eq!(resolve_href(r"C:/runs/unit\c.vrt", r"\data\a.tif"), "C:/data/a.tif");
+        assert_eq!(resolve_href(r"C:/runs/c.vrt", r"\..\..\x.tif"), "C:/x.tif");
+        // `..` inside the base collapses before the href is applied.
+        assert_eq!(resolve_href(r"C:\runs\a\..\b\c.vrt", "../../x.tif"), "C:/x.tif");
+        // A drive followed by two slashes is a path, not a URL.
+        assert_eq!(resolve_href(r"C://runs//unit\out\c.vrt", "a.tif"), "C:/runs/unit/out/a.tif");
+        assert_eq!(resolve_href("C://runs//out//c.vrt", "../../../a.tif"), "C:/a.tif");
+    }
+
+    #[test]
+    fn resolve_href_starts_rooted_hrefs_at_the_share_or_verbatim_volume() {
+        assert_eq!(resolve_href(r"\\server\share\unit\c.vrt", r"\data\a.tif"), r"\\server\share\data\a.tif");
+        assert_eq!(resolve_href(r"\\?\C:\runs\c.vrt", r"\data\a.tif"), r"\\?\C:\data\a.tif");
+        assert_eq!(resolve_href(r"\\?\UNC\server\share\unit\c.vrt", r"\data\a.tif"), r"\\?\UNC\server\share\data\a.tif");
+    }
+
+    #[test]
+    fn resolve_href_skips_dot_and_empty_segments_of_verbatim_bases() {
+        assert_eq!(resolve_href(r"\\?\C:\runs\.\out\c.vrt", "../../a.tif"), r"\\?\C:\a.tif");
+        assert_eq!(resolve_href(r"\\?\C:\runs\\out\c.vrt", "../../a.tif"), r"\\?\C:\a.tif");
+    }
+
+    #[test]
+    fn resolve_href_leaves_the_only_directory_of_a_relative_base() {
+        assert_eq!(resolve_href("out/c.vrt", "../x.tif"), "x.tif");
+        assert_eq!(resolve_href("out/c.vrt", "../../x.tif"), "../x.tif");
+        assert_eq!(resolve_href("../c.vrt", "../x.tif"), "../../x.tif");
+    }
+
+    #[test]
+    fn resolve_href_stays_under_the_root_of_a_rooted_base() {
+        assert_eq!(resolve_href("/c.vrt", "../x.tif"), "/x.tif");
+        assert_eq!(resolve_href("/c.vrt", "../../x.tif"), "/x.tif");
+        assert_eq!(resolve_href("/tmp/c.vrt", "../../x.tif"), "/x.tif");
+        assert_eq!(resolve_href("/tmp//dir/./c.vrt", "../a.tif"), "/tmp/a.tif");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_href_treats_drive_less_rooted_paths_as_rooted_on_windows() {
+        assert_eq!(resolve_href(r"\runs\c.vrt", "../x.tif"), "/x.tif");
+        assert_eq!(resolve_href(r"\runs\c.vrt", "../../x.tif"), "/x.tif");
+        assert_eq!(resolve_href("out/c.vrt", r"\data\a.tif"), "/data/a.tif");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resolve_href_keeps_windows_form_hrefs_under_a_posix_base() {
+        assert_eq!(resolve_href("/tmp/doc/c.vrt", "C:/a.tif"), "/tmp/doc/C:/a.tif");
+        assert_eq!(resolve_href("/tmp/doc/c.vrt", r"\\server\share\a.tif"), r"/tmp/doc/\\server\share\a.tif");
+        assert_eq!(resolve_href("/tmp/doc/c.vrt", r"\data\a.tif"), r"/tmp/doc/\data\a.tif");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_href_clamps_forward_slash_unc_bases_at_the_share() {
+        assert_eq!(resolve_href("//server/share/out/c.vrt", "../../x.tif"), r"\\server\share\x.tif");
+        assert_eq!(resolve_href("//server/share/unit/out/c.vrt", "../library/a.tif"), r"\\server\share\unit\library\a.tif");
     }
 
     #[cfg(not(windows))]

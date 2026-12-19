@@ -6,9 +6,14 @@ use std::collections::HashMap;
 pub(crate) struct MdSource {
     array: Array,
     _mount: Option<std::sync::Arc<crate::memfs::Mount>>,
+    redaction: Option<std::sync::Arc<LocalRedaction>>,
 }
 impl MdSource {
     pub(crate) fn read(&self, selection: &[crate::multidim::Selection]) -> Result<Vec<u8>> {
+        self.read_inner(selection).map_err(|e| redact_local_error(&self.redaction, e))
+    }
+
+    fn read_inner(&self, selection: &[crate::multidim::Selection]) -> Result<Vec<u8>> {
         let start: Vec<_> = selection.iter().map(|s| s.start).collect();
         let counts: Vec<_> = selection.iter().map(|s| s.count).collect();
         if selection.iter().all(|s| s.step == 1) {
@@ -73,7 +78,7 @@ impl MdSource {
 pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mount>>) -> Result<crate::multidim::Dataset> {
     use crate::multidim::{ArrayInfo, Dimension, Group, Source};
     let (store, selected) = parse_name(name).unwrap_or_else(|| (name.to_string(), None));
-    let node = open_name(&store, selected.as_deref())?;
+    let (node, redaction) = open_name(&store, selected.as_deref())?;
     fn unsupported(node: &Node, path: String, reason: Error) -> Result<crate::multidim::UnsupportedArray> {
         let metadata = node.json(".zarray")?.or(node.json("zarr.json")?).unwrap_or(Value::Null);
         let dtype = metadata.get("dtype").or(metadata.get("data_type")).cloned().unwrap_or(Value::Null);
@@ -89,7 +94,13 @@ pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mou
             .unwrap_or_default();
         Ok(crate::multidim::UnsupportedArray { path, data_type: format!("{dtype}: {reason}"), shape })
     }
-    fn visit(node: &Node, p: &str, mount: &Option<std::sync::Arc<crate::memfs::Mount>>, depth: usize) -> Result<Group> {
+    fn visit(
+        node: &Node,
+        p: &str,
+        mount: &Option<std::sync::Arc<crate::memfs::Mount>>,
+        redaction: &Option<std::sync::Arc<LocalRedaction>>,
+        depth: usize,
+    ) -> Result<Group> {
         if depth > 64 {
             return Err(bad("multidimensional group nesting exceeds 64"));
         }
@@ -116,7 +127,7 @@ pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mou
                 match read_array_opt(&child) {
                     Ok(Some(array)) => arrays.push((name, array)),
                     Ok(None) if is_group(&child) => {
-                        group.groups.push(visit(&child, &format!("{}/{}", p.trim_end_matches('/'), name), mount, depth + 1)?)
+                        group.groups.push(visit(&child, &format!("{}/{}", p.trim_end_matches('/'), name), mount, redaction, depth + 1)?)
                     }
                     Ok(None) => {}
                     Err(e @ Error::Unsupported(_)) => {
@@ -184,7 +195,7 @@ pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mou
             };
             group.arrays.push(crate::multidim::Array {
                 info,
-                source: Source::Zarr(std::sync::Arc::new(MdSource { array: a, _mount: mount.clone() })),
+                source: Source::Zarr(std::sync::Arc::new(MdSource { array: a, _mount: mount.clone(), redaction: redaction.clone() })),
                 attribute_types,
             });
         }
@@ -231,7 +242,7 @@ pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mou
     fn dimension_scope_exists(g: &Group, d: &Dimension) -> bool {
         d.path == format!("{}/{}", g.path.trim_end_matches('/'), d.name) || g.groups.iter().any(|g| dimension_scope_exists(g, d))
     }
-    let mut root = visit(&node, "/", &mount, 0)?;
+    let mut root = visit(&node, "/", &mount, &redaction, 0).map_err(|e| redact_local_error(&redaction, e))?;
     crate::multidim::resolve_coordinates(&mut root);
     // A selected subgroup/array may legitimately refer to dimensions and indexing
     // variables outside that subset. Full stores must resolve every declaration.
@@ -293,7 +304,13 @@ pub(crate) fn md_write(dataset: &crate::multidim::Dataset, destination: &str) ->
     #[cfg(target_family = "wasm")]
     let output_root = root;
     let mut metadata = serde_json::Map::new();
-    fn group(g: &crate::multidim::Group, root: &Path, metadata: &mut serde_json::Map<String, Value>) -> Result<()> {
+    let names = dataset.root.array_paths_recursive().into_iter().map(str::to_owned).collect();
+    fn group(
+        g: &crate::multidim::Group,
+        root: &Path,
+        metadata: &mut serde_json::Map<String, Value>,
+        names: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         let prefix = g.path.trim_matches('/');
         let directory = root.join(prefix);
         let mut group_attributes = g.attributes.clone();
@@ -302,7 +319,7 @@ pub(crate) fn md_write(dataset: &crate::multidim::Dataset, destination: &str) ->
         }
         group_attributes["_terrio_attribute_types"] = crate::multidim::attribute_type_metadata(&g.attribute_types);
         group_attributes["_terrio_dimensions"] = serde_json::to_value(&g.dimensions).map_err(|e| bad(e.to_string()))?;
-        write_group(&directory, &group_attributes, Version::V2, metadata, prefix)?;
+        write_group(&Destination::Local(directory), &group_attributes, Version::V2, metadata, prefix)?;
         for array in &g.arrays {
             let shape = array.shape();
             let chunks = array.info.chunks.clone().unwrap_or_else(|| crate::multidim::write::default_chunks(&shape, array.info.data_type));
@@ -313,7 +330,15 @@ pub(crate) fn md_write(dataset: &crate::multidim::Dataset, destination: &str) ->
             if !attrs.is_object() {
                 attrs = json!({});
             }
-            attrs["_terrio_attribute_types"] = crate::multidim::attribute_type_metadata(&array.attribute_types);
+            if let Some(coordinates) = crate::multidim::write::coordinate_attribute(&array.info, names)? {
+                attrs["coordinates"] = Value::String(coordinates);
+            }
+            // `_FillValue` is written in the array's type, as for netCDF, whatever type it was read with.
+            let mut attribute_types = array.attribute_types.clone();
+            if let Some(fill_type) = attribute_types.numeric.get_mut("_FillValue") {
+                *fill_type = array.info.data_type;
+            }
+            attrs["_terrio_attribute_types"] = crate::multidim::attribute_type_metadata(&attribute_types);
             attrs["_terrio_dimensions"] = serde_json::to_value(&array.info.dimensions).map_err(|e| bad(e.to_string()))?;
             attrs["_ARRAY_DIMENSIONS"] = Value::Array(array.info.dimensions.iter().map(|d| Value::String(d.name.clone())).collect());
             let fill = attrs.get("_FillValue").cloned().unwrap_or(Value::Null);
@@ -347,11 +372,11 @@ pub(crate) fn md_write(dataset: &crate::multidim::Dataset, destination: &str) ->
             }
         }
         for child in &g.groups {
-            group(child, root, metadata)?;
+            group(child, root, metadata, names)?;
         }
         Ok(())
     }
-    group(&dataset.root, output_root, &mut metadata)?;
+    group(&dataset.root, output_root, &mut metadata, &names)?;
     crate::memfs::write(
         &output_root.join(".zmetadata"),
         serde_json::to_vec(&json!({"zarr_consolidated_format":1,"metadata":metadata})).map_err(|e| bad(e.to_string()))?,

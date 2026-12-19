@@ -1114,7 +1114,7 @@ where
     groups.flush()?;
     let geo = geo_metadata(&plan, options, types, extent).to_string();
     let mut schema_metadata = plan.schema.metadata().clone();
-    schema_metadata.insert("geo".into(), geo.clone());
+    schema_metadata.insert("geo", geo.clone());
     let mut writer = groups.writer;
     writer.append_key_value_metadata(KeyValue::new(
         parquet::arrow::ARROW_SCHEMA_META_KEY.into(),

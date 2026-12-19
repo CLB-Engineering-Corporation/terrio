@@ -24,8 +24,8 @@
 
 use crate::crs::SpatialRef;
 use crate::formats::VectorDriver;
+use crate::vector::{FieldType, GeometryType, Layer};
 use crate::{Error, Result};
-use wbvector::{GeometryType, Layer};
 
 // ------------------------------------------------------------------------------------------------
 // Layer names
@@ -510,7 +510,7 @@ pub fn edit_layers(layers: &mut [Layer], o: &EditOptions) -> Result<()> {
             }
             // A field named fid would give the feature ids of GeoPackage outputs.
             if let Some(i) = l.schema.fields().iter().position(|f| f.name.eq_ignore_ascii_case("fid")) {
-                let mut schema = wbvector::Schema::new();
+                let mut schema = crate::vector::Schema::new();
                 for (k, f) in l.schema.fields().iter().enumerate() {
                     if k != i {
                         schema.add_field(f.clone());
@@ -634,7 +634,7 @@ pub fn read_gpkg_metadata(path: &str) -> Result<GpkgMetadata> {
         crate::formats::check_driver_allowed("GPKG", path, crate::formats::Kind::Vector)?;
         use crate::drivers::vector::gpkg_edit as ge;
         let default = |md: ge::Metadata| md.into_iter().find(|(dom, _)| dom.is_empty()).map(|(_, i)| i).unwrap_or_default();
-        return ge::modify_bytes(std::fs::read(path)?, |d| {
+        return ge::modify_bytes(crate::drivers::sqlite_edit::read_consistent(std::path::Path::new(path))?, |d| {
             let names = ge::layer_names(d);
             Ok((default(ge::metadata(d, None)), names.iter().map(|n| (n.clone(), default(ge::metadata(d, Some(n))))).collect()))
         })
@@ -707,9 +707,17 @@ pub(crate) enum KeyValue {
     Text(String),
 }
 
+/// JSON fields use the same stored text as ordinary string keys.
+pub(crate) fn key_field_type(field_type: FieldType) -> FieldType {
+    match field_type {
+        FieldType::Json => FieldType::Text,
+        _ => field_type,
+    }
+}
+
 /// The key of a field value (`None` for null values and other types).
-pub(crate) fn key_of_field(v: &wbvector::FieldValue) -> Option<KeyValue> {
-    use wbvector::FieldValue as V;
+pub(crate) fn key_of_field(v: &crate::vector::FieldValue) -> Option<KeyValue> {
+    use crate::vector::FieldValue as V;
     Some(match v {
         V::Integer(i) => KeyValue::Int(*i),
         V::Boolean(b) => KeyValue::Int(i64::from(*b)),
@@ -749,7 +757,8 @@ pub fn update_layer(dst: &mut Layer, src: &Layer, o: &UpdateOptions) -> Result<U
             .iter()
             .position(|f| f.name.eq_ignore_ascii_case(k))
             .ok_or_else(|| Error::InvalidArgument(format!("cannot find field '{k}' in input layer")))?;
-        if !matches!(sf[si].field_type, wbvector::FieldType::Integer | wbvector::FieldType::Float | wbvector::FieldType::Text) {
+        let source_type = key_field_type(sf[si].field_type);
+        if !matches!(source_type, FieldType::Integer | FieldType::Float | FieldType::Text) {
             return Err(Error::Unsupported(format!(
                 "type of field '{k}' is not one of those supported for a key field: String, Integer, Integer64, Real"
             )));
@@ -758,7 +767,7 @@ pub fn update_layer(dst: &mut Layer, src: &Layer, o: &UpdateOptions) -> Result<U
             .iter()
             .position(|f| f.name.eq_ignore_ascii_case(k))
             .ok_or_else(|| Error::InvalidArgument(format!("cannot find field '{k}' in output layer")))?;
-        if df[di].field_type != sf[si].field_type {
+        if key_field_type(df[di].field_type) != source_type {
             return Err(Error::Unsupported(format!("type of field '{k}' is not the same in input and output layers")));
         }
         keys.push((si, di));
@@ -789,14 +798,14 @@ pub fn update_layer(dst: &mut Layer, src: &Layer, o: &UpdateOptions) -> Result<U
                 _ => None,
             }
         };
-        let values = |base: &[wbvector::FieldValue]| -> Vec<wbvector::FieldValue> {
+        let values = |base: &[crate::vector::FieldValue]| -> Vec<crate::vector::FieldValue> {
             let mut v = base.to_vec();
-            v.resize(df.len(), wbvector::FieldValue::Null);
+            v.resize(df.len(), crate::vector::FieldValue::Null);
             for (i, m) in map.iter().enumerate() {
                 if let Some(si) = m {
                     v[i] = match f.attributes.get(*si) {
                         Some(x) => crate::ops::vector_schema::convert_value(x, &sf[*si], src_types[*si], dst_types[i]),
-                        None => wbvector::FieldValue::Null,
+                        None => crate::vector::FieldValue::Null,
                     };
                 }
             }
@@ -815,7 +824,7 @@ pub fn update_layer(dst: &mut Layer, src: &Layer, o: &UpdateOptions) -> Result<U
             }
             None if o.mode != UpdateMode::UpdateOnly => {
                 let attrs = values(&[]);
-                appended.push(wbvector::Feature { fid: next, geometry: f.geometry.clone(), attributes: attrs });
+                appended.push(crate::vector::Feature { fid: next, geometry: f.geometry.clone(), attributes: attrs });
                 next += 1;
                 counts.appended += 1;
             }
@@ -829,11 +838,11 @@ pub fn update_layer(dst: &mut Layer, src: &Layer, o: &UpdateOptions) -> Result<U
 
 /// Updates an existing dataset from the layer of an input, as `gdal vector update` does: each
 /// input feature is matched with the output feature of the same feature id, or of the same
-/// values of the `key` fields (String, Integer or Real fields of the same type in both
-/// layers; features with a null key match nothing and are appended unless update-only; a key matching several features matches
-/// none). Matched features take the input's geometry and the values of the fields both layers
-/// have (fields only the output has are kept, those only the input has are not added);
-/// unmatched features are appended with new feature ids. `mode` keeps only updates or only
+/// values of the `key` fields (String, Integer or Real fields of the same type in both layers).
+/// String keys include the JSON subtype and match on the stored text. Null keys and keys
+/// matching several features are unmatched. Matched features take the input's geometry and
+/// the values of the fields both layers have. Fields unique to the output are kept.
+/// Unmatched features are appended with new feature ids. `mode` keeps only updates or only
 /// appends. No reprojection is done. GeoPackages are changed in place; other formats are
 /// rewritten, the new files replacing the old ones once complete.
 pub fn update(src: &[Layer], output: &str, o: &UpdateOptions) -> Result<UpdateCounts> {
@@ -976,7 +985,7 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn successful_shapefile_replacement_removes_stale_indexes() {
-        use wbvector::{Coord, Feature, Geometry};
+        use crate::vector::{Coord, Feature, Geometry};
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("points.shp");
         let mut layer = Layer::new("points").with_geom_type(GeometryType::Point);
@@ -1029,7 +1038,7 @@ mod tests {
 
     #[test]
     fn updates_layers_in_memory() {
-        use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry};
+        use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry};
         let mut dst = Layer::new("d");
         dst.add_field(FieldDef::new("id", FieldType::Text));
         dst.add_field(FieldDef::new("keep", FieldType::Integer));
@@ -1062,6 +1071,34 @@ mod tests {
             let counts = update_layer(&mut target, &null_source, &UpdateOptions { mode, ..o.clone() }).unwrap();
             assert_eq!(counts.updated, 0);
             assert_eq!(counts.appended, usize::from(mode != UpdateMode::UpdateOnly));
+        }
+    }
+
+    #[test]
+    fn matches_json_and_text_update_keys_by_their_stored_strings() {
+        use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry};
+
+        let options = UpdateOptions { key: vec!["key".into()], mode: UpdateMode::UpdateOnly, ..Default::default() };
+        for (source_type, destination_type) in
+            [(FieldType::Json, FieldType::Text), (FieldType::Text, FieldType::Json), (FieldType::Json, FieldType::Json)]
+        {
+            let original = Some(Geometry::point(0.0, 0.0));
+            let replacement = Some(Geometry::point(1.0, 1.0));
+            let key = FieldValue::Text("[1, 2]".into());
+            let mut destination = Layer::new("destination");
+            destination.add_field(FieldDef::new("key", destination_type));
+            destination.push(Feature { fid: 1, geometry: original.clone(), attributes: vec![key.clone()] });
+            destination.push(Feature { fid: 2, geometry: original.clone(), attributes: vec![FieldValue::Text("[1,2]".into())] });
+            let mut source = Layer::new("source");
+            source.add_field(FieldDef::new("key", source_type));
+            source.push(Feature { fid: 3, geometry: replacement.clone(), attributes: vec![key.clone()] });
+
+            let counts = update_layer(&mut destination, &source, &options).unwrap();
+            assert_eq!(counts, UpdateCounts { updated: 1, appended: 0, unchanged: 0 });
+            assert_eq!(destination.schema.fields()[0].field_type, destination_type);
+            assert_eq!(destination.features[0].geometry, replacement);
+            assert_eq!(destination.features[0].attributes, [key]);
+            assert_eq!(destination.features[1].geometry, original);
         }
     }
 }

@@ -23,8 +23,8 @@ C dependencies, so that it builds anywhere Rust does, including WebAssembly.
 **Status:** early development. The API may change before 1.0. See [ROADMAP.md](ROADMAP.md).
 
 terrio builds on the pure-Rust format libraries of
-[whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) (`wbraster`, `wbvector`,
-`wbprojection`) and adds format detection, remote and archived inputs, a GeoTIFF reader built on the
+[whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) (`wbvector`, `wbprojection`,
+and the raster model adapted from `wbraster`) and adds format detection, remote and archived inputs, a GeoTIFF reader built on the
 [`tiff`](https://crates.io/crates/tiff) crate, fixes for what the format libraries miss, and
 GDAL-style operations. terrio runs without installing GDAL, but it is not independent of GDAL: its
 commands and options follow GDAL's, many of its algorithms and drivers are ports of GDAL, PROJ and
@@ -183,13 +183,14 @@ into the same data model, and writes rasters with GDAL's drivers: `terrio::open(
 Every driver is on by default; each family of them is a cargo feature that can be turned off,
 for a smaller dependency tree and WebAssembly module: `cad` (DWG and DXF), `xlsx`, `parquet`, `remote` (URLs and object
 storage), `netcdf-hdf5`, `sqlite` (GeoPackage), `tiles` (MBTiles, PMTiles, MVT), `avif`, `zarr`,
-`jp2`, `grib`, `flatgeobuf`, `osm`, `pointcloud`, `lerc`, `jxl`, `lzma`, `hecras` (HEC-RAS geometry and
+`jp2`, `grib`, `flatgeobuf`, `osm`, `pointcloud`, `lerc`, `jxl`, `webp`, `crs-fallback` (wbprojection), `vector-ops` (`geo`, `rstar`, `spade`), `lzma`, `hecras` (HEC-RAS geometry and
 plan HDF files) and `filegdb` (Esri File Geodatabases, read only). GeoTIFF and COG, the plain raster
-and vector formats, the CRS engine and the operations are always built. A COG writer, say,
+and vector formats, the CRS engine and the raster operations are always built; planar vector
+geometry operations (including `terrio::ops::topology`) require `vector-ops`. A COG writer, say,
 needs only:
 
 ```toml
-terrio = { version = "0.10", default-features = false, features = ["geotiff"] }
+terrio = { version = "0.15", default-features = false, features = ["geotiff"] }
 ```
 
 See [the features](https://terrio.dev/rust/#features) for what each one adds.
@@ -291,11 +292,12 @@ See [js/README.md](js/README.md) for the formats available in WebAssembly.
 `scripts/fetch_test_data.sh` downloads real-world files (Natural Earth, USGS 3DEP, Sentinel-2,
 NASA ECOSTRESS and OPERA products, and more) and derives copies in other formats with GDAL.
 `scripts/conformance.py` runs every comparison below and writes the conformance report
-(`docs/conformance.md`, per format and operation: cases identical to GDAL, within tolerance or
-different):
+(per format and operation: cases identical to GDAL, within tolerance or different). See
+[the testing guide](docs/testing.md#the-conformance-suite) for the matching reference environment,
+current Python bindings and required CLI/example builds:
 
 ```sh
-python scripts/conformance.py ../terrio-data --output docs/conformance.md
+python scripts/conformance.py ../terrio-data --terrio "${CARGO_TARGET_DIR:-target}/release/terrio" --output "${CARGO_TARGET_DIR:-target}/conformance-current.md"
 ```
 
 The comparisons, one by one:

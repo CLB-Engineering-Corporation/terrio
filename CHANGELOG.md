@@ -2,8 +2,8 @@
 
 ## Unreleased (CLB fork)
 
-Changes of the CLB fork (CLB-Engineering-Corporation/terrio) on top of upstream 0.9.0 and the nine
-commits after it (a7473c2). Upstream's own entries are below, unchanged.
+Changes of the CLB fork (CLB-Engineering-Corporation/terrio) on top of upstream 0.15.0 and the
+commits after it up to de44da66 (synced 2026-12-19). Upstream's own entries are below, unchanged.
 
 - Zstandard is upstream's `zrip` alone again (CLB fork, 2026-12-08): the `zstd-rust` feature and
   its git dependency (gpt-cmdr/zstd-rs) are removed from terrio, terrio-cli and the Python
@@ -198,6 +198,2016 @@ commits after it (a7473c2). Upstream's own entries are below, unchanged.
   offsets or non-integer resolution ratios, now too (each strip computed with the rounding of the
   whole mosaic, not a VRT's per-window rounding), and inputs in other CRSs, warped a chunk at a
   time. Only an output that is one of the inputs reads them whole.
+## 0.15.0 (2026-12-18)
+
+### Breaking changes
+
+- **Breaking (Rust API):** WebP, the wbprojection CRS fallback and the planar vector geometry
+  operations are now behind the `webp`, `crs-fallback` and `vector-ops` cargo features. All three
+  are on by default, so default builds are unchanged; a build with `default-features = false` that
+  uses them must add them to its `features` (#2001, #2011, #2062).
+- **Breaking (Rust API):** `ParquetOptions::write_covering_bbox` is an `Option<bool>` (it was a
+  `bool`): `None`, the default, is `AUTO`, and `Some(true)` and `Some(false)` are the former values.
+  `ParquetOptions` also has a new `use_parquet_geo_types` field; build it with
+  `..Default::default()` (#1963).
+- **Breaking (Rust API):** `GeoError` has a new variant, `UnsupportedWkbType`, which an exhaustive
+  `match` has to handle (#1958).
+- **Behavior:** in Python, WKB of a known but unsupported geometry type (Triangle, TIN,
+  PolyhedralSurface) raises `terrio.UnsupportedError` instead of `terrio.InvalidDataError`. Both are
+  `ValueError`s (#1958).
+- **Behavior:** `terrio.translate` in Python writes what `terrio translate` writes: a COG copies its
+  source's overviews instead of computing them again, and a format that cannot hold a dataset mask
+  refuses a masked source instead of dropping the mask (#2061).
+- **Behavior:** `terrio.mosaic(paths, dst)` in Python to a lossless GeoTIFF returns a `Raster`
+  opened lazily on `dst`, so `dst` has to stay in place while it is used (#2079).
+
+### Features
+
+- `terrio.rio.crs.CRS` now exposes `axis_info` (`list[Axis]`, with `name`, `abbrev`, `direction`,
+  `unit_name`, and `unit_conversion_factor`) and Rust `SpatialRef` exposes `axes()` / `AxisInfo` for
+  every CRS terrio knows, including dynamic CRSs (such as EPSG:4322) that have no PROJJSON export.
+  `to_projjson()` also preserves EPSG's Northing/Easting axis order for polar CRSs EPSG:5482,
+  EPSG:32661, and EPSG:32761, and retains the third ellipsoidal height axis (and Northing/Easting
+  order) for 3D projected CRS EPSG:9895 (#1959).
+- `terrio-crs` 0.5.0 adds `SpatialRef::axes`, `SpatialRef::axes_for_definition` and `AxisInfo`, and
+  fixes the axis order of EPSG:5482, 32661 and 32761 and the axes of EPSG:9895 in PROJJSON (#1959).
+- GeoParquet writers now accept GDAL's `USE_PARQUET_GEO_TYPES=NO|YES|ONLY` layer creation option
+  (default `NO`) across Rust (`ParquetOptions`), CLI/MCP (`--lco`), Python (`options`), and
+  JavaScript/WASM (`creationOptions`), and `WRITE_COVERING_BBOX` now accepts `AUTO` (default: writes
+  the covering bounding-box column unless `USE_PARQUET_GEO_TYPES=ONLY`). With `YES` or `ONLY`, WKB
+  geometry columns are written with the Parquet `Geometry` logical type (omitting `crs` for WGS 84 /
+  OGC:CRS84 and carrying PROJJSON for other CRSs) and per-row-group `geospatial_statistics` (X/Y/Z/M
+  bounds and sorted ISO WKB type codes), while `ONLY` omits GeoParquet `geo` key-value metadata and
+  lets readers prune row groups without a covering column. terrio's feature and Arrow GeoParquet
+  readers also now recognize files annotated only with Parquet `Geometry` / `Geography` logical
+  types without `geo` metadata (#1963).
+- Python now exposes a reusable `terrio.Transformer(src_crs, dst_crs, *, s_coord_epoch=None,
+  t_coord_epoch=None, allow_ballpark=None, only_best=False, promote_to_3d=False)` class with
+  `transform_wkb(wkb, *, srid=None)`, `transform_geometry(geometry)`, `inverse()`, `src_crs`,
+  `dst_crs`, and `is_identity`. Building the coordinate operation once avoids repeated CRS parsing
+  and operation setup when streaming geometries one by one, giving a ~17-19x speedup over repeated
+  scalar `reproject_wkb` calls while preserving circular arcs, Z/M coordinates, GeoArrow CRS
+  metadata updates, and identity fast paths (#1964).
+- An experimental R package, under `r/`, is built on core terrio with savvy and needs no system
+  libraries. It reads and writes rasters (COG included, with lazy windowed reads and overviews) and
+  vectors, reprojects, crops and masks, computes zonal statistics and terrain products, and converts
+  to and from `terra` and `sf`. `tr_ext()` and `tr_crs()` give the extent and CRS summary that core
+  computes. For now it installs only from a full repository checkout (`R CMD INSTALL r`) (#1950,
+  #1978, #2030).
+- `interlis-import --ili2db --models` writes the whole GeoPackage that `ili2gpkg` 5.3.1 creates for
+  a model, its system tables besides the class tables, so `ili2gpkg` can use the file. It covers
+  classes whose attributes are texts, numbers, booleans, dates, date-times or times, and accepts
+  models with constraints and `TRANSIENT` attributes, which it refused (#1883, #2056).
+- `terrio.xarray.open_stac` has a new option, `merge_days=True`, that makes one time step of the
+  items of each day, such as the Sentinel-2 tiles of one satellite pass (#1974).
+- `terrio.xarray.open_stac` puts bands of several pixel sizes in one cube: `open_stac(items, ["red",
+  "swir16", "scl"])` on Sentinel-2 gives a cube of 10 m, with the 20 m bands resampled to it. It
+  also takes a `resolution` coarser or finer than the items' pixels, such as `resolution=60`: each
+  file is read from its coarsest overview whose pixels are not larger, and resampled onto the cube's
+  grid with `resampling`. Before, any resolution but the items' own was an error (#1985, #1996).
+- A raster is written as a Zarr store straight to S3, to an S3-compatible service
+  (`AWS_S3_ENDPOINT`) or to Azure Blob Storage, without a local copy, with overviews if asked:
+  `terrio convert dem.tif s3://bucket/dem.zarr --co OVERVIEW_LEVELS=AUTO`, `Raster.write`,
+  `terrio.rio.open(..., "w")` and `to_raster` of an xarray or dask array (#1982, #1987).
+- Icechunk repositories on a server or an object store (HTTP(S), `s3://`, `gs://`, `az://` and
+  GDAL's `/vsi` names) are opened and read in place, as local ones are: `terrio info
+  s3://bucket/dem.icechunk`, or `ZARR:"s3://bucket/path"` for a repository whose name does not end
+  in `.icechunk`. Chunks that are parts of files outside the repository (virtual chunks, as
+  VirtualiZarr writes them for netCDF, HDF5 and TIFF files) are read when the files are on S3,
+  Google Cloud Storage, Azure or an HTTP server; they were an error (#1995, #2004).
+- A branch, a tag or an earlier commit of an Icechunk repository can be opened, named as in GDAL
+  3.14: `ICECHUNK:s3://bucket/dem.icechunk?branch=dev`, `ICECHUNK:dem.icechunk?tag=v1` or
+  `ICECHUNK:dem.icechunk?snapshot=K605T345WYHRPDVZS240`, locally or on a server. Without one of
+  them, the last commit of `main` is read, as before (#1998).
+- WebP is now a cargo feature, `webp`, on by default. It covers the WebP raster driver, WebP tiles
+  of GeoPackage, MBTiles, PMTiles and tile folders, and WebP-compressed GeoTIFF/COG chunks, read and
+  written. A build with `default-features = false` leaves out image-webp and webp-rust (and the
+  `tiff` crate's WebP), and anything that meets WebP fails with "built without the `webp` feature"
+  (#2001).
+- `open_stac` takes one resampling method per band: `resampling={"scl": "nearest", "*": "bilinear"}`
+  keeps the classes of Sentinel-2's `scl` and interpolates the other bands, in one call. `"*"`
+  stands for the bands not named, which are nearest without it. A single method still applies to all
+  (#2006).
+- Zarr chunks with the byte shuffle of numcodecs are read, and in Zarr version 3 those compressed
+  with zlib: the two codecs that most netCDF and HDF5 files have, so that stores pointing to such
+  files open (such as VirtualiZarr's). They were refused: `Zarr codec 'numcodecs.shuffle' is not
+  supported` (#2005).
+- `terrio.xarray.open_stac(items, like=cube)` takes the grid of a DataArray or Dataset: its CRS,
+  pixels, extent and `x`/`y` coordinates. Two sensors then share a grid, each with its own dates and
+  bands: `landsat = open_stac(landsat_items, ["red", "qa_pixel"], like=sentinel2)` (#2009).
+- Zarr version 3 arrays compressed with numcodecs' `pcodec` are read, such as those of the public
+  ERA5 store in Icechunk (`s3://earthmover-icechunk-era5/icechunkV2`). They were refused: `Zarr
+  codec 'numcodecs.pcodec' is not supported` (#2010).
+- The wbprojection CRS fallback is now the `crs-fallback` cargo feature, on by default. Without it,
+  terrio uses only terrio-crs's EPSG registry. A build with `default-features = false` leaves out
+  wbprojection, along with terrio-crs's `wbprojection-fallback` and the second `thiserror` version
+  wbprojection pulls in (#2011).
+- GeoPackage and SQLite databases expose their stored tables, separately from vector layers and SQL:
+  `terrio::gpkg_tables::GpkgTables` (Rust), `terrio gpkg-tables` (CLI and a read-only MCP tool),
+  `terrio.open_gpkg_tables` (Python) and `GpkgTables` (JavaScript/WASM) list every table of the
+  schema, including `gpkg_contents`, `gpkg_geometry_columns`, `gpkg_spatial_ref_sys`, extension
+  tables, R-tree shadow tables and unregistered tables, and iterate a table's rows a page at a time
+  with their SQLite storage classes (NULL, 64-bit signed integers, reals, text and blobs) rather
+  than vector field types. Reads are bounded by explicit, configurable limits on schema bytes,
+  stored record bytes, decoded row bytes, rows and total bytes, each failing with a clear
+  `ResourceLimit` error (#2000).
+- List fields read from GeoParquet/Parquet list columns, OGC API Features array properties and
+  datasets read through the GDAL fallback now keep their OGR list type (`IntegerList`,
+  `Integer64List`, `RealList`, `StringList`, `IntegerList(Boolean)`, `RealList(Float32)`), as
+  GeoJSON, TopoJSON and GML lists already did, with values as JSON arrays of that type; Python's
+  `Layer.list_types` and `VectorDataset.list_types` and the JavaScript dataset's `listTypes` expose
+  them (#2002).
+- GeoTIFFs and COGs are written straight to S3, to S3-compatible services and to Azure Blob Storage,
+  from Rust, the command line, the MCP server and Python: `terrio convert dem.tif
+  s3://bucket/dem.tif -f COG`, `terrio.write_raster(raster, "s3://bucket/dem.tif", driver="COG")`.
+  They were refused (`only local outputs are supported`). `terrio.rio.open("s3://bucket/dem.tif",
+  "w", driver="COG", ...)`, `terrio.rio.shutil.copy`, `terrio.GeoTiffWriter` and the `to_raster` of
+  xarray, with dask too, write there as well, also files too large to be held in memory (#2049,
+  #2055).
+- Planar vector geometry operations backed by `geo`, `rstar` and `spade` are now behind the
+  `vector-ops` Cargo feature, on by default. Builds with `default-features = false` leave out all
+  three crates (27 packages and the duplicate `hashbrown` 0.16 version), reducing the minimal
+  GeoTIFF dependency graph from 105 to 78 packages and the Parquet-only graph from 135 to 109
+  packages (#2062).
+- `terrio convert`, `terrio.write_vector`, `terrio.convert` and the Rust `write_vector`,
+  `FeatureWriter` and `convert` now write a GeoParquet file straight to S3 (and S3-compatible
+  services) or Azure Blob Storage: `terrio convert buildings.fgb s3://bucket/buildings.parquet`. The
+  object is the file written to disk with the same options, and one that is there is replaced only
+  once the new one is complete. Other vector formats are still refused for object stores (#2073).
+- `.terrio.to_raster(path, region=...)` writes an array, a dask one block by block, into the chunks
+  of an existing local Zarr store, as xarray's `to_zarr(region=...)` does: `region` is a dict of the
+  array's dimensions to slices of the store (a dimension left out is written whole), or `"auto"`,
+  which finds where the array's grid lies in the store's. The region must be made of whole chunks
+  (whole shards in a sharded store), and the array must have the store's data type, nodata, CRS,
+  grid and scale there; anything else is refused with a clear error before a chunk is written
+  (#2075).
+- Without `--overwrite`, `terrio create-raster` and `terrio pipeline` leave it to the store itself
+  to refuse a GeoTIFF or COG upload to S3 or Azure when an object of that name exists, so one that
+  appears after their own check is not replaced. Both create a Zarr store with credentials that list
+  and write but do not read (#2054).
+- Language bindings can now parse hillshade shading names with `Shading::parse`, compute a window's
+  geotransform with `LazyRaster::window_geo_transform`, and rely on `open_vector` to apply
+  `spatial_filter` before `skip_features` and `max_features` across local and in-memory drivers
+  instead of post-filtering in binding code (#1949).
+- Python's `crs_info` gains a `projjson` key. A CRS whose name contains an embedded NUL now reports
+  a name and WKT that end at the NUL (for example `"Moll"` for a PROJJSON named `Moll\^@weide`),
+  where it used to return the NUL inside them. `Raster.bounds` and the core's extent of a rotated
+  raster cover all four corners of the grid. The extent and the CRS summary are computed in core
+  (`Extent::from_geo_transform`, `LazyRaster::extent()`, `SpatialRef::summary()`) (#2025).
+
+### Fixes
+
+- Warped rasters now keep their band descriptions and units, as `gdalwarp` does. Before, only color
+  interpretations were copied, so band names were lost in a warp (#1948).
+- `force_to` (and `force_to_wkb(..., "LINESTRING")`) keeps a `MultiLineString` as a
+  `MultiLineString` when its parts cannot all be joined into a single `LineString`, instead of
+  returning a `GeometryCollection`. Connected parts are still merged in order, matching GDAL
+  3.13.4's `OGRGeometryFactory::forceToLineString` (#1955).
+- `terrio.xarray.open_stac(..., dst_crs=...)` no longer misses pixels at the edge of a reprojected
+  item with the resampling methods that gather pixels (`average`, `mode`, `max`...), nor leaves out
+  items and areas past the antimeridian (#1954).
+- `make_valid` now repairs invalid curved geometries (`CurvePolygon`, `MultiSurface`,
+  `CircularString`, `CompoundCurve`, and `MultiCurve`) by linearizing them before repair, instead of
+  leaving them unrepaired and failing with `InvalidDataError`. Valid curved geometries (including
+  valid curved members inside a `GeometryCollection`) are still returned unchanged with their arcs
+  intact (#1956).
+- Refused coordinate transformations (such as `only_best=True` missing a grid or
+  `allow_ballpark=False`) no longer emit duplicate `UserWarning` messages alongside raising an
+  exception, and all WKB-reading functions (`Geometry.from_wkb`, `Geometry.from_ewkb`, `wkb_to_gml`,
+  `wkb_to_geojson`, `reproject_wkb`, `to_linear_wkb`, `to_curve_wkb`, `is_curved_wkb`, `wkb_bounds`,
+  `to_multi_wkb`, `to_single_wkb`, `force_to_wkb`, and `wkb_to_ewkb`) now accept
+  `warn_unclosed_ring=False` (default `True`) so callers that already validated an unclosed ring can
+  operate quietly (#1960).
+- `Geometry::from_wkb`, `Geometry::from_ewkb`, `Geometry::from_gpkg_wkb`, and the Python WKB helpers
+  now distinguish recognized unsupported ISO/SQL-MM WKB geometry types (`PolyhedralSurface` 15,
+  `TIN` 16, `Triangle` 17, `Curve` 13, `Surface` 14) from malformed bytes, returning
+  `GeoError::UnsupportedWkbType` (`UnsupportedError` in Python) with the type code and name (for
+  example `unsupported WKB geometry type 17 (Triangle)`). In Python these now raise
+  `terrio.UnsupportedError` instead of `terrio.InvalidDataError`; both subclass `ValueError`, so
+  `except ValueError` still catches them (#1958).
+- `layer_algebra` erase (and other operations using polygon difference or multi-polygon
+  normalization, including union, symmetric difference, identity, and update) now returns untouched
+  input vertices at their exact floating-point coordinates, matching `clip`. Before, `geo`'s
+  integer-grid quantization shifted untouched polygon corners by roughly 5 to 8e-10 of the
+  coordinate extent (up to ~5 µm on a 10 km UTM square) (#1957).
+- `translate` (Rust `translate_lazy`, `translate_lazy_to_file` and `translate_path`, the CLI and MCP
+  `translate`, and the Python and JavaScript translations that use them) reads only the part that a
+  window past its edge covers, for sources read by window (GeoTIFF, COG, PNG, JPEG, GeoPackage, HFA
+  and VRTs of such sources) and Zarr stores. Before, a window that crossed the edge of the level
+  read alone (`--overview N` or `NONE`) read the whole level, and with `--overview AUTO` a window
+  past the raster's edge read the whole raster at full resolution. Over HTTP, a 256 x 256 window
+  crossing the edge of a 4096 x 4096 UInt32 GeoZarr level took 67 MB and 1.9 s; it now takes 1.1 MB
+  and 0.02 s. A window past the corner of an 8192 x 8192 raster took 269 MB and 342 MB of memory; it
+  now takes 4.3 MB and 51 MB. The output is otherwise unchanged, except that a window inside an
+  explicit level now keeps the source's GCPs, as the level read whole does (#1976).
+- A Zarr store whose name is only dots before its extension (`...zarr`, `..zarr`) keeps its array in
+  it. The array is named after the store's stem, here `..` or `.`, so it was written in the folder
+  that holds the store, or over the store's own metadata; it is now named `data`, as for a store
+  without a stem (#1980).
+- Reprojecting a Web Mercator image with `average`, `max`, `sum` or another area method gives the
+  right values in the pixels across longitude 180: only the parts of the image inside each pixel, on
+  both sides of the line (#1981).
+- `interlis-import --models` reads comments, explanations, signed numbers and the rest of the syntax
+  as ili2c 5.6.3 does, so it accepts some models it refused (nested block comments, files with CR
+  line ends) and refuses some it accepted, where ili2c reports a syntax error (such as an
+  explanation where none belongs, or a malformed `LINE FORM`). A `!!` immediately followed by a line
+  break comments out the next line too, as in ili2c (#1990).
+- `open_stac` masks the missing pixels of float32 items whose nodata is not an exact float32, such
+  as `-3.40282346638529e+38` or `-9999.9`, when it resamples them. They were taken as valid, and
+  mixed into their neighbors by `bilinear` (#2014).
+- A `.vrt` mosaic of remote files can be opened: their URLs are written unchanged. They were made
+  absolute as local paths, so `https://host/a.tif` became `https:/host/a.tif`, or
+  `/working/directory/https:/host/a.tif` when the `.vrt` was in another folder. The mosaic was
+  written without an error, and opening it failed (#2032).
+- `open`, `open_vector`, `list_layers` and `info` read a GeoJSON file over 100 MB at a URL, as
+  `terrio convert` and GDAL do, instead of refusing it ("the response is larger than the 104857600
+  bytes allowed") (#2048).
+- In the Rust API, `open_vector` with a `spatial_filter` keeps only the matching features of a
+  GeoJSON or STAC document at a `.json` or `.geojson` URL. It returned every feature before, and
+  took `skip_features` and `max_features` from that unfiltered list (#2052).
+- Zonal statistics of a remote raster use the credentials and HTTP headers set with `terrio.rio.Env`
+  (or `with_options` in Rust) for every read. A VRT whose sources are behind a login failed with a
+  403 in `terrio.zonal_stats`, unless they were set as environment variables (#2057).
+- `terrio parquet-create-metadata` merges partitions written as Cloud Optimized GeoParquet, and
+  writes no levels of detail (`geo.lod`) in `_metadata`. Partitions whose levels differ were refused
+  with an error about their coordinate systems; those whose levels were equal gave a `_metadata`
+  file with the levels of one partition, which are wrong for all of them (#2059).
+- `terrio mosaic` to an output that is a link keeps the link and replaces the file it names, as the
+  other commands do. A mosaic of sources that are resampled (several pixel sizes) replaced the link
+  itself with a new file, and the file it named kept its old content (#2058).
+- `terrio.translate(src, dst, ...)` in Python now writes the same file as `terrio translate` with
+  the same options. A COG copies the overviews of a source that has them, or GDAL's virtual
+  overviews of them when resized, windowed or retyped, as `gdal_translate -of COG` does. A GeoTIFF
+  or COG keeps the source's dataset mask, and other formats refuse a masked source instead of
+  dropping the mask. A source without a geotransform gives an output without one (#2061).
+- `terrio.mosaic(srcs, dst)` in Python, given paths and a lossless GeoTIFF `dst` (named `.tif` or
+  `.tiff`, and not an existing file the command writes in place), now writes the file `terrio
+  mosaic` writes with the same options, reading the sources by windows and writing it a strip of
+  rows at a time, instead of reading every source whole, building the mosaic in memory and writing
+  it. A six-tile Sentinel-2 mosaic (20,982 x 30,978 UInt16) takes 10 to 35% less time and a quarter
+  of the peak memory: 3.3 GiB to 0.8 GiB (DEFLATE), 3.8 GiB to 0.8 GiB (no compression). The
+  `Raster` it returns is opened lazily on `dst` (as `terrio.dem`, `pansharpen` and the other
+  operations that write by strips do), so `dst` has to stay in place. Its pixels are the mosaic's,
+  as before, because only a lossless file streams. Other outputs, COG included, are still built in
+  memory (#2079).
+- In Rust, `http::request_response` stops retrying, waiting before a retry or following redirects
+  once the parallel work around it cancels the request (#2081).
+
+### Performance
+
+- Whole reads of Zarr arrays on several threads are faster: the threads that decode a read's chunks
+  now copy them into the result at the same time, instead of one after another. On 4 threads, whole
+  reads of 16384 × 16384 arrays take 15 to 60% less time. Values and peak memory are unchanged
+  (#1961).
+- Zarr pyramids with averaged overviews (`OVERVIEW_RESAMPLING=average`) are written faster: the
+  average runs on every thread instead of one, and each averaged row is written as soon as it is
+  computed. On 4 threads, a 16384 × 16384 UInt16 pyramid took 6.7 s instead of 10.1 s with the first
+  change, and the second takes a further 6 to 8% off, with 8 to 20% less memory. Values are
+  unchanged (#1962, #1975).
+- Zarr arrays stored with their bands last (rows, columns, bands) are read 2 to 7 times faster. On 4
+  threads, a whole read of an 8192 × 8192 × 3 UInt16 array takes 0.29 s instead of 2.16 s with
+  Blosc, and 0.46 s instead of 1.71 s with Zstandard. Values and peak memory are unchanged (#1967).
+- Small reads of uncompressed Zarr arrays on the disk are faster: a window now reads only the rows
+  it needs of a large chunk, not the whole chunk. On a Float32 array in chunks of 1024 × 1024, 256 ×
+  256 tiles in random order are 3 times faster, and reading an image a row at a time about 30 times
+  faster. Values and errors are unchanged (#1969).
+- A warp of a source that declares nodata is faster where no pixel is missing: each chunk whose
+  source window holds no invalid pixel is warped by the same kernels as a source without nodata. The
+  output is unchanged (#1970).
+- `terrio.xarray.open_stac` reads the files of one chunk at the same time when the chunk holds
+  several time steps, so a reduction over time such as a median is faster (#1971).
+- Reading a GeoPackage at a URL whose rows are longer than a page (detailed lines and polygons) no
+  longer spends most of its time looking through the block cache: converting a 473 MiB file of
+  60,000 lines of 380 points takes 28 s instead of 161 s (#1977).
+- `to_raster` writes an xarray array to a new Zarr store about 3 to 5 times faster and without
+  copying it whole: a 1 GB array took 4.1 GB of extra memory and now takes 0.1 GB. The files are the
+  same (#1984).
+- Nearest-neighbour reprojections of a region take 16 to 20% less processor time: `WarpedVRT`
+  windows, `.terrio.reproject` on dask arrays, and `open_stac` with items in several coordinate
+  systems. The pixels are identical (#1992).
+- Lanczos warps in GDAL's sampling (`grid_invariant=False`, `TERRIO_WARP_GRID=GDAL`) are 1.5 to 1.8
+  times faster, and are now faster than GDAL's. A 4096 × 4096 Float32 DEM reprojected from UTM to
+  EPSG:4326 takes 2.51 s instead of 4.37 s on one thread (GDAL 3.12.2: 3.17 s), and 1.00 s instead
+  of 1.49 s on four (GDAL: 1.25 s). The weights are now computed as GDAL's optimised Lanczos kernel
+  computes them. A 3× reduction now gives GDAL's output bit for bit; 0.14.2 differed from it in
+  99.8% of pixels. The default stable sampling keeps the windowed sinc's weights, and its output is
+  unchanged (#1994).
+- Window reads of local Zarr arrays are faster and use less memory when their chunks go through the
+  block cache: a chunk the cache evicts gives its buffer to the next chunk read, instead of being
+  freed. 64 random 1000 × 1000 windows of a Float32 array in chunks of 1024 × 1024 take 0.108 s
+  instead of 0.145 s on one thread, with 5.7 times fewer page faults and a peak of 49 MB instead of
+  86 MB. The bytes read and the values are the same (#1991).
+- Bilinear and cubic reprojections in the default stable sampling take 20 to 33% less time. On a
+  4096² Float32 UTM raster warped to longitude/latitude on one thread, bilinear drops from 1.57 to
+  1.05 s and cubic from 1.86 to 1.44 s. A UInt16 source gains 12 to 15%. GDAL's sampling
+  (`TERRIO_WARP_GRID=GDAL`) gains as well: Float32 bilinear 0.94 → 0.70 s, below GDAL 3.12.2's 0.83
+  s. The pixels are identical (#2003).
+- `calc` expressions with a float result and an integer output type now take 36 to 57% less time,
+  with identical pixels. Examples are a scaled NDVI written as Int16 (`(A-B)/(A+B)*10000 --type
+  Int16`), or a Float32 band scaled into Byte. A 4096² NDVI on one thread drops from 104 to 57 ms
+  (#2007).
+- `MultidimArray.read()` in Python gives numpy the values it decoded instead of copying them twice,
+  for netCDF, HDF5 and Zarr arrays. A read held its result three times; it holds it once. The array
+  is the same: native type, writable, its own memory (#2008).
+- `open_stac` is faster when `nearest` enlarges a band by a whole number of pixels, such as the 20 m
+  `scl` of Sentinel-2 in a 10 m cube: each pixel is copied, not warped. The results are the same
+  (#2012).
+- `.terrio.zonal_stats` of a dask cube computes only the chunks near a zone. With zones far apart,
+  such as 40 polygons over a whole Sentinel-2 tile, it takes less than half the time. The results
+  are the same (#2015).
+- `to_raster` writes an array to a Zarr store on S3 or Azure faster: the next chunks are compressed
+  and sent while the server answers for the last ones. The store is the same, byte for byte (#2016).
+- `terrio.rio`'s `sample` reads each block once per group of 65,536 points, whatever their order,
+  instead of one pixel at a time. 1,000 points scattered over a Sentinel-2 tile take 35 s instead of
+  209 s for 50 remote images, with 7 GB downloaded instead of 32 GB. The values and their order are
+  the same (#2019).
+- `terrio.mosaic(srcs, "mosaic.vrt")` in Python reads only the headers of its sources, as `terrio
+  mosaic` does. It downloaded and decoded every source whole before. The VRT is the same (#2023).
+- A whole Zarr image read from a server takes less memory, most of all when its chunks are large (a
+  16384² uncompressed Float32 image: 1.8 → 1.1 GB): each chunk is fetched into a buffer that a chunk
+  before it left (#2024).
+- `polygonize` uses 45% less memory and is about 10% faster. The polygons are the same (#2027).
+- `list_layers` of a GeoParquet file reads its footer only, locally and by URL. It read and decoded
+  the whole file to return the one name (#2031).
+- Several threads reading windows of one sharded Zarr store from a server send fewer requests and
+  are faster: the index of a shard is fetched once for all of them (512 tiles on 8 threads: 3.4 →
+  2.4 s) (#2029).
+- Reading a `.vrt` mosaic whose sources have a nodata value is up to 5 times faster, and converting
+  one to a COG takes half the time. The pixels are the same. It also takes less memory, so a large
+  read that was refused for lack of memory can now succeed (#2033).
+- Opening a GeoJSON file at a URL takes about a quarter of the memory and half the time. The layer
+  is the same (#2038).
+- Windows of rasters read on several threads are faster when their values are kept, as in an xarray
+  or training pipeline: 64 windows of 2000² from an uncompressed Float32 Zarr store take 0.32 s
+  instead of 0.55 s on 4 threads (#2034).
+- `open_vector` of a local GeoJSON file no longer holds the file's text in memory: the peak drops by
+  about the size of the file. The layer is the same (#2035).
+- `open_vector` of GeoJSON, and of CSV with WKT geometries, keeps less memory for lines and
+  polygons: their coordinate lists no longer hold room for vertices that never come. The layers are
+  the same (#2042).
+- Converting a Zarr store to another is 1.6 to 3.1 times faster when the source's chunks are taller
+  than the strips it is converted in, with less memory: each chunk is now read and decoded once
+  (#2043).
+- Under a memory limit of less than 1 GiB (a cgroup's), remote files kept open together now share
+  the block budget by the files being read at once, not by all the open ones, and the files read
+  least recently give their blocks back. Before, each file's share shrank with every file opened,
+  down to 16 blocks, even for the one being read. Random 256² windows from 50 COGs kept open, read
+  on one thread under 256 MiB, now take 11.2 s and 345 requests instead of 14.8 s and 455, as
+  without a limit. The blocks the files cache together also stay within the budget as each read
+  stores them, apart from those of files being read at that moment: on 8 threads (400 open readers)
+  the read completes in 7.6 s and 192 MB where it was killed. This applies to every remote read
+  (COG, Zarr, GeoParquet, FlatGeobuf) from Rust, the CLI and MCP, Python and JavaScript's native
+  builds. Nothing changes without a limit, or with a limit of 1 GiB or more (#2040).
+- Converting a Zarr store to another takes 13 to 48% less time: the threads of the pool now help
+  decode its chunks while the output is written, where one thread decoded them alone (#2044).
+- `open_vector` of a local FlatGeobuf file without a bbox takes about half the time on 4 threads and
+  22 to 28% less memory. The layers are the same (#2047).
+- GeoTIFFs and COGs over 16 MiB are sent to S3 and Azure in parts, up to eight at once, which takes
+  about half the time from a machine near the store. Files over 5 GiB are sent too, also by `terrio
+  vsi copy`. An upload that fails or is cancelled waits up to 10 s for the parts already sent before
+  it is aborted, so that the abort removes them (#2060, #2068).
+- A remote GeoPackage table larger than a few windows of the cache reads its index pages with the
+  data, in the same request round, instead of one request each: converting a 627 MB table from a URL
+  takes 12.7 s instead of 21.1 s, and the first 1,000 rows 1.2 s instead of 5.0 s (#2064).
+- A remote read that needs many separate parts of a file sends up to 32 requests at once instead of
+  8, unless the file's fastest response took under 4 ms, as from a server on the same machine or
+  network. A window of an image stored band by band (`INTERLEAVE=BAND`) needs a part per band and
+  row of tiles, about 28 for one window of a 12-band image, so it waited for several round trips
+  (#2063, #2070).
+- `open_stac` chunks that hold several time steps now start up to 48 more file reads at once,
+  process-wide, beyond the 16 they shared, while these extra reads hold under 512 MiB. A cloud-free
+  median over a whole Sentinel-2 tile (8 dates, 5 bands, read from Earth Search over the internet
+  with 16 dask threads) takes 50 s instead of 67 s, with the same pixels (#2071).
+- A remote GeoPackage table whose rows are a few pages long, written in order, is read a range of
+  pages at a time instead of a request for each leaf and each row's overflow pages: converting a 294
+  MB table of rows of about 20 KB from a URL takes 9.2 s instead of 69.4 s, and its first 1,000 rows
+  1.7 s instead of 14.6 s (#2072).
+- `buffer` works through a layer's features on the thread pool, as `clip` does, instead of one
+  thread: a layer of polygons is buffered in 5.9 s instead of 27.4 s on 16 threads, a layer of lines
+  in 9.4 s instead of 40.4 s, with the same output and memory (#2074).
+- `terrio mosaic` (and every operation that writes a COG by strips) is about 35% faster on a 16-core
+  machine: the overview block rows of a COG without a mask are computed on the thread pool, while
+  the next strip is given, instead of by the writer's thread alone. The file is byte-for-byte the
+  same; the peak memory goes from 0.94 to about 1.05 GiB (+11 to 13%) on the six-tile mosaic, one
+  block row per overview level in flight (#2076).
+- The overview levels of a Zarr store (`OVERVIEW_LEVELS` of `terrio convert` to Zarr, GDAL's
+  `ovr_<N>x` or `LEVEL_GROUPS` layout) are built much faster: converting a four-band Sentinel-2
+  UInt16 scene with nodata to a store with five overview levels takes 7.0 s instead of 12.9 s on 4
+  threads (41.8 to 24.3 CPU-seconds, peak memory 291 to 189 MiB), and a Float32 elevation model 10%
+  less; the store written is byte for byte the same (#2080).
+- Sharded Zarr v3 stores (`SHARD_SIZE`) are now written in bounded memory, like unsharded ones.
+  `terrio convert`, `translate` and `LazyRaster::write` write a sharded store one strip of whole
+  shard rows at a time, overviews included, instead of reading the whole raster. A dask array
+  written with `to_raster` is written one block of whole shards at a time. `ZarrWriter` takes
+  sharded stores, and its new `block_shape` (also in Python as `ZarrWriter.block_shape`) gives the
+  shard shape that blocks are made of. The stores are byte for byte the ones the whole write gives
+  (#1952).
+
+### Documentation
+
+- The documentation shows how to read and write georeferenced arrays in an Icechunk repository (Zarr
+  with commits, branches and tags) from Python, through xarray and the `icechunk` package (#1989).
+
+## 0.14.2 (2026-12-15)
+
+0.14.1 reached crates.io and npm only: a Windows-only test failure stopped its release before
+PyPI, the GitHub release, Docker, Homebrew, AUR and COPR. 0.14.2 is the first release of 0.14.1's
+changes on those channels, and fixes the tests that failed (#1929, #1944).
+
+### Features
+
+- `DataArray.terrio.to_raster("out.zarr")` and `Dataset.terrio.to_raster` of a dask array write a
+  new Zarr store one block at a time as dask computes it, instead of holding the whole array in
+  memory: a 16000 x 16000 float32 array in 2048-pixel chunks takes 1.5 s and 0.5 GB peak, instead
+  of 4.3 s and 2.3 GB (#1897). With `SHARD_SIZE`, GCPs, RPCs, complex samples or a rotated
+  transform, the whole array is still assembled before it is written.
+- Zarr stores can be written with Zarr v3 sharding. The new `SHARD_SIZE` creation option (`--co`
+  on `terrio convert`/`translate` and MCP, `creation_options` in Rust, Python and JavaScript) puts
+  each level's `BLOCKSIZE` chunks into `sharding_indexed` shards, the `OVERVIEW_LEVELS` levels
+  included, with the index at the end of each shard (`bytes` + `crc32c`) as zarr-python writes it.
+  It takes one size for Y and X (`SHARD_SIZE=4096`), one per dimension, or named sizes
+  (`y=8192,x=8192,band=4`). A store with 256² chunks in 4096² shards writes 256 times fewer
+  objects; chunks holding only the fill value are left out, and an empty shard is not written. The
+  native Zarr writer also applies the `BLOSC_*` options, validates `BLOSC_NUM_THREADS` as GDAL
+  does and records `LZ4_ACCELERATION`, instead of warning that they are unsupported (#1932).
+- `MULTISCALES_LAYOUT=LEVEL_GROUPS` writes a Zarr pyramid in the layout of the GeoZarr multiscales
+  convention's examples and the EOPF Sentinel-2 products: every level, the full resolution
+  included, in a child group named `0`, `1`, `2`, ... or by `MULTISCALES_LEVEL_NAMES` (for example
+  `r10m,r20m,r60m`), so `xr.open_datatree` opens one node per level. The default,
+  `MULTISCALES_LAYOUT=GDAL`, keeps the layout written until now. terrio opens either layout at the
+  root, at full resolution, with the other levels as overviews (#1934).
+- Converting to Zarr (`terrio convert`/`translate`, CLI and MCP; `terrio.convert` in Python;
+  `LazyRaster::write` and `translate_lazy_to_file` in Rust) reads the source a strip of rows at a
+  time, `OVERVIEW_LEVELS` included, instead of holding the whole raster and every overview in
+  memory: a 16384² float32 GeoTIFF with `OVERVIEW_LEVELS=2,4,8` peaks at 325 MB instead of 3.7 GB.
+  Each overview after the first is now resampled from the level above it rather than from the full
+  resolution, so overviews other than `nearest` ones can differ from those written before. The part
+  of an edge chunk past the array now holds the fill value (NaN for a v3 float raster without
+  nodata, where it held 0), and chunks holding only the fill value are no longer written. UInt64
+  and Int64 sources or outputs are still written whole, so their samples are stored exactly, as are
+  sharded (`SHARD_SIZE`), masked and complex sources (#1940).
+
+### Fixes
+
+- Multi-threaded GeoTIFF and COG reads bound their queue of decoded tiles by batch size, instead
+  of holding `workers * 2` full batches: on 16 or more cores a whole-image read held about 12 MiB
+  more than the output buffer (#1936).
+- Reading GeoJSON under a thread limit above 1 (`terrio.thread_limit(n)` in Python,
+  `with_thread_limit` in Rust) no longer panics with `range end index … out of range` (#1941).
+- Reads that choose a GeoZarr `multiscales` overview level themselves (`read_resampled` and
+  `translate -outsize`, warps, pipeline `resize` and `clip`) sample it at its own
+  `spatial:transform`. Before, a level offset by part of a pixel was sampled off by that offset
+  (#1928).
+
+### Performance
+
+- `convert` to GeoTIFF or COG uses 25 to 45% less memory for most local sources, in about the same
+  time, writing the same file: a 32768² UInt16 Zarr store converted to GeoTIFF on 4 threads peaks
+  at 130 MB instead of 226 MB (#1935).
+- Reading a whole contiguous (not chunked) HDF5 dataset in the machine's byte order is about 1.8
+  times faster: 0.73 s instead of 1.34 s for a 1 GB Float32 file of three bands (#1943).
+
+### Other changes
+
+- `terrio::ops::raster_clip::bbox_window` crops to a bounding box as `gdal raster clip --bbox`
+  does, for language bindings to call. The pipeline's raster `clip` step now also rejects inverted
+  or non-finite bboxes and a bbox that snaps to no whole pixel (#1946).
+
+## 0.14.1 (2026-12-15)
+
+### Breaking changes
+
+- **Breaking (JavaScript):** the threaded and memory64 modules are now npm packages of their own,
+  `terrio-js-threads` and `terrio-js-memory64`, at terrio-js's version, so that terrio-js is again
+  under the 150 MB per package that jsDelivr serves (0.14.0 was 168 MB unpacked). terrio-js names
+  both as optional dependencies, so `npm install terrio-js` installs them, and `terrio-js/threads`
+  and `terrio-js/memory64` re-export them. Their `.wasm` files moved:
+  `terrio-js/threads/terrio_bg.wasm` is now `terrio-js-threads/terrio_bg.wasm`, and
+  `terrio-js/memory64/terrio_bg.wasm` is `terrio-js-memory64/terrio_bg.wasm`. A page that loads
+  terrio-js from a CDN without a bundler must map both names in an import map (see the JavaScript
+  guide); without it, `terrio-js/load` falls back to the single-threaded module and `onFallback`
+  reports why. Installed with `--omit=optional`, `load` falls back the same way, a direct import of
+  `terrio-js/threads` or `terrio-js/memory64` fails, and a bundled app that uses `terrio-js/load`
+  fails to build (#1894, #1898).
+
+### Features
+
+- `.terrio.reproject` and `.terrio.reproject_match` of a dask array return a dask array: each chunk
+  of the result reads the source pixels it needs and is warped when computed, instead of the whole
+  array being loaded first. The pixels are those of the same array in memory. `chunks=` sets the
+  result's chunks (by default, the size of the source's) (#1887).
+- `terrio.xarray.open_stac(items, assets, ...)` opens STAC items as a lazy `(time, y, x)` `Dataset`,
+  one variable per asset, read window by window from local files or remote COGs as dask computes it.
+  Items must share one CRS and pixel lattice, as the Sentinel-2 tiles of one UTM zone do (#1912).
+- GeoParquet writes with `COMPRESSION=ZSTD` work in every build, the WebAssembly package included:
+  builds without the `libzstd` feature compress ZSTD pages in pure Rust. They were refused before.
+  Without `libzstd`, a `COMPRESSION_LEVEL` outside -7 to 4 is written at the nearest of them
+  (#1913).
+- `SpatialRef::vertical_axis()` gives the metres per unit of heights, the direction (`down` for
+  depths) and the EPSG code (when known) of a CRS's vertical CRS, as PROJ 9.9.0 reads it, from EPSG
+  codes, `A+B` codes, WKT 1 and 2, ESRI `VERTCS`, PROJJSON and PROJ strings; `None` for a CRS
+  without one. This is new terrio-crs API, which ships on crates.io in the next terrio-crs release
+  (#1910).
+
+### Fixes
+
+- Writing a raster to an existing GeoPackage that holds other layers now warns, naming the layers
+  lost. The whole file is still replaced, as GDAL does (#1855).
+- Remote range reads now wait as long as the server asks: the `Retry-After` header of a 429, 500,
+  502, 503 or 504 response, up to 60 seconds, is the shortest wait before a retry. They ignored it
+  and gave up after 3.5 seconds by default (#1879).
+- A VRT opened through a Windows path with a doubled slash after the drive, such as
+  `C://data//out//warped.vrt`, now finds its relative sources next to it. The path was taken for a
+  URL because it contains `://`, so the sources were looked for in a parent directory (#1880).
+- A raster command that fails while writing a GeoTIFF or COG over an existing file now leaves that
+  file and its `.aux.xml` as they were, instead of deleting them: the new file is written beside the
+  old one and replaces it in one step once complete (#1863). A vector conversion that fails while
+  streaming GeoJSON, GeoJSON text sequences, CSV, GeoPackage or GeoParquet over an existing file
+  does the same (#1888).
+- Reading a GeoPackage or MBTiles file with a pending write-ahead log (a non-empty `-wal` file) now
+  fails in every command and reader. `info`, `sql`, `buffer` and others returned the rows without
+  the latest changes, with exit code 0, while `convert` and `check` refused the file (#1877).
+- `warp` now refuses a resolution that is NaN, infinite or negative, and an output of 2,147,483,647
+  pixels or more on a side. A tiny resolution aborted the process, Python included; a NaN or
+  infinite one wrote a 1 x 1 raster; a negative one never returned from Python (#1878).
+- The multidimensional writers (`MultidimDataset.write`, `mdconvert`, `mdmosaic`,
+  `NetcdfWriter.create`, `mdcreate`) and the writers that stage output in, or create, the
+  destination's directory (`raster_index`, `vector_index`, `xyz`, `raster_tiles`, `retile`,
+  `partition`) refuse a destination that is not local before they validate, stage or create
+  anything, as the raster and vector writers do. An `s3://`, `gs://`, `az://`, `http(s)://`,
+  `/vsis3/`, `/vsicurl/`, archive member or `/vsisubfile/` destination was written as a local path
+  under the working directory. Every writer also refuses an `s3://` or `az://` destination with
+  userinfo, which it wrote as a local path, and errors name the destination without its userinfo,
+  query and fragment (#1859).
+- Errors that quote a service's reply (from a refused `vsi_write`, `vsi_copy`, `vsi_move`,
+  `vsi_sync` or `vsi_delete` on a remote object, or a refused OGC API Features or STAC request) now
+  show the object keys and URLs only up to their `?` or `#`. A reply that repeated a presigned key
+  such as `s3://bucket/dem.tif?X-Amz-Signature=...` had its query shown in the error (#1861).
+- Several `--append` or `--overwrite` runs on the same vector file or tile archive at the same time
+  no longer lose features: one runs at a time, and another started meanwhile fails without changing
+  the file. Each used to report success while the last to finish dropped what the others added
+  (#1876).
+- GeoZarr `multiscales` overview levels are georeferenced at their own `spatial:transform` (or
+  `spatial:bbox`) instead of the full resolution's transform scaled to their size, so a level offset
+  from the full resolution is read, windowed and copied by `translate -ovr` at its true position
+  (#1904).
+- A GeoZarr store whose `proj:code` terrio cannot resolve reads its CRS from the `proj:epsg`,
+  `proj:wkt2` or `proj:projjson` beside it, and an unreadable `proj:wkt2` gives way, with a warning,
+  to a `proj:projjson` or a group's CRS. Before, the lookup stopped there, so the array read with no
+  CRS, an unknown one, or one from a group above it (#1908).
+
+### Performance
+
+- `WarpedVRT` reads, and `terrio.rio.warp.reproject` of a dataset band, are faster for regions of at
+  least 128 output rows and 32 columns with nearest, bilinear, cubic, cubic spline or Lanczos
+  resampling: a bilinear read of a whole 8,000 x 8,000 source takes 4.1 s instead of 33 s on 4
+  cores. The pixels are unchanged (#1864).
+- `.terrio.reproject` and `.terrio.reproject_match` of an array in memory warp from the source
+  pixels the result needs, copied once, instead of copying the whole array into a terrio raster and
+  the result back; the pixels are unchanged (#1893). For a dask array they build the graph faster:
+  0.25 s instead of 0.70 s for a 16000 x 16000 array in 2048-pixel chunks on 4 cores (#1915).
+- With GDAL 3.13's resampling rule (`TERRIO_GDAL_COMPAT=3.13` or `kernel_version="3.13"`), bilinear
+  and cubic warps at about the source's resolution are faster with the same pixels: a 16000 x 16000
+  float32 reprojection from UTM to EPSG:4326 takes 6.1 s instead of 8.1 s on 4 cores. With the
+  default GDAL 3.12 rule this case is no faster (#1914).
+
+### Other changes
+
+- The playground loads terrio-js 0.14.0 (was 0.13.1) from unpkg instead of jsDelivr, which refused
+  the 168 MB package, and a failed load no longer stays cached, so the next operation retries it
+  (#1890).
+
+## 0.14.0 (2026-12-14)
+
+### Breaking changes
+
+- **Breaking (Rust API):** `parquet` and `arrow-*` are 60.2.0 (were 58.4.2), so the re-exported
+  `terrio::arrow::arrow_array` and `terrio::arrow::arrow_schema` types follow arrow 60:
+  `Schema::metadata()` and `Field::metadata()` return `&arrow_schema::Metadata` instead of
+  `&HashMap<String, String>`. Python, CLI and WebAssembly users are unaffected (#1644).
+- **Breaking (Rust API):** `ShapefileOptions` has a new `pub encoding: Option<String>` field and no
+  longer implements `Copy`; build it with `..Default::default()` and clone it where it was copied
+  (#1645).
+- **Behavior:** the `SHAPE_ENCODING` setting now overrides the encoding a shapefile's `.cpg` or
+  `.dbf` language driver id declares, as GDAL 3.13.3 does, instead of applying only when neither
+  declares one; the new `ENCODING` open option sets it per read (#1645).
+- **Behavior:** Zarr's `BLOCKSIZE` creation option was ignored and is now applied and checked: a
+  `BLOCKSIZE` with one value, or with a count other than 2 (one band) or 3 (several bands), is
+  refused, as GDAL 3.13.3 refuses it (#1769).
+- **Behavior:** a Zarr store without georeferencing now spans (0, 0) to (width, height), as an
+  ungeoreferenced GeoTIFF does; before, it spanned (0, height) to (width, 2 x height).
+  `terrio.convert` writes no geotransform for a source without one, as the CLI and `gdal_translate`
+  do (#1738).
+- **Behavior:** `Raster.has_transform` returns `bool` (it was `bool | None`), and `terrio.rio.open`
+  keeps a real `Affine(1, 0, 0, 0, -1, height)` geotransform instead of replacing it with
+  `Affine.identity()` and marking the dataset unreferenced (#1638).
+- **Behavior:** a COG written from a GeoTIFF or COG with overviews copies them, as `gdal_translate
+  -of COG` does with `OVERVIEWS=AUTO`, instead of computing them again with cubic resampling; pass
+  `--co OVERVIEWS=IGNORE_EXISTING` for the previous behavior (#1608).
+- **Behavior:** GeoParquet files written by terrio have Float32 covering bbox columns, as GDAL
+  writes them (they were Float64), rounded outward so each box still contains its geometry (#1805).
+- **Behavior:** JPEG output (JPEG files, JPEG-compressed GeoTIFF and COG tiles) comes from terrio's
+  own baseline encoder, which follows libjpeg-turbo's pipeline, so its bytes differ from earlier
+  releases' (files are slightly smaller) (#1657).
+- **Behavior:** COG and GeoTIFF writes, and the other native raster writers, warn on a creation
+  option they do not recognise instead of ignoring it silently (#1713, #1751).
+- **Behavior:** INTERLIS 2.3 XTF elements may nest 128 levels deep (was 256), so that deeply nested
+  structures stay within a 1 MiB thread stack in unoptimized Windows MSVC debug builds; deeper files
+  fail with `elements nest deeper than 128 levels` (#1667).
+
+### Features
+
+- Terrio reads INTERLIS 2.3 transfer files (XTF) without their `.ili` model: one layer per class or
+  association and one feature per object, from a path or from memory, with surfaces, lines and
+  points as geometry. First step of #1630 (#1631).
+- `terrio convert` and `open_layers` now read INTERLIS XTF files as a stream, so converting a
+  municipal transfer no longer holds it in memory. Layers with no geometry type and no CRS now also
+  stream into a multi-layer GeoPackage (#1651).
+- `terrio interlis-import` writes an INTERLIS 2.3 transfer file (XTF) as a GeoPackage that keeps its
+  relations, also from Rust (`import_interlis_gpkg`), Python (`import_interlis_gpkg`) and JavaScript
+  (`importInterlisGpkg`) (#1678).
+- `terrio interlis-import --models PATH` types the GeoPackage columns of an INTERLIS 2.3 import with
+  the `.ili` models: integer, real, boolean, date, date and time, text, and JSON for structures and
+  lists. A class of the models with no objects in the file becomes an empty table. It is also
+  available from Rust, Python (`models=[paths]`) and JavaScript (`importInterlisGpkg(bytes, epsg, {
+  "name.ili": bytes })`) (#1766).
+- `interlis-import --ili2db --models` writes the tables of classes with text attributes as
+  `ili2gpkg` declares them (`T_Id`, `T_basket`, `TEXT(n)`, `NOT NULL`, the foreign key and its
+  index), without Java. It is the first step of the ili2db layout: the tables are empty and there
+  are no `T_ILI2DB_*` system tables yet. It is available in the CLI (not in restricted MCP calls,
+  which refuse `--models`), Rust (`import_interlis_ili2db`, `import_interlis_ili2db_bytes`), Python
+  (`import_interlis_gpkg(..., ili2db=True)`) and JavaScript/WASM (the fourth argument of
+  `importInterlisGpkg`). Without the option the output does not change (#1846).
+- Added native RFC 49 circular-arc curve geometry support (`CircularString`, `CompoundCurve`,
+  `CurvePolygon`, `MultiCurve`, and `MultiSurface`, with XY/XYZ/XYM/XYZM coordinates) across the
+  pure-Rust vector model, WKB/WKT, GeoPackage (with `gpkg_geom_*` `gpkg_extensions` registration and
+  exact circular-arc R-tree bounds), GML 3.2 / XPlanGML, INTERLIS 2.3 `ARC` segments, GeoParquet
+  WKB, control-point-preserving reprojection, `set-geom-type` (`--curve`, `--linear`, `--multi`,
+  `--single`, `--geometry-type`), Python, JavaScript/WebAssembly, and the optional GDAL backend
+  (#1802).
+- Single GML 3.2 geometry elements can now be parsed and formatted directly across Rust
+  (`Geometry::from_gml`, `Geometry::from_gml_with_options`, `Geometry::to_gml`,
+  `Geometry::from_wkt`), Python (`terrio.Geometry`), and JavaScript/WebAssembly (`Geometry`), with
+  controls for `gml:id`, namespace declaration, `srsName` format (`SHORT`, `OGC_URN`, `OGC_URL`),
+  coordinate axis swapping, and `CompoundCurve` encoding. GML layer writing also accepts
+  `COMPOUND_CURVE=COMPOSITE_CURVE|CURVE` and `SRSNAME_FORMAT=SHORT|OGC_URN|OGC_URL` via
+  `VectorWriteOptions::gml`, `terrio convert --lco`, and Python/JS write options so `CompoundCurve`
+  geometries and curved polygon boundaries can be emitted as a single `<gml:Curve>` with
+  `<gml:segments>` instead of `<gml:CompositeCurve>` (#1809).
+- Single geometries can now be parsed and formatted as GeoJSON and JSON-FG (preserving
+  `CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, and `MultiSurface` with
+  descriptive validation errors), encoded/decoded as PostGIS EWKB with optional SRID, promoted or
+  unwrapped between single-part and multi-part types while preserving circular arcs, and reprojected
+  directly across Rust (`Geometry::from_geojson`, `Geometry::to_geojson`, `Geometry::to_jsonfg`,
+  `Geometry::to_ewkb`, `Geometry::from_ewkb`, `Geometry::to_multi`, `Geometry::to_single`,
+  `Geometry::force_to`, `Geometry::reproject`, `Transformer::transform_geometry`), Python
+  (`terrio.Geometry` plus WKB-in/WKB-out functions `gml_to_wkb`, `wkb_to_gml`, `geojson_to_wkb`,
+  `wkb_to_geojson`, `reproject_wkb`, `to_linear_wkb`, `to_curve_wkb`, `is_curved_wkb`, `wkb_bounds`,
+  `to_multi_wkb`, `to_single_wkb`, `force_to_wkb`, `wkb_to_ewkb`), and JavaScript/WebAssembly
+  (`Geometry`) (#1816).
+- GeoParquet output takes GDAL's Parquet layer creation options `COMPRESSION`
+  (`NONE`/`UNCOMPRESSED`, `SNAPPY`, `GZIP`, `BROTLI`, `ZSTD`, `LZ4_RAW`, `LZ4_HADOOP`),
+  `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE`, with `terrio convert --lco`, the `options` of the Python
+  and JavaScript writers (and so the MCP tool), and `VectorWriteOptions::set_creation_options`.
+  Names are case-insensitive; an unknown compression, a `ROW_GROUP_SIZE` that is not a positive
+  integer, a level out of range or given to a codec without levels (Snappy, none, LZ4), or a name no
+  writer of the output takes is an error (a GeoParquet output accepts and ignores CSV's and
+  GeoJSON's names, as other formats do, so one options map can serve several formats). Defaults are
+  unchanged (Snappy, 65,536-row groups). `ZSTD` is written only by builds with the `libzstd` feature
+  (`parquet/zstd`); without it the option is refused with an `Unsupported` error before any output
+  file is created (an existing output is left as it was). Part of #1274 (GeoParquet item):
+  compression and row group size; GeoArrow encoding, sort and covering-bbox options remain (#1803).
+- GeoParquet output takes GDAL's `GEOMETRY_ENCODING` layer creation option: `WKB` (the default) or
+  `GEOARROW` (alias `GEOARROW_STRUCT`), GeoArrow's native encoding of GeoParquet 1.1 with the
+  coordinates in a struct. Set it with `terrio convert --lco GEOMETRY_ENCODING=GEOARROW`, the
+  `options` of the Python and JavaScript writers, or `VectorWriteOptions::set_creation_options`. The
+  `geo` metadata names the column's type (`point`, `polygon`, ...) as GDAL's does, with the same
+  `geometry_bbox` covering column and bounds as WKB output (#1815).
+- GeoParquet output takes GDAL's Parquet layer creation options `GEOMETRY_NAME` (default `geometry`,
+  also the `primary_column` of the `geo` metadata), `WRITE_COVERING_BBOX` (YES by default; NO leaves
+  out the covering column and its `geo` metadata) and `COVERING_BBOX_NAME` (default `<geometry
+  name>_bbox`), through `terrio convert --lco`, Python and JavaScript `options` and
+  `VectorWriteOptions::set_creation_options`. Column names, file schema and `geo` metadata equal
+  GDAL 3.13.3's (#1835).
+- GeoParquet output takes GDAL's `GEOMETRY_ENCODING=GEOARROW_INTERLEAVED` through `terrio convert
+  --lco`, Python and JavaScript `options` and `VectorWriteOptions::set_creation_options`: a native
+  GeoArrow column of the features' one geometry type whose vertices are fixed-size lists of 2 (x,
+  y), 3 (Z) or 4 (Z and M) doubles instead of a struct. The `geo` metadata names `geoarrow.point`,
+  `geoarrow.polygon` and so on, as GDAL 3.13.3 writes them, and the values equal GDAL's. terrio now
+  also reads GDAL's interleaved files (their `geo` encoding carries the `geoarrow.` prefix) (#1837).
+- GeoParquet output takes GDAL's `SORT_BY_BBOX=YES` layer creation option (`terrio convert --lco
+  SORT_BY_BBOX=YES`, Python and JavaScript `options`, `VectorWriteOptions::set_creation_options`).
+  The rows are written in the Hilbert order of the centres of their bounding boxes (the code of
+  `terrio vector sort`), so each row group covers a compact area and a bounding-box read skips most
+  of them. Values, CRS, `geo` metadata and the covering column are those of an unsorted write; only
+  the order of the rows changes. The whole layer is held in memory to be sorted, and a conversion is
+  refused with a resource-limit error once the features read would take more than the memory the
+  process can use (#1828).
+- FlatGeobuf output takes GDAL's layer creation options `SPATIAL_INDEX` (`YES` by default; `NO`
+  writes no packed R-tree, declares an index node size of 0 and keeps the features in input order),
+  `TITLE` and `DESCRIPTION` (the header's `title` and `description`; an empty value leaves them
+  out), through `terrio convert --lco`, Python and JavaScript `options` and
+  `VectorWriteOptions::set_creation_options`, for whole and streamed writes. Features and index
+  bytes equal GDAL 3.13.3's for each option. Part of #1274 (the FlatGeobuf, GeoPackage line:
+  "terrio's writers take no options"); `TEMPORARY_DIR` is not taken (#1839).
+- terrio's Zarr writer now writes `COMPRESS=BLOSC` (with GDAL's `BLOSC_CNAME`, `BLOSC_CLEVEL`,
+  `BLOSC_SHUFFLE` and `BLOSC_BLOCKSIZE`) in Zarr v2 and v3, `COMPRESS=LZ4` (with `LZ4_ACCELERATION`)
+  in Zarr v2, and chunk sizes from GDAL's `BLOCKSIZE`, from `write_raster(driver="Zarr",
+  options=...)`, `terrio convert -f Zarr --co ...` and the Rust API. Their bad values are refused
+  before anything is written. The Blosc and LZ4 chunks are written by pure-Rust encoders, with no
+  new dependency, and read back by terrio, GDAL 3.13.3 and zarr-python (#1769).
+- Scripts and pipelines written for GDAL's `BIGTIFF` option now get the file format GDAL would
+  choose, and an explicit `BIGTIFF=NO` is honoured. Before this change, terrio ignored `NO` and
+  `IF_SAFER`, treated any other value as `IF_NEEDED`, and accepted typos. A conformance suite
+  against GDAL 3.13.3 shows the same format choice in 32 of 33 cases, including files over 4 GiB.
+  The 33rd differs on purpose: terrio writes a BigTIFF where GDAL writes a classic TIFF that later
+  fails (#1799).
+- A COG written from a GeoTIFF or COG that has overviews now copies them, as `gdal_translate -of
+  COG` does with its default `OVERVIEWS=AUTO`: the overviews keep the source's sizes, pixels, masks
+  and recorded resampling instead of being computed again with the COG's cubic resampling. `terrio
+  convert -f COG`, `terrio translate -f COG` (when it changes nothing), Python `terrio.convert` and
+  `write_raster`/`Raster.write` of a lazy raster, the MCP tools (through the CLI), the Rust
+  `LazyRaster::write` and JavaScript `toBytes` all do it. The `OVERVIEWS` creation option takes
+  GDAL's values (`AUTO`, `IGNORE_EXISTING`, `FORCE_USE_EXISTING`, `NONE`; others are an error) and
+  `OVERVIEW_COUNT` keeps the first levels of the source's (#1608).
+- Cloud Optimized GeoTIFF writes now honor the `STATISTICS` creation option (`AUTO`, `YES`, and
+  `NO`) across in-memory, streaming, Python (`terrio.Raster.write`, `terrio.rio.open`,
+  `terrio.rio.shutil.copy`, `terrio.convert`), and CLI (`terrio convert -f COG --co STATISTICS=...`)
+  surfaces, writing GDAL-formatted `STATISTICS_MINIMUM`, `STATISTICS_MAXIMUM`, `STATISTICS_MEAN`,
+  `STATISTICS_STDDEV`, and `STATISTICS_VALID_PERCENT` band items into `GDAL_METADATA`, and both COG
+  and GeoTIFF writes now warn on unrecognized creation options (`driver COG/GTiff does not support
+  creation option <KEY>`) (#1713).
+- Native raster writers warn on creation options they do not recognize instead of ignoring them
+  silently, and the optional GDAL backend's vector writer keeps M coordinates and declares M
+  dimensions on OGR layers (#1751).
+- `terrio::ops::warp` gains `NearestWarpPlan`, a reusable nearest-neighbour warp. It computes once,
+  for a source grid and CRS and a destination grid and CRS, the source pixel that `warp` with
+  `Resampling::Nearest` samples for each destination pixel. It then applies that mapping to any
+  number of single-band planes on the same grids, with no further coordinate transformations.
+  Callers that warp hundreds of planes (time steps, ensemble members or bands of a stack) onto the
+  same grid pay for the projection once (#1790).
+- Adds `terrio vpc build`, which indexes point cloud tiles in a [virtual point
+  cloud](https://github.com/PDAL/wrench/blob/main/vpc-spec.md) (`.vpc`) as `pdal_wrench build_vpc`
+  does, so PDAL (`readers.stac`) and QGIS can open the tiles as one dataset (#1648).
+- Add explicit Shapefile character encoding overrides via the `ENCODING` open option
+  (`terrio.open_vector`, `terrio.open_stream`, `terrio convert --oo`, `terrio info --oo`,
+  GDAL-backed reads, and JS `openVector`) and the `encoding=` parameter on
+  `terrio.pyogrio.read_dataframe` and `terrio.pyogrio.read_info`, recognize `.cpg` files containing
+  Windows UTF-8 code page `65001` or a leading UTF-8 BOM, and report `"ISO-8859-1"` in
+  `terrio.pyogrio.read_info()["encoding"]` for Shapefiles that terrio does not recode (#1645).
+- Support GDAL's `/vsisubfile/OFFSET_LENGTH,PATH` and `/vsisubfile/OFFSET,PATH` virtual paths across
+  local files, HTTP(S) URLs, S3/GCS/Azure objects, nested `/vsizip/` archives, and nested
+  `/vsisubfile/` slices, reading strictly within `[OFFSET, OFFSET + LENGTH)` without fetching
+  outside the byte range; also detect GRIB (including WMO-prefixed bulletins) and JPEG 2000
+  signatures in `terrio.rio.MemoryFile` and `terrio.rio.open(io.BytesIO(...))` when no filename or
+  extension is supplied (#1650).
+- `terrio.rio.shutil.copy` now writes GDAL-compatible VRT files (when `driver="VRT"` or the
+  destination ends in `.vrt`) referencing the source dataset without copying its pixels, preserving
+  georeferencing, nodata values, tags and custom domains, band descriptions, units, scales, offsets,
+  color interpretation, color tables, GCPs/RPCs, and per-dataset masks. Opening a VRT (or any
+  read-only driver in `r+` update mode) for pixel writing (`terrio.rio.open(..., "w"/"w+",
+  driver="VRT")`, `.vrt` extensions, `DatasetWriter`, `MemoryFile`, or `r+` updates) is now refused
+  immediately at open time with `DriverCapabilityError` directing VRT callers to
+  `terrio.rio.shutil.copy()` or `terrio.mosaic()`, instead of accepting writes and failing on close
+  (#1658).
+- `terrio` and `terrio.rio` now support cooperative cancellation of `WarpedVRT` reads,
+  `terrio.rio.warp.reproject`, resampled `DatasetReader.read`, and `terrio.warp` through
+  `CancelToken` and the `contextvars`-backed `cancel_scope(token=..., timeout=..., deadline=...)`
+  context manager, as well as explicit `progress` callbacks on `WarpedVRT`, `WarpedVRT.read`, and
+  `terrio.rio.warp.reproject` (#1659).
+
+### Fixes
+
+- terrio's Python layer no longer gives pyproj a CRS definition read from a dataset whose `init`
+  names a file: a vector layer's `.prj` or GeoParquet `crs`, exported through the Arrow stream,
+  `to_geopandas` or `terrio.pyogrio`, and the CF grid-mapping attributes the xarray accessor reads,
+  holding `+init=FILE:KEY` (or the same PROJ parameters as a JSON object), give no CRS (the vector
+  exports with their usual warning), and PROJ never opens FILE. `+init=epsg:<code>` keeps its CRS
+  (#1642).
+- `terrio.check_drivers` and the `driver=` argument of `terrio.rio.open` and `DatasetReader` now
+  refuse a dataset that one of terrio's readers would open with a driver the list leaves out,
+  whatever its name: an ERDAS Imagine file (by its header), a directory holding a Zarr store or
+  array, a data file with an ENVI or EHdr header beside it, and, in a zip archive's member, the same
+  data files, an SRTM tile (by its name and size) and a Zarr store. Before, such a dataset named for
+  an allowed driver, such as `image.tif`, passed the list and was opened with the other driver
+  (#1643).
+- An error of terrio's JPEG 2000 or GRIB reader about a remote file no longer repeats the file's URL
+  with its query: read lazily (`terrio.rio.open`, `terrio.open_raster(..., lazy=True)`,
+  `terrio.info`), a file these readers cannot read is named as terrio's other diagnostics name it,
+  without userinfo and with its query and fragment replaced by `<redacted>`, so the credentials of a
+  signed URL no longer reach the message, a log or a traceback (#1641).
+- Building a virtual point cloud (`terrio vpc build`) on Windows now derives each tile's STAC item
+  `id` from its filename stem instead of producing an empty string (#1653).
+- terrio's check for a stored CRS definition whose `init` names a file, added in #1642, now also
+  covers the forms and places below, so that PROJ never opens such a file. `+init=epsg:<code>` keeps
+  its CRS (#1665).
+- Mark temporary writer spill files as NTFS sparse files on Windows before sizing them, preventing
+  multi-gigabyte sparse GeoTIFF opens from zero-filling disk and timing out (#1668).
+- Building the WebAssembly memory64 (`wasm64-unknown-unknown`) target compiles again: the
+  `/vsisubfile/` head-probing helpers in `crates/terrio/src/vfs.rs` are gated on `target_family =
+  "wasm"` instead of `target_arch = "wasm32"` (#1652, #1666).
+- Extracting a zip archive's member now refuses a member whose bytes end before the size its headers
+  declare, as it already refused one holding more, and as `terrio.vsi_read` and the `terrio vsi`
+  commands refuse it. The driver lists of `terrio.check_drivers` and `driver=` identify an archive's
+  member by its declared size (an SRTM tile by its name and size, since #1643), so the copy the
+  readers open now holds the size the check read (#1676).
+- terrio reads a name written as a URL of a scheme it does not read (`ftp://`, `gcs://`), or with a
+  `/vsi` prefix it does not read (`/vsis3_streaming/`), as a local path. The open errors that then
+  report it missing or of an unrecognised format named it as given, with the password of its
+  userinfo or the signature of its query; they now name it without its userinfo, query and fragment,
+  as terrio's other diagnostics name locations. So does the refusal of an `az://` or `/vsiaz/`
+  location whose account name is not valid. A local file name is still named as given (#1681).
+- `terrio convert` and `terrio translate` now preserve palette color tables on GeoTIFF and COG
+  outputs even when the source TIFF stores `ColorMap` (tag 320) alongside a non-palette
+  `PhotometricInterpretation` (such as GeoTIFFs written by GDAL/rasterio where `write_colormap` runs
+  after pixel writes), and `terrio translate` now preserves internal and `.msk` sidecar dataset
+  masks to GeoTIFF and COG across copies, windows, resizing, scaling, and retyping while refusing
+  output formats that cannot store dataset masks (#1689).
+- Fix runtime panics in `wasm64-unknown-unknown` warp progress and cancellation by gating
+  `std::time::Instant` usage in `crates/terrio/src/ops/warp.rs`, `crates/terrio/src/cancel.rs`, and
+  `python/src/cancel.rs` on `all(target_family = "wasm", target_os = "unknown")` instead of
+  `all(target_arch = "wasm32", target_os = "unknown")` (#1693).
+- Fixed `warp`, `reproject`, and `WarpedVRT` to copy source pixels verbatim when warping onto the
+  source grid itself or onto a whole-pixel translation in the same CRS, matching GDAL 3.12's
+  `GDALTransformIsTranslationOnPixelBoundaries()` fast path. Previously, `cubic_spline` blurred
+  whole-pixel aligned grids (reducing a 600 impulse to 266.6667 and altering pixels next to nodata
+  holes), `lanczos` introduced floating-point sine rounding noise, and `rms` took absolute values of
+  negative source pixels (#1687).
+- `terrio.rio.warp.transform` and `terrio.rio.warp.transform_geom` now raise `TransformError("Point
+  outside of projection domain")` when any point fails to transform, is outside the target
+  projection's domain, or has non-finite coordinates, matching rasterio's failure contract instead
+  of silently returning `inf` (#1686).
+- `terrio.rio.CRS.to_proj4()` and `to_dict()` now export through terrio's native GDAL 3.13.3 PROJ
+  writer (`terrio._terrio.crs_to_proj4_gdal` / `SpatialRef::to_proj4_gdal`), fixing empty exports
+  for 164 projected EPSG CRSs (Swiss LV95, Hotine Oblique Mercator variants A/B, Cassini-Soldner,
+  south-orientated Transverse Mercator, EASE-Grid 2.0 CEA, Equal Earth, Polyconic, New Zealand Map
+  Grid, Belge Lambert 72, hyperbolic Cassini-Soldner, spherical LAEA, and others) and fixing
+  grad-to-degree conversion and prime meridian export (`+pm=paris`, etc.) for NTF (Paris) and other
+  non-Greenwich CRSs (#1688).
+- COG writing inside `terrio::with_thread_limit(n, ..)` (`with terrio.thread_limit(n):` in Python)
+  now stays within the limit. Before, the streaming COG writer compressed on the whole thread pool
+  whatever the limit, so `thread_limit(1)` on an 8-thread machine used several threads. `LazyRaster`
+  gains `read_window_with_threads` and `read_geotiff_samples_with_threads`, which take the limit as
+  an argument of one read. And terrio now knows the usable memory (`terrio::usable_memory`) on
+  Windows and macOS, so a raster too large for the machine is refused there with a clear error, as
+  it already is on Linux (#1698).
+- `Raster.read`, `Raster.read_mask`, `Raster._read_level_mask`, `terrio.convert(..., srcwin=...)`,
+  and `terrio.xyz(..., srcwin=...)` now raise `terrio.InvalidArgumentError` (a `ValueError`
+  subclass) instead of `OverflowError` when given a pixel window or `srcwin` with negative offsets,
+  negative dimensions, overflowing integer coordinates, or non-integer values (#1709).
+- `terrio.rio.io` now exports `DatasetReaderBase`, `DatasetWriterBase`, `BufferedDatasetWriterBase`,
+  and `MemoryFileBase` (including in `__all__`), matching `rasterio.io`'s base-class `isinstance`
+  and `issubclass` hierarchy across readers, writers, buffered writers, `MemPointerDataset`,
+  `WarpedVRT`, `MemoryFile`, and `ZipMemoryFile` (#1710).
+- Fixed `build_emit_quality_mask` (Rust `terrio::hyperspectral::build_emit_quality_mask` and Python
+  `terrio.build_emit_quality_mask` / `terrio.hyperspectral.build_emit_quality_mask`) so a set binary
+  flag (`1.0`) is no longer canceled when another selected band contains a raw fill value
+  (`-9999.0`) or `NaN` (#1711).
+- `terrio.proximity(..., distunits="GEO")` and `terrio proximity --distunits GEO` now compute exact
+  Euclidean distances in georeferenced units across both axes on non-square and rotated grids,
+  instead of scaling pixel distances by pixel width alone. `--maxdist` is likewise evaluated in true
+  georeferenced units rather than dividing by `|gt[1]|` (#1712).
+- `terrio.rio.CRS` now compares coordinate reference systems semantically via a pure-Rust
+  implementation matching GDAL 3.12.1 (`OSRIsSameEx`) and exposes `CRS.equals(other,
+  ignore_axis_order=False)`, while custom WKT2 CRSs, including `BOUNDCRS` with `+towgs84` and US
+  survey feet projections, preserve projected metadata, linear units, and clean PROJ parameter
+  export without spurious datum-omission warnings (#1716).
+- Raster calculator expression parsing, compilation, evaluation, name collection, and AST drop now
+  stay well within small thread stacks (such as 1 MiB debug stacks on macOS ARM64) instead of
+  overflowing on deeply nested expressions or long binary operator chains (#1742).
+- `terrio-crs` now prevents late negative grid lookups from hiding grids registered via
+  `register_grid`, stops vertical transformations with an error when a required grid fails to
+  download (matching PROJ 9.9.0), exposes `crsEquals` in the JavaScript/WebAssembly bindings,
+  delegates Python WKT2-to-WKT1 conversion to `terrio-crs` when `pyproj` is absent, adds explicit
+  compatibility-mode parity tests, and documents all intentional divergences from GDAL in one
+  central table (#1752).
+- A JPEG-compressed GeoTIFF read under `terrio.set_max_threads(n)` (Python) or
+  `terrio::set_max_threads(n)` (Rust) now decodes its tiles on `n - 1` worker threads beside the
+  caller, as it does under `RAYON_NUM_THREADS=n`. Before, such a read decoded every tile on the
+  calling thread, so a cap of 4 was as slow as a cap of 1 (#1765).
+- A GeoTIFF or COG converted from a Zarr array now has its first band read as `Gray` (the other
+  bands `Undefined`), as `gdal_translate` writes it with GDAL 3.13.3; it was `Undefined`. This is
+  the colour-interpretation item left over from #1738 in #1278. A Zarr array's own bands still read
+  as `Undefined`, as in GDAL (#1761).
+- Follows #1681 and #1733, and covers the case #1733 lists under its Limitations. terrio reads
+  `?...` and `#...` in an `s3://` or `/vsis3/` name as part of the object's key, and requests the
+  object with them percent-encoded (`%3F`, `%23`). The HTTP layer named that request URL as sent, so
+  a name such as `s3://bucket/dem.tif?X-Amz-Signature=...` had its signature repeated as
+  `.../dem.tif%3FX-Amz-Signature%3D...`, while terrio's other messages show it as
+  `s3://bucket/dem.tif?<redacted>`. The HTTP layer now names a URL without what follows a `%3F` or
+  `%23` in it, as it already did after a `?`. The errors of a server-side copy and of a batched
+  deletion, and the entries of a copy report, name such a key's `s3://` name through
+  `vsi::redact_diagnostic_location` (#1756).
+- A metadata document read from a remote store (a Zarr store's `zarr.json`, a missing `.zmetadata`)
+  is now kept in the process-wide cache even when another object is written, changes or is found
+  unreadable while the read is in flight. Before, any of those events anywhere in the process kept
+  every document read in flight out of the cache, so the next open requested the same documents
+  again (#1767).
+- `vector-clip` (`terrio.clip_vector`, `ops::vector_clip::clip`) now cuts a line where it meets
+  itself, as `gdal vector clip` (GDAL 3.13.3, GEOS 3.14.1) does: a line that crosses itself, touches
+  itself at a vertex or turns back from a vertex on the region's edge comes out as one line per loop
+  and tail, in the order along the source, with the mean Z/M at a crossing. The lines of a
+  multi-line are cut where they cross one another. Terrio used to keep such a line whole. Clipping
+  is also faster on large layers, as features are clipped on terrio's pool (#1770).
+- Disables `zlib-rs`'s unused `c-allocator` default feature in workspace `Cargo.toml`
+  (`default-features = false, features = ["std"]`), keeping `std` and `rust-allocator` while
+  eliminating stray `(import "env" "malloc"/"free")` imports in unoptimized (`--dev`)
+  `terrio-js/core` WebAssembly builds (#1789).
+- Writer errors name an output location without its userinfo, query and fragment, as terrio's other
+  diagnostics name locations: the refusal of an output that is not local (`cannot write to '...':
+  only local outputs are supported`), the error for an output whose name does not tell its format (a
+  query hides its extension), and the point cloud writers' errors creating their file no longer
+  repeat the signature of a signed URL or the password of a URL, through every writer, the `terrio`
+  command line and `terrio.rio`. A local name is still named as given. The EPT reader's refusal of a
+  dataset in an archive or in a byte range of another file names it the same way, and `terrio.rio`'s
+  `driver_from_extension` names the extension of a name as `terrio.rio`'s other messages name
+  datasets (#1733).
+- A GeoParquet bounding-box read (`bbox=` in Python, `spatial_filter` in the Rust feature reader)
+  now keeps the rows whose geometry intersects the box, as GDAL 3.13.3 does. Before, a row was kept
+  when its covering bounding box met the box: a Float32 covering (rounded outwards) kept a row whose
+  geometry does not meet the box, and a geometry whose bounding box overlaps the box without the
+  geometry reaching it was kept too (#1784).
+- Follows #1681 and covers what it listed under Limitations. The format readers that word their own
+  error about the file they open (JPEG 2000, netCDF, HDF5, Arc/Info grids, SRTM tiles, Zarr stores),
+  and the errors of subdataset names that wrap a location (`NETCDF:"gcs://...":var`,
+  `HDF5:"ftp://..."://path`, `ZARR:"..."`, `GTIFF_DIR:1:ftp://...`), repeated the password or query
+  of a name that terrio reads as a local path but that is written as a location. They now name it as
+  the errors #1681 covers do, through `vfs::shown_local_path`. A local file name is still named as
+  given (#1730).
+- A GeoParquet file written by terrio declares the `TYPE_DEFINED_ORDER` column order for its Float
+  and Double columns, as GDAL does. Arrow C++ readers (GDAL, pyarrow dataset filters) now keep the
+  min/max statistics of the bounding-box covering columns (`geometry_bbox.xmin/ymin/xmax/ymax`), and
+  skip the row groups outside a spatial filter, which they did not do on terrio's files before
+  (#1807).
+- `terrio translate -f COG` now computes the COG's overviews in the block geometry GDAL 3.13.3 gives
+  them: the source's blocks for an output of the source's size whose window starts on a block,
+  128-pixel chunks otherwise (resized output, unaligned window). Before, translate always computed
+  them in 128-pixel chunks, so a Float64 cubic overview across infinities differed from GDAL in
+  4,088 pixels (NaN where GDAL has inf); translate's output is now byte-identical to convert's
+  (#1830).
+- With `TERRIO_GDAL_COMPAT=3.13`, `terrio translate --ot Float32` of a Float64 raster now stores
+  values beyond Float32's range, and infinities, as the largest Float32 value of their sign, as GDAL
+  3.13.3's `gdal_translate -ot Float32` does (`GDALCopyWords`). Before, 1e39 and +/-inf were written
+  as +/-inf. The default 3.12 profile is unchanged: GDAL 3.12.2 stores infinities there (measured),
+  as does terrio. NaN, in-range values and rescaled outputs (`--scale`) are unchanged (#1836).
+- WKB and EWKB geometry decoding now emits a warning (`WKB: non-closed ring detected`) when a linear
+  or curved polygon ring is not closed, batch GML/WKB functions tag each item's warnings with
+  `feature {i}: ` (matching error indexing), `force_to` / `force_to_wkb` refuses converting unclosed
+  `CurvePolygon` and `MultiSurface` geometries to `Polygon` or `MultiPolygon` (matching GDAL
+  3.13.3), and `Geometry::has_arcs` / `Geometry.has_arcs` / `Geometry.hasArcs` / `is_curved_wkb(...,
+  arcs_only=True)` test for actual circular arcs (matching GDAL's `HasCurveGeometry(True)`) (#1842).
+- `terrio translate -f COG` of a source that has overviews now writes the overview levels
+  `gdal_translate -of COG` gives when the output is resized (`--outsize`, `--tr`) or otherwise not a
+  plain copy of the source (a window, a band list, `--ot`, a resampling): one level per source
+  overview that is smaller than the output relative to the window read, at that overview's reduction
+  of the output's size, read from the source overview by nearest neighbour. Before, the levels were
+  halved from the output's size, so their count and sizes differed from GDAL's (`--outsize 50% 50%`
+  of a 4096x2048 source with overviews gave 1024x512 and 512x256 where GDAL copies 512x256 only)
+  (#1838).
+- `terrio mcp` answers a line on standard input that is not valid UTF-8 with a JSON-RPC parse error
+  (`-32700`) and goes on serving. Such a line used to end the server, with the commands still
+  running (#1853).
+- JPEG rasters now populate band color interpretations when opened lazily or eagerly: 1-band JPEGs
+  report `Gray`, 3-band JPEGs report `Red`, `Green`, `Blue`, and 4-band CMYK/YCCK JPEGs report
+  `Cyan`, `Magenta`, `Yellow`, `Black`. Baseline 4-component Adobe YCCK JPEGs are also converted to
+  CMYK via libjpeg's `ycck_cmyk_convert` before assigning CMYK roles, rather than returning raw
+  Y/Cb/Cr/K planes. Copying or converting a 3-band JPEG to GeoTIFF, COG, or a JPEG-compressed COG
+  now preserves `red, green, blue` instead of `gray, undefined, undefined` or `gray, green, blue`
+  (#1633).
+- Fixed `terrio.rio` boundless reads of colour-band subsets on alpha-masked rasters (such as reading
+  bands `[1, 2, 3]` or `1` from an RGBA GeoTIFF with `boundless=True, masked=True`, or with
+  bilinear/cubic resampling) raising `ValueError: 4 is not in list` (#1632).
+- `transform_bounds` (in Rust `terrio-crs`, `terrio`, CLI, xarray, and
+  `terrio.rio.warp.transform_bounds`) now expands longitude bounds to the full `[-180°, 180°]` range
+  (in the target CRS's angular units) when a non-identity transformation into a wrapping geographic
+  CRS has an edge crossing the antimeridian or covering a full longitude revolution. Previously,
+  sampling only wrapped edge points cut off the gap between ±180° and the adjacent sample (for
+  example returning `-163.69°` west bound for a 0.1° global sphere grid with default densification,
+  or collapsing to a single longitude at `densify_pts=0`) (#1635).
+- Fixed lossy WebP encoding (both standalone `WEBP` files and GeoTIFF tiles with `COMPRESS=WEBP`) so
+  that flat colors and flat regions decode uniformly instead of alternating above and below the
+  target color in a 16x16 macroblock checkerboard, reducing encoded sizes on flat tiles while
+  preserving textured image quality (#1634).
+- WKB exports (`Layer.to_wkb()`, the default WKB column of `Layer.to_arrow()`, `terrio.open_stream`
+  Arrow and layer exports, `Layer.to_geopandas()`, JavaScript `Dataset.toArrowIPC()`, and
+  `terrio::vector::to_wkb()`) now preserve M and ZM coordinates using little-endian ISO WKB type
+  codes (`2001` to `2007` and `3001` to `3007`), and `Layer.geometry_type` and `terrio.info()` now
+  report `" M"` and `" ZM"` suffixes for measured layers (#1636).
+- `terrio.rio.open` now preserves real `Affine(1, 0, 0, 0, -1, height)` geotransforms across all
+  raster formats (such as GRIB2, Esri ASCII, worldfile-backed images, GeoJP2, EHdr, ENVI, ERS, RST,
+  NetCDF, Zarr, and VRT) instead of replacing them with `Affine.identity()` and marking the dataset
+  unreferenced. `Raster.has_transform` now returns `bool` (previously `bool | None`) across every
+  format via `LazyRaster::has_geo_transform()`, and drivers whose formats can lack a geotransform
+  (EHdr, ENVI, ERS, RST, NetCDF, HDF5 including geolocation-only swaths, and Zarr) explicitly record
+  `geotransform_present`, so converting unreferenced datasets in those formats to GeoTIFF, COG, PNG,
+  JPEG, WebP, or JP2 preserves their unreferenced status as GDAL does (#1638).
+- Shapefile MultiPatch records (shape type 31) are now decoded as 3D `MultiPolygon` geometries with
+  Z (and optional M when present and above `-1e38`) across eager, ranged, streamed, spatially
+  filtered, remote and archive reads, instead of returning null geometries and a `"None"` layer
+  geometry type (#1660).
+- GeoTIFFs written with a user-defined CRS (without an EPSG code) now include `GeogCitationGeoKey`
+  with the geographic CRS, datum, prime meridian, and (when user-defined) ellipsoid names, and write
+  `GeogEllipsoidGeoKey` 7019 for GRS 1980 and 7030 for WGS 84 from both PROJ strings and WKT across
+  `terrio.Raster.write` and `terrio.rio.open`, so GDAL/rasterio and terrio read the written file
+  back as equal to the CRS it was written with (#1714).
+- `network_stats()` (and the Rust API's `fetch_stats`, by host and by file) counts every request
+  that may have reached the server. Two kinds were missing. The first is a request a parallel read
+  abandons when it stops, for example after another range fails. The second is a response whose body
+  failed or was cut short part way. An abandoned or unanswered request now counts with no bytes
+  received, and a cut-short response counts with the bytes it delivered. A request that could not
+  resolve its host, connect (refused or unreachable) or set up TLS, or that was refused before
+  sending, such as an invalid URL, is still not counted (#1719).
+- In Pyodide, `terrio.rio.shutil.copy` to a `.vrt` path raises an error saying that VRT files are
+  not supported in WebAssembly, since terrio reads no VRT files there. The Pyodide wheel and the
+  aarch64 Linux wheels build again (#1874).
+
+### CRS engine (terrio-crs 0.4.0)
+
+- `terrio-crs` 0.4.0 compares CRSs semantically, as GDAL 3.12.1's `OSRIsSameEx` does (exposed as
+  `terrio.rio.CRS.equals` and as `crsEquals` in the WebAssembly bindings); reads a CRS in
+  WebAssembly from 128 KiB chunks of the EPSG table instead of the whole table, and no longer
+  indexes the table on the first native lookup of a stored EPSG code; expands geographic
+  `transform_bounds` across antimeridian crossings; keeps late negative grid lookups from hiding
+  grids registered with `register_grid` and stops a vertical transformation whose required grid
+  fails to download, as PROJ 9.9.0 does; and writes `GeogCitationGeoKey` and ellipsoid codes for
+  user-defined CRSs in GeoTIFFs (#1628, #1635, #1714, #1716, #1752, #1768).
+
+### Performance
+
+- Concurrent multi-threaded windowed reads through mosaic and warped VRTs over striped GeoTIFFs now
+  avoid thread-pool oversubscription by coordinating Rayon and GeoTIFF decode worker budgets across
+  concurrent outside callers, bypass `f64` staging on 1:1 `SimpleSource` VRT pass-through reads and
+  same-type lazy warps, and cache aligned `VRTWarpedDataset` blocks in a bounded per-reader LRU so
+  adjacent tiles reuse warped blocks instead of re-decoding full-width strips (#1607).
+- Replace `jpeg-encoder` in production JPEG encoding paths with a pure-Rust baseline 8-bit JPEG
+  encoder in `crates/terrio/src/jpeg/` with runtime-dispatched AVX2, SSE2, and NEON kernels that
+  produce byte-for-byte identical output to the scalar path on every CPU. Encoded JPEG bytes now
+  match libjpeg-turbo's integer FDCT, color conversion, and Annex K quantization/Huffman pipeline
+  (so output bytes differ from `jpeg-encoder` 0.7.1 while improving throughput and slightly reducing
+  file size) (#1657).
+- GeoTIFF and COG writes with a predictor are faster: the horizontal (`PREDICTOR=2`) and
+  floating-point (`PREDICTOR=3`) predictors difference each row forward from a copy instead of in
+  place from its last sample, so the loops vectorize. Output is byte-identical. On four threads
+  without overviews, a ZSTD write with predictor 2 takes 23% less time, and with predictor 3 22%
+  less (#1691).
+- Windows of a local sharded Zarr array read faster on several threads: the inner chunks of a shard
+  that one read fetches together are now decoded in parallel on the thread pool, where they were
+  decoded one after another. A 512 x 512 window inside one shard takes 0.69–0.75x main's time in the
+  perf matrix and now reads at 0.88–0.96x GDAL's time, where it took 1.26–1.38x. Values, bytes read
+  and requests are unchanged; remote stores are unaffected (#1694).
+- Remote GeoParquet reads (`terrio.open_stream`, `terrio.open_vector`, `terrio.sql`,
+  `terrio.pyogrio.read_arrow`, `terrio sql` on a URL) transfer fewer bytes when the columns they
+  read leave gaps between row groups, as a file's `bbox` covering column does. The parallel pieces
+  of a prefetch are now cut at those gaps rather than at equal lengths, and the gap blocks are not
+  requested; requests and rounds do not change. On the 101 MB `buildings_est` file over HTTP, the
+  `area_in_meters < 5.2` read drops from 99.2 MB to 91.3 MB and a whole read from 99.4 MB to 91.1
+  MB: 5–7% faster at 50 Mbit/s. Rows are unchanged (#1695).
+- `terrio.open_stream` of a FlatGeobuf URL without a bbox now downloads the file without its spatial
+  index to a temporary file and reads it a batch of features at a time, as `terrio convert` has done
+  since #1538. Before, it read the whole layer into memory, index included. Over HTTP, a
+  400,000-polygon file transfers 130,806 KiB instead of 147,459 and peaks at 335 MB instead of 654
+  (GDAL: 130,819 KiB, 312 MB). Values are identical (#1723).
+- `terrio info` and `terrio.info` (without layers or open options) summarize a shapefile, local or
+  at a URL, from the headers of its files, as GDAL's `ogrinfo -so` does: a remote shapefile takes
+  one round of 5 requests and 25 KB where it downloaded its whole `.shp`, `.shx` and `.dbf`, and a
+  local one no longer reads its features. The feature count is now the `.shx`'s and the extent the
+  `.shp` header's, as GDAL 3.13.3 reports them, so records marked deleted in the `.dbf` are counted
+  and inside the extent; `info -l`/`--oo` and a read of the layer still leave them out (#1724).
+- The raster calculator (`terrio calc`, `terrio::ops::calc`, and the bindings over it) evaluates
+  expressions 2 to 24 times faster on real imagery and DEMs than the typed interpreter of #1685,
+  with the same output bit for bit (a NaN made by arithmetic on NaNs may differ in sign or payload,
+  which Rust leaves unspecified). Evaluating an NDVI of two 10980 x 10980 Sentinel-2 bands goes from
+  2.1 s to 0.18 s, and classifying a 20012 x 20012 DEM by three thresholds from 3.6 s to 0.53 s, on
+  an 8-core desktop CPU. The whole `terrio calc` commands, files read and written, go from 3.4 s to
+  1.4 s and from 6.1 s to 2.6 s. It also fixes a panic when `where()` chose between booleans rounded
+  with negative decimals, e.g. `where(A > 0, round(A > 0, -1), True)` (#1720).
+- Streamed GeoPackage writes read their input once: `terrio convert` to GeoPackage, and the Rust
+  `FeatureWriter` without a profile, no longer read a layer with a geometry type or a CRS a first
+  time to profile it. Converting a 151 MB FlatGeobuf of 400,000 polygons reads 135 MB instead of 270
+  MB, the same as `ogr2ogr` (134 MB), and takes 0.43 s instead of 0.71 s. The output is unchanged
+  except for its timestamp (#1737).
+- `terrio convert` and `terrio.convert` now copy a Zarr store to a GeoTIFF or COG a strip of rows at
+  a time instead of reading the whole array. Strips are aligned to the chunks the store reads, which
+  for a sharded store are the inner chunks. The 1.7 GB 32768² UInt16 `zarr-large` stores now convert
+  in 0.3 GB of memory instead of 3.9 GB, and they now succeed under a 512 MiB memory cap, where they
+  used to fail. A Zarr store without georeferencing now spans (0, 0) to (width, height), as an
+  ungeoreferenced GeoTIFF does, both when read whole (`open_raster`, Python, clip, warp) and when
+  read by window. Before, it spanned (0, height) to (width, 2 × height). `terrio.convert` now writes
+  no geotransform for any source without one, as the CLI already did and as GDAL 3.13.3's
+  `gdal_translate` does. Before, a Zarr store got `(0, 1, 0, 2 × height, 0, -1)`, and a `srcwin` of
+  an ungeoreferenced GeoTIFF or PNG got one placing the window's corner, such as `(5, 1, 0, 60, 0,
+  -1)`. Contour and translate also read Zarr stores a strip of rows at a time now, with the same
+  output as before (#1738).
+- A remote GeoParquet read over a high-latency link no longer splits its read-ahead runs into up to
+  8 parallel pieces. While the file's shortest response time is 150 ms or more, each run is fetched
+  in one request, together with the bytes between its column chunks. Separate runs are still
+  requested together. On faster links, and whenever `TERRIO_HTTP_MULTIRANGE` or
+  `GDAL_HTTP_MULTIRANGE` is set to `PARALLEL`, `SERIAL` or `SINGLE_GET`, reads behave as before.
+  Against AWS S3 from Europe (shortest response 191 ms), a whole read of `buildings_est` (98 MB)
+  sends 9 requests instead of 39 and takes 10.5 s instead of 12.7 s (median) (#1727).
+- On x86-64 CPUs with AVX2, JPEG decoding uses SIMD kernels for the 8x8 inverse DCT, fancy 2x1 and
+  2x2 chroma upsampling and YCbCr to RGB conversion. A one-thread whole read of a 4096 x 4096 RGB
+  JPEG-in-TIFF goes from 109 ms to 61 ms. Decoded samples do not change (#1741).
+- A shapefile at a URL or in S3 read without a bbox, or with one but without a usable `.qix`, is no
+  longer downloaded to a temporary directory: after the first bytes of its files, the rest of its
+  `.shp` and `.dbf` is requested once each, the two at once, and decoded as it arrives, as GDAL
+  reads one through `/vsicurl/`. `terrio.open_stream` of such a URL without a bbox now reads in
+  bounded memory (about 3.5 MiB of each file besides its batches) instead of holding the whole
+  layer, the `.shx` is no longer fetched beyond its first bytes, and a `.dbf` response cut short
+  fails the read instead of giving the features without their attributes (#1740).
+- GeoTIFF reads of LZW-compressed strips and tiles decode 1.2x to 1.3x faster on a single thread,
+  Float32 with the floating-point predictor included: the one-thread read of the perf-matrix
+  `f32_lzw_p3` raster goes from 1.04-1.09x GDAL's time to 0.82-0.84x, and 16 windows from 1.21x to
+  0.99x. Output is unchanged (#1748).
+- Writing a GeoPackage from layers in memory (`terrio.write_vector`, `terrio::write_vector`) peaks
+  at about the size of the source layer plus a few tens of MB instead of two to three times that,
+  and `terrio.write_vector` of a `Layer` or of a one-layer `VectorDataset` no longer copies the
+  layer before writing it. The tables and rows written are unchanged (#1754).
+- A GeoPackage tile pyramid at an HTTP(S) or S3 URL is now read by window and overview through range
+  requests instead of being downloaded whole: `terrio.open_raster_lazy`, `rio.open`, `terrio
+  translate --srcwin`/`--outsize` and `terrio info` fetch the header, the tables that describe the
+  raster, the index pages and the covering tiles, about 0.1 MB for a window of a 48 MB PNG-tile
+  pyramid (was 48 MB, and 96 MB for `info`). A read decimated by 8 now comes from an overview and
+  equals GDAL's, where the whole highest level was downloaded and decimated (values differed by up
+  to 57). `terrio info` of a raster-only GeoPackage, local or remote, opens lazily and lists the
+  zoom levels as overviews, as `gdalinfo` does. Part of #1278 (GeoPackage tiles: "remote files
+  downloaded whole, `info` eager") (#1746).
+- Writing LZW GeoTIFFs and COGs is faster, with the same bytes written. The encoder itself runs 1.1
+  to 2 times as fast on tiles of real DEMs, Sentinel-2 and NAIP imagery. Writing a whole 10240 x
+  10240 Float32 DEM with LZW and `PREDICTOR=3` goes from 4.1 s to 2.3 s on one thread and from 1.21
+  s to 0.90 s on eight. `PREDICTOR=3` files of the other codecs gain a few percent from the faster
+  predictor (#1743).
+- JPEG decoding of the whole-image reader, which GeoTIFF JPEG tiles, GeoPackage JPEG tiles and
+  baseline JPEG files use, is faster: Huffman decoding refills its bit buffer eight bytes at a time
+  and decodes a code together with its extra bits in one table lookup. A one-thread whole read of a
+  4096 x 4096 RGB JPEG-in-TIFF goes from about 78 ms to about 56 ms, and dense-coefficient files
+  decode up to 2.3x faster. Decoded samples do not change (#1763).
+- The first read in a process of a FlatGeobuf, GeoPackage or GeoTIFF whose CRS is stored as an EPSG
+  code is 2 to 3.5 ms faster: it no longer indexes the whole 7.7 MB EPSG table (about 2.5 ms) nor
+  imports `terrio._crs` and `json` for the Arrow export (about 1.4 ms). Values, CRS and metadata are
+  unchanged, and later reads are unchanged (#1768).
+- A remote GeoParquet bbox read of a file with an offset index now fetches the data pages that hold
+  its rows (and the dictionary page) instead of the whole column chunks of every row group it
+  touches, as the local read reads them, and returns the memory of each decoded row group and window
+  to the system as it finishes. The 16 bboxes of the 1.9 GB `geoparquet-large` read 262 MB over HTTP
+  instead of 490 MB (local: 304 MB) and now complete under a 256 MiB cap through one handle or one
+  thread, where they were killed (#1760).
+- Reading `multipolygons`, `multilinestrings` or `other_relations` of a sorted OpenStreetMap PBF
+  file through `open_stream` no longer holds the whole layer before handing out its first feature: a
+  thread reads the file and passes each chunk of relations as it is built, so Luxembourg's
+  `multipolygons` peaks at 470 MB instead of 882 MB (GDAL 3.13.3: 556 MB) and delivers its first
+  batch after 0.4 s. The candidate areas that wait for the relations are spilled as delta varints,
+  so the spill is 43 MB instead of 95 MB and the read takes 89 MB of reads instead of 141 MB. The
+  features are identical to those of the whole read (#1764).
+- Reading a local Zarr array with a dataset per thread (several `terrio.open_raster` handles of one
+  array, or several opens of one Zarr store) now decodes each chunk once between them: the arrays
+  open at once with the same metadata document at the same place in a local directory share the
+  decoded chunks they keep and the share of the block cache one array may keep. Windows read by 4
+  threads over a 12-band cube in one-band chunks read 109 MB instead of 257 MB (need 87 MB), at a
+  lower peak memory (#1759).
+- The first pass of a CSV read (field types, geometry columns, CRS) now scans batches of records on
+  the thread pool (bounded to 64 MiB per batch) and merges the shares in order, and records are cut
+  by copying runs between separators instead of byte by byte, reading CSV files 1.5-2.3x faster.
+  Types, CRS, quote-separator handling, and values are unchanged (#1749).
+- `terrio calc` (and `terrio::ops::calc`, `terrio.calc`) writes integer results to a narrower or
+  differently signed integer output type (`type="Byte"` of an `Int16` raster, `UInt16` of `Int32`,
+  ...) 4 to 8 times faster, with the same output bit for bit. On 8192 x 8192 rasters and one thread,
+  `A` of an `Int16` raster to `Byte` goes from 0.457 s to 0.061 s, and `A + B` of two `UInt16`
+  rasters to `Byte` from 0.294 s to 0.100 s (#1773).
+- `terrio.open_vector` (and `terrio::open_vector`) of a FlatGeobuf URL without a bbox downloads the
+  file without its spatial index, as `open_stream` and `convert` do, instead of downloading it
+  whole: 28% fewer bytes for a 2,000,000-point file, 12% fewer for 400,000 lines, which is what GDAL
+  reads. The layers are identical (#1781).
+- `fill_nodata` (`terrio fill-nodata`, Python's `fill_nodata`) now uses all of terrio's threads,
+  with the same output bit for bit. On a 4097 x 4097 LiDAR DTM with 456 interior voids, the whole
+  command takes 0.38 s instead of 1.09 s on eight threads, and 1.53 s instead of 7.52 s with nearest
+  interpolation and no distance limit. On one thread it takes about the time it did (within 5%)
+  (#1785).
+- A whole read of a small Zarr v3 shard over HTTP is one round faster: a read covering every inner
+  chunk of a shard now asks for the first MiB of the shard at the same time as its index, so a shard
+  under 1 MiB (a small overview of a GeoZarr pyramid, a preview) is fetched in one round instead of
+  two. Values, nodata, dtype and georeferencing are unchanged (#1787).
+- `terrio.open_stream` of a remote FlatGeobuf whose Arrow schema depends on the values (date fields,
+  or a geometry encoding other than WKB) now downloads the file once instead of twice: the pass that
+  chooses the schema and the stream read the same temporary copy. The record batches are unchanged
+  (#1792).
+- A whole read of a chunked Zarr array through the Rust API is up to 1.4x faster at one thread: a
+  thread now reuses the buffers of the chunks it reads and decodes instead of allocating a file
+  buffer and a decoded buffer for each chunk. On local Zarr arrays with Zstandard, Blosc/Zstandard
+  or uncompressed chunks, a one-thread whole read of a 64 MB array drops from 75 to 55 ms (GDAL
+  3.13.3: 53 ms) and from 22,700 to about 770 minor page faults (1,294 against 23,261 for the whole
+  process); values, nodata and metadata are unchanged (#1788).
+- Opening a remote Zarr store whose georeferencing comes from X and Y coordinate arrays (the EOPF v2
+  GeoZarr layout) fetches the two coordinate chunks in the same round instead of one after the
+  other, and keeps them in the process-wide cache of remote files, so reopening the store in the
+  same process requests neither: the open takes 2 round trips instead of 3, and a reopen none
+  instead of 2. Raster values, georeferencing and metadata are unchanged (#1786).
+- A remote FlatGeobuf at a URL whose file name has no extension (an object key, or a signed URL
+  without `.fgb`) is now read as one named `.fgb`: `open_vector`, `open_stream` and `convert` stream
+  it without its spatial index, and a bbox read uses the index by range requests. Before, such a URL
+  was downloaded whole and then refused by `open_vector` and `open_stream` ("format not
+  recognized"), and refused by `convert` after its first 16 KiB. A URL named `.fgb` followed by a
+  query string already behaved like a plain `.fgb` URL and still does (#1795).
+- Reads of a remote Zarr store (and other objects fetched through the same object fetcher) by
+  several threads no longer request the same chunk, or the same shard range, more than once when
+  they ask for it at the same moment: the later readers wait for the first request and take its
+  bytes. Fewer requests and bytes when threads read windows that share chunks; the output is
+  unchanged (#1793).
+- `terrio convert --spat` and `terrio.convert(..., spat=...)` of a remote FlatGeobuf file with a
+  spatial index now read the index nodes on the way and only the features found, by range requests,
+  when the filter covers a small part of the file, as a bbox read (`open_vector`, `open_stream`)
+  already does. Before, the whole file was downloaded and filtered locally (127.55 MB for 1,626
+  features; now 2.03 MB). Files without an index, wide filters, and conversions with a feature range
+  or a filter in another CRS keep the streamed copy, so their requests, bytes and memory do not
+  change (#1801).
+- `convert` and `translate` to a DEFLATE GeoTIFF compress a strip on every thread: a 32768 x 32768
+  UInt16 raster copied to a tiled DEFLATE GeoTIFF takes 3.2 s instead of 13 s (GDAL 3.13.3: 2.3 s),
+  and to GDAL's default strips of one row 1.5 s instead of 6.5 s (GDAL: 1.4 s), on 32 threads. The
+  files are byte-identical to the ones main writes (#1797).
+- The covering bbox columns (`geometry_bbox.xmin/ymin/xmax/ymax`) of a GeoParquet file written by
+  terrio are now Float32, as GDAL's Parquet driver writes them, instead of Float64. The uncompressed
+  file of 400,000 polygons is 5% smaller (127.06 to 120.71 MB, GDAL 120.75 MB). Each box is rounded
+  outward (minimums down, maximums up, to the closest float32 that contains the value), so it still
+  contains its geometry and the row group statistics of the covering columns cannot prune a row
+  group that holds a matching feature. Part of #1274 (GeoParquet item): float32 covering bbox
+  columns (#1805).
+- Copying a COG that has overviews to a COG (`terrio convert`, `terrio.convert`,
+  `LazyRaster::write`) now completes under a small memory limit: the 2 GiB 32768×32768 UInt16 COG
+  with its overviews is copied under a 128 MiB cgroup limit (main: refused up to 384 MiB; at 448 MiB
+  it completed in 2 runs of 3 and was OOM-killed in the third), at 110–130 MiB of anonymous memory,
+  with a file byte-identical to main's. Without a memory limit nothing changes (#1798).
+- Reading a whole Zarr cube whose chunks hold one band each (for example 12 bands chunked `[1, 512,
+  512]`) now decodes every band straight into its part of one buffer of the window's size, as a cube
+  stored in one chunk already was. Before, each band was read into a buffer of its own and copied
+  into the window, so the read held the window twice: peak memory is about halved and the page
+  faults of the copy are gone. The values returned do not change (#1810).
+- `terrio calc` (and `terrio::ops::calc`, `terrio.calc`) evaluates `abs`, unary minus, `~` and
+  `sign` of integer rasters, and writes comparison results, 2 to 2.7 times faster on one thread,
+  with the same output bit for bit. `abs(A) > 1000` of an `Int16` raster of 8192 x 8192 goes from
+  0.133 s to 0.050 s, from 1.12 times `gdal_calc.py`'s time to 0.48 (#1811).
+- `terrio.open_stream` of a remote FlatGeobuf file given a `bbox`, whose Arrow schema depends on the
+  values (a date field), now profiles the layer it already read through the index instead of reading
+  it again. Its features are fetched once whatever the block cache holds: before, a bbox that found
+  more features than the 64 MiB block cache holds fetched them twice, with the memory of both
+  copies. A stream with `columns` or a feature range wraps its reader and still profiles through a
+  second read, as before. The record batches are identical (#1812).
+- `terrio translate -f COG` of a large raster now completes under a memory limit instead of being
+  killed by the kernel: copying the 2 GiB 32768 x 32768 UInt16 COG (with its overviews) takes 170
+  MiB at a 256 MiB cgroup limit and 142 MiB at 128 MiB, and writes the same file as without the
+  limit. Without a limit nothing changes (#1813).
+- A remote FlatGeobuf read (`terrio.open_stream`, `terrio.open_vector`, a conversion with a reader
+  filter) given a bbox that contains the extent in the file's header no longer reads the spatial
+  index: every feature is inside the rectangle, so the file is downloaded without its index, as a
+  read without a bbox is, and each feature is still checked against the bbox (a feature without a
+  geometry is dropped, as before). On a 216.5 MB file of 1.4 M points a stream fetches 149.6 MiB in
+  2 requests instead of 413 MiB in 106. GDAL skips the index in the same case (#1814).
+- Whole reads of shuffled Blosc Zarr chunks (v2 and v3, byte or bit shuffle, the element as the
+  Blosc type) are faster, and the read holds less memory: each Blosc block is unshuffled straight
+  into the rows of the output it belongs to, instead of into a buffer of the whole chunk that is
+  then copied there. One thread: user CPU time falls 10-24%, and the read takes 5-8% less wall time
+  at the quietest runs and 11-21% less at the median under load. Default threads: peak RSS 167 MB to
+  134 MB and 23,000 to 14,000 page faults on a 64 MiB Float32 array, GDAL 234-274 MB and
+  33,000-44,000. The values are unchanged (#1817).
+- In a process under a memory limit of less than 1 GiB (a cgroup's), the remote files that are open
+  together now share an eighth of the memory the process can use for their block caches, and the
+  process-wide cache has a quarter of that again: a file open alone keeps the whole budget, files
+  open together each cache less as they are more. Remote GeoParquet bbox reads from 2, 4 and 8
+  threads, each with a file of its own, now complete under 256 MiB with the rows of an unlimited
+  read; they were killed. Without a limit (no cgroup, or 1 GiB and up) the caches, requests and
+  bytes are as before (#1819).
+- `terrio mosaic -f COG` (and the other operations that write a COG in strips: warp, dem, enhance,
+  neighbors, pansharpen, create) now takes the same measures `terrio translate` and `terrio convert`
+  take under a memory limit: a COG whose mosaic main killed at 256, 384, 512 and 768 MiB completes
+  in 204 MiB at a 256 MiB limit, byte-identical to the file written without a limit. Without a limit
+  nothing changes (#1820).
+- `terrio convert` of a large GeoTIFF to a COG whose overviews are computed (the source has none) no
+  longer needs more than 1 GiB of usable memory. Under a memory limit the overview block rows now
+  shrink in height from the source's block size until a block row takes at most a quarter of the
+  usable memory (the chunks' width stays what the source's block gives), so the 32768 x 32768 UInt16
+  `geotiff-large` raster completes at 360 MiB with a peak RSS of 254 MiB, where main refuses it at 1
+  GiB. The file is byte-identical to the one written without a limit; without a limit nothing
+  changes (#1821).
+- A remote FlatGeobuf read as a stream (`terrio.open_stream`, `terrio.convert` and `terrio convert`,
+  and the Rust `open_layers`/`convert`) no longer downloads the file to a temporary file before its
+  first batch: its features are read in place, in the one request for them (after the header; the
+  index is never requested), and the first batch is decoded as they arrive. On the matrix's
+  400,000-line FlatGeobuf over a 25 MB/s link the first batch came after 5.3 s and 121.6 MiB, now
+  after 1.2 s and 25 MiB (GDAL: 1.6 s, 20 MiB); the batches and the converted files are
+  byte-identical to main's (#1826).
+- Mosaicking large same-CRS rasters that need resampling to a file no longer holds every source in
+  memory. On a 1.6 GB source mosaicked with a 3 m tile, peak memory falls from 2.4 GB to 0.7 GB with
+  `nearest` and from 3.9 GB to 1.4 GB with `average`, 2.5 to 3.2 times less. Wall time is the same
+  or up to 1.7 times shorter. The output samples are identical to the current whole-raster path.
+  Peak memory used to grow with the inputs and now depends mainly on the strip size, so mosaics that
+  ran out of memory before can now complete (#1818).
+- Converting or translating a GeoTIFF stored in strips of 1024 rows across a 32768-pixel width (one
+  64 MB DEFLATE block per strip) to a GeoTIFF is up to 1.5x faster: such a strip is now made of two
+  source blocks, decoded on two threads at once, instead of one block decoded on a single thread
+  while the rest of the pool waited. Output files are byte-identical (#1825).
+- `terrio convert` and `terrio translate -f COG` of a large raster to a COG with computed overviews
+  are now admitted under a memory limit from 304 MiB, where main needed 368 MiB (the 32768 x 32768
+  UInt16 `geotiff-large` raster: 11-13 s from 304 MiB to 368 MiB, the same bytes as main). The
+  memory limits below 304 MiB are still refused cleanly: the write is OOM-killed under 264 MiB
+  (measured with the check bypassed), so 256 MiB, 192 MiB and 160 MiB cannot be admitted (#1834).
+- `terrio.open_vector` (and the Rust `open_vector`) of a remote FlatGeobuf without a bbox, or with a
+  bbox that contains the file's extent, now decodes the layer from the features as they arrive, as
+  `open_stream` does, in the same two requests and bytes. The file is no longer downloaded to a
+  temporary copy and read whole into memory beside the decoded layer, so the peak is lower (400,000
+  lines 576 -> 479 MB, 2,000,000 points 871 -> 613 MB); the layer is identical (#1833).
+- A window read of a netCDF variable or an HDF5 dataset (`terrio.rio.open`, `LazyRaster::open`) now
+  decodes only the chunks it covers, or the rows of a contiguous variable, instead of decoding the
+  whole variable when the file is opened: one 512 x 512 window of a netCDF-4 variable is 5-30x
+  faster than before and no longer slower than GDAL's netCDF driver, and four threads reading
+  windows peak at about a quarter of the memory (#1757).
+- Reading a CRS in a WebAssembly module no longer decompresses and indexes the whole 7.7 MB EPSG
+  table: the table is held in 128 KiB chunks that compress on their own, with an index, and a lookup
+  of a CRS decompresses the few chunks it needs. Opening a GeoTIFF with an EPSG-coded CRS in the
+  full `terrio-js` module (`openUrl`) goes from 22 ms to 7.6 ms once the module is loaded, and from
+  40 MB to under 1 MB of memory; a fresh Node.js process that loads the module, opens a COG and
+  reads a window takes 12 to 16 ms less (112 to 96 ms, 112 to 101 ms) and peaks at 124 MB instead of
+  150 MB. The `.wasm` of the full, core and `terrio-crs` modules is 0.45 MB larger (the table
+  compresses less well in chunks); module load and native builds are unchanged. The first CRS lookup
+  is 7 ms, not the 2.5 ms of `terrio-js/cog`, which never builds the CRS: the table's share is gone
+  (1.2 ms with V8's lazy compilation off), and what is left is V8 compiling, on first call, the CRS
+  code an open runs (#1628).
+- `terrio.open_stream(url)`, `terrio.convert(url, ...)` and `terrio convert URL ...` now read a
+  GeoJSON, GeoJSON text sequence or CSV file at an HTTP(S) URL or in S3 as a stream: the file is
+  downloaded once to a temporary file, as before, and read from it a batch of features at a time,
+  instead of being held and parsed whole. A 70 MB GeoJSON of 100,000 polygons peaks at 250 MB (1,994
+  MB before; GDAL 255 MB) and reads 3.8x faster; a conversion of it to GeoPackage, CSV or GeoJSON
+  text sequence peaks at 110-350 MB (1.9-2.6 GB before). Independently of the network,
+  `terrio.open_vector` of a local GeoJSON FeatureCollection peaks at 310-330 MB instead of 1.0-1.45
+  GB, with identical values (#1629).
+- `terrio.rio.vrt.WarpedVRT` now reads and warps only the requested source bands when reading a band
+  subset of an independent-band raster, caches warped blocks per band under a strict byte ceiling,
+  and bounds working memory with `warp_mem_limit` via band batching and spatial subdivision (#1639).
+- PNG output from the PNG driver, MBTiles/PMTiles raster tiles, GeoPackage tiles, raster tile
+  folders, and `render::Image::to_png` now selects row filters in libpng 1.6 order (None, Sub, Up,
+  Average, Paeth, with strict `<` tie-breaking, zero-cost early exit, and None for indexed palette
+  PNGs) and compresses filtered scanlines with terrio's pure-Rust
+  `deflate_compress::zlib_compress_rows`, cutting PNG IDAT sizes substantially on empty, sparse,
+  smooth, ramp (at ZLEVEL 1 and 6), and `ZLEVEL=1` tiles while keeping encode time fast and pixel
+  output identical (#1640).
+- A shapefile at an HTTP(S) URL or in S3 that has an `.shx` and a `.qix` is now read with a bbox by
+  range requests, as GDAL reads it through `/vsicurl/`: `terrio.open_vector(url, bbox=...)`,
+  `terrio.open_stream(url, bbox=...)`, `terrio.convert(url, dst, spat=...)` and `terrio convert URL
+  DST --spat ...` fetch the `.qix` nodes the box intersects, the `.shx` entries and `.shp` records
+  of the shapes they list, and the `.dbf` rows of the shapes in the box, instead of downloading
+  every file. On a 400,000-polygon shapefile, a box of 1% of the extent transfers 16 MiB instead of
+  166 MiB (GDAL: 21.5 MiB), with values identical to GDAL's. `terrio.list_layers(url)` of a remote
+  shapefile requests the `.shp`'s first bytes only. Reads without a bbox, and shapefiles without a
+  usable `.shx` or `.qix`, download the files as before (#1609).
+- `terrio.rio.warp.reproject` on band and dataset sources now honours `warp_mem_limit` (defaulting
+  to 64 MB when 0, matching `WarpedVRT` and GDAL), subdividing destination regions and warping each
+  part from its own bounded source window instead of reading the entire source window into a NumPy
+  array up front. Combined with `WarpedVRT`'s spatial region splitting (from #1639), reduced
+  reprojected reads of large rasters without overviews stay in bounded memory across `terrio.warp`,
+  `WarpedVRT`, and `reproject` while producing identical pixels under default grid-invariant
+  sampling (#1647).
+- Closing a sparse GeoTIFF written through `terrio.rio` (`sparse_ok=True`) now scales with the
+  blocks actually written plus the tile/strip index, rather than the dataset's declared size.
+  Unwritten block rows and unwritten tiles within partially written block rows are left at offset
+  and byte count 0 in O(1) without allocating or scanning fill samples, both above
+  `TERRIO_RIO_IN_MEMORY_LIMIT` and for `sparse_ok=True` datasets above 1 MiB below that limit
+  (#1646).
+- A SQL query with a `WHERE` clause on a remote GeoParquet file (`terrio.sql`, `terrio sql`,
+  `open_stream` and conversions with a `where`) now chooses the rows of the row groups as the reader
+  reaches them, rather than reading the filter columns of every row group first: once every row
+  group of a choice has rows to read, the next row groups' filter columns are fetched together with
+  their other columns. On `buildings_est` (100.8 MB, 148 row groups) a `where` that no row group's
+  statistics exclude sends 77–99 requests instead of 296, and takes 3.4–3.5 s instead of 7.5–8.6 s
+  behind 170 ms of latency. Rows, values and feature ids are unchanged (#1663).
+- VRT reads of plain mosaics are faster: when every source of the requested bands is a
+  `SimpleSource` of the band's own type that copies pixels one for one (no kernel, mask, scaling or
+  table), full-resolution windows copy the stored pixels instead of placing each through `f64`, and
+  a source window that several bands need is read once for all of them. Values are unchanged. A
+  window that one source covers whole keeps the zero-copy read added in #1607, which is tried first
+  (#1662).
+- Lazy GRIB reads keep a decoded band in the block cache as Float32 when each value of the rows they
+  keep is one, which takes half the memory. Most GRIB2 fields qualify, because their values are
+  unpacked to Float32. Other bands (unit-converted temperatures, for example) stay Float64 as
+  before. Three 2048 x 2048 bands read together now fit the default 64 MiB cache whole: reading them
+  as sixteen 512 x 512 windows decodes each band once, where it was decoded 9 times. Values are
+  unchanged bit for bit (#1664).
+- A remote Zarr store opened again in the same process requests only its chunks: its metadata
+  documents (`zarr.json`, `.zmetadata`, `.zarray`, `.zattrs`, `.zgroup`), and those it found
+  missing, are kept in the process-wide cache of remote files until `clear_http_cache()` runs, as
+  GDAL's `/vsicurl/` keeps the properties of the files it read. An object written or deleted through
+  terrio is dropped from that cache (#1661).
+- A streamed read of a remote GeoPackage table (`terrio.open_stream(url)` and streamed conversions
+  of a GeoPackage URL) takes fewer request rounds. Over a 20 ms link, a full read of the 125–138 MB
+  matrix fixtures takes 0.62–0.78 times main's time, with the same requests, bytes and rows (#1670).
+- A whole read of a remote GeoParquet file (`terrio.open_stream`, `terrio.pyogrio.read_arrow`,
+  `arrow::open_geoparquet`) takes fewer request rounds. Each window of row groups still announces
+  the row groups after it, twice the bytes of the last announcement each time, but the read-ahead
+  now grows to the prefetcher's whole budget (half the HTTP block cache, 32 MiB by default) instead
+  of a quarter of it. On the 101 MB `buildings_est` file at 4 threads a whole read takes 39 requests
+  in 9 rounds instead of 79 in 14 (GDAL: 12 requests), and from AWS S3 at ~174 ms it takes 12.8–16.7
+  s instead of 20.0–26.1 s (GDAL 11.8–12.3 s). Values are unchanged (#1682).
+- Zarr writes are about twice as fast: a write builds each chunk from the raster's samples instead
+  of from a little-endian copy of the whole raster, fills only the chunks past the array's edge with
+  the fill value, and compresses ZLIB and GZIP chunks with terrio's Deflate compressor (libdeflate's
+  parsing, as the GeoTIFF writer) instead of flate2's miniz backend. On one thread, writes of the
+  4096 x 4096 matrix fixtures take 0.9–1.1x GDAL 3.13.3's time, where they took 1.6–4.9x.
+  Uncompressed and Zstandard stores are byte-identical to before; ZLIB and GZIP chunks are new valid
+  streams that decode to the same values, about the size of GDAL's (#1683).
+- `terrio.calc` and `terrio calc` evaluate expressions faster, mostly on one thread: rows are
+  processed in chunks small enough for an expression's temporary arrays to stay in a core's cache,
+  each floating-point function (`sqrt`, `log`, `sin`...) has its own loop, integer operations run in
+  64-bit arithmetic for every type but uint64, and results are written into the output band
+  directly. Values are unchanged. On the perf matrix's `calc` case (`sqrt(abs(A)) * 2 + A / 3` on a
+  4096 x 4096 Float32 raster), one thread now takes 0.82x `gdal_calc.py`'s time, where #1278
+  recorded ~3.1x (#1685).
+- Windows of a tiled JPEG 2000 file on disk that share a tile read its bytes once: a window that
+  covers a tile in part keeps the tile's bytes in the block cache (`TERRIO_CACHEMAX`) for the
+  reader's next windows, when they take at most a quarter of the cache and at most 16 MiB. Sixteen
+  512 x 512 windows spread over a 4096 x 4096 file in 1024 x 1024 tiles read 20.8 MB instead of 41.5
+  MB, as GDAL's 21.3 MB. Values are unchanged (#1690).
+- Warps in GDAL's chunk-dependent reproduction mode (`grid_invariant=False`,
+  `TERRIO_WARP_GRID=GDAL`) run faster without changing a value: a row samples each point that falls
+  inside its chunk's window on the first try without the general loop's per-pixel checks, when the
+  run has no source masks, no guessed window and no per-pixel outputs besides the bands, and the
+  bilinear kernel samples a point whose four taps lie inside the window without the clamped floor
+  and edge bookkeeping. On one thread, nearest takes 0.82x main's time, bilinear 0.66x, cubic 0.88x;
+  outputs are byte-identical to main's (#1692).
+- An open Zarr array now keeps, for later windows, the chunks its windows cover in part up to a
+  quarter of a raised block cache (`TERRIO_CACHEMAX`/`GDAL_CACHEMAX` above 64 MiB), where it kept at
+  most 16 MiB whatever the cache's size. Under the default 64 MiB cache, or any smaller one, nothing
+  changes. With a 512 MiB cache, 16 windows over a 12-band cube stored one band per chunk read each
+  chunk once: 337.7 → 89.8 MB locally (89.5 MB needed, GDAL 357.3 MB) in 0.74x main's time, and over
+  HTTP 626 → 194 requests in 0.44x main's time (#1697).
+- A remote Zarr v2 store without consolidated metadata (`.zmetadata`), opened again in the same
+  process, requests only its data and its `.zmetadata`. Its other metadata documents, and those it
+  found missing, now come from the process-wide cache as other stores' do. `.zmetadata` is still
+  requested at each open, so that a store opened while it was being written gets its consolidated
+  metadata once that is written. An S3 store whose bucket region terrio learned from a redirect also
+  sends its requests to the regional endpoint from the first request of a later open. The region is
+  kept until `clear_http_cache()`, as GDAL 3.13.3 keeps it until `VSICurlClearCache` (#1696).
+- Zarr reads take less time and memory: a Blosc Zstandard block is decoded straight into the chunk
+  by the thread's Zstandard decoder, reused from stream to stream, and a window whose stored order
+  is already the window's (north up, rows contiguous, the bands asked one after another) is decoded
+  into its values in place, with no byte region copied into them. On one thread, whole reads of the
+  matrix's 4096 x 4096 Float32 Blosc stores take 0.50x (blosc+zstd+bitshuffle) and 0.74x
+  (blosc+lz4+shuffle) main's time, now 0.77x and 0.77x GDAL 3.13.3's; peak memory falls from 143 to
+  83 MB. Values are identical to main's (#1699).
+- terrio-js reads peak lower when they return GeoJSON: `terrio-js/geoparquet` full reads of the perf
+  matrix's files peak 25–58 MB lower (polygons 767 → 742 MB, points 805 → 747 MB, lines 730 → 705
+  MB), in the same time and with the same output. The module's wasm memory, which never shrinks,
+  grows by about 1.2 MB for a small read instead of 9.7 MB. `toGeoJSON` in the full module shares
+  the code; its peak was not measured separately (#1715).
+- Zarr zlib and gzip chunks, and Blosc's zlib blocks, decode about 1.3x faster: a one-thread full
+  read of a 4096 x 4096 float32 store in 512 x 512 chunks takes 129 ms (zlib) and 131 ms (gzip)
+  where it took 169 and 170 ms, against GDAL's 140 ms. Decoded values are unchanged, and chunks read
+  as before: a gzip chunk is its first member, what follows it unread (#1718).
+- A copy of a GeoTIFF to a GeoTIFF or COG (`terrio.convert`, `terrio convert`, `LazyRaster::write`)
+  now holds two strips at a time and, reading its strips as whole rows of the source's blocks, keeps
+  none of the chunks it reads in the block cache: copying the 2 GiB 32768×32768 UInt16 COG to a
+  tiled DEFLATE GeoTIFF peaks at 227–237 MiB under a 256 MiB memory limit (was 400–408) and
+  completes under a 256 MiB cgroup cap, where main is killed even at 288 MiB. Uncapped it peaks at
+  323–333 MiB (was 608–618). Output is byte-identical (#1721).
+- A remote GeoParquet open now takes 2 sequential requests where it took 3 to 4. After the first
+  request gives the file's length, one request fetches the whole blocks of the file's last 512 KiB
+  (8 blocks when `TERRIO_HTTP_BLOCK_SIZE` is under 64 KiB; the last block alone with blocks of 512
+  KiB or more). That covers the footer's last 8 bytes, its metadata and the page index, which used
+  to take a request each, one after another. Values are unchanged. Behind 170 ms per request, the
+  first batch arrives 0.17–0.33 s sooner, and whole reads finish 0.16–0.33 s sooner (#1700).
+- A single S3 file (a GeoTIFF or any other range read, a whole document, a streamed whole read), an
+  object stat or a bucket listing opened in a bucket whose region an earlier request learned from a
+  redirect (`x-amz-bucket-region`) now sends its requests to that region from the first, as remote
+  Zarr stores and STAC objects do since #1696: a later file of a bucket in another region than
+  `AWS_REGION` takes one request to open instead of two. A file of a bucket that has moved since is
+  followed to its new region, which is kept instead (#1717).
+
+### Other changes
+
+- Upgraded `parquet` and the `arrow-*` workspace dependencies from 58.4.2 to 60.2.0, removing the
+  transitive `thrift` 0.23.0 dependency (CVE-2026-82458, CVE-2026-58389) from `Cargo.lock` and the
+  built wheels, with MSRV 1.90 and WebAssembly support unchanged (see Breaking changes) (#1644).
+- The playground loads terrio-js 0.13.1 from npm, now that it is published, instead of 0.12.0 (it
+  skipped 0.13.0), so it runs the latest release (#1606).
+
+## 0.13.1 (2026-12-09)
+
+### Breaking changes
+
+- **Behavior:** on the TIFF-sidecar overviews of raw rasters, `level_band_nodata` now returns
+  `None` instead of an infinity for a Float32 nodata beyond the Float32 range; callers that tested
+  for an infinite nodata there see `None` (#1597).
+
+### Features
+
+- Rust callers can get a raster band's nodata as the band's pixels actually hold it, so masking
+  nodata by comparing pixel values works. A Float32 band whose nodata is declared as `-9999.9`
+  stores `-9999.900390625`; when the declaration comes from metadata such as PAM, `band_nodata`
+  returns `-9999.9` and finds no matching pixels, while the new
+  `LazyRaster::band_nodata_for_type`, `level_band_nodata_for_type` and `band_nodata_f32` return
+  the stored value. They return `None` when no pixel of the band's type can hold the declared
+  value (a fraction or out-of-range value for an integer band, or a finite value beyond the
+  Float32 range declared in metadata such as `.aux.xml`) (#1597).
+
+### Fixes
+
+- Relative hrefs resolve against Windows base paths that mix `/` and `\` separators (for example
+  `C:/runs/unit\out\c.vrt`), so a VRT whose `relativeToVRT` sources climb out of its directory
+  (`../library/a.tif`) opens instead of failing with "file not found". Verbatim (`\\?\C:\...`)
+  and UNC (`\\server\share\...`) bases keep their prefix, and `..` stops at the drive, share or
+  filesystem root instead of climbing past it (#1580).
+- The release workflow queries the crates.io sparse index with retries instead of the
+  rate-limited REST API, and waits for newly published crates to appear there before publishing
+  the crates that depend on them (#1589).
+
+### CRS engine (terrio-crs 0.3.3)
+
+- `terrio-crs` 0.3.3 gives `ESRI:102404` (`NAD_1983_CORS96_UTM_Zone_4N`) UTM zone 4N's area of
+  use (Alaska between 162°W and 156°W, as `EPSG:2134`) in every CRS listing and lookup across Rust,
+  the CLI, Python, JavaScript/WASM and the `terrio-crs` npm package; it reported another zone's
+  before (#1596).
+
+### Performance
+
+- Concurrent windowed GeoTIFF reads of files with many small strips (such as one-row planar LZW
+  strips) batch block cache lookups and inserts, use O(1) LRU lists, claim contiguous chunk runs
+  per worker and reuse decode worker threads instead of spawning a thread per window (#1592).
+- Multi-band warping and `WarpedVRT` reads, bilinear downsampling especially, share tap ranges and
+  weights across unmasked bands, avoid out-of-line `floor`/`ceil`/`round` calls, and write
+  same-type `RegionWarp` outputs straight into their typed buffer without `f64` staging (#1602).
+- `terrio-js/geoparquet` reads a whole GeoParquet file with 14% fewer bytes and 29% less peak
+  memory: a read of every column no longer fetches the covering `bbox` column (55.1 MB to
+  47.2 MB on the performance matrix's polygon fixture), and GeoJSON is built a record batch at a
+  time (peak 1.09 GB to 0.78 GB). `terrio-js` `openUrl` GeoParquet reads share the saving; the
+  output is unchanged (#1594).
+- `terrio-js` and `terrio-js/zarr` read the inner chunks of a Zarr shard in runs of nearby chunks
+  of up to 1 MiB per request, as the Python module and Rust API do, instead of one request per
+  chunk: one 512 x 512 window of the matrix's sharded store over HTTP takes 8 requests (12
+  before) and 16 windows take 82 (132 before), with unchanged values (#1595).
+
+### Other changes
+
+- `terrio-js` and `terrio-crs` share one WebAssembly CRS binding implementation
+  (`js/crs-bindings`), so CRS options, validation, formatting and error messages, including
+  non-finite numeric options such as `sCoordEpoch: NaN`, stay identical across both npm packages
+  (#1583).
+- The performance matrix's `--js` run times the full `terrio-js` package beside the lean modules,
+  geotiff.js, zarrita, hyparquet, the Python module and GDAL, reads the `cold` and `s3` sources,
+  and `--js-web` adds `terrio-js/threads` and `terrio-js/memory64` (#1599).
+
+## 0.13.0 (2026-12-08)
+
+### Breaking changes
+
+- **Breaking (Rust):** removed the `wbraster` dependency and its `terrio::wbraster` re-export.
+  Migrate `wbraster::*` imports to `terrio::raster::*` (including `terrio::raster::CrsInfo` and
+  `terrio::raster::RasterError`, or the crate-root re-exports `terrio::Raster`,
+  `terrio::RasterConfig`, and `terrio::DataType`). Minimal builds compiled without optional
+  feature gates (`sqlite`, `zarr`, `jp2`) now return `Error::Unsupported` for those drivers
+  instead of falling back to `wbraster` (#1567).
+- **Behavior:** the native GeoPackage writer no longer renames a field that has the name of the
+  primary key column (`fid`, ignoring case) when it cannot supply the keys (a non-integer field, or
+  integer values that are duplicated or null): the write now fails with `InvalidArgument`
+  (`InvalidArgumentError`, a `ValueError` subclass, in Python) naming the field, matching GDAL 3.12.
+  Pass `FID=<name>` to name the key column otherwise and keep the field (#1560).
+- **Behavior:** Zarr writes now validate `ZLIB_LEVEL`, `GZIP_LEVEL`, and `ZSTD_LEVEL` creation
+  options and refuse out-of-range or non-numeric values before creating anything, even when
+  `COMPRESS` is unset, matching GDAL 3.13.3; malformed levels were previously ignored (#1578).
+- The `--json-usage` catalog's `schema_version` is `0.1.28`, up from `0.1.27` in 0.12.0 (#1560).
+
+### Features
+
+- Zarr writes accept GDAL's `ZLIB_LEVEL` and `GZIP_LEVEL` (1–9, default 6; `COMPRESS=ZLIB` is
+  supported only in v2, not v3) and `ZSTD_LEVEL` (1–22, default 1) creation options across v2 and
+  v3, compressing with the chosen level (without the `libzstd` feature, or on WebAssembly even with
+  `libzstd` enabled, the pure-Rust encoder compresses `ZSTD_LEVEL` above 4 at level 4 while
+  recording the requested level) and recording it in array metadata as GDAL 3.13.3 writes it
+  (#1578).
+- Plain Python `terrio.convert` calls to a GeoTIFF or COG now stream inputs read by window
+  (GeoTIFF, JPEG 2000, PNG, JPEG, ERDAS Imagine, VRT, and raw layouts) a strip of rows at a time
+  via `terrio::open_raster_by_window`, matching `terrio convert`, keeping the input's mask and
+  leaving ungeoreferenced inputs without a geotransform (passing `srcwin` or `overview` skips the
+  strip path and reads the selected window into memory, so a full-extent `srcwin` can load the
+  entire raster). Under a cgroup or `RLIMIT_RSS` memory limit, streamed operations shrink strips to
+  a sixteenth of usable memory (at least 1 MiB, still whole block rows) and streamed GeoTIFF writes
+  flush and `fdatasync` regular files incrementally to reduce working memory and dirty page-cache
+  use (this reduces memory pressure rather than guaranteeing total memory stays under the cap)
+  (#1565).
+- Added the standalone `terrio-crs` WebAssembly/npm package (`js/crs`), exposing terrio's
+  coordinate reference system engine (`transformPoints`, `describeCrs`, `listCrs`, `crsToProjjson`,
+  `crsToProj4`, `crsToProj4Gdal`, `crsToWkt1Strict`, `registerGrid`, `takeWarnings`, `version`,
+  `epsgVersion`) along with `crs.json`, the catalog of 12,744 EPSG, ESRI, and IAU_2015 CRSs as
+  plain JSON (`terrio-crs/crs.json`). Published at the `terrio-crs` crate version once bootstrapped
+  on npm (#1574).
+- Terrio now owns its in-memory raster data model (`terrio::raster::*`) and legacy AIG, DTED,
+  GRASS ASCII, PCRaster, Surfer (`DSAA`/`DSRB`), and fallback Esri ASCII codecs directly, removing
+  the `wbraster` dependency and clearing all nine previously ignored RustSec advisories (from the
+  removed transitive `zip 8.6.0` and `ruzstd 0.8.3` crates) so `cargo audit` passes with zero
+  ignores (#1567).
+- GeoPackage outputs accept GDAL's `FID` layer creation option (`terrio convert --lco FID=gpkg_fid`,
+  `options={"FID": "gpkg_fid"}` in Python, `VectorWriteOptions::fid_column` in Rust) to choose the
+  primary key column name. Fields renamed because of a geometry-column or case-only collision now
+  emit a warning (`UserWarning` in Python) (#1560).
+
+### Fixes
+
+- `clip_vector` and `terrio vector-clip` return polygons lying wholly inside the clipping region
+  with all their vertices and preserve vertices sitting exactly on a clipped polygon's boundary
+  that are collinear with their neighbours, matching `gdal vector clip` (GDAL 3.13.3, GEOS)
+  (#1579).
+- Updated `geo` to `0.34.0` (sharing `rstar 0.14`) and bumped `heapless` (`0.9.4`), `rustix`
+  (`1.1.6`), and `pin-project-lite` (`0.2.19`), clearing 20 `cargo audit` warnings
+  (`RUSTSEC-2026-0574` through `RUSTSEC-2026-0582` in `heapless`, `RUSTSEC-2026-0486` in
+  `rustix`, and yanked `pin-project-lite 0.2.17`) (#1581).
+- Polygon reads and writes preserve consecutive copies of the first ring vertex, including
+  degenerate mesh faces. GeoPackage and FlatGeobuf now retain `[A, B, A, A]` and `[A, A, A]`
+  exactly rather than dropping their final point (#1563).
+- DTED reading and writing now use MIL-PRF-89020B 16-bit big-endian sign-magnitude elevation
+  encoding, the DTED writer computes MIL-PRF-89020B record checksums (readers do not validate
+  stored checksums), and Surfer ASCII/7 (`DSAA`/`DSRB`) readers apply cell-center georeferencing
+  matching GDAL 3.12 (except for single-cell DSAA axes without a PAM transform, where terrio
+  assigns unit spacing while GDAL leaves them unreferenced) (#1567).
+
+### Other changes
+
+- Added the `warped-vrt` case (single- and multi-threaded reads of a warped mosaic VRT) to the
+  performance matrix (#1564).
+- Updated the playground to `terrio-js` 0.12.0 (#1559), switched CI fixture downloads for
+  `proj-datumgrid-1.8.zip` to OSGeo's GitHub release asset (#1569), and removed the stale `tar`
+  entry from `js/build.mjs`'s `memory64` patch list (#1576).
+
+## 0.12.0 (2026-12-06)
+
+### Breaking changes
+
+- **Behavior:** Zarr writes now honour GDAL's `COMPRESS` creation option (`--co COMPRESS=ZSTD`,
+  `options={"COMPRESS": "zstd"}`), which was silently ignored, so stores written with it are now
+  compressed. A codec the Zarr writer does not support is refused (#1493).
+- **Breaking (Python):** a vector `convert` given raster creation options (such as `COMPRESS` to a
+  GeoPackage or CSV output) now raises `InvalidArgumentError`; it used to ignore `options` for a
+  vector input. Vector writers now take layer creation options there, as `--lco` does (#1554).
+- **Behavior:** new 4-band (and 3-band UInt16) JPEG XL GeoTIFFs written under terrio's default
+  `PHOTOMETRIC=MINISBLACK` hold gray plus optional channels, as libtiff writes them for GDAL,
+  instead of RGB(A). Pass `PHOTOMETRIC=RGB` for RGB(A); files already written read as before
+  (#1507).
+- **Behavior:** WFS 2 services are paged only when they advertise `ImplementsResultPaging`, as GDAL
+  3.13.3 does; set `WFS_PAGING=YES` to restore paging for a server that honours `STARTINDEX`
+  without advertising it (#1532).
+- **Behavior:** a schema-less GML property written with a leading zero (`0025`) is now a String,
+  as in GDAL, not Integer `25`. Cast after reading, or supply an `XSD` that declares the type
+  (#1530).
+- **Behavior:** contour lines are written in `gdal_contour`'s order (IDs, direction and vertex
+  order match GDAL 3.13.3) instead of grouped by level (#1508), and levels come from the band's
+  `STATISTICS_MINIMUM`/`STATISTICS_MAXIMUM` metadata when both are present (#1485).
+- **Behavior:** `unscale` of a VRT now applies the scale and offset the VRT declares, as
+  `gdal_translate -unscale` does; it used to leave the values unchanged (#1470).
+- **Behavior:** a CSV whose WKT column mixes `SRID=n;` prefixes, or mixes prefixed and plain WKT,
+  reads with no CRS and a warning instead of the `.prj` or WGS 84 inference (#1529).
+- **Behavior:** an overview refresh over an extent is refused for a raster without a geotransform,
+  as GDAL refuses it (#1515), and refreshing a paletted GeoTIFF's internal overviews with
+  `average` is refused like building them (#1456).
+- **Behavior:** `terrio translate` copies the input's dataset metadata items as `gdal_translate`
+  does, instead of keeping only `AREA_OR_POINT` (#1553).
+- The `--json-usage` catalog's `schema_version` is `0.1.27`, up from `0.1.18` in 0.11.0, for the
+  new options below.
+
+### Features
+
+- Raster formats:
+  - ERDAS Imagine (`.img`, HFA) rasters are read lazily tile by tile, with internal, `.rrd`,
+    `.aux` and `.ovr` overviews in GDAL's order, `.ige` spill files and every HFA pixel type
+    (#1452), and report the dataset and band metadata GDAL stores in them (#1506).
+  - Non-interlaced PNG and baseline/progressive JPEG are read lazily by rows, with JPEG's
+    DCT-scaled 1/2, 1/4 and 1/8 sizes as overviews with GDAL 3.13.3's dimensions (#1449).
+  - GDAL-built `.ovr` overview sidecars are read for every local raster format, not only GeoTIFF
+    and EHdr (#1453). External overviews can be built (#1456) and refreshed over an extent (#1515)
+    beside read-only rasters of any format terrio reads, leaving the source untouched.
+  - GeoPackage tile pyramids with WebP tiles are read, and a GeoPackage opened by window decodes
+    only the tiles it covers, with its lower zoom levels as overviews: a 512 x 512 window of a
+    4096 x 4096 pyramid takes 0.02 s and 39 MB instead of 0.38 s and 616 MB (#1491).
+  - NetCDF-4 files can be created incrementally, updated by compressed window and appended along an
+    unlimited dimension, in Rust, Python and CLI/MCP (#1443).
+  - JPEG 2000 files' GDAL metadata box is read, and written with `WRITE_METADATA=YES` (#1517).
+- Raster metadata:
+  - Bands expose color tables, category names and raster attribute tables from PAM `.aux.xml`,
+    GeoTIFF `GDAL_METADATA` and Imagine descriptor tables (#1455), with per-band color tables in
+    Rust (`band_color_table`), Python, JavaScript (`bandColorTable`) and `terrio info` (#1481).
+  - Band descriptions, scales, offsets, units and metadata domains are read from `.aux.xml`
+    sidecars (#1472) and from VRTs (#1470). `terrio info` reports band `offset`, `scale` and
+    `unit` as `gdalinfo -json` does.
+- Raster operations:
+  - `warp` supports source and destination alpha bands (`--srcalpha`, `--nosrcalpha`,
+    `--dstalpha`; `src_alpha`/`dst_alpha` in Python; `srcAlpha`/`dstAlpha` in JavaScript), and
+    warps RGBA rasters byte-identically to `gdalwarp` by default (#1445).
+  - `contour` writes polygons between levels, as `gdal_contour -p` (`--polygons`, `--amin`,
+    `--amax`), takes exponential levels (`--exp-base`) and `min`/`max` fixed levels (#1485), and
+    contours a DEM larger than memory by reading it in row strips (#1508).
+- Vector formats:
+  - Rust FlatGeobuf writer with a fixed schema and an explicit spatial-index policy (#1447), and
+    `FeatureCursor` APIs for FlatGeobuf and GeoPackage that scan attributes in byte-bounded batches
+    and load selected geometries later (#1448).
+  - GML takes GDAL's `SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES` and
+    `XSD` open options (#1530), and local GML feature collections are read as a stream: a 472 MB
+    export converts to CSV in about 200 MB instead of 4 GB (#1533).
+  - WFS reads work with MapServer, GeoServer and geoportal2 services as GDAL 3.13.3 reads them,
+    with new `WFS_VERSION` and `WFS_SRSNAME` open options; `--limit` and `--spat` become the
+    GetFeature `COUNT` and `BBOX` (#1532).
+  - CSV output takes `--lco GEOMETRY=AS_EWKT` (a terrio extension) for PostGIS extended WKT with
+    the layer's EPSG SRID, and CSV reads take the CRS of a consistent `SRID=n;` prefix (#1529).
+  - TopoJSON array properties are typed as GDAL's list fields (#1471).
+  - `terrio convert --nlt NONE` and the new `terrio sql --nlt NONE` drop the geometry as `ogr2ogr
+    -nlt NONE` does, and a GeoParquet attribute query then fetches no geometry column (#1555).
+  - Python's vector writers take layer creation options in `options={...}` and JavaScript's
+    `toBytes` in `creationOptions`, as `--lco` does (#1554).
+- Threads: `terrio::with_thread_limit` in Rust and `with terrio.thread_limit(n):` in Python scope
+  native parallelism to one call; `terrio.set_max_threads`/`terrio.max_threads` set and read the
+  process budget, and the CLI takes a global `--threads N` (#1451).
+
+### Performance
+
+- Windowed JPEG 2000 reads over HTTP fetch only the tile-parts of the tiles they cover, using
+  `TLM` markers when present (#1442).
+- Reading one OpenStreetMap PBF layer decodes only what it needs: `points` of the Luxembourg
+  extract takes 0.25 s instead of 1.4 s and peaks at 356 MB instead of 1,227 MB (#1539).
+- Converting a remote FlatGeobuf streams from one copy without its index: 151 MB to GeoPackage
+  peaks at 112 to 128 MB instead of 1.33 GB (#1538).
+- GeoParquet bbox reads through the Arrow stream skip the columns of row groups with no rows in
+  the box: 32 MB in 31 requests instead of 55 MB in 52 for a 1% bbox over HTTP (#1492).
+- GRIB readers of one file decode each band once, over HTTP too: 4 threads take 412 ms instead of
+  1,425 ms locally and transfer 10.3 MiB instead of 40.7 MiB remotely (#1541).
+- terrio-js in Node.js, Deno and Bun fetches a run under 2 MiB in one request, as the native client
+  does: 31 requests instead of 69 for a 16-window COG read (#1540).
+- On Linux, the `terrio` command backs buffers of 4 MiB or more with transparent huge pages, as the
+  Python package does, halving minor page faults; Rust programs can opt in with
+  `terrio::HugePageAllocator` (#1537).
+- A quick `terrio mcp` tool call answers within milliseconds of its command exiting instead of at
+  the next 50 ms check: 60.1 to 31.3 ms for a small `info` (#1478).
+
+### Fixes
+
+- Hardening of fork safety, CLI/MCP resource bounds, JavaScript/WebAssembly runtime guards and
+  expression parser recursion, with SQL, GRIB2 and xarray parity fixes (#1454).
+- Int64/UInt64 TIFF nodata is compared exactly in masks and resampling: `2^53 + 1` is no longer
+  confused with `2^53` (#1446).
+- 3D polygon rings whose closing edge is vertical keep their closing vertex in every vector writer
+  and reader (#1544).
+- JPEG reads recover from a broken restart interval as libjpeg does, so pixels match GDAL's
+  (#1556).
+- A remote GRIB reader shares decoded bands only with readers of the same file version, and a read
+  after the file changed on its server fails instead of mixing versions (#1552).
+- A `STACIT:` mosaic keeps its eager-only items within the eager budget as a whole (#1505), and a
+  VRT's working-set limit counts memory its open sources keep between reads (#1516).
+- HTTPS reads from legacy-TLS servers fail with an error that names the cause and the remedy
+  (#1531).
+- An `XSD` open option naming a directory is refused as "not a regular file" on Windows too
+  (#1545). The `.rio` accessor type-checks under rioxarray 0.23 and xarray 2026.12 (#1519).
+
+### CRS engine (terrio-crs 0.3.2)
+
+- `terrio-crs` 0.3.2 exports Robinson projections (`+proj=robin`, WKT 1 and 2, `ESRI:54030`,
+  `ESRI:53030`) as PROJJSON, and writes ESRI identifiers for ESRI CRSs that declare or are built
+  from their ESRI code (#1441).
+
+### Benchmarks
+
+- The performance matrix now compares against GDAL:
+  - reads of JPEG 2000 (#1458), netCDF and HDF5 (#1466), GRIB2 (#1467), OpenStreetMap PBF
+    (#1468), Shapefiles in CP1251, CP932 and LDID-declared GBK (#1474), and a GeoTIFF larger than
+    a worker's memory cap with `--memory-max` (#1494);
+  - clip and buffer of valid polygons (#1469), and the geometry column name of vector writes
+    (#1459);
+  - terrio's command line against GDAL's programs, process start included (#1475), over HTTP and
+    as a native binary (#1526), and terrio's MCP tool calls (#1476).
+- New sources and runners: `--bandwidth-mbps` (#1473), `--source s3` (#1480), `--source s3-public`
+  (#1522), `--rust` through terrio's Rust API (#1528), and `--js` for terrio's WebAssembly modules
+  against geotiff.js, zarrita and hyparquet (#1527). `perf_matrix.py counts` compares a pull
+  request's I/O exactly with the base build (#1477).
+- Both tools get one 64 MiB remote cache budget, and every sample starts with cold in-process
+  caches (#1523). GDAL's GeoArrow `where` cases now return the matching rows (#1536), and the docs
+  record why HTTP/2 is not measured (#1518).
+- `scripts/conformance.py` gains a `png-jpeg-reads` suite comparing lazy PNG and JPEG reads with
+  GDAL at a tolerance of 0 (#1503).
+
+### Other changes
+
+- The JPEG driver moved out of the PNG driver (#1504), and the JPEG decoder became a `jpeg/`
+  module sharing one marker-segment parser (#1524); no behavior change.
+- Flaky tests made robust: the WarpedVRT GIL test (#1543), the remote FlatGeobuf stream test
+  (#1548) and the MCP quick-call test (#1551).
+
+## 0.11.0 (2026-11-30)
+
+### Breaking changes
+
+- **Behavior:** a COG of three Byte bands compressed with JPEG is now written as YCbCr, like GDAL's
+  COG driver, instead of RGB. On a 4096 x 4096 RGB fixture the file drops from 12.5 MB to 3.3 MB
+  (GDAL: 2.7 MB). Pass `PHOTOMETRIC=RGB` to keep RGB (#1333).
+- **Breaking (CLI):** options that take several values in one occurrence (`--srcwin`, `--scale`,
+  `--tr`, `--te`, `--ts`, `--projwin`, `--a-ullr`, `--outsize`, `--bounds`, `--z-range`, `--spat`,
+  `--dst-transform` and the like) now refuse a second occurrence ("cannot be used multiple times")
+  instead of concatenating the values. The `--json-usage` catalog reports them as `action: "set"`,
+  `repeatable: false` (#1346). Its `schema_version` is `0.1.18`, up from `0.1.14` in 0.10.0.
+- **Breaking (Python):** `terrio.rio.stack(dst_path=writer)` no longer closes a `DatasetWriter`
+  the caller passed, matching `merge` and `rasterize`; close it yourself to flush the file (#1401).
+- **Breaking:** Average and RMS translations of paletted rasters with partial output coverage, an
+  output type change, scaling or exponents now return `Unsupported` instead of averaging palette
+  indices (#1409).
+- **Behavior:** loaded GDALG definitions discard embedded write and named-checkpoint destinations
+  by default, in Rust, the CLI, Python and JavaScript. Remote VRT definitions are limited to 64 MiB
+  of XML, may not name local sources and need explicit consent to use ambient credentials (#1373).
+- **Behavior:** a WHERE query on a GeoPackage on disk now succeeds when pages of another table in
+  the file are corrupt, where it used to fail (#1393).
+- **Behavior:** under `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR`, `terrio info --hist` no longer uses
+  the range and histogram stored in an `.aux.xml` sidecar, as GDAL reads no sidecar then (#1307).
+
+### Features
+
+- Hyperspectral I/O behind the `hyperspectral` Cargo feature (on in the default Rust build, the
+  CLI, the Python wheel and the full `terrio-js`; off in minimal Rust builds and `terrio-js/core`):
+  lazy inspection, wavelength selection, spatial cropping, EMIT GLT orthorectification, spectral
+  signatures, and GeoTIFF/COG/NetCDF-4/Zarr export for EMIT, PACE OCI, NEON AOP, PRISMA L2D, Planet
+  Tanager, AVIRIS, EnMAP, DESIS and Wyvern, in Rust, CLI/MCP, Python and WebAssembly (#1416).
+- Warping reports progress and can be cancelled. `WarpOptions.progress` is a callback that receives
+  the fraction done (nondecreasing, within [0, 1]); returning `false` cancels with
+  `Error::Cancelled`. It covers `warp`, `warp_lazy`, `warp_lazy_many`, `warp_sources`, `warp_paths`
+  and the streamed `warp_to_path` (#1397). Python and JavaScript `warp` take the same callback,
+  and an exception raised in it propagates unchanged (#1428).
+- Converting large vector datasets to PMTiles or MBTiles no longer holds every feature, every zoom
+  level and the whole archive in memory: a 38 GB, 10.8 million feature GeoPackage converts without
+  exhausting RAM (#1306).
+- `LazyRaster` gains GDAL-style metadata accessors, `metadata_item(key, domain)` and
+  `band_metadata_item(band, key, domain)`, for the default, `IMAGE_STRUCTURE` and `RPC` domains,
+  including lazy GeoTIFFs; a public per-band `band_data_type`; `band_metadata()` for lazy TIFFs
+  (it returned `[]`); and `sample_bits()` for in-memory rasters (it returned `None`). Translation
+  keeps packed precision from eager inputs, such as 12-bit JPEG 2000 to GeoTIFF (#1396).
+- `LazyRaster::approx_min_max(band)`, the lazy equivalent of GDAL's
+  `ComputeRasterMinMax(bApproxOK=TRUE)`: the stored range when there is one, else the smallest
+  overview of more than 2500 pixels, else a sample of blocks. Only the sampled blocks are read
+  (#1307). It leaves out pixels a per-dataset mask (an internal mask or a `.msk` sidecar) marks
+  invalid, as GDAL does (#1347).
+- `GcpTransformer::residuals(&gcps)` returns each GCP's `(dx, dy)` in georeferenced units and
+  `rms(&gcps)` their root mean square, `None` for an empty set (#1395).
+- `terrio-crs` and `terrio::crs` add `lookup_crs(authority, code)`, a direct O(log N) lookup of one
+  CRS without building the whole catalog (#1423).
+- TLS handshake and certificate failures are reported as `Error::Tls`, apart from `Error::Http`
+  (#1394). `TERRIO_HTTP_UNSAFESSL=YES` (or GDAL's `GDAL_HTTP_UNSAFESSL`) turns off server
+  certificate verification, as in GDAL 3.13.3; such connections never share a pool with verified
+  ones, and the option takes precedence over `TERRIO_HTTP_CAINFO` (#1398).
+- Rust applications can set the native worker budget with `terrio::set_max_threads` before the
+  pool starts. GeoTIFF chunk decoding and band copying share it, the calling thread included, and
+  the setting survives fork (#1417).
+- In `terrio-js`, nodata options (`warp` and `mosaic` `srcNodata`/`dstNodata`, `translate`
+  `aNodata`, `rasterize`, `calc`, `proximity`, `createRaster` and the others) and burn and initial
+  values keep `NaN`, `Infinity` and `-Infinity`, given as numbers or as `"nan"`, `"inf"` and
+  `"-inf"`, instead of dropping them to `null`. Other numeric options refuse a non-finite value
+  rather than read it as unset (#1345).
+- The COG writer accepts GDAL's `LEVEL` option, the Deflate or Zstandard level (#1333).
+
+### Performance
+
+- Remote reads:
+  - GeoTIFFs read over HTTP decode their tiles on the worker threads when the read's tiles fit in
+    the block cache: whole reads are up to 2.5 times faster (JPEG 266 to 132 ms, WebP 473 to 191
+    ms) (#1324).
+  - Concurrent readers of one remote file share the requests in flight instead of requesting the
+    same blocks again (#1389).
+  - A remote GeoPackage (`terrio.open_stream(url)`, with or without `bbox=`, and streamed
+    `terrio convert`) is read by range requests instead of downloaded whole: a bbox read of the
+    perf-matrix files fetches 0.45 to 11.7 MiB instead of 146 to 236 MiB, 2.2 to 3.7 times fewer
+    bytes than GDAL 3.13.3 over `/vsicurl/`. On a fast link, whole reads take longer than one
+    download (#1371).
+  - `terrio.sql` and `terrio sql` on a remote GeoParquet file pass a single-layer WHERE clause to
+    the reader, skipping row groups by statistics: `id < 4000` over HTTP is 1.2 to 2.1 times faster
+    on 9 of 10 matrix files (#1303). Reads with few decode threads prefetch row groups ahead, in
+    14 rounds of requests instead of 40 for a whole 101 MB file at 4 threads (#1370).
+  - An indexed remote FlatGeobuf bbox read fetches the header, the index nodes and the features
+    by range requests instead of the whole file (#1328).
+- Vector reads:
+  - FlatGeobuf bbox reads of a file without a spatial index now keep only the matching features
+    (they returned every feature) and peak at about 70 MB instead of 570 to 760 MB; local indexed
+    bbox reads read 40 to 105 times fewer bytes (#1328).
+  - A streamed bbox read of a local GeoPackage with an R-tree reads each page once: 15 to 92 times
+    fewer bytes on Hilbert-ordered rows, 2.6 to 4.4 times fewer otherwise (#1356).
+  - A WHERE query on a GeoPackage on disk streams the table and filters before decoding
+    geometries: about 3 times faster, with peak memory down from 0.9 to 1.7 GB to about 120 MB
+    (#1393).
+  - Shapefile reads with a spatial filter use the `.qix` index and record bounding boxes; writing
+    a shapefile over another removes a stale `.qix` (#1424).
+- Raster reads:
+  - GeoTIFF reads of LERC, LZW and floating-point-predictor tiles are faster: a whole 4096 x 4096
+    Float32 LERC_ZSTD COG reads in 0.57 of its former time (#1321). JPEG decodes faster: 120.2 to
+    98.9 ms for a one-thread read of a 4096 x 4096 YCbCr COG (#1390).
+  - Blosc-compressed Zarr arrays decode faster (#1317), with AVX2 shuffles on x86-64 CPUs that have
+    it (#1391). Sharded Zarr windows read the same bytes as GDAL, down from 1.32 to 1.35 times
+    GDAL's (#1367).
+  - A whole-image GeoTIFF read no longer keeps its decoded chunks in the block cache, and nodata
+    masks are computed a strip at a time: a whole Sentinel-2 B04 COG read peaks at 340 MB instead of
+    552 MB (#1368). Repeated TIFF mask windows reuse cached chunks (#1419).
+  - Pixel-interleaved reads of several bands copy into their bands on several threads at 16
+    threads and more (#1392).
+  - Concurrent readers on several threads no longer push each other into serial work (#1332).
+- Operations:
+  - Coverage cleaning of 3,600 overlapping and gapped polygons takes about 0.7 s instead of 24 to
+    29 s (#1348). `layer_algebra` intersections reuse cached polygon masks (#1310).
+  - `calc` reuses arrays of the right type and writes each chunk in its own type: faster, with
+    less memory, and bit-identical results (#1359).
+  - Polygon rasterization tracks active edges by scanline (#1420).
+  - The RPC transformer's DEM is a lazy, block-cached raster, so a large or remote DEM is read
+    only where the transform needs it (#1349).
+- The first CRS lookup of a process is faster in native builds: the EPSG table (#1319) and the CRS
+  catalog (#1423) are embedded decompressed, and indexing allocates less (#1364). The native module
+  is about 8 MB larger; WebAssembly is unchanged.
+
+### Fixes
+
+- Rasters:
+  - GeoTIFF and COG writes match GDAL 3.13.3's color interpretation: `PHOTOMETRIC=RGB` reads back
+    Red/Green/Blue, and YCbCr replaces the source's Undefined bands with Red/Green/Blue (#1333).
+  - External average overviews match GDAL at every level for masked rasters built in several
+    compressed levels and when a build requests levels the `.ovr` already has (#1336).
+  - Tiled JPEG XL GeoTIFFs whose tiles hold noise beside a large uniform area, or images smaller
+    than their tile, are now written readable (#1358).
+  - Resampled VRT reads use the contributing source band's nodata or mask, as GDAL does, so a VRT
+    without `<NoDataValue>` gets the valid-pixel average (#1406).
+  - Average and RMS reads of paletted rasters return the index of the nearest palette color
+    (#1409).
+  - PNG and JPEG writes of a type the format cannot hold now warn, as GDAL does, in Python as a
+    `UserWarning` and in the CLI on standard error. The files are unchanged (#1353).
+  - `proximity`, `fill_nodata`, `contour`, `geolocation`, `sieve`, `calc`, `warp` cutlines and
+    `rasterize` fix several edge cases: `UInt64` output, the selected band's nodata, `NaN` nodata,
+    overflow and empty rings (#1309). EWKB with an SRID, sloped all-touched rasterize segments,
+    signed 8-bit HFA nodata, PNG world files with non-ASCII extensions, large HTTP timeouts,
+    relative redirects and `calc` `round()` are fixed too (#1400).
+- Vectors:
+  - GML list properties are read as GDAL reads them, as JSON arrays of `IntegerList`,
+    `Integer64List`, `RealList` or `StringList`, instead of keeping only the last value (#1388).
+  - GeoPackage text fields declared as JSON report `String(JSON)`, and writes keep the subtype
+    (#1405).
+  - CSV and MapInfo MIF readers number features from 1, and KML layers number theirs as GDAL's
+    LIBKML driver does (#1430).
+  - OGR SQL evaluates three-valued `AND`/`OR` with nulls and sorts `NaN` without panicking (#1309).
+- Python:
+  - `.terrio.crs` raises `CRSError` for an unreadable grid-mapping or Zarr CRS instead of returning
+    `None`, and reads an EPSG code stored as a numpy integer (#1335). `CRS.from_user_input` reads
+    integral NumPy scalars as EPSG codes (#1351).
+  - `reproject` windows and the `.terrio` operations on south-up or east-to-west grids work on every
+    `affine>=2.3` release (#1352).
+  - `xarray.merge_arrays`, `open_rasterio(band_as_variable=True)`, rotated `WarpedVRT`,
+    `rio.merge`, `rio.stack`, `rio.setenv(KEY=None)`, `rio.features.rasterize` and `pyogrio`
+    fix edge cases (#1401).
+  - `RegionWarp.source_window` releases the GIL (#1431).
+- JavaScript: `SpectralCube.shape` is a `Uint32Array` in every module, including
+  `terrio-js/memory64` (#1425).
+- Reads from a rayon pool of the caller's own, such as a tile server reading a warped VRT in
+  parallel, no longer fail with "cyclic or excessively nested VRT sources" (#1354).
+- Hardening: SQLite overflow chains and cell pointers (#1343), allocation bounds and integer
+  overflow across SQLite/GeoPackage, `.gdalg.json`, JPEG, Zarr, point clouds, PMTiles and
+  TopoJSON (#1403), path containment and recursion limits across many readers (#1320), S3, STAC,
+  VSI, Azure, Zarr, JPEG 2000, NetCDF and HDF5 inputs (#1318), and CLI, Python, JavaScript and web
+  argument handling (#1322).
+
+### CRS engine (terrio-crs 0.3.1)
+
+- `terrio-crs` 0.3.1 adds `lookup_crs` (#1423) and makes `network::MAX_GRID_DOWNLOAD_BYTES` public
+  (#1344).
+- EPSG geocentric and geographic 3D CRSs are placed by the transformations PROJ 9.9.0 lists for
+  them in each direction: WGS 84 (3D) into GDA94 (geocentric) now goes through WGS 84 (G1762), as
+  in PROJ, 1.7 m from before. Between 3D CRSs, heights are kept across a 2D transformation at the
+  WGS 84 end of a chain (#1301).
+- Heights through a chain with a prime meridian rotation are kept as PROJ 9.9.0 keeps them: ETRS89
+  (3D) at 100 m into NTF (Paris) came out at 57.84 m (#1434).
+- Outside the area of every horizontal transformation, compound to geographic 3D or geocentric
+  transformations without a geoid model use PROJ's geographic ballpark, as PROJ 9.9.0 does (#1433).
+- Transformations whose datum operation leaves longitude and latitude unchanged keep the input's
+  bits, signed zero included (#1418).
+- WKT 2 `BOUNDCRS` to a WKT 1 `GEOGCS` target chains through the target's transformations; WKT 1
+  `AXIS` directions count; WKT 2 parameters without a unit use the CS unit (#1308).
+- `operation_at` names ballparks and ballpark vertical transformations as PROJ 9.9.0 does (#1350,
+  #1362). Transverse Mercator with a negative scale reads as south-orientated, covering ESRI's
+  South African Lo zones (ESRI:102470 to 102489). GeoKeys keep a geographic code whatever the
+  linear unit, and a projected code rescaled to another unit gets no code (#1350).
+- Grid files are read and downloaded within fixed bounds, downloads are checked before they enter
+  the cache, and concurrent fetches of one grid no longer collide (#1344). Grid search paths ignore
+  empty environment segments, and invalid units, GeoKeys and `GDAL_METADATA` items are refused or
+  skipped (#1399).
+
+### Benchmarks
+
+- The performance matrix (`scripts/perf_matrix.py`, run on a pull request with `/perf-matrix`) now
+  compares against GDAL 3.13.3:
+  - reads of FlatGeobuf (#1323), GeoPackage feature tables (#1326), Shapefile (#1369), GeoJSON,
+    GeoJSONSeq and CSV (#1436), GeoPackage tiles, PNG and WebP (#1439), and real public files
+    (`geotiff-real`, `geoparquet-real`, #1360);
+  - writes of GeoTIFF and GeoParquet (#1329), FlatGeobuf and GeoPackage (#1435) and Zarr (#1438);
+  - operations: warp and terrain (#1330), rasterize and zonal statistics (#1365), polygonize and
+    contour (#1366), and reproject, simplify, clip and buffer (#1437).
+- It measures threaded reads at 1, 2, 4 and 8 threads and compares values by hash (#1327), reads
+  from storage with `--source cold` (#1361), times GDAL in a second configuration with
+  `--gdal-allcpus` (#1357), and reports each worker's own peak memory (#1363).
+- `scripts/benchmark_zonal.py` takes `--polygons` and `--polygons-file` (formerly `--fields` and
+  `--fields-file`) (#1372).
+
+### Other changes
+
+- The playground uses terrio-js 0.10.0 (#1304).
+- Zonal statistics examples in the docs read `zones.gpkg` (#1372).
+
 ## 0.10.0 (2026-11-24)
 
 ### Breaking changes

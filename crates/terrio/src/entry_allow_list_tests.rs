@@ -10,11 +10,11 @@
 use crate::formats::RasterDriver;
 #[cfg(feature = "pointcloud")]
 use crate::pointcloud::{Dimension, EptDataType, PointCloud, PointWriteOptions, Values};
+use crate::raster::RasterData;
+use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 use crate::{DataType, RasterDataset, RasterWriteOptions, Result, VectorOpenOptions, VectorWriteOptions};
 use std::collections::HashMap;
 use std::path::Path;
-use wbraster::raster::RasterData;
-use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 
 /// `Ok(())`, or the error's message.
 type Outcome = std::result::Result<(), String>;
@@ -56,7 +56,7 @@ fn named(shown: &str, drivers: &str, allowed: &str) -> Outcome {
 fn raster() -> RasterDataset {
     let (cols, rows) = (5, 3);
     let data = RasterData::from_f64_vec(DataType::U8, (0..cols * rows).map(|v| v as f64).collect());
-    let cfg = wbraster::RasterConfig {
+    let cfg = crate::raster::RasterConfig {
         cols,
         rows,
         bands: 1,
@@ -246,7 +246,7 @@ fn tile_archives_open_only_with_their_driver_allowed() {
 #[cfg(feature = "tiles")]
 fn on_the_tile_grid() -> RasterDataset {
     let res = 2.0 * 6378137.0 * std::f64::consts::PI / 256.0 / 1024.0;
-    let cfg = wbraster::RasterConfig {
+    let cfg = crate::raster::RasterConfig {
         cols: 300,
         rows: 200,
         bands: 1,
@@ -293,7 +293,7 @@ fn caller_fetched_vector_files_are_read_only_with_their_driver_allowed() {
     let layer = points();
     let fgb = sparse(&crate::memory::write_vector_bytes(std::slice::from_ref(&layer), "x.fgb", &Default::default()).unwrap());
     let parquet = sparse(&crate::memory::write_vector_bytes(std::slice::from_ref(&layer), "x.parquet", &Default::default()).unwrap());
-    let reads: [(&str, &str, &str, Opener); 5] = [
+    let reads: [(&str, &str, &str, Opener); 6] = [
         ("read_flatgeobuf_sparse", "x.fgb", "FlatGeobuf", &|| outcome(crate::vector::read_flatgeobuf_sparse(&fgb, "x.fgb", None))),
         ("read_flatgeobuf_header_sparse", "x.fgb", "FlatGeobuf", &|| outcome(crate::vector::read_flatgeobuf_header_sparse(&fgb, "x.fgb"))),
         ("geoparquet_row_groups_sparse", "a remote GeoParquet file", "Parquet", &|| {
@@ -301,6 +301,9 @@ fn caller_fetched_vector_files_are_read_only_with_their_driver_allowed() {
         }),
         ("read_geoparquet_sparse", "x.parquet", "Parquet", &|| {
             outcome(crate::vector::read_geoparquet_sparse(&parquet, "x.parquet", None, None, None))
+        }),
+        ("read_geoparquet_sparse_dataset", "x.parquet", "Parquet", &|| {
+            outcome(crate::vector::read_geoparquet_sparse_dataset(&parquet, "x.parquet", None, None, None))
         }),
         ("read_geoparquet_sparse_epsg_only", "x.parquet", "Parquet", &|| {
             outcome(crate::vector::read_geoparquet_sparse_epsg_only(&parquet, "x.parquet", None, None, None))
@@ -702,6 +705,28 @@ fn parquet_metadata_reads_footers_only_with_parquet_allowed() {
     let create = || outcome(crate::parquet_metadata::create(std::slice::from_ref(&input), &output, &Default::default()));
     assert_eq!(under(Some("GeoJSON"), create), holds(&input, "Parquet", "GEOJSON"));
     assert_eq!(under(Some("GeoJSON,Parquet"), create), Ok(()));
+}
+
+/// INTERLIS files are imported, from disk and from bytes, only with INTERLIS allowed.
+#[cfg(all(feature = "sqlite", not(target_family = "wasm")))]
+#[test]
+fn interlis_files_are_imported_only_with_interlis_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let (xtf, gpkg) = (path("x.xtf"), path("x.gpkg"));
+    let text = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T BID="b1"><M.T.A TID="a1"/></M.T></DATASECTION></TRANSFER>"#;
+    std::fs::write(&xtf, text).unwrap();
+    let file = || outcome(crate::import_interlis_gpkg(&xtf, &gpkg, None, &[]));
+    let bytes = || outcome(crate::import_interlis_gpkg_bytes(text.as_bytes(), None, &[]));
+    let models = vec![("m.ili".to_string(), Vec::new())];
+    let ili2db = || outcome(crate::import_interlis_ili2db_bytes(text.as_bytes(), None, &models));
+    assert!(under(Some("GeoJSON"), ili2db).unwrap_err().contains("not allowed"));
+    for import in [&file as Opener, &bytes] {
+        assert!(under(Some("GeoJSON"), import).unwrap_err().contains("not allowed"));
+        assert_eq!(under(Some("INTERLIS,GPKG"), import), Ok(()));
+        // As in `convert`, the list limits what is opened, not the format written.
+        assert_eq!(under(Some("INTERLIS"), import), Ok(()));
+    }
 }
 
 /// GeoPackages are repacked, on disk and as bytes, only with GPKG allowed.

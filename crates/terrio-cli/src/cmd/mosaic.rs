@@ -23,10 +23,10 @@ pub struct Args {
     #[arg(long, default_value = "average")]
     resolution: String,
     /// The output resolution (implies `--resolution user`).
-    #[arg(long, num_args = 2, value_names = ["XRES", "YRES"])]
+    #[arg(action = clap::ArgAction::Set, long, num_args = 2, value_names = ["XRES", "YRES"])]
     tr: Option<Vec<f64>>,
     /// The output extent.
-    #[arg(long, num_args = 4, value_names = ["XMIN", "YMIN", "XMAX", "YMAX"], allow_negative_numbers = true)]
+    #[arg(action = clap::ArgAction::Set, long, num_args = 4, value_names = ["XMIN", "YMIN", "XMAX", "YMAX"], allow_negative_numbers = true)]
     te: Option<Vec<f64>>,
     /// Align the extent on multiples of the resolution.
     #[arg(long)]
@@ -77,7 +77,11 @@ pub fn run(a: Args) -> terrio::Result<()> {
         resampling: Resampling::parse(&a.resampling)?,
         dst_srs: srs(&a.t_srs)?,
     };
-    if !output.to_ascii_lowercase().ends_with(".vrt") {
+    let is_vrt = match a.out.format.as_deref() {
+        Some(f) => terrio::formats::RasterDriver::from_name(f) == Some(terrio::formats::RasterDriver::VRT),
+        None => output.to_ascii_lowercase().ends_with(".vrt"),
+    };
+    if !is_vrt {
         // The inputs read by windows where they can be.
         return super::quiet(|| mosaic_to_path(inputs, &o, output, &a.out.options()?));
     }

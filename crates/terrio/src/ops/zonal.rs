@@ -4,10 +4,13 @@
 //! tolerances except for median and empty-zone sums. Zones are computed once per distinct raster
 //! grid; rasters are read lazily, strip by strip, and only where zones lie.
 
+#[cfg(feature = "vector-ops")]
 #[path = "zonal_fractional.rs"]
 mod fractional;
 #[path = "zonal_index.rs"]
 mod index;
+#[path = "zonal_weighted_median.rs"]
+mod quantiles;
 #[path = "zonal_reduce.rs"]
 mod reduce;
 
@@ -505,6 +508,10 @@ pub fn zonal_stats_with(
     if options.fractional && options.all_touched {
         return Err(Error::InvalidArgument("fractional coverage and all_touched are mutually exclusive".into()));
     }
+    #[cfg(not(feature = "vector-ops"))]
+    if options.fractional {
+        return Err(Error::disabled("vector-ops"));
+    }
     if options.stats.iter().any(|s| s.uses_weights()) && options.weights.is_none() {
         return Err(Error::InvalidArgument("weighted statistics require a weighting raster".into()));
     }
@@ -749,9 +756,8 @@ pub fn zonal_stats_with(
 /// Hands the memory freed by a reduced source back to the system. glibc keeps freed strips in the
 /// arena of the thread that freed them, for that thread to reuse: with sources on many threads,
 /// every arena holds its own (100 Sentinel-2 bands on 32 threads peak at 2.7 GB instead of 3.9,
-/// as fast).
-#[cfg(not(target_family = "wasm"))]
-fn release_freed_memory() {
+/// as fast). A remote GeoParquet read calls it after each window of row groups it decodes.
+pub(crate) fn release_freed_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: `malloc_trim` only returns free pages of glibc's heaps to the system.
     unsafe {
@@ -773,7 +779,7 @@ fn release_freed_memory() {
 /// use terrio::ops::zonal::{Statistic, ZonalOptions, ZonalReducer};
 /// use terrio::{crs::SpatialRef, raster::RasterData};
 ///
-/// let zones = terrio::open_vector("fields.gpkg", &Default::default())?;
+/// let zones = terrio::open_vector("zones.gpkg", &Default::default())?;
 /// let grid = Grid {
 ///     cols: 10980,
 ///     rows: 10980,

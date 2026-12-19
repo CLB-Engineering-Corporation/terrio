@@ -99,6 +99,8 @@ mod enabled {
             info.remove("bbox");
             info.remove("geometry_types");
         }
+        // The levels of detail (Cloud Optimized GeoParquet) number the row groups of their own file.
+        value.as_object_mut().unwrap().remove("lod");
         Ok(value)
     }
     fn bounds(info: &Value) -> Result<Option<Vec<Value>>> {
@@ -269,7 +271,8 @@ mod enabled {
         }
         let omitted_metadata_keys =
             all.into_iter().filter(|key| key != "ARROW:schema" && key != "geo" && !common.contains_key(key)).collect();
-        let arrow_metadata = common.iter().filter_map(|(key, value)| value.as_ref().map(|value| (key.clone(), value.clone()))).collect();
+        let arrow_metadata: arrow_schema::Metadata =
+            common.iter().filter_map(|(key, value)| value.as_ref().map(|value| (key.clone(), value.clone()))).collect();
         let encoded = encode_arrow_schema(&arrow.clone().with_metadata(arrow_metadata));
         common.insert("ARROW:schema".into(), Some(encoded));
         let kv = common.into_iter().map(|(key, value)| KeyValue::new(key, value)).collect();
@@ -411,9 +414,12 @@ mod enabled {
             let mut reader = ParquetMetaDataReader::new_with_metadata(catalog).with_page_index_policy(PageIndexPolicy::Required);
             reader.read_page_indexes(&file).unwrap();
             let indexed = reader.finish().unwrap();
-            assert_eq!(indexed.column_index(), original.column_index());
-            assert_eq!(indexed.offset_index(), original.offset_index());
-            assert!(indexed.offset_index().unwrap()[0][0].page_locations().len() > 1);
+            let indexed_rg = indexed.page_index_for_row_group(0);
+            let original_rg = original.page_index_for_row_group(0);
+            assert!(indexed_rg.column_index(0).is_some());
+            assert_eq!(indexed_rg.column_index(0), original_rg.column_index(0));
+            assert_eq!(indexed_rg.offset_index(0), original_rg.offset_index(0));
+            assert!(indexed_rg.offset_index(0).unwrap().page_locations().len() > 1);
             let arrow = ArrowReaderMetadata::try_new(Arc::new(indexed), ArrowReaderOptions::default()).unwrap();
             let selection = RowSelection::from(vec![RowSelector::skip(4), RowSelector::select(2)]);
             let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(file, arrow)
@@ -427,6 +433,24 @@ mod enabled {
                 .flat_map(|batch| batch.column(0).as_any().downcast_ref::<arrow_array::Int32Array>().unwrap().values().iter().copied())
                 .collect();
             assert_eq!(values, vec![5, 6]);
+        }
+        /// The levels of detail of a Cloud Optimized GeoParquet number the row groups of their own file:
+        /// partitions merge whatever theirs are, and the merged file has none. Another key is kept when all
+        /// agree on it, and refused when they do not.
+        #[test]
+        fn levels_of_detail_are_not_merged() {
+            let geo = |lod: Option<i32>, other: i32| {
+                let mut geo = serde_json::json!({"version":"1.1.0","primary_column":"geometry","other":other,
+                    "columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"]}}});
+                if let Some(end) = lod {
+                    geo["lod"] = serde_json::json!({"version":"0.1.0","levels":[{"row_group_end":0},{"row_group_end":end}]});
+                }
+                geo
+            };
+            for parts in [[Some(1), Some(1)], [Some(1), Some(3)], [Some(1), None], [None, Some(1)]] {
+                assert_eq!(merge_geo(&parts.map(|lod| geo(lod, 1))).unwrap(), geo(None, 1), "{parts:?}");
+            }
+            assert!(merge_geo(&[geo(Some(1), 1), geo(Some(1), 2)]).is_err());
         }
         #[test]
         fn geo_union_and_incompatible_crs() {

@@ -1,25 +1,35 @@
-// Written to match the behavior of:
+// SPDX-FileCopyrightText: Copyright (c) 2001, Frank Warmerdam <warmerdam@pobox.com>
+// SPDX-FileCopyrightText: Copyright (c) 2008-2013, Even Rouault <even dot rouault at spatialys.com>
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+// Based on GDAL v3.13.2's source RasterIO forwarding behavior in:
+//     frmts/vrt/vrtsourcedrasterband.cpp (CanIRasterIOBeForwardedToEachSource)
+//     frmts/vrt/vrtsources.cpp (VRTSimpleSource and VRTComplexSource RasterIO)
+// Also written to match the behavior of:
 //   GDAL v3.13.3:
 //     frmts/vrt/vrtwarped.cpp
 //     frmts/vrt/pixelfunctions.cpp
 //     frmts/vrt/vrtfilters.cpp
-// No code is translated from these sources.
 
 //! Lazy, serialized VRT operations and supplied-source resolution for WebAssembly.
 
 use super::{VrtDataset, VrtSource, xml};
 use crate::cog::WindowSource;
 use crate::dataset::fallible;
+use crate::ops::overview::OverviewSelection;
 use crate::ops::warp::{Nodata, WarpOptions};
 use crate::ops::{BandView, Grid, Resampling};
-use crate::{Error, LazyRaster, Result, Window, WindowOptions};
-use std::collections::HashMap;
+use crate::raster::DataType;
+use crate::raster::RasterData;
+use crate::{Error, LazyRaster, ResampledReadOptions, Result, Window, WindowOptions, WindowSampling};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// How deep supplied VRT documents may nest in [`VirtualRaster::open_supplied`].
 pub const SUPPLIED_VRT_DEPTH: usize = 8;
+
+/// The largest remote VRT XML document retained in memory, including decompressed archive members.
+const MAX_REMOTE_VRT_XML_BYTES: usize = 64 << 20;
 
 /// A source given to [`VirtualRaster::open_supplied`].
 #[derive(Debug, Clone)]
@@ -191,6 +201,17 @@ impl VirtualRaster {
                 && options.src_transform.is_none())
         {
             return Err(unsupported("serialized geolocation transformer"));
+        }
+        let default_none = |a: crate::ops::warp::AlphaBand| {
+            if a == crate::ops::warp::AlphaBand::Auto { crate::ops::warp::AlphaBand::None } else { a }
+        };
+        let options = &crate::ops::warp::WarpOptions {
+            src_alpha: default_none(options.src_alpha),
+            dst_alpha: default_none(options.dst_alpha),
+            ..options.clone()
+        };
+        if crate::ops::warp::has_active_alpha(&header, options)? {
+            return Err(unsupported("serialized alpha bands"));
         }
         let target = crate::ops::warp::virtual_header(&header, options)?;
         let levels = src.overviews();
@@ -377,7 +398,7 @@ impl VirtualRaster {
     /// declares more than `TERRIO_MAX_DECLARED_BYTES` or `TERRIO_MAX_BANDS` allow.
     pub fn into_lazy(self, base: &Path, sources: HashMap<String, LazyRaster>) -> Result<LazyRaster> {
         super::validate_supplied_sources(&self.root, &sources)?;
-        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, false)?;
+        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, false, None)?;
         crate::declared::check_lazy(&r)?;
         Ok(r)
     }
@@ -400,14 +421,20 @@ impl VirtualRaster {
     /// Open a trusted description with filesystem and network source resolution enabled.
     /// Supplied sources override references exactly; missing entries resolve relative to `base`.
     pub fn into_lazy_with_files(self, base: &Path, sources: HashMap<String, LazyRaster>) -> Result<LazyRaster> {
-        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, true)?;
+        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, true, None)?;
         crate::declared::check_lazy(&r)?;
         Ok(r)
     }
 
-    fn into_lazy_reference(self, base: &str, sources: HashMap<String, LazyRaster>, allow_unmapped: bool) -> Result<LazyRaster> {
+    fn into_lazy_reference(
+        self,
+        base: &str,
+        sources: HashMap<String, LazyRaster>,
+        allow_unmapped: bool,
+        eager_budget: Option<crate::declared::EagerBudget>,
+    ) -> Result<LazyRaster> {
         if let Some(description) = self.pansharpen {
-            return description.into_lazy_reference(base, sources, allow_unmapped);
+            return description.into_lazy_reference(base, sources, allow_unmapped, eager_budget);
         }
         let grid = Grid {
             width: self.layout.width,
@@ -415,28 +442,59 @@ impl VirtualRaster {
             geo_transform: self.layout.geo_transform.unwrap_or([0., 1., 0., 0., 0., -1.]),
         };
         let first = &self.layout.bands[0];
+        let effective_srs = self
+            .layout
+            .srs
+            .clone()
+            .or_else(|| {
+                self.root
+                    .child("GCPList")
+                    .and_then(|gl| gl.attr("Projection"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|p| crate::crs::SpatialRef::parse_literal(p).ok())
+            })
+            .unwrap_or_default();
         let mut header = crate::ops::raster_header(
             grid,
             super::common_type(self.layout.bands.iter().map(|b| b.data_type)),
             self.layout.bands.len(),
             first.nodata,
-            &self.layout.srs.clone().unwrap_or_default(),
+            &effective_srs,
         )?;
         header.driver = crate::formats::RasterDriver::VRT;
+        header.geotransform_present = Some(self.layout.geo_transform.is_some());
         header.band_nodata = self.layout.bands.iter().map(|b| b.nodata).collect();
-        header.band_metadata = self
-            .layout
-            .bands
-            .iter()
-            .map(|b| crate::BandMetadata {
-                color_interp: Some(b.color_interp.clone().unwrap_or_else(|| "Undefined".into())),
-                ..Default::default()
-            })
-            .collect();
-        if let Some(metadata) = self.root.child("Metadata") {
-            header.raster.metadata =
-                metadata.children.iter().filter_map(|e| e.attr("key").map(|k| (k.to_string(), e.text.clone()))).collect();
+        if let Some(gcp_list) = self.root.child("GCPList") {
+            let mut gcps = Vec::new();
+            for g in gcp_list.children.iter().filter(|e| e.name == "GCP") {
+                let number = |name: &str| g.attr(name).ok_or_else(|| invalid("missing GCP coordinate")).and_then(super::parse_number);
+                gcps.push(crate::Gcp {
+                    id: g.attr("Id").unwrap_or("").to_string(),
+                    info: g.attr("Info").unwrap_or("").to_string(),
+                    pixel: number("Pixel")?,
+                    line: number("Line")?,
+                    x: number("X")?,
+                    y: number("Y")?,
+                    z: g.attr("Z").map(super::parse_number).transpose()?.unwrap_or(0.),
+                });
+            }
+            header.gcps = gcps;
         }
+        // The band's own elements, not its sources': GDAL reports what the VRT declares.
+        let band_elements = self.root.children.iter().filter(|e| e.name == "VRTRasterBand");
+        header.band_metadata = Vec::with_capacity(self.layout.bands.len());
+        for (index, (band, element)) in self.layout.bands.iter().zip(band_elements).enumerate() {
+            let mut declared = declared_band_metadata(element, index, &mut header.metadata_domains);
+            // GDAL's name for it, matched without case; `Undefined` when absent, empty or unknown.
+            declared.color_interp =
+                Some(band.color_interp.as_deref().map_or("Undefined", crate::geotiff::color_interpretation).to_string());
+            if index == 0 && !declared.color_table.is_empty() {
+                header.color_table = std::mem::take(&mut declared.color_table);
+            }
+            header.band_metadata.push(declared);
+        }
+        declared_dataset_metadata(&self.root, &mut header);
         let mask = if let Some(band) = self.root.child("MaskBand").and_then(|e| e.child("VRTRasterBand")) {
             let mut root = self.root.clone();
             root.attrs.retain(|(k, _)| k != "subClass");
@@ -450,6 +508,7 @@ impl VirtualRaster {
             header,
             Box::new(Reader {
                 allow_unmapped,
+                asset_policy: crate::stac::AssetReadPolicy::current(),
                 description: std::sync::Arc::new(self),
                 mask,
                 base: base.into(),
@@ -457,8 +516,107 @@ impl VirtualRaster {
                 lru: Default::default(),
                 levels: Default::default(),
                 sources,
+                eager_budget,
+                held: HashMap::new(),
+                warped_blocks: WarpedBlockCache::default(),
+                parsed_warp: None,
             }),
         ))
+    }
+}
+
+/// An element's text as CPL MiniXML gives it to GDAL (GDAL 3.13.2): without leading whitespace.
+fn xml_text(element: &xml::Element) -> &str {
+    element.text.trim_start_matches([' ', '\t', '\r', '\n'])
+}
+
+/// The `<Metadata>` domains of a VRT dataset or band element, the default one named `""`, in
+/// the order of their first element, as GDAL's `GDALMultiDomainMetadata::XMLInit` reads them
+/// (GDAL 3.13.2): the elements of a domain merge, an item replacing an earlier one of the same
+/// key (compared without case) in place; `MDI`s without a key are skipped. Domains given as an
+/// XML or JSON document (`format="xml"`, `format="json"`) hold no items and are left out, as are
+/// domains left empty. Domains and keys are found through maps of their lower-case names, so a
+/// VRT declaring many items opens in time linear in their number.
+fn vrt_metadata(element: &xml::Element) -> Vec<(String, Vec<(String, String)>)> {
+    let mut domains: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    // Domain index by lower-case name, and each domain's item index by lower-case key.
+    let mut domain_index: HashMap<String, usize> = HashMap::new();
+    let mut key_index: Vec<HashMap<String, usize>> = Vec::new();
+    for metadata in element.children.iter().filter(|e| e.name == "Metadata") {
+        if metadata.attr("format").is_some_and(|f| f.eq_ignore_ascii_case("xml") || f.eq_ignore_ascii_case("json")) {
+            continue;
+        }
+        let domain = metadata.attr("domain").unwrap_or("");
+        let index = *domain_index.entry(domain.to_ascii_lowercase()).or_insert_with(|| {
+            domains.push((domain.to_string(), Vec::new()));
+            key_index.push(HashMap::new());
+            domains.len() - 1
+        });
+        let (items, keys) = (&mut domains[index].1, &mut key_index[index]);
+        for mdi in metadata.children.iter().filter(|e| e.name == "MDI") {
+            let Some(key) = mdi.attr("key") else { continue };
+            let item = (key.to_string(), xml_text(mdi).to_string());
+            match keys.get(&key.to_ascii_lowercase()) {
+                Some(&at) => items[at] = item,
+                None => {
+                    keys.insert(key.to_ascii_lowercase(), items.len());
+                    items.push(item);
+                }
+            }
+        }
+    }
+    domains.retain(|(_, items)| !items.is_empty());
+    domains
+}
+
+/// The description, scale, offset, unit and default-domain metadata a `VRTRasterBand` element
+/// declares, as GDAL's `VRTRasterBand::XMLInit` reads them (GDAL 3.13.2); its named metadata
+/// domains are added to `domains` as band `index` (from 0). Scale and offset are read as C's
+/// `atof` reads them (`abc` is 0); empty elements, like absent ones, declare nothing.
+pub(crate) fn declared_band_metadata(
+    element: &xml::Element,
+    index: usize,
+    domains: &mut Vec<crate::dataset::MetadataDomain>,
+) -> crate::BandMetadata {
+    let text = |name: &str| element.child(name).map(xml_text).filter(|t| !t.is_empty());
+    let description = element.child("Description").map(|e| e.text.as_str()).filter(|t| !t.is_empty()).map(str::to_string);
+    let mut band = crate::BandMetadata {
+        description,
+        scale: text("Scale").map(crate::ops::dem::atof),
+        offset: text("Offset").map(crate::ops::dem::atof),
+        unit: text("UnitType").map(str::to_string),
+        ..Default::default()
+    };
+    if let Some(table) = element.child("ColorTable") {
+        let channel = |entry: &xml::Element, name: &str, default: u8| -> u8 {
+            entry.attr(name).and_then(|v| v.trim().parse::<i32>().ok()).map_or(default, |v| v.clamp(0, 255) as u8)
+        };
+        band.color_table = table
+            .children
+            .iter()
+            .filter(|e| e.name == "Entry")
+            .map(|entry| [channel(entry, "c1", 0), channel(entry, "c2", 0), channel(entry, "c3", 0), channel(entry, "c4", 255)])
+            .collect();
+    }
+    for (domain, items) in vrt_metadata(element) {
+        if domain.is_empty() {
+            band.items = items;
+        } else {
+            domains.push((Some(index), domain, items));
+        }
+    }
+    band
+}
+
+/// Sets `header`'s dataset metadata items and named domains from the `<Metadata>` of a VRT's
+/// root element (see [`vrt_metadata`]).
+pub(crate) fn declared_dataset_metadata(root: &xml::Element, header: &mut crate::RasterDataset) {
+    for (domain, items) in vrt_metadata(root) {
+        if domain.is_empty() {
+            header.raster.metadata = items;
+        } else {
+            header.metadata_domains.push((None, domain, items));
+        }
     }
 }
 
@@ -466,15 +624,67 @@ impl VirtualRaster {
 /// when the VRT declares more than `TERRIO_MAX_DECLARED_BYTES` or `TERRIO_MAX_BANDS` allow, before
 /// pixel decoding. Plain and warped VRTs defer their source opens until a read needs them.
 /// Pansharpened VRTs may open source headers to infer their output grid; each source is checked
-/// when it is opened.
+/// when it is opened. Remote XML is capped at 64 MiB. A remote document cannot name local files,
+/// and sources using ambient cloud credentials require `TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS=YES`.
 pub fn open_virtual_raster(path: &str) -> Result<LazyRaster> {
+    open_virtual_raster_with_eager_budget(path, None)
+}
+
+/// Like [`open_virtual_raster`], carrying `eager_budget` into deferred source opens (including
+/// nested VRTs) so eager-only sources reached through a VRT obey the same memory budget as direct
+/// eager opens.
+pub(crate) fn open_virtual_raster_with_eager_budget(path: &str, eager_budget: Option<&crate::declared::EagerBudget>) -> Result<LazyRaster> {
     // Opened as a VRT, by its name or by its caller: only if the VRT driver is allowed.
     crate::formats::check_driver_allowed("VRT", path, crate::formats::Kind::Raster)?;
-    let local = crate::vfs::resolve(path)?;
-    let text = String::from_utf8(crate::memfs::read(local.path())?).map_err(|e| invalid(&format!("invalid XML encoding: {e}")))?;
-    let r = VirtualRaster::from_xml(&text)?.into_lazy_reference(path, HashMap::new(), true)?;
+    let _inherited = crate::stac::AssetReadPolicy::enter_nested(path)?;
+    let policy = crate::stac::AssetReadPolicy::for_document(path)?;
+    let (bytes, base) = if let Some(policy) = &policy {
+        read_remote_definition(path, policy)?
+    } else {
+        let local = crate::vfs::resolve(path)?;
+        (crate::memfs::read(local.path())?, path.to_string())
+    };
+    open_vrt_document(bytes, &base, policy, eager_budget.cloned())
+}
+
+/// Builds the deferred reader from a fetched document and its effective source base.
+fn open_vrt_document(
+    bytes: Vec<u8>,
+    base: &str,
+    policy: Option<crate::stac::AssetReadPolicy>,
+    eager_budget: Option<crate::declared::EagerBudget>,
+) -> Result<LazyRaster> {
+    // A rewritten HTTP base must not erase a cloud alias or a redirect's original origin.
+    let _scope = policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
+    let text = String::from_utf8(bytes).map_err(|e| invalid(&format!("invalid XML encoding: {e}")))?;
+    let r = VirtualRaster::from_xml(&text)?.into_lazy_reference(base, HashMap::new(), true, eager_budget)?;
     crate::declared::check_lazy(&r)?;
     Ok(r)
+}
+
+/// Reads a bounded remote document and preserves the effective base after redirects.
+fn read_remote_definition(path: &str, policy: &crate::stac::AssetReadPolicy) -> Result<(Vec<u8>, String)> {
+    let _observer = policy.observe_transport();
+    #[cfg(remote)]
+    let location = crate::vfs::Location::parse(path);
+    #[cfg(remote)]
+    if let Some(remote) = location.remote() {
+        let name = location.file_name();
+        let response = crate::http::get_file_response_checked(
+            &remote,
+            MAX_REMOTE_VRT_XML_BYTES as u64,
+            crate::http::Redirects::for_reads(),
+            Some(&|head, len| crate::formats::check_remote_head(&name, &location.shown(), head, len)),
+        )?;
+        let base = if matches!(location, crate::vfs::Location::S3 { .. }) {
+            path.to_string()
+        } else {
+            crate::stac::azure_document_location(path, &remote, &response.url).unwrap_or(response.url)
+        };
+        return Ok((response.body, base));
+    }
+    // Archive members are capped after decompression, before retaining their XML.
+    Ok((crate::vsi::read_limited(path, MAX_REMOTE_VRT_XML_BYTES)?, path.to_string()))
 }
 
 #[derive(Default)]
@@ -522,6 +732,7 @@ pub(crate) fn source_input_paths(path: &str) -> Result<Vec<String>> {
                 }
             }
             crate::vfs::Location::Zip { archive, .. } => local_files(archive, paths),
+            crate::vfs::Location::Subfile { source, .. } => local_files(source, paths),
             _ => {}
         }
     }
@@ -631,6 +842,177 @@ fn union_value(dtype: DataType, value: f64) -> DataType {
     super::common_type([dtype, native])
 }
 
+/// Per-reader bounded LRU cache of warped VRT blocks (`BlockXSize x BlockYSize`).
+///
+/// Keeping warped blocks in a small per-reader LRU (capped at 8 MiB per reader and clamped to
+/// `block_cache::max_bytes()`, with per-entry overhead and an entry-count ceiling) avoids global
+/// block-cache lock contention and prevents large underlying strip reads from evicting compact
+/// warped blocks before adjacent tiles reuse them. Retained bytes are reported through
+/// `Reader::retained_bytes()` and flushed by `block_cache::clear()`.
+const WARPED_BLOCK_CACHE_MAX_BYTES: usize = 8 << 20;
+const WARPED_BLOCK_ENTRY_OVERHEAD: usize = 128;
+const WARPED_BLOCK_CACHE_MAX_ENTRIES: usize = 1024;
+
+#[derive(Default)]
+struct WarpedBlockCache {
+    entries: HashMap<(usize, u32), (RasterData, usize, u64)>,
+    bytes: usize,
+    tick: u64,
+    epoch: u64,
+}
+
+impl WarpedBlockCache {
+    fn limit() -> usize {
+        let global = usize::try_from(crate::block_cache::max_bytes()).unwrap_or(usize::MAX);
+        WARPED_BLOCK_CACHE_MAX_BYTES.min(global)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some((&oldest_key, _)) = self.entries.iter().min_by_key(|(_, (_, _, t))| *t) else {
+            self.bytes = 0;
+            return false;
+        };
+        if let Some((_, old_cost, _)) = self.entries.remove(&oldest_key) {
+            self.bytes = self.bytes.saturating_sub(old_cost);
+        }
+        true
+    }
+
+    fn evict_to(&mut self, limit: usize) {
+        while self.bytes > limit {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+    }
+
+    fn sync_global(&mut self) -> usize {
+        let epoch = crate::block_cache::clear_epoch();
+        if self.epoch != epoch {
+            self.clear();
+            self.epoch = epoch;
+        }
+        let limit = Self::limit();
+        if limit == 0 {
+            if !self.entries.is_empty() {
+                self.clear();
+            }
+        } else if self.bytes > limit {
+            self.evict_to(limit);
+        }
+        limit
+    }
+
+    fn get(&mut self, key: (usize, u32)) -> Option<&RasterData> {
+        if self.sync_global() == 0 {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(&key)?;
+        entry.2 = tick;
+        Some(&entry.0)
+    }
+
+    fn insert(&mut self, key: (usize, u32), data: RasterData) {
+        let limit = self.sync_global();
+        self.insert_with_limit(key, data, limit);
+    }
+
+    fn insert_with_limit(&mut self, key: (usize, u32), data: RasterData, limit: usize) {
+        if limit == 0 {
+            return;
+        }
+        let payload = data.len().saturating_mul(data.data_type().size_bytes());
+        if payload == 0 {
+            return;
+        }
+        let cost = payload.saturating_add(WARPED_BLOCK_ENTRY_OVERHEAD);
+        if cost > limit {
+            return;
+        }
+        if let Some((_, old_cost, _)) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old_cost);
+        }
+        self.evict_to(limit - cost);
+        while self.entries.len() >= WARPED_BLOCK_CACHE_MAX_ENTRIES {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.bytes += cost;
+        self.entries.insert(key, (data, cost, self.tick));
+    }
+}
+
+fn copy_typed_band_slices<T: Copy>(src: &[T], area: Window, window: Window, bands: &[usize], dst: &mut [T]) {
+    let (left, top, right, bottom) = (
+        area.x.max(window.x),
+        area.y.max(window.y),
+        (area.x + area.width).min(window.x + window.width),
+        (area.y + area.height).min(window.y + window.height),
+    );
+    let len = right - left;
+    let src_plane = area.width * area.height;
+    let dst_plane = window.width * window.height;
+    for (dst_b, &band_num) in bands.iter().enumerate() {
+        let src_b = band_num - 1;
+        for row in top..bottom {
+            let s = src_b * src_plane + (row - area.y) * area.width + (left - area.x);
+            let d = dst_b * dst_plane + (row - window.y) * window.width + (left - window.x);
+            dst[d..d + len].copy_from_slice(&src[s..s + len]);
+        }
+    }
+}
+
+fn copy_f64_band_slices<T: crate::pixel::Pixel>(src: &[T], area: Window, window: Window, bands: &[usize], dst: &mut [f64]) {
+    let (left, top, right, bottom) = (
+        area.x.max(window.x),
+        area.y.max(window.y),
+        (area.x + area.width).min(window.x + window.width),
+        (area.y + area.height).min(window.y + window.height),
+    );
+    let len = right - left;
+    let src_plane = area.width * area.height;
+    let dst_plane = window.width * window.height;
+    for (dst_b, &band_num) in bands.iter().enumerate() {
+        let src_b = band_num - 1;
+        for row in top..bottom {
+            let s = src_b * src_plane + (row - area.y) * area.width + (left - area.x);
+            let d = dst_b * dst_plane + (row - window.y) * window.width + (left - window.x);
+            for (out, &val) in dst[d..d + len].iter_mut().zip(&src[s..s + len]) {
+                *out = val.to_f64();
+            }
+        }
+    }
+}
+
+fn copy_warped_raster_typed(src: &RasterData, area: Window, window: Window, bands: &[usize], dst: &mut RasterData) -> Result<()> {
+    macro_rules! copy_same {
+        ($($v:ident),*) => {
+            match (src, dst) {
+                $((RasterData::$v(s), RasterData::$v(d)) => {
+                    copy_typed_band_slices(s, area, window, bands, d);
+                    Ok(())
+                })*
+                _ => Err(invalid("warped block data type mismatch")),
+            }
+        };
+    }
+    copy_same!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
+}
+
+fn copy_warped_raster_f64(src: &RasterData, area: Window, window: Window, bands: &[usize], dst: &mut [f64]) {
+    crate::pixel::with_data!(src, s => copy_f64_band_slices(s, area, window, bands, dst));
+}
+
+#[derive(Clone)]
 struct ParsedWarp {
     source: String,
     source_overview: Option<usize>,
@@ -641,8 +1023,12 @@ struct ParsedWarp {
     destination_nodata: Vec<Option<f64>>,
 }
 
+/// The sources a reader keeps open, the least recently used closed first.
+const CACHED_SOURCES: usize = 32;
+
 struct Reader {
     allow_unmapped: bool,
+    asset_policy: Option<crate::stac::AssetReadPolicy>,
     description: std::sync::Arc<VirtualRaster>,
     mask: Option<std::sync::Arc<VirtualRaster>>,
     base: String,
@@ -652,21 +1038,62 @@ struct Reader {
     /// The VRT's implicit overviews, found the first time they are asked for
     /// ([`Reader::implicit_overviews`]).
     levels: std::sync::OnceLock<Vec<(usize, usize)>>,
+    /// Optional eager-only source memory budget carried from [`LazyRaster::open_with_eager_budget`],
+    /// shared with nested VRTs: the eager sources `cached` holds together stay within it.
+    eager_budget: Option<crate::declared::EagerBudget>,
+    /// What each eager source in `cached` holds of `eager_budget`, released with the source.
+    held: HashMap<String, crate::declared::EagerHold>,
+    /// Bounded per-reader LRU cache of warped VRT blocks (`BlockXSize x BlockYSize`).
+    warped_blocks: WarpedBlockCache,
+    /// Cached parsed `<GDALWarpOptions>` so repeated warped window reads avoid re-parsing XML and
+    /// WKT CRS definitions; dynamic `grid_invariant` and `kernel_version` config are refreshed per read.
+    parsed_warp: Option<std::sync::Arc<ParsedWarp>>,
+}
+
+#[derive(Clone, Copy)]
+struct BandWindow {
+    window: Window,
+    data_type: DataType,
+    level: (usize, usize),
+    resampled_composite: bool,
 }
 
 impl Reader {
+    fn open_source(&self, path: &str) -> Result<LazyRaster> {
+        match &self.eager_budget {
+            Some(budget) => LazyRaster::open_with_eager_budget(path, budget),
+            None => crate::open_raster_lazy(path),
+        }
+    }
+
+    /// Opens a source to keep in `cached`. Under an eager budget, an eager source that does not
+    /// fit in what is held of it closes the cached sources (nested VRTs among them, which hold
+    /// their own eager sources) and is opened again, and the source opened holds its bytes of the
+    /// budget while it is cached.
+    fn open_cached_source(&mut self, path: &str) -> Result<(LazyRaster, Option<crate::declared::EagerHold>)> {
+        let has_cached = !self.cached.is_empty();
+        crate::declared::open_source_to_keep(path, self.eager_budget.as_ref(), has_cached, || {
+            self.cached.clear();
+            self.lru.clear();
+            self.held.clear();
+        })
+    }
+
     /// The VRT's implicit overviews, `(width, height)` largest first: those of its first source
     /// (of the first band that has one, in document order), at the VRT's scale. A level reads
     /// each source from its own level of the same scale or from the nearest finer one
     /// ([`Reader::source_values`]), so the first source alone is opened to list them, once, for
     /// its header. Empty for a warped or pansharpened VRT, a VRT with a kernel source, whose
     /// kernel spans full-resolution pixels, or a first source that cannot be opened.
-    /// The listing is fixed for this reader's lifetime, including an empty listing after a
-    /// failed source open; open a new reader to retry discovery after a transient failure.
-    fn implicit_overviews(&self) -> Vec<(usize, usize)> {
+    /// The listing is fixed for this reader's lifetime ([`Reader::listed_overviews`]), including
+    /// an empty listing after a failed source open; open a new reader to retry discovery after a
+    /// transient failure. The exception is a first source refused while eager sources hold part
+    /// of the eager budget (this reader's, or those of readers sharing it): that refusal is the
+    /// error, and the listing is tried again once they make room.
+    fn implicit_overviews(&self) -> Result<Vec<(usize, usize)>> {
         let description: &VirtualRaster = &self.description;
         let Ok(_depth) = ReadDepth::enter() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let kernel = [Some(description), self.mask.as_deref()]
             .into_iter()
@@ -674,24 +1101,28 @@ impl Reader {
             .flat_map(|d| d.root.children.iter().filter(|e| e.name == "VRTRasterBand"))
             .any(|band| band.children.iter().any(|s| s.name == "KernelFilteredSource"));
         if description.warped || description.pansharpen.is_some() || kernel {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let Some(first) = description.layout.bands.iter().flat_map(|b| &b.sources).next() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if !self.allow_unmapped && !self.sources.contains_key(&first.filename) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let path = resolve_reference(&self.base, &first.filename, first.relative_to_vrt);
         let opened;
         let source = match self.sources.get(&first.filename).or_else(|| self.cached.get(&path)) {
             Some(source) => source,
-            None => match crate::open_raster_lazy(&path) {
-                Ok(source) => {
+            // Whether an eager budget itself refuses it, rather than another bound.
+            None => match crate::declared::EagerBudget::watch_refusals(|| self.open_source(&path)) {
+                (Ok(source), _) => {
                     opened = source;
                     &opened
                 }
-                Err(_) => return Vec::new(),
+                (Err(e @ Error::ResourceLimit(_)), true) if self.eager_budget.as_ref().is_some_and(|b| b.is_held()) => {
+                    return Err(e);
+                }
+                (Err(_), _) => return Ok(Vec::new()),
             },
         };
         let (sw, sh) = (source.width() as f64, source.height() as f64);
@@ -699,7 +1130,7 @@ impl Reader {
         // The first source's pixels in a VRT pixel, along x and y.
         let (rx, ry) = (rect[2] / first.dst_rect[2], rect[3] / first.dst_rect[3]);
         if !(rx.is_finite() && ry.is_finite() && rx > 0. && ry > 0.) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let (w, h) = (description.layout.width, description.layout.height);
         let mut levels: Vec<(usize, usize)> = Vec::new();
@@ -712,7 +1143,16 @@ impl Reader {
                 levels.push(size);
             }
         }
-        levels
+        Ok(levels)
+    }
+
+    /// [`Reader::implicit_overviews`], listed once.
+    fn listed_overviews(&self) -> Result<&[(usize, usize)]> {
+        if let Some(levels) = self.levels.get() {
+            return Ok(levels);
+        }
+        let levels = self.implicit_overviews()?;
+        Ok(self.levels.get_or_init(|| levels))
     }
 
     /// The size of level `level` of the VRT: its own at 0, its overview `level - 1` above.
@@ -720,7 +1160,30 @@ impl Reader {
         if level == 0 {
             return Ok((self.description.layout.width, self.description.layout.height));
         }
-        self.levels.get_or_init(|| self.implicit_overviews()).get(level - 1).copied().ok_or_else(|| invalid("no such overview"))
+        self.listed_overviews()?.get(level - 1).copied().ok_or_else(|| invalid("no such overview"))
+    }
+
+    fn source_key(&self, name: &str, relative: bool) -> (bool, String) {
+        if self.sources.contains_key(name) { (true, name.to_string()) } else { (false, resolve_reference(&self.base, name, relative)) }
+    }
+
+    /// Whether an unopened local source may be probed on disk under this reader's
+    /// remote-document provenance and any active thread-local asset read policy.
+    fn allows_local_probe(&self, resolved: &str) -> bool {
+        if !self.allow_unmapped
+            || !matches!(crate::vfs::Location::parse(resolved), crate::vfs::Location::Local(_))
+            || crate::stac::names_local_files(&self.base, resolved)
+        {
+            return false;
+        }
+        // A probe needs both policies to allow the path: the one this reader was opened under
+        // (a remote document's provenance, kept after its scope ends) and the one active at this
+        // call (a local VRT queried inside a remote scope). Either refusal denies the probe.
+        let opened_under = self
+            .asset_policy
+            .as_ref()
+            .is_none_or(|policy| policy.enter().is_ok_and(|_scope| crate::stac::AssetReadPolicy::nested(resolved).is_ok()));
+        opened_under && crate::stac::AssetReadPolicy::nested(resolved).is_ok()
     }
 
     fn source(&mut self, name: &str, relative: bool) -> Result<&mut LazyRaster> {
@@ -734,13 +1197,17 @@ impl Reader {
         }
         let path = resolve_reference(&self.base, name, relative);
         if !self.cached.contains_key(&path) {
-            let source = crate::open_raster_lazy(&path)?;
-            if self.cached.len() >= 32
+            let (source, hold) = self.open_cached_source(&path)?;
+            if self.cached.len() >= CACHED_SOURCES
                 && let Some(oldest) = self.lru.pop_front()
             {
                 self.cached.remove(&oldest);
+                self.held.remove(&oldest);
             }
             self.cached.insert(path.clone(), source);
+            if let Some(hold) = hold {
+                self.held.insert(path.clone(), hold);
+            }
         }
         if let Some(position) = self.lru.iter().position(|key| key == &path) {
             self.lru.remove(position);
@@ -758,88 +1225,44 @@ impl Reader {
         &mut self,
         src: &VrtSource,
         element: &xml::Element,
-        window: Window,
-        output_type: DataType,
-        level: (usize, usize),
+        destination: BandWindow,
         retained: usize,
+        batch: &mut BatchState<'_>,
     ) -> Result<Vec<Option<f64>>> {
-        let valid_rect = |r: &[f64; 4]| r.iter().all(|v| v.is_finite()) && r[2] > 0. && r[3] > 0.;
-        if !valid_rect(&src.dst_rect) || (!src.src_rect[0].is_nan() && !valid_rect(&src.src_rect)) {
+        let BandWindow { window, level, .. } = destination;
+        if !valid_source_rect(src.dst_rect) || (!src.src_rect[0].is_nan() && !valid_source_rect(src.src_rect)) {
             return Err(invalid("invalid source/destination rectangle"));
         }
-        let mut out = source_buffer(window, retained)?;
-        let full = (self.description.layout.width, self.description.layout.height);
-        let overview = level != full;
-        let dst = if overview {
-            let [x, y, w, h] = src.dst_rect;
-            let (lw, lh, fw, fh) = (level.0 as f64, level.1 as f64, full.0 as f64, full.1 as f64);
-            [x * lw / fw, y * lh / fh, w * lw / fw, h * lh / fh]
-        } else {
-            src.dst_rect
+        let mut retained_total = retained.checked_add(batch.cached_bytes).ok_or_else(working_overflow)?;
+        let mut out = match source_buffer(window, retained_total) {
+            Ok(out) => out,
+            Err(Error::ResourceLimit(_)) if batch.cached_bytes > 0 => {
+                batch.clear();
+                retained_total = retained;
+                source_buffer(window, retained_total)?
+            }
+            Err(e) => return Err(e),
         };
+        let full = (self.description.layout.width, self.description.layout.height);
+        let dst = scaled_dst_rect(src.dst_rect, full, level);
         // GDAL's `VRTSimpleSource::GetSrcDstWindow()`: a request that misses the source's
         // destination rectangle leaves the source alone, unopened: a mosaic reads the windows
         // over its other sources when this one cannot be opened (a remote source that is down).
-        let [dx, dy, dw, dh] = dst;
-        let (wx, wy) = (window.x as f64, window.y as f64);
-        if wx >= dx + dw || wy >= dy + dh || wx + window.width as f64 <= dx || wy + window.height as f64 <= dy {
+        if !dst_overlaps_window(dst, window) {
             return Ok(out);
         }
+        let source_key = self.source_key(&src.filename, src.relative_to_vrt);
         let source = self.source(&src.filename, src.relative_to_vrt)?;
-        let (width, height) = (source.width(), source.height());
-        let rect = if src.src_rect[0].is_nan() { [0., 0., width as f64, height as f64] } else { src.src_rect };
-        if !valid_rect(&rect) {
-            return Err(invalid("invalid source/destination rectangle"));
-        }
-        // The source's level: its overview of the level's scale, the one that maps to the level's
-        // size as [`Reader::implicit_overviews`] maps the first source's (a size rounded up gives
-        // the level's pixels slightly fewer of the source's pixels than that overview's hold).
-        // Else, of its overviews (largest first), the last whose pixels hold no more of its
-        // full-resolution pixels than a pixel of the VRT's level does.
-        let (source_level, width, height, rect) = if overview {
-            let need = (rect[2] / dst[2], rect[3] / dst[3]);
-            // The source's full-resolution pixels in a pixel of the VRT.
-            let (sx, sy) = (rect[2] / src.dst_rect[2], rect[3] / src.dst_rect[3]);
-            let same_scale = |&(_, &(ow, oh)): &(usize, &(usize, usize))| {
-                (level_size(full.0, width as f64 / ow as f64 / sx), level_size(full.1, height as f64 / oh as f64 / sy)) == level
-            };
-            let fits = |&(_, &(ow, oh)): &(usize, &(usize, usize))| {
-                width as f64 / ow as f64 <= need.0 * (1. + 1e-9) && height as f64 / oh as f64 <= need.1 * (1. + 1e-9)
-            };
-            let overviews = source.overviews();
-            match overviews.iter().enumerate().find(same_scale).or_else(|| overviews.iter().enumerate().rev().find(fits)) {
-                Some((i, &(ow, oh))) => {
-                    let (sw, sh, w, h) = (ow as f64, oh as f64, width as f64, height as f64);
-                    (Some(i), ow, oh, [rect[0] * sw / w, rect[1] * sh / h, rect[2] * sw / w, rect[3] * sh / h])
-                }
-                None => (None, width, height, rect),
-            }
-        } else {
-            (None, width, height, rect)
-        };
-        let kernel = element.child("Kernel");
-        let radius = kernel.map(kernel_size).transpose()?.unwrap_or(1) / 2;
-        // A copy picked by nearest neighbour (the same size, on whole pixels) needs no margin.
-        let copy = rect[2] == dst[2] && rect[3] == dst[3] && [rect[0], rect[1], dst[0], dst[1]].iter().all(|v| v.fract() == 0.0);
-        let pad = radius
-            + match src.resampling {
-                Resampling::Nearest if copy => 0,
-                Resampling::Nearest => 1,
-                Resampling::Bilinear => 2,
-                _ => 4,
-            };
-        let mapx = |x: f64| rect[0] + (x - dst[0]) * rect[2] / dst[2];
-        let mapy = |y: f64| rect[1] + (y - dst[1]) * rect[3] / dst[3];
-        let x0 = (mapx(window.x as f64).floor() - pad as f64).max(0.).min(width as f64) as usize;
-        let y0 = (mapy(window.y as f64).floor() - pad as f64).max(0.).min(height as f64) as usize;
-        let x1 = (mapx((window.x + window.width) as f64).ceil() + pad as f64).max(0.).min(width as f64) as usize;
-        let y1 = (mapy((window.y + window.height) as f64).ceil() + pad as f64).max(0.).min(height as f64) as usize;
-        if x1 <= x0 || y1 <= y0 {
+        let orig_size = (source.width(), source.height());
+        let overviews = if level != full { source.overviews() } else { Vec::new() };
+        let Some(plan) = compute_source_area(src, element, full, level, dst, window, orig_size, &overviews)? else {
             return Ok(out);
-        }
-        let area = Window::new(x0, y0, x1 - x0, y1 - y0);
-        let mask_band = element.child("SourceBand").is_some_and(|e| e.text.trim().starts_with("mask,"));
-        let use_mask = element.child("UseMaskBand").is_some_and(|e| e.text.trim().eq_ignore_ascii_case("true") || e.text.trim() == "1");
+        };
+        batch.prepare_source(&source_key, orig_size, &overviews, source);
+        let SourceAreaPlan { source_level, area, .. } = plan;
+        let kernel = element.child("Kernel");
+        let mask_band = reads_source_mask(element);
+        let use_mask = uses_source_mask(element);
         let owned = mask_band || kernel.is_some();
         const FLOAT_BYTES: usize = std::mem::size_of::<f64>();
         const FILTER_BYTES: usize = std::mem::size_of::<f32>();
@@ -859,93 +1282,112 @@ impl Reader {
         let validity =
             usize::from(owned) * FLOAT_BYTES + usize::from(use_mask || (src.complex && src.nodata.is_some())) * (MASK_BYTES + VALID_BYTES);
         let options = WindowOptions { bands: crate::cog::read_bands(&[src.band], source.band_count())?, overview: source_level };
-        let source_sample = source.band_data_type(src.band).size_bytes() + transient.max(validity);
+        let source_type = source.band_data_type(src.band);
         let out_bytes = std::mem::size_of_val(out.as_slice());
-        let area_bytes = area.width.checked_mul(area.height).and_then(|n| n.checked_mul(source_sample));
-        check_working_set(area_bytes.and_then(|b| b.checked_add(out_bytes)).and_then(|b| b.checked_add(retained)))?;
-        let ds = source.read_window(area, &options)?;
-        let mut data = if mask_band {
-            let mask = source.read_mask(area, source_level)?.unwrap_or_else(|| {
-                let values = ds.raster.data.to_f64_vec();
-                values
-                    .iter()
-                    .map(|v| if ds.nodata().is_some_and(|nd| crate::ops::is_nodata(*v, nd)) { 0. } else { 255. })
-                    .map(|v| v as u8)
-                    .collect()
-            });
-            Some(RasterData::F64(mask.into_iter().map(f64::from).collect()))
-        } else {
-            None
+        let area_pixels = area.width.checked_mul(area.height);
+        let batch_key = BatchKey {
+            supplied: source_key.0,
+            path: source_key.1.clone(),
+            overview: source_level,
+            area: (area.x, area.y, area.width, area.height),
+            data_type: std::mem::discriminant(&source_type),
         };
-        if let Some(kernel) = kernel {
-            data = Some(RasterData::F64(filter(
-                &data.as_ref().unwrap_or(&ds.raster.data).to_f64_vec(),
-                area.width,
-                area.height,
-                kernel,
-                src.nodata.or(ds.nodata()),
-                element.child("Function"),
-            )?));
-        }
-        let values = match &data {
-            Some(RasterData::F64(v)) => BandView::F64(v),
-            _ => BandView::of(&ds.raster, 0),
-        };
-        let mut valid = src.nodata.filter(|_| src.complex).map(|nd| values.valid(nd));
-        if use_mask && let Some(mask) = source.read_mask(area, source_level)? {
-            let v = valid.get_or_insert_with(|| vec![true; area.width * area.height]);
-            for (valid, mask) in v.iter_mut().zip(mask) {
-                *valid &= mask != 0;
+
+        let mut owned_ds = None;
+        let mut use_cached = false;
+        let hit_cache = batch.cached.get(&batch_key).is_some_and(|e| e.bands.contains(&src.band));
+        if hit_cache {
+            let extra = area_pixels.and_then(|n| n.checked_mul(transient.max(validity)));
+            if check_working_set(extra.and_then(|b| b.checked_add(out_bytes)).and_then(|b| b.checked_add(retained_total))).is_ok() {
+                use_cached = true;
+            } else {
+                // Keep the single-band fallback available when a cached batch no longer fits
+                // (for example a later band applying a kernel over the same source window).
+                batch.discard(&batch_key);
+            }
+        } else if let Some((distinct_bands, total_uses)) = batch.planned_batch_summary(&batch_key, src.band) {
+            // When multiple VRT bands read the exact same source window and overview level (for
+            // example a 3-band RGB PNG or JPEG VRT written strip-by-strip), batch their bands into
+            // a single multi-band `read_window` call so row-streaming sources decode every row once
+            // without reopening the stream per band or overflowing a per-source strip cache.
+            let ds_bytes = area_pixels.and_then(|n| n.checked_mul(distinct_bands)).and_then(|n| n.checked_mul(source_type.size_bytes()));
+            let extra = area_pixels.and_then(|n| n.checked_mul(transient.max(validity)));
+            let total_batch = ds_bytes
+                .and_then(|b| extra.and_then(|e| b.checked_add(e)))
+                .and_then(|b| b.checked_add(out_bytes))
+                .and_then(|b| b.checked_add(retained_total));
+            if check_working_set(total_batch).is_ok() {
+                let batch_bands = batch.planned_batch_bands(&batch_key);
+                match source.read_window(area, &WindowOptions { bands: batch_bands.clone(), overview: source_level }) {
+                    Ok(ds) => {
+                        let actual_ds_bytes =
+                            ds.raster.data.len().checked_mul(ds.raster.data.data_type().size_bytes()).ok_or_else(working_overflow)?;
+                        batch.insert(
+                            batch_key.clone(),
+                            CachedBatch { dataset: ds, bands: batch_bands, remaining: total_uses, bytes: actual_ds_bytes },
+                        );
+                        use_cached = true;
+                    }
+                    Err(err) if err.is_resource_refusal() => {
+                        // Treat a resource refusal from the speculative multi-band read (for
+                        // example an inner VRT whose multi-band read exceeds the working-set
+                        // limit while a single band fits) as a batch miss and fall through to
+                        // the existing single-band admission check and read below.
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
-        let req = super::SourceRead {
-            values,
-            valid: valid.as_deref(),
-            width: area.width,
-            height: area.height,
-            row0: 0,
-            src_type: if kernel.is_some() || mask_band { DataType::F64 } else { ds.raster.data_type },
-            src_rect: [rect[0] - x0 as f64, rect[1] - y0 as f64, rect[2], rect[3]],
-            dst_rect: [dst[0] - window.x as f64, dst[1] - window.y as f64, dst[2], dst[3]],
-            resampling: src.resampling,
-            working_float: src.complex,
-            invalid_value: None,
-            within_rects: true,
+        batch.consume_planned(&batch_key, src.band);
+        if !use_cached {
+            let source_sample = source_type.size_bytes() + transient.max(validity);
+            let area_bytes = area_pixels.and_then(|n| n.checked_mul(source_sample));
+            let single_base = area_bytes.and_then(|b| b.checked_add(out_bytes)).and_then(|b| b.checked_add(retained));
+            check_working_set_or_clear_batch(single_base, batch)?;
+            owned_ds = Some(source.read_window(area, &options)?);
+        }
+
+        let ctx = SourceApply { src, element, destination, plan: &plan, dst, retained };
+        let res = match &owned_ds {
+            Some(ds) => {
+                let ds_bytes = ds.raster.data.len().checked_mul(ds.raster.data.data_type().size_bytes()).ok_or_else(working_overflow)?;
+                apply_source_dataset(source, ds, 0, Some(ds_bytes), &ctx, batch.cached_bytes, &mut out)
+            }
+            None => {
+                let entry = batch.cached.get(&batch_key).expect("cached batch exists");
+                let plane = entry.bands.iter().position(|&b| b == src.band).expect("band in cached batch");
+                apply_source_dataset(source, &entry.dataset, plane, None, &ctx, batch.cached_bytes, &mut out)
+            }
         };
-        let double = super::is_float_working(ds.raster.data_type)
-            || matches!(output_type, DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64 | DataType::F64);
-        // If samples are transformed into an owned buffer, the original read stays live too.
-        let retained = if data.is_some() {
-            ds.raster
-                .data
-                .len()
-                .checked_mul(ds.raster.data.data_type().size_bytes())
-                .and_then(|b| b.checked_add(retained))
-                .ok_or_else(working_overflow)?
-        } else {
-            retained
-        };
-        req.read_with_retained(window.width, window.height, &mut out, retained, |v| {
-            let value = if let Some((offset, ratio)) = src.scale {
-                let value = v * ratio + offset;
-                if super::is_float_working(ds.raster.data_type) { value } else { value as f32 as f64 }
-            } else {
-                v
-            };
-            Some(if let Some(lut) = &src.lut {
-                let value = super::lookup(lut, if double { value } else { value as f32 as f64 });
-                if output_type == DataType::U8 {
-                    f64::from((value as f32 + 0.5).clamp(0., 255.) as u8)
-                } else if double {
-                    value
-                } else {
-                    value as f32 as f64
+        match res {
+            Ok(()) => {
+                if owned_ds.is_none() {
+                    batch.release(&batch_key);
                 }
-            } else {
-                value
-            })
-        })?;
-        Ok(out)
+                Ok(out)
+            }
+            Err(Error::ResourceLimit(_)) if batch.cached_bytes > 0 => {
+                // If resampling exceeded the working-set budget only while cached batch buffers
+                // were live, drop cached batches and retry through the single-band path.
+                batch.clear();
+                if owned_ds.is_none() {
+                    let source_sample = source_type.size_bytes() + transient.max(validity);
+                    let area_bytes = area_pixels.and_then(|n| n.checked_mul(source_sample));
+                    check_working_set(area_bytes.and_then(|b| b.checked_add(out_bytes)).and_then(|b| b.checked_add(retained)))?;
+                    owned_ds = Some(source.read_window(area, &options)?);
+                }
+                let ds = owned_ds.as_ref().expect("single-band dataset exists");
+                let ds_bytes = ds.raster.data.len().checked_mul(ds.raster.data.data_type().size_bytes()).ok_or_else(working_overflow)?;
+                apply_source_dataset(source, ds, 0, Some(ds_bytes), &ctx, 0, &mut out)?;
+                Ok(out)
+            }
+            Err(e) => {
+                if owned_ds.is_none() {
+                    batch.release(&batch_key);
+                }
+                Err(e)
+            }
+        }
     }
 
     // GDAL evaluates warped VRT blocks, even for a subwindow. Keeping those block
@@ -965,7 +1407,17 @@ impl Reader {
         if samples.is_none_or(|n| n > 8 * 1024 * 1024) {
             return Err(unsupported("warped VRT blocks larger than 8 million samples"));
         }
-        let parsed = self.parse_warp()?;
+        let parsed = match &self.parsed_warp {
+            Some(cached) => std::sync::Arc::clone(cached),
+            None => {
+                let p = std::sync::Arc::new(self.parse_warp()?);
+                self.parsed_warp = Some(std::sync::Arc::clone(&p));
+                p
+            }
+        };
+        let grid_invariant = crate::ops::warp::grid_invariant_configured();
+        let kernel_version = crate::ops::warp::KernelVersion::configured();
+        let warp_mode_key = usize::from(grid_invariant) | ((kernel_version as usize) << 1);
         let gt = self.description.layout.geo_transform.ok_or_else(|| invalid("missing warped geotransform"))?;
         let data_type = super::common_type(bands.iter().map(|&b| self.description.layout.bands[b - 1].data_type));
         // GDAL kernel CPLTestBool treats PARTIAL as true for output collision
@@ -976,35 +1428,37 @@ impl Reader {
             .child("GDALWarpOptions")
             .and_then(|w| w.children.iter().find(|o| o.name == "Option" && o.attr("name") == Some("UNIFIED_SRC_NODATA")))
             .is_some_and(|o| matches!(o.text.trim().to_ascii_uppercase().as_str(), "YES" | "PARTIAL"));
-        let mut options = parsed.options;
         // RPC transformers otherwise open their DEM independently of the VRT source reader.
         // Pass only the caller-supplied DEM to a prepared transformer, without file I/O.
         let supplied_rpc = if !self.allow_unmapped {
-            if let Some(name) = options.rpc_options.dem.clone() {
+            if let Some(name) = parsed.options.rpc_options.dem.clone() {
                 let dem = self.source(&name, false)?.read()?;
-                let rpc = options.rpc.as_ref().ok_or_else(|| invalid("DEM requires an RPC transformer"))?;
-                Some(std::sync::Arc::new(crate::ops::rpc::RpcTransformer::with_dem_dataset(rpc, &options.rpc_options, &dem)?))
+                let rpc = parsed.options.rpc.as_ref().ok_or_else(|| invalid("DEM requires an RPC transformer"))?;
+                Some(std::sync::Arc::new(crate::ops::rpc::RpcTransformer::with_dem_dataset(rpc, &parsed.options.rpc_options, &dem)?))
             } else {
                 None
             }
         } else {
             None
         };
-        let declared = options.output_type;
+        let declared = parsed.options.output_type;
         let mut inferred = super::common_type(self.description.layout.bands.iter().map(|b| b.data_type));
         let count = self.description.layout.bands.len();
-        let source = self.source(&parsed.source, parsed.relative)?;
-        inferred = super::common_type([inferred, source.header().raster.data_type]);
+        let blocks_across = width.div_ceil(bw);
+        {
+            let source = self.source(&parsed.source, parsed.relative)?;
+            inferred = super::common_type([inferred, source.header().raster.data_type]);
+        }
         for value in parsed.source_nodata.iter().chain(&parsed.destination_nodata).flatten() {
             inferred = union_value(inferred, *value);
         }
         let working = declared.unwrap_or(inferred);
-        options.output_type = Some(working);
         let mut selection = vec![0; count];
         let mut nodata = vec![None; count];
         let mut destination_nodata = vec![None; count];
+        let source_bands = self.source(&parsed.source, parsed.relative)?.band_count();
         for (index, (src, dst)) in parsed.pairs.iter().copied().enumerate() {
-            if src == 0 || src > source.band_count() {
+            if src == 0 || src > source_bands {
                 return Err(invalid("invalid warped source band"));
             }
             selection[dst - 1] = src;
@@ -1014,14 +1468,35 @@ impl Reader {
         if selection.contains(&0) {
             return Err(invalid("unmapped warped band"));
         }
-        options.src_nodata = Nodata::PerBand(nodata.into_iter().map(|v| v.map(|v| crate::ops::convert_value(v, working))).collect());
-        // GDAL compares a working result with the raw double destination sentinel.
-        // Only the fill value is converted to the working type by the warp plan.
-        options.dst_nodata = Nodata::PerBand(destination_nodata);
-        let mut output = vec![0.; window.width * window.height * bands.len()];
+        let mut miss_options: Option<WarpOptions> = None;
+        let direct_typed = data_type == working;
+        let mut typed_output = direct_typed.then(|| RasterData::new_filled(data_type, window.width * window.height * bands.len(), 0.0));
+        let mut f64_output = (!direct_typed).then(|| vec![0.; window.width * window.height * bands.len()]);
         for y in (window.y / bh * bh..window.y + window.height).step_by(bh) {
             for x in (window.x / bw * bw..window.x + window.width).step_by(bw) {
                 let area = Window::new(x, y, bw.min(width - x), bh.min(height - y));
+                let block_id = (y / bh).checked_mul(blocks_across).and_then(|v| v.checked_add(x / bw)).and_then(|v| u32::try_from(v).ok());
+                if let Some(id) = block_id
+                    && let Some(cached) = self.warped_blocks.get((warp_mode_key, id))
+                {
+                    if let Some(out) = typed_output.as_mut() {
+                        copy_warped_raster_typed(cached, area, window, bands, out)?;
+                    } else if let Some(out) = f64_output.as_mut() {
+                        copy_warped_raster_f64(cached, area, window, bands, out);
+                    }
+                    continue;
+                }
+                let options = miss_options.get_or_insert_with(|| {
+                    let mut opts = parsed.options.clone();
+                    opts.grid_invariant = grid_invariant;
+                    opts.kernel_version = kernel_version;
+                    opts.output_type = Some(working);
+                    opts.src_nodata = Nodata::PerBand(nodata.iter().map(|v| v.map(|v| crate::ops::convert_value(v, working))).collect());
+                    // GDAL compares a working result with the raw double destination sentinel.
+                    // Only the fill value is converted to the working type by the warp plan.
+                    opts.dst_nodata = Nodata::PerBand(destination_nodata.clone());
+                    opts
+                });
                 options.dst_transform = Some([
                     gt[0] + x as f64 * gt[1] + y as f64 * gt[2],
                     gt[1],
@@ -1031,32 +1506,32 @@ impl Reader {
                     gt[5],
                 ]);
                 options.size = Some((area.width, area.height));
+                let source = self.source(&parsed.source, parsed.relative)?;
                 let result = crate::ops::warp::warp_lazy_bands_working(
                     source,
                     &selection,
-                    &options,
+                    options,
                     Some(working),
                     unified_sink,
                     parsed.source_overview,
                     supplied_rpc.clone(),
                 )?;
-                let values = crate::cog::cut(&result.raster, Window::full(area.width, area.height), bands).to_f64_vec();
-                let (left, top, right, bottom) = (
-                    x.max(window.x),
-                    y.max(window.y),
-                    (x + area.width).min(window.x + window.width),
-                    (y + area.height).min(window.y + window.height),
-                );
-                for b in 0..bands.len() {
-                    for row in top..bottom {
-                        let src = b * area.width * area.height + (row - y) * area.width + left - x;
-                        let dst = b * window.width * window.height + (row - window.y) * window.width + left - window.x;
-                        output[dst..dst + right - left].copy_from_slice(&values[src..src + right - left]);
-                    }
+                if let Some(out) = typed_output.as_mut() {
+                    copy_warped_raster_typed(&result.raster.data, area, window, bands, out)?;
+                } else if let Some(out) = f64_output.as_mut() {
+                    copy_warped_raster_f64(&result.raster.data, area, window, bands, out);
+                }
+                if let Some(id) = block_id {
+                    self.warped_blocks.insert((warp_mode_key, id), result.raster.data);
                 }
             }
         }
-        Ok(RasterData::from_f64_vec(data_type, output.into_iter().map(|v| crate::ops::warp_round(v, data_type)).collect()))
+        if let Some(out) = typed_output {
+            Ok(out)
+        } else {
+            let output = f64_output.expect("f64 output allocated when data_type != working");
+            Ok(RasterData::from_f64_vec(data_type, output.into_iter().map(|v| crate::ops::warp_round(v, data_type)).collect()))
+        }
     }
 
     fn parse_warp(&self) -> Result<ParsedWarp> {
@@ -1101,6 +1576,8 @@ impl Reader {
             unified_src_nodata: None,
             src_nodata: Nodata::None,
             dst_nodata: Nodata::None,
+            src_alpha: crate::ops::warp::AlphaBand::None,
+            dst_alpha: crate::ops::warp::AlphaBand::None,
             ..Default::default()
         };
         if let Some(v) = descendant(warp, "MaxError") {
@@ -1229,6 +1706,15 @@ impl Reader {
 }
 
 impl WindowSource for Reader {
+    fn retained_bytes(&self) -> usize {
+        self.sources_retained().saturating_add(self.warped_blocks.bytes)
+    }
+
+    fn release_retained(&mut self) {
+        self.warped_blocks.clear();
+        self.release_sources_retained();
+    }
+
     fn geotransform_present(&self) -> Option<bool> {
         Some(self.description.layout.geo_transform.is_some())
     }
@@ -1273,9 +1759,12 @@ impl WindowSource for Reader {
         paths.dedup();
         Ok(paths)
     }
-    /// The VRT's implicit overviews ([`Reader::implicit_overviews`]).
+    /// The VRT's implicit overviews ([`Reader::implicit_overviews`]). Empty, without being kept,
+    /// while its first source is refused because eager sources hold the eager budget: this
+    /// listing cannot report the refusal (a level's size does), and cannot close this reader's
+    /// cached sources to make room, so it is listed once a later read has made room.
     fn overviews(&self) -> Vec<(usize, usize)> {
-        self.levels.get_or_init(|| self.implicit_overviews()).clone()
+        self.listed_overviews().map(<[_]>::to_vec).unwrap_or_default()
     }
     fn block_size(&self) -> Option<(usize, usize)> {
         Some(if self.description.warped { (512, 128) } else { (128, 128) })
@@ -1283,27 +1772,42 @@ impl WindowSource for Reader {
     fn has_mask(&self) -> bool {
         self.description.root.child("MaskBand").is_some()
     }
+    /// The VRT's own `<Metadata>` items describe the whole image, as GDAL reports them.
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
+    }
     /// A window reads the parts of the sources that overlap it, the values a whole read gives
     /// them, when each source reads by window itself and is copied or picked by nearest
     /// neighbour. A resampled source's window is padded by a fixed margin, which a downsampling
     /// kernel can reach past; a source read whole is decoded again for every window once more
     /// sources are read than the reader keeps open. A source supplied or already opened is
-    /// judged by how it reads ([`LazyRaster::reads_by_window`], recursively for a VRT), one not
-    /// yet opened by its format, and a VRT file not at all. A GeoTIFF that turns out to be read
-    /// whole (not in place) is then read correctly, only decoded again for each window once
-    /// evicted. Warped and pansharpened VRTs are not described here.
+    /// judged by how it reads ([`LazyRaster::reads_by_window`], recursively for a VRT), an
+    /// unopened local PNG by its 29-byte IHDR interlace byte (so Adam7 interlaced PNGs return
+    /// `false`), an unopened local JPEG by its headers (so 4-component CMYK/YCCK, 12-bit,
+    /// fractional-sampling, lossless, arithmetic-coded or unverified JPEGs return `false`),
+    /// other unopened sources by their format, and a VRT file not at all. A GeoTIFF
+    /// that turns out to be read whole (not in place) is then read correctly, only decoded again
+    /// for each window once evicted. Warped and pansharpened VRTs are not described here.
     fn reads_by_window(&self) -> bool {
         let description = &self.description;
         if description.warped || description.pansharpen.is_some() {
             return false;
         }
         description.layout.bands.iter().flat_map(|b| &b.sources).all(|s| {
-            let opened =
-                self.sources.get(&s.filename).or_else(|| self.cached.get(&resolve_reference(&self.base, &s.filename, s.relative_to_vrt)));
+            let resolved = resolve_reference(&self.base, &s.filename, s.relative_to_vrt);
+            let opened = self.sources.get(&s.filename).or_else(|| self.cached.get(&resolved));
             let windowed = match opened {
                 Some(source) => source.reads_by_window(),
-                None => crate::formats::RasterDriver::for_extension(&s.filename)
-                    .is_some_and(|d| d.reads_by_window() && d != crate::formats::RasterDriver::VRT),
+                None => match crate::formats::RasterDriver::for_extension(&s.filename) {
+                    Some(crate::formats::RasterDriver::PNG) => {
+                        self.allows_local_probe(&resolved) && crate::drivers::png::local_png_is_non_interlaced(&resolved)
+                    }
+                    Some(crate::formats::RasterDriver::JPEG) => {
+                        self.allows_local_probe(&resolved) && crate::drivers::jpeg::local_jpeg_is_window_readable(&resolved)
+                    }
+                    Some(d) => d.reads_by_window() && d != crate::formats::RasterDriver::VRT,
+                    None => false,
+                },
             };
             let copied = !s.src_rect[0].is_nan() && s.src_rect[2] == s.dst_rect[2] && s.src_rect[3] == s.dst_rect[3];
             windowed && (copied || s.resampling == Resampling::Nearest)
@@ -1346,7 +1850,7 @@ impl WindowSource for Reader {
             return Ok(None);
         };
         let size = self.level(level)?;
-        self.read_description(&mask, window, &[1], size)
+        self.read_description(&mask, window, &[1], size, false)
             .map(|v| Some(v.to_f64_vec().into_iter().map(|v| if v == 0. { 0 } else { 255 }).collect()))
     }
 
@@ -1357,17 +1861,214 @@ impl WindowSource for Reader {
         }
         let description = self.description.clone();
         let size = self.level(level)?;
-        self.read_description(&description, window, bands, size)
+        self.read_description(&description, window, bands, size, false)
     }
+
+    fn read_for_resampling(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+        if self.description.warped {
+            return self.read(level, window, bands);
+        }
+        let _depth = ReadDepth::enter()?;
+        let description = self.description.clone();
+        let size = self.level(level)?;
+        self.read_description(&description, window, bands, size, true)
+    }
+
+    fn read_resampled(&mut self, options: &ResampledReadOptions) -> Result<Option<RasterData>> {
+        self.read_resampled_as(options, None)
+    }
+
+    fn read_resampled_as(&mut self, options: &ResampledReadOptions, working_type: Option<DataType>) -> Result<Option<RasterData>> {
+        let (Some(request), &[band]) = (options.window, options.bands.as_slice()) else { return Ok(None) };
+        let description = self.description.clone();
+        if description.warped || options.resampling == Resampling::Nearest {
+            return Ok(None);
+        }
+        let element = description.root.children.iter().filter(|e| e.name == "VRTRasterBand").nth(band - 1).unwrap();
+        if element.attr("subClass").is_some() {
+            return Ok(None);
+        }
+        let _depth = ReadDepth::enter()?;
+        self.read_resampled_band(&description.layout.bands[band - 1], element, request, options, working_type)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WORKING_SET_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Check a known VRT working set before its next buffer is allocated (GDAL 3.13.3 reference).
 fn check_working_set(bytes: Option<usize>) -> Result<()> {
-    fallible::check_usable(bytes, || "a VRT working set is too large to allocate".into()).map(|_| ()).map_err(Error::ResourceLimit)
+    #[cfg(test)]
+    if let Some(limit) = TEST_WORKING_SET_LIMIT.with(std::cell::Cell::get) {
+        let Some(b) = bytes else {
+            return Err(working_overflow());
+        };
+        if b > limit {
+            return Err(Error::ResourceLimit(format!("{WORKING_SET_REFUSAL}: {b} bytes exceeds test limit {limit}")));
+        }
+        return Ok(());
+    }
+    fallible::check_usable(bytes, || WORKING_SET_REFUSAL.into()).map(|_| ()).map_err(Error::ResourceLimit)
+}
+
+/// The start of the message of a read refused for its working set ([`check_working_set`]).
+const WORKING_SET_REFUSAL: &str = "a VRT working set is too large to allocate";
+
+/// Check `base_bytes` together with any cached batch buffers; if the cached batches alone push the
+/// working set over the limit, discard them and recheck `base_bytes` alone so reads that fit
+/// without batching still succeed.
+fn check_working_set_or_clear_batch(base_bytes: Option<usize>, batch: &mut BatchState<'_>) -> Result<()> {
+    let with_batch = base_bytes.and_then(|b| b.checked_add(batch.cached_bytes));
+    match check_working_set(with_batch) {
+        Ok(()) => Ok(()),
+        Err(Error::ResourceLimit(_)) if batch.cached_bytes > 0 => {
+            batch.clear();
+            check_working_set(base_bytes)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Bytes retained outside `SourceRead::values` while `SourceRead::read_with_retained` runs.
+///
+/// `check_resampling_bytes` adds `s.values.byte_len()` itself, so:
+/// - Single-band reads (`owned_ds_bytes = Some(ds_bytes)`) charge `retained + cached_batch_bytes`
+///   when borrowing directly from `ds`, or add `ds_bytes` when `data` holds an owned transformed
+///   plane.
+/// - Batched reads (`owned_ds_bytes = None`, covering both batch creation and cache hits) already
+///   include every batch plane in `cached_batch_bytes`; when borrowing a plane directly from the
+///   batch (`has_owned_data = false`), subtract `borrowed_plane_bytes` so each live plane is
+///   counted exactly once.
+fn retained_bytes_for_source_read(
+    retained: usize,
+    cached_batch_bytes: usize,
+    owned_ds_bytes: Option<usize>,
+    has_owned_data: bool,
+    borrowed_plane_bytes: usize,
+) -> Result<usize> {
+    let retained_with_batch = retained.checked_add(cached_batch_bytes).ok_or_else(working_overflow)?;
+    match owned_ds_bytes {
+        Some(ds_bytes) => {
+            if has_owned_data {
+                retained_with_batch.checked_add(ds_bytes).ok_or_else(working_overflow)
+            } else {
+                Ok(retained_with_batch)
+            }
+        }
+        None => {
+            if has_owned_data {
+                Ok(retained_with_batch)
+            } else {
+                // The borrowed plane is one of the batch's planes, already in `cached_batch_bytes`:
+                // an underflow is a bookkeeping bug, not a resource limit.
+                debug_assert!(borrowed_plane_bytes <= retained_with_batch, "borrowed VRT batch plane is not in the batch's bytes");
+                retained_with_batch.checked_sub(borrowed_plane_bytes).ok_or_else(|| {
+                    Error::InvalidData("VRT batch accounting: a borrowed plane is larger than the retained batch bytes".into())
+                })
+            }
+        }
+    }
+}
+
+struct SourceApply<'a> {
+    src: &'a VrtSource,
+    element: &'a xml::Element,
+    destination: BandWindow,
+    plan: &'a SourceAreaPlan,
+    dst: [f64; 4],
+    retained: usize,
+}
+
+fn apply_source_dataset(
+    source: &mut LazyRaster,
+    ds: &crate::RasterDataset,
+    plane: usize,
+    owned_ds_bytes: Option<usize>,
+    ctx: &SourceApply<'_>,
+    cached_batch_bytes: usize,
+    out: &mut [Option<f64>],
+) -> Result<()> {
+    let BandWindow { window, data_type: output_type, resampled_composite, .. } = ctx.destination;
+    let SourceAreaPlan { source_level, rect, area } = *ctx.plan;
+    let src = ctx.src;
+    let element = ctx.element;
+    let kernel = element.child("Kernel");
+    let mask_band = reads_source_mask(element);
+    let use_mask = uses_source_mask(element);
+    let masked_complex = resampled_composite && src.complex && use_mask;
+    let ds_nodata = ds.band_nodata(plane + 1);
+    let band_view = BandView::of(&ds.raster, plane);
+    let mut data = if mask_band {
+        let mask = source.read_mask(area, source_level)?.unwrap_or_else(|| {
+            (0..area.width * area.height)
+                .map(|i| if ds_nodata.is_some_and(|nd| crate::ops::is_nodata(band_view.get(i), nd)) { 0u8 } else { 255u8 })
+                .collect()
+        });
+        Some(RasterData::F64(mask.into_iter().map(f64::from).collect()))
+    } else {
+        None
+    };
+    if let Some(kernel) = kernel {
+        let input_f64 = match &data {
+            Some(d) => d.to_f64_vec(),
+            None => (0..area.width * area.height).map(|i| band_view.get(i)).collect(),
+        };
+        data = Some(RasterData::F64(filter(
+            &input_f64,
+            area.width,
+            area.height,
+            kernel,
+            src.nodata.or(ds_nodata),
+            element.child("Function"),
+        )?));
+    }
+    let values = match &data {
+        Some(RasterData::F64(v)) => BandView::F64(v),
+        _ => band_view,
+    };
+    let nodata = src.nodata.filter(|_| src.complex);
+    let nodata = if masked_complex && !source.has_mask() { ds_nodata.or(nodata) } else { nodata };
+    let mut valid = nodata.map(|nd| values.valid(nd));
+    let mask = if masked_complex && nodata.is_none() {
+        Some(source.read_band_mask(src.band, area, source_level)?)
+    } else if use_mask && !masked_complex {
+        source.read_mask(area, source_level)?
+    } else {
+        None
+    };
+    if let Some(mask) = mask {
+        let v = valid.get_or_insert_with(|| vec![true; area.width * area.height]);
+        for (valid, mask) in v.iter_mut().zip(mask) {
+            *valid &= mask != 0;
+        }
+    }
+    let req = super::SourceRead {
+        values,
+        valid: valid.as_deref(),
+        width: area.width,
+        height: area.height,
+        row0: 0,
+        col0: 0,
+        stride: area.width,
+        src_type: if kernel.is_some() || mask_band { DataType::F64 } else { ds.raster.data_type },
+        src_rect: [rect[0] - area.x as f64, rect[1] - area.y as f64, rect[2], rect[3]],
+        dst_rect: [ctx.dst[0] - window.x as f64, ctx.dst[1] - window.y as f64, ctx.dst[2], ctx.dst[3]],
+        resampling: src.resampling,
+        working_float: src.complex,
+        invalid_value: None,
+        within_rects: true,
+    };
+    let retained_for_read =
+        retained_bytes_for_source_read(ctx.retained, cached_batch_bytes, owned_ds_bytes, data.is_some(), band_view.byte_len())?;
+    req.read_with_retained(window.width, window.height, out, retained_for_read, |v| {
+        Some(source_transform(src, v, ds.raster.data_type, output_type))
+    })
 }
 
 fn working_overflow() -> Error {
-    Error::ResourceLimit("a VRT working set is too large to allocate".into())
+    Error::ResourceLimit(WORKING_SET_REFUSAL.into())
 }
 
 fn retained_buffers(values: &Vec<f64>, out: &Vec<f64>, inputs: &[Vec<f64>]) -> Result<usize> {
@@ -1383,20 +2084,860 @@ fn source_buffer(window: Window, retained: usize) -> Result<Vec<Option<f64>>> {
     let bytes =
         n.checked_mul(std::mem::size_of::<Option<f64>>()).filter(|&n| n <= isize::MAX as usize).and_then(|n| n.checked_add(retained));
     check_working_set(bytes)?;
-    Ok(fallible::filled(n, None, "a VRT source window")?)
+    Ok(fallible::filled_now(n, None, "a VRT source window")?)
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct BatchKey {
+    supplied: bool,
+    path: String,
+    overview: Option<usize>,
+    area: (usize, usize, usize, usize),
+    data_type: std::mem::Discriminant<DataType>,
+}
+
+struct CachedBatch {
+    dataset: crate::RasterDataset,
+    bands: Vec<usize>,
+    remaining: usize,
+    bytes: usize,
+}
+
+struct BatchGroup {
+    /// Remaining source band numbers in read order (one entry per remaining element use).
+    remaining_bands: std::collections::VecDeque<usize>,
+    /// Remaining use count per distinct source band, keeping admission checks O(1).
+    remaining_counts: HashMap<usize, usize>,
+}
+
+struct BatchSibling<'a> {
+    src: &'a VrtSource,
+    element: &'a xml::Element,
+    dst: [f64; 4],
+}
+
+/// Per-`read_description` state that batches repeated requests for different bands of the same
+/// source window into a single multi-band `read_window` call.
+struct BatchState<'a> {
+    full: (usize, usize),
+    level: (usize, usize),
+    window: Window,
+    /// Overlapping source elements per source key, awaiting one-time per-source area planning.
+    siblings: HashMap<(bool, String), Vec<BatchSibling<'a>>>,
+    /// Precomputed multi-use groups for sources already opened during this window read.
+    groups: HashMap<BatchKey, BatchGroup>,
+    cached: HashMap<BatchKey, CachedBatch>,
+    cached_bytes: usize,
+}
+
+impl<'a> BatchState<'a> {
+    fn new(
+        reader: &Reader,
+        description: &'a VirtualRaster,
+        bands: &[usize],
+        elements: &[&'a xml::Element],
+        window: Window,
+        level: (usize, usize),
+    ) -> Self {
+        let full = (description.layout.width, description.layout.height);
+        let mut siblings: HashMap<(bool, String), Vec<BatchSibling<'a>>> = HashMap::new();
+        for &b in bands {
+            let layout = &description.layout.bands[b - 1];
+            let element = elements[b - 1];
+            for (src, xml) in layout.sources.iter().zip(element.children.iter().filter(|e| is_source_element(e))) {
+                if !valid_source_rect(src.dst_rect) || (!src.src_rect[0].is_nan() && !valid_source_rect(src.src_rect)) {
+                    continue;
+                }
+                let dst = scaled_dst_rect(src.dst_rect, full, level);
+                if !dst_overlaps_window(dst, window) {
+                    continue;
+                }
+                let key = reader.source_key(&src.filename, src.relative_to_vrt);
+                siblings.entry(key).or_default().push(BatchSibling { src, element: xml, dst });
+            }
+        }
+        Self { full, level, window, siblings, groups: HashMap::new(), cached: HashMap::new(), cached_bytes: 0 }
+    }
+
+    /// Precomputes `(source_area, overview_level)` groups for `source_key` at most once per
+    /// window read so cache misses never rescan sibling rectangles.
+    fn prepare_source(
+        &mut self,
+        source_key: &(bool, String),
+        orig_size: (usize, usize),
+        overviews: &[(usize, usize)],
+        source: &LazyRaster,
+    ) {
+        let Some(siblings) = self.siblings.remove(source_key) else {
+            return;
+        };
+        if siblings.len() < 2 {
+            return;
+        }
+        let band_count = source.band_count();
+        let mut planned: HashMap<BatchKey, std::collections::VecDeque<usize>> = HashMap::new();
+        for BatchSibling { src: sib_src, element: sib_xml, dst: sib_dst } in siblings {
+            if sib_src.band < 1 || sib_src.band > band_count {
+                continue;
+            }
+            let Ok(Some(sib_plan)) =
+                compute_source_area(sib_src, sib_xml, self.full, self.level, sib_dst, self.window, orig_size, overviews)
+            else {
+                continue;
+            };
+            let key = BatchKey {
+                supplied: source_key.0,
+                path: source_key.1.clone(),
+                overview: sib_plan.source_level,
+                area: (sib_plan.area.x, sib_plan.area.y, sib_plan.area.width, sib_plan.area.height),
+                data_type: std::mem::discriminant(&source.band_data_type(sib_src.band)),
+            };
+            planned.entry(key).or_default().push_back(sib_src.band);
+        }
+        for (key, remaining_bands) in planned {
+            if remaining_bands.len() > 1 {
+                let mut remaining_counts = HashMap::new();
+                for &band in &remaining_bands {
+                    *remaining_counts.entry(band).or_insert(0) += 1;
+                }
+                self.groups.insert(key, BatchGroup { remaining_bands, remaining_counts });
+            }
+        }
+    }
+
+    /// O(1) summary `(distinct_remaining_bands, total_remaining_uses)` for admission checks,
+    /// avoiding allocating or scanning the band list when working-set admission fails.
+    fn planned_batch_summary(&self, key: &BatchKey, current_band: usize) -> Option<(usize, usize)> {
+        let group = self.groups.get(key)?;
+        let total_uses = group.remaining_bands.len();
+        if total_uses <= 1 || !group.remaining_counts.contains_key(&current_band) {
+            return None;
+        }
+        Some((group.remaining_counts.len(), total_uses))
+    }
+
+    /// Ordered deduplicated remaining bands for an admitted batch.
+    fn planned_batch_bands(&self, key: &BatchKey) -> Vec<usize> {
+        let Some(group) = self.groups.get(key) else {
+            return Vec::new();
+        };
+        let mut bands = Vec::with_capacity(group.remaining_counts.len());
+        let mut seen = HashSet::with_capacity(group.remaining_counts.len());
+        for &band in &group.remaining_bands {
+            if seen.insert(band) {
+                bands.push(band);
+            }
+        }
+        bands
+    }
+
+    fn consume_planned(&mut self, key: &BatchKey, band: usize) {
+        if let Some(group) = self.groups.get_mut(key) {
+            let removed = if group.remaining_bands.front() == Some(&band) {
+                group.remaining_bands.pop_front().is_some()
+            } else if let Some(pos) = group.remaining_bands.iter().position(|&b| b == band) {
+                group.remaining_bands.remove(pos).is_some()
+            } else {
+                false
+            };
+            if removed && let Some(count) = group.remaining_counts.get_mut(&band) {
+                *count -= 1;
+                if *count == 0 {
+                    group.remaining_counts.remove(&band);
+                }
+            }
+            if group.remaining_bands.is_empty() {
+                self.groups.remove(key);
+            }
+        }
+    }
+
+    fn insert(&mut self, key: BatchKey, entry: CachedBatch) {
+        let bytes = entry.bytes;
+        if let Some(previous) = self.cached.insert(key, entry) {
+            self.cached_bytes = self.cached_bytes.saturating_sub(previous.bytes);
+        }
+        self.cached_bytes = self.cached_bytes.saturating_add(bytes);
+    }
+
+    fn discard(&mut self, key: &BatchKey) {
+        if let Some(removed) = self.cached.remove(key) {
+            self.cached_bytes = self.cached_bytes.saturating_sub(removed.bytes);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cached.clear();
+        self.cached_bytes = 0;
+    }
+
+    fn release(&mut self, key: &BatchKey) {
+        if let Some(entry) = self.cached.get_mut(key) {
+            entry.remaining = entry.remaining.saturating_sub(1);
+            if entry.remaining == 0 {
+                self.discard(key);
+            }
+        }
+    }
+}
+
+struct SourceAreaPlan {
+    source_level: Option<usize>,
+    rect: [f64; 4],
+    area: Window,
+}
+
+fn scaled_dst_rect(dst_rect: [f64; 4], full: (usize, usize), level: (usize, usize)) -> [f64; 4] {
+    if level != full {
+        let [x, y, w, h] = dst_rect;
+        let (lw, lh, fw, fh) = (level.0 as f64, level.1 as f64, full.0 as f64, full.1 as f64);
+        [x * lw / fw, y * lh / fh, w * lw / fw, h * lh / fh]
+    } else {
+        dst_rect
+    }
+}
+
+fn dst_overlaps_window(dst: [f64; 4], window: Window) -> bool {
+    let [dx, dy, dw, dh] = dst;
+    let (wx, wy) = (window.x as f64, window.y as f64);
+    !(wx >= dx + dw || wy >= dy + dh || wx + window.width as f64 <= dx || wy + window.height as f64 <= dy)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_source_area(
+    src: &VrtSource,
+    element: &xml::Element,
+    full: (usize, usize),
+    level: (usize, usize),
+    dst: [f64; 4],
+    window: Window,
+    orig_size: (usize, usize),
+    overviews: &[(usize, usize)],
+) -> Result<Option<SourceAreaPlan>> {
+    let (width, height) = orig_size;
+    let rect = if src.src_rect[0].is_nan() { [0., 0., width as f64, height as f64] } else { src.src_rect };
+    if !valid_source_rect(rect) {
+        return Err(invalid("invalid source/destination rectangle"));
+    }
+    // The source's level: its overview of the level's scale, the one that maps to the level's
+    // size as [`Reader::implicit_overviews`] maps the first source's (a size rounded up gives
+    // the level's pixels slightly fewer of the source's pixels than that overview's hold).
+    // Else, of its overviews (largest first), the last whose pixels hold no more of its
+    // full-resolution pixels than a pixel of the VRT's level does.
+    let (source_level, width, height, rect) = if level != full {
+        let need = (rect[2] / dst[2], rect[3] / dst[3]);
+        // The source's full-resolution pixels in a pixel of the VRT.
+        let (sx, sy) = (rect[2] / src.dst_rect[2], rect[3] / src.dst_rect[3]);
+        let same_scale = |&(_, &(ow, oh)): &(usize, &(usize, usize))| {
+            (level_size(full.0, width as f64 / ow as f64 / sx), level_size(full.1, height as f64 / oh as f64 / sy)) == level
+        };
+        let fits = |&(_, &(ow, oh)): &(usize, &(usize, usize))| {
+            width as f64 / ow as f64 <= need.0 * (1. + 1e-9) && height as f64 / oh as f64 <= need.1 * (1. + 1e-9)
+        };
+        match overviews.iter().enumerate().find(same_scale).or_else(|| overviews.iter().enumerate().rev().find(fits)) {
+            Some((i, &(ow, oh))) => {
+                let (sw, sh, w, h) = (ow as f64, oh as f64, width as f64, height as f64);
+                (Some(i), ow, oh, [rect[0] * sw / w, rect[1] * sh / h, rect[2] * sw / w, rect[3] * sh / h])
+            }
+            None => (None, width, height, rect),
+        }
+    } else {
+        (None, width, height, rect)
+    };
+    let kernel = element.child("Kernel");
+    let radius = kernel.map(kernel_size).transpose()?.unwrap_or(1) / 2;
+    // A copy picked by nearest neighbour (the same size, on whole pixels) needs no margin.
+    let copy = rect[2] == dst[2] && rect[3] == dst[3] && [rect[0], rect[1], dst[0], dst[1]].iter().all(|v| v.fract() == 0.0);
+    let pad = radius
+        + match src.resampling {
+            Resampling::Nearest if copy => 0,
+            Resampling::Nearest => 1,
+            Resampling::Bilinear => 2,
+            _ => 4,
+        };
+    let mapx = |x: f64| rect[0] + (x - dst[0]) * rect[2] / dst[2];
+    let mapy = |y: f64| rect[1] + (y - dst[1]) * rect[3] / dst[3];
+    let x0 = (mapx(window.x as f64).floor() - pad as f64).max(0.).min(width as f64) as usize;
+    let y0 = (mapy(window.y as f64).floor() - pad as f64).max(0.).min(height as f64) as usize;
+    let x1 = (mapx((window.x + window.width) as f64).ceil() + pad as f64).max(0.).min(width as f64) as usize;
+    let y1 = (mapy((window.y + window.height) as f64).ceil() + pad as f64).max(0.).min(height as f64) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return Ok(None);
+    }
+    Ok(Some(SourceAreaPlan { source_level, rect, area: Window::new(x0, y0, x1 - x0, y1 - y0) }))
+}
+
+fn is_source_element(element: &xml::Element) -> bool {
+    matches!(element.name.as_str(), "SimpleSource" | "ComplexSource" | "AveragedSource" | "KernelFilteredSource")
+}
+
+fn reads_source_mask(element: &xml::Element) -> bool {
+    element.child("SourceBand").is_some_and(|e| e.text.trim().starts_with("mask,"))
+}
+
+fn uses_source_mask(element: &xml::Element) -> bool {
+    element.child("UseMaskBand").is_some_and(|e| e.text.trim().eq_ignore_ascii_case("true") || e.text.trim() == "1")
+}
+
+fn valid_source_rect(rect: [f64; 4]) -> bool {
+    rect.iter().all(|v| v.is_finite()) && rect[2] > 0. && rect[3] > 0.
+}
+
+/// Whether a conversion loses range or precision (GDAL 3.13.2 source-buffer policy).
+fn conversion_lossy(source: DataType, destination: DataType) -> bool {
+    if source == destination {
+        return false;
+    }
+    match destination {
+        DataType::F64 => matches!(source, DataType::I64 | DataType::U64),
+        DataType::F32 => !matches!(source, DataType::U8 | DataType::I8 | DataType::U16 | DataType::I16 | DataType::F32),
+        _ if !crate::ops::is_integer(source) => true,
+        _ => {
+            let (lo, hi) = crate::ops::type_range(source);
+            let (dest_lo, dest_hi) = crate::ops::type_range(destination);
+            lo < dest_lo || hi > dest_hi
+        }
+    }
+}
+
+/// SimpleSource preserves fractional working samples but clamps a lossy declared band range.
+fn clamp_band_range(value: f64, band_type: DataType) -> f64 {
+    let (lo, hi) = if band_type == DataType::F32 { (-f64::from(f32::MAX), f64::from(f32::MAX)) } else { crate::ops::type_range(band_type) };
+    value.clamp(lo, hi)
+}
+
+fn source_transform(src: &VrtSource, v: f64, source_type: DataType, output_type: DataType) -> f64 {
+    let value = if let Some((offset, ratio)) = src.scale {
+        let value = v * ratio + offset;
+        if super::is_float_working(source_type) { value } else { value as f32 as f64 }
+    } else {
+        v
+    };
+    if let Some(lut) = &src.lut {
+        let double = super::is_float_working(source_type) || super::is_float_working(output_type);
+        let value = super::lookup(lut, if double { value } else { value as f32 as f64 });
+        if output_type == DataType::U8 {
+            f64::from((value as f32 + 0.5).clamp(0., 255.) as u8)
+        } else if double {
+            value
+        } else {
+            value as f32 as f64
+        }
+    } else {
+        value
+    }
 }
 
 impl Reader {
+    /// GDAL 3.13.2 can forward the read to each source, which applies its own mask and kernel.
+    /// It composites at VRT resolution first when a VRT nodata value differs from a contributing
+    /// source's, or when a reduction on both axes spans source boundaries and has no overviews.
+    fn read_resampled_band(
+        &mut self,
+        band: &super::VrtBand,
+        element: &xml::Element,
+        request: (f64, f64, f64, f64),
+        options: &ResampledReadOptions,
+        working_type: Option<DataType>,
+    ) -> Result<Option<RasterData>> {
+        let output_type = working_type.unwrap_or(band.data_type);
+        let elements = element.children.iter().filter(|e| is_source_element(e));
+        let (x, y, w, h) = request;
+        let (bw, bh) = options.size;
+        let mut jobs = Vec::new();
+        let mut has_overviews = false;
+        let mut partial = false;
+        let downsampling = bw < w as usize && bh < h as usize;
+        for (src, xml) in band.sources.iter().zip(elements) {
+            if !matches!(xml.name.as_str(), "SimpleSource" | "ComplexSource") {
+                return Ok(None);
+            }
+            if src.complex && self.mask.is_some() && xml.attr("resampling").is_some() && src.resampling != Resampling::Nearest {
+                return Ok(None);
+            }
+            if !valid_source_rect(src.dst_rect) || (!src.src_rect[0].is_nan() && !valid_source_rect(src.src_rect)) {
+                return Err(invalid("invalid source/destination rectangle"));
+            }
+            let [dx, dy, dw, dh] = src.dst_rect;
+            if x >= dx + dw || y >= dy + dh || x + w <= dx || y + h <= dy {
+                continue;
+            }
+            let source = self.source(&src.filename, src.relative_to_vrt)?;
+            let size = (source.width(), source.height());
+            let rect = if src.src_rect[0].is_nan() { [0., 0., size.0 as f64, size.1 as f64] } else { src.src_rect };
+            let resampling = if xml.attr("resampling").is_some() { src.resampling } else { options.resampling };
+            if !matches!(
+                resampling,
+                Resampling::Nearest
+                    | Resampling::Bilinear
+                    | Resampling::Cubic
+                    | Resampling::CubicSpline
+                    | Resampling::Lanczos
+                    | Resampling::Average
+                    | Resampling::Rms
+                    | Resampling::Mode
+            ) {
+                return Ok(None);
+            }
+            let Some(window) = super::src_dst_window(rect, src.dst_rect, size, resampling == Resampling::Nearest, request, options.size)
+            else {
+                continue;
+            };
+            let mask_band = reads_source_mask(xml);
+            if src.band == 0 || src.band > source.band_count() {
+                return Err(invalid("invalid source band"));
+            }
+            let nodata = if mask_band { None } else { source.band_nodata(src.band) };
+            if band.nodata.is_some() && band.nodata != nodata {
+                return Ok(None);
+            }
+            partial |= window.out_off != (0, 0) || window.out_size != options.size;
+            if downsampling && options.overview == OverviewSelection::Auto && !has_overviews {
+                has_overviews = !source.overviews().is_empty();
+            }
+            jobs.push((src, xml, window, resampling));
+        }
+        if downsampling && !has_overviews && (jobs.len() > 1 || partial) {
+            return Ok(None);
+        }
+
+        let n = fallible::len(&[bw, bh], "a resampled VRT band")?;
+        let mut out = crate::resampled_read::filled_bands(output_type, n, &[band.nodata])?;
+        for (src, xml, window, resampling) in jobs {
+            let source = self.source(&src.filename, src.relative_to_vrt)?;
+            let read = ResampledReadOptions {
+                bands: vec![src.band],
+                window: Some((window.dreq_off.0, window.dreq_off.1, window.dreq_size.0, window.dreq_size.1)),
+                size: window.out_size,
+                resampling,
+                overview: options.overview,
+            };
+            let integer = (window.req_off.0, window.req_off.1, window.req_size.0, window.req_size.1);
+            let (ox, oy) = window.out_off;
+            let (ow, oh) = window.out_size;
+            let mask_band = reads_source_mask(xml);
+            let use_mask = src.complex && uses_source_mask(xml) && !mask_band;
+            let nodata = src.nodata.filter(|_| src.complex);
+            let nodata = if use_mask && !source.has_mask() { source.band_nodata(src.band).or(nodata) } else { nodata };
+            let source_type = if mask_band { DataType::U8 } else { source.band_data_type(src.band) };
+            let nodata_only = src.complex
+                && src.nodata.is_some()
+                && !uses_source_mask(xml)
+                && ["ScaleOffset", "ScaleRatio", "LUT"].iter().all(|tag| xml.child(tag).is_none());
+            let typed_nodata = nodata_only
+                && source_type != output_type
+                && matches!(output_type, DataType::F32 | DataType::F64)
+                && crate::ops::common_type([source_type, output_type]) == output_type;
+            let native_nodata = nodata_only && matches!(source_type, DataType::U8 | DataType::I16 | DataType::U16);
+            let generic_complex = src.complex && !typed_nodata && !native_nodata;
+            let buffer_type = if generic_complex {
+                if super::is_float_working(source_type) || super::is_float_working(band.data_type) { DataType::F64 } else { DataType::F32 }
+            } else if native_nodata && !typed_nodata {
+                source_type
+            } else {
+                output_type
+            };
+            let working_type = if source.driver() == crate::formats::RasterDriver::VRT {
+                matches!(buffer_type, DataType::F32 | DataType::F64).then_some(buffer_type)
+            } else {
+                crate::resampled_read::kernel_working_type(source_type, buffer_type, resampling)
+            }
+            .filter(|&dtype| dtype != source_type);
+            let data = if mask_band {
+                RasterData::U8(source.read_resampled_masks_in(&read, WindowSampling::Fractional, Some(integer))?)
+            } else {
+                source.read_vrt_source(&read, integer, working_type)?
+            };
+            let mask = if use_mask && nodata.is_none() {
+                Some(source.read_resampled_masks_in(&read, WindowSampling::Fractional, Some(integer))?)
+            } else {
+                None
+            };
+            let samples = BandView::of_samples(&data, 0..ow * oh);
+            crate::pixel::with_data!(&mut out, values => {
+                for row in 0..oh {
+                    let line = &mut values[(oy + row) * bw + ox..][..ow];
+                    for (col, dst) in line.iter_mut().enumerate() {
+                        let value = samples.get(row * ow + col);
+                        if nodata.is_none_or(|nd| !crate::ops::is_nodata(value, nd)) && mask.as_ref().is_none_or(|m| m[row * ow + col] != 0) {
+                            let transform_type = if generic_complex { band.data_type } else { output_type };
+                            let value = crate::ops::convert_value(value, buffer_type);
+                            let mut value = source_transform(src, value, buffer_type, transform_type);
+                            if generic_complex && conversion_lossy(buffer_type, band.data_type) && !conversion_lossy(band.data_type, output_type) {
+                                value = crate::ops::convert_value(value, band.data_type);
+                            } else if !generic_complex && conversion_lossy(if src.complex { buffer_type } else { source_type }, band.data_type) {
+                                value = clamp_band_range(value, band.data_type);
+                            }
+                            *dst = crate::ops::convert_value(value, output_type) as _;
+                        }
+                    }
+                }
+            });
+        }
+        Ok(Some(out))
+    }
+
+    /// What the sources this reader keeps open retain between reads
+    /// ([`WindowSource::retained_bytes`]): memory its working set counts beside its own buffers.
+    fn sources_retained(&self) -> usize {
+        self.sources.values().chain(self.cached.values()).fold(0usize, |sum, source| sum.saturating_add(source.retained_bytes()))
+    }
+
+    /// The bytes of the VRT's own buffers ([`retained_buffers`]) and of what its sources retain.
+    fn retained_with_sources(&self, values: &Vec<f64>, out: &Vec<f64>, inputs: &[Vec<f64>]) -> Result<usize> {
+        retained_buffers(values, out, inputs)?.checked_add(self.sources_retained()).ok_or_else(working_overflow)
+    }
+
+    /// Gives back what the sources this reader keeps open retain ([`Reader::sources_retained`]).
+    fn release_sources_retained(&mut self) {
+        for source in self.sources.values_mut().chain(self.cached.values_mut()) {
+            source.release_retained();
+        }
+    }
+
+    /// Reads `bands` of `window` of `description`, counting what its open sources retain in its
+    /// working set ([`Reader::sources_retained`]). A read refused for its working set while they
+    /// retain memory gives that memory back and is tried once more; other refusals are not retried.
     fn read_description(
         &mut self,
         description: &VirtualRaster,
         window: Window,
         bands: &[usize],
         level: (usize, usize),
+        resampled_composite: bool,
+    ) -> Result<RasterData> {
+        match self.read_description_once(description, window, bands, level, resampled_composite) {
+            Err(Error::ResourceLimit(message)) if message.starts_with(WORKING_SET_REFUSAL) && self.sources_retained() > 0 => {
+                self.release_sources_retained();
+                self.read_description_once(description, window, bands, level, resampled_composite)
+            }
+            result => result,
+        }
+    }
+
+    /// `bands` of `window` at full resolution, when each of their sources copies its pixels one for
+    /// one in the bands' own type: a `SimpleSource` or `ComplexSource` (no kernel, mask, scaling or
+    /// table; a `ComplexSource`'s nodata pixels are not drawn) of `data_type`, on whole pixels of
+    /// the same scale ([`super::SourceRead::plain_copy`]), in bands of `data_type` that no function
+    /// derives. Their pixels are copied as they are stored, in drawing order over the bands' nodata
+    /// value (or 0), where the general path places them through `f64`: the same values (64-bit
+    /// integers, which `f64` rounds past 2^53, are left to it, so that their values do not depend on
+    /// the read). A source window that several bands read is read once, with all its bands. `None`
+    /// when a band needs the general path, under an eager source budget, when the window overlaps
+    /// more sources than the reader keeps open (each is read as the general path opens it, not
+    /// opened twice), or when the reads held together would take more memory than it or than the
+    /// working set allows (also when a source refuses a read for it): the sources overlapping the
+    /// window may have been opened then, as the general path opens them.
+    fn read_plain_copies(
+        &mut self,
+        description: &VirtualRaster,
+        window: Window,
+        bands: &[usize],
+        level: (usize, usize),
+        data_type: DataType,
+    ) -> Result<Option<RasterData>> {
+        // An eager budget holds the sources one at a time, each read as it is opened, as the
+        // general path reads them; the plain copy opens them all before reading any.
+        if level != (description.layout.width, description.layout.height)
+            || self.eager_budget.is_some()
+            || matches!(data_type, DataType::I64 | DataType::U64)
+        {
+            return Ok(None);
+        }
+        let n = fallible::len(&[window.width, window.height], "a VRT window")?;
+        let len = fallible::len(&[n, bands.len()], "a VRT window")?;
+        let size = data_type.size_bytes();
+        // An output past the working set leaves no room for the reads: left to the general path,
+        // which refuses it, before any source is opened.
+        if check_working_set(len.checked_mul(size).and_then(|b| b.checked_add(self.sources_retained()))).is_err() {
+            return Ok(None);
+        }
+        let elements = description.root.children.iter().filter(|e| e.name == "VRTRasterBand").collect::<Vec<_>>();
+        // (output band, source, its band, the copy), in drawing order within each band.
+        let mut copies = Vec::new();
+        let mut opened = HashSet::new();
+        for (i, &b) in bands.iter().enumerate() {
+            let layout = &description.layout.bands[b - 1];
+            let element = elements[b - 1];
+            if layout.data_type != data_type || element.attr("subClass").is_some() {
+                return Ok(None);
+            }
+            for (src, xml) in layout.sources.iter().zip(element.children.iter().filter(|e| is_source_element(e))) {
+                let plain = matches!(xml.name.as_str(), "SimpleSource" | "ComplexSource") && src.scale.is_none() && src.lut.is_none();
+                if !plain || xml.child("Kernel").is_some() || reads_source_mask(xml) || uses_source_mask(xml) {
+                    return Ok(None);
+                }
+                if !valid_source_rect(src.dst_rect) || (!src.src_rect[0].is_nan() && !valid_source_rect(src.src_rect)) {
+                    return Ok(None); // the general path refuses it
+                }
+                // As the general path, a source whose rectangle misses the window stays unopened.
+                if !dst_overlaps_window(src.dst_rect, window) {
+                    continue;
+                }
+                let key = self.source_key(&src.filename, src.relative_to_vrt);
+                if !opened.contains(&key) && opened.len() == CACHED_SOURCES {
+                    return Ok(None);
+                }
+                opened.insert(key.clone());
+                let source = self.source(&src.filename, src.relative_to_vrt)?;
+                if src.band == 0 || src.band > source.band_count() || source.band_data_type(src.band) != data_type {
+                    return Ok(None);
+                }
+                let (width, height) = (source.width(), source.height());
+                let read = super::SourceRead {
+                    values: BandView::F64(&[]),
+                    valid: None,
+                    width,
+                    height,
+                    row0: 0,
+                    col0: 0,
+                    stride: width,
+                    src_type: data_type,
+                    src_rect: if src.src_rect[0].is_nan() { [0., 0., width as f64, height as f64] } else { src.src_rect },
+                    dst_rect: [src.dst_rect[0] - window.x as f64, src.dst_rect[1] - window.y as f64, src.dst_rect[2], src.dst_rect[3]],
+                    resampling: src.resampling,
+                    working_float: false,
+                    invalid_value: None,
+                    within_rects: true,
+                };
+                match read.plain_copy(window.width, window.height) {
+                    Ok(Some(copy)) => copies.push((i, key, src, copy)),
+                    Ok(None) => {}
+                    Err(()) => return Ok(None),
+                }
+            }
+        }
+        // Each source window read once, with every band of it that a copy needs.
+        type Area = ((bool, String), (usize, usize), usize, usize);
+        let area = |(_, key, _, c): &(usize, (bool, String), &VrtSource, super::PlainCopy)| -> Area {
+            (key.clone(), c.src, c.cols, c.dst_rows.len())
+        };
+        // (the window, its source, the bands read), and each copy's read
+        let mut reads: Vec<(Area, &VrtSource, Vec<usize>)> = Vec::new();
+        let mut read_of = HashMap::new();
+        let mut copy_reads = Vec::with_capacity(copies.len());
+        for c in &copies {
+            let a = area(c);
+            let r = *read_of.entry(a.clone()).or_insert_with(|| {
+                reads.push((a, c.2, Vec::new()));
+                reads.len() - 1
+            });
+            if !reads[r].2.contains(&c.2.band) {
+                reads[r].2.push(c.2.band);
+            }
+            copy_reads.push(r);
+        }
+        let read_bytes = reads.iter().try_fold(0usize, |t, ((_, _, cols, rows), _, b)| {
+            cols.checked_mul(*rows)?.checked_mul(b.len())?.checked_mul(size)?.checked_add(t)
+        });
+        let peak = len.checked_mul(size).zip(read_bytes).and_then(|(o, r)| o.checked_add(r));
+        // The reads are held together, with the output: at most what the general path's Float64
+        // output and band arrays and a source's `Option<f64>` values take (a stack of overlapping
+        // wide sources takes the general path), within the working set.
+        let composited = len
+            .checked_mul(std::mem::size_of::<f64>())
+            .zip(n.checked_mul(std::mem::size_of::<f64>() + std::mem::size_of::<Option<f64>>()))
+            .and_then(|(a, b)| a.checked_add(b));
+        if peak.zip(composited).is_none_or(|(p, c)| p > c)
+            || check_working_set(peak.and_then(|b| b.checked_add(self.sources_retained()))).is_err()
+        {
+            return Ok(None);
+        }
+        let mut out = RasterData::new_filled(data_type, len, 0.);
+        for (i, &b) in bands.iter().enumerate() {
+            let fill = crate::ops::convert_value(description.layout.bands[b - 1].nodata.unwrap_or(0.), data_type);
+            if fill.to_bits() != 0 {
+                crate::pixel::with_data!(&mut out, v => v[i * n..(i + 1) * n].iter_mut().for_each(|x| *x = fill as _));
+            }
+        }
+        let mut data = Vec::with_capacity(reads.len());
+        for ((_, (x, y), cols, rows), src, b) in &reads {
+            let source = self.source(&src.filename, src.relative_to_vrt)?;
+            match source.read_window(Window::new(*x, *y, *cols, *rows), &WindowOptions { bands: b.clone(), overview: None }) {
+                Ok(ds) => data.push(ds.raster.data),
+                // The general path reads one band at a time when a source refuses several.
+                Err(e) if e.is_resource_refusal() => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            // A read may leave caches behind (a PNG's strips): the general path counts them
+            // before each source.
+            if check_working_set(peak.and_then(|b| b.checked_add(self.sources_retained()))).is_err() {
+                return Ok(None);
+            }
+        }
+        for (c, &r) in copies.iter().zip(&copy_reads) {
+            let plane = reads[r].2.iter().position(|&b| b == c.2.band).expect("each copy's band is read");
+            let super::PlainCopy { dst_x, cols, ref dst_rows, .. } = c.3;
+            let (o, rows) = (c.0 * n, dst_rows.len());
+            let nodata = c.2.nodata.filter(|_| c.2.complex);
+            macro_rules! copy {($($variant:ident),*) => { match (&mut out, &data[r]) { $((RasterData::$variant(dst), RasterData::$variant(src)) => {
+                for (k, row) in dst_rows.clone().enumerate() {
+                    let s = (plane * rows + k) * cols;
+                    let d = o + row * window.width + dst_x;
+                    let (dst, src) = (&mut dst[d..d + cols], &src[s..s + cols]);
+                    match nodata {
+                        None => dst.copy_from_slice(src),
+                        Some(nd) => dst.iter_mut().zip(src).filter(|(_, v)| !crate::ops::is_nodata(**v as f64, nd)).for_each(|(d, v)| *d = *v),
+                    }
+                }
+            },)* _ => return Err(invalid("a plain source read in another type")) } }}
+            copy!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
+        }
+        Ok(Some(out))
+    }
+
+    /// Zero-copy fast path for full-resolution reads where every requested band is a plain
+    /// `VRTRasterBand` covered wholly by a single unmodified 1:1 `SimpleSource` from the same
+    /// underlying source file and matching data type.
+    fn try_direct_simple_read(
+        &mut self,
+        description: &VirtualRaster,
+        window: Window,
+        bands: &[usize],
+        level: (usize, usize),
+        elements: &[&xml::Element],
+        data_type: DataType,
+    ) -> Result<Option<RasterData>> {
+        if bands.is_empty() || window.width == 0 || window.height == 0 {
+            return Ok(None);
+        }
+        let full = (description.layout.width, description.layout.height);
+        if level != full {
+            return Ok(None);
+        }
+        let mut shared_source: Option<(String, bool, (bool, String))> = None;
+        let mut band_sources: Vec<&VrtSource> = Vec::with_capacity(bands.len());
+        for &b in bands {
+            let layout = &description.layout.bands[b - 1];
+            let element = elements[b - 1];
+            if element.attr("subClass").is_some() || layout.data_type != data_type {
+                return Ok(None);
+            }
+            let mut covering: Option<&VrtSource> = None;
+            for (src, xml) in layout.sources.iter().zip(element.children.iter().filter(|e| is_source_element(e))) {
+                if !valid_source_rect(src.dst_rect) {
+                    return Ok(None);
+                }
+                if !dst_overlaps_window(src.dst_rect, window) {
+                    continue;
+                }
+                if covering.is_some() {
+                    return Ok(None);
+                }
+                if xml.name != "SimpleSource"
+                    || src.complex
+                    || src.scale.is_some()
+                    || src.lut.is_some()
+                    || src.nodata.is_some()
+                    || xml.child("Kernel").is_some()
+                    || reads_source_mask(xml)
+                    || uses_source_mask(xml)
+                {
+                    return Ok(None);
+                }
+                if src.dst_rect[0] > window.x as f64
+                    || src.dst_rect[1] > window.y as f64
+                    || src.dst_rect[0] + src.dst_rect[2] < (window.x + window.width) as f64
+                    || src.dst_rect[1] + src.dst_rect[3] < (window.y + window.height) as f64
+                {
+                    return Ok(None);
+                }
+                let key = self.source_key(&src.filename, src.relative_to_vrt);
+                match &shared_source {
+                    Some((_, _, existing_key)) if *existing_key != key => return Ok(None),
+                    None => shared_source = Some((src.filename.clone(), src.relative_to_vrt, key)),
+                    Some(_) => {}
+                }
+                covering = Some(src);
+            }
+            let Some(src) = covering else {
+                return Ok(None);
+            };
+            band_sources.push(src);
+        }
+        let Some((filename, relative, _)) = shared_source else {
+            return Ok(None);
+        };
+        let source = self.source(&filename, relative)?;
+        let (orig_w, orig_h) = (source.width(), source.height());
+        let mut shared_area: Option<Window> = None;
+        let mut src_bands: Vec<usize> = Vec::with_capacity(bands.len());
+        for src in &band_sources {
+            let rect = if src.src_rect[0].is_nan() { [0., 0., orig_w as f64, orig_h as f64] } else { src.src_rect };
+            if !valid_source_rect(rect) || rect[2] != src.dst_rect[2] || rect[3] != src.dst_rect[3] {
+                return Ok(None);
+            }
+            let sx = rect[0] + (window.x as f64 - src.dst_rect[0]);
+            let sy = rect[1] + (window.y as f64 - src.dst_rect[1]);
+            if sx < 0.0 || sy < 0.0 || sx.fract() != 0.0 || sy.fract() != 0.0 {
+                return Ok(None);
+            }
+            let (ax, ay) = (sx as usize, sy as usize);
+            if ax.checked_add(window.width).is_none_or(|x1| x1 > orig_w) || ay.checked_add(window.height).is_none_or(|y1| y1 > orig_h) {
+                return Ok(None);
+            }
+            let area = Window::new(ax, ay, window.width, window.height);
+            if shared_area.is_some_and(|a| a != area) {
+                return Ok(None);
+            }
+            shared_area = Some(area);
+            if src.band == 0 || src.band > source.band_count() || source.band_data_type(src.band) != data_type {
+                return Ok(None);
+            }
+            src_bands.push(src.band);
+        }
+        let area = shared_area.expect("non-empty bands produce an area");
+        let n = fallible::len(&[window.width, window.height], "a VRT window")?;
+        let len = fallible::len(&[n, bands.len()], "a VRT window")?;
+        let out_bytes = len.checked_mul(data_type.size_bytes()).filter(|&b| b <= isize::MAX as usize);
+        let retained = self.sources_retained();
+        check_working_set(out_bytes.and_then(|b| b.checked_add(retained)))?;
+        let source = self.source(&filename, relative)?;
+        let ds = match source.read_window(area, &WindowOptions { bands: src_bands, overview: None }) {
+            Ok(ds) => ds,
+            // An inner VRT may refuse a multi-band read while accepting single-band reads; fall
+            // back to the general path so its single-band retry can satisfy the request.
+            Err(err) if bands.len() > 1 && err.is_resource_refusal() => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if ds.raster.data.data_type() != data_type {
+            return Err(invalid("direct VRT source returned unexpected data type"));
+        }
+        Ok(Some(ds.raster.data))
+    }
+
+    fn read_description_once(
+        &mut self,
+        description: &VirtualRaster,
+        window: Window,
+        bands: &[usize],
+        level: (usize, usize),
+        resampled_composite: bool,
+    ) -> Result<RasterData> {
+        let data_type = super::common_type(bands.iter().map(|&b| description.layout.bands[b - 1].data_type));
+        let elements = description.root.children.iter().filter(|e| e.name == "VRTRasterBand").collect::<Vec<_>>();
+        if let Some(direct) = self.try_direct_simple_read(description, window, bands, level, &elements, data_type)? {
+            return Ok(direct);
+        }
+        match self.read_plain_copies(description, window, bands, level, data_type)? {
+            Some(data) => Ok(data),
+            None => self.read_composited(description, window, bands, level, resampled_composite),
+        }
+    }
+
+    /// `bands` of `window`, each source's values placed through `f64` in drawing order.
+    fn read_composited(
+        &mut self,
+        description: &VirtualRaster,
+        window: Window,
+        bands: &[usize],
+        level: (usize, usize),
+        resampled_composite: bool,
     ) -> Result<RasterData> {
         let n = fallible::len(&[window.width, window.height], "a VRT window")?;
         let len = fallible::len(&[n, bands.len()], "a VRT window")?;
         let data_type = super::common_type(bands.iter().map(|&b| description.layout.bands[b - 1].data_type));
+        let elements = description.root.children.iter().filter(|e| e.name == "VRTRasterBand").collect::<Vec<_>>();
         // The accumulated Float64 capacity coexists with a band's Float64 working array.
         // At the end it coexists with the converted output, except when Float64 is moved.
         let floats = len.checked_mul(std::mem::size_of::<f64>()).filter(|&n| n <= isize::MAX as usize);
@@ -1405,36 +2946,32 @@ impl Reader {
             .zip(n.checked_mul(std::mem::size_of::<f64>()))
             .zip(conversion)
             .and_then(|((floats, band), conversion)| floats.checked_add(band.max(conversion)));
-        check_working_set(peak)?;
+        check_working_set(peak.and_then(|b| b.checked_add(self.sources_retained())))?;
         let mut values = Vec::new();
         fallible::reserve(&mut values, len, "a VRT window")?;
-        let elements = description.root.children.iter().filter(|e| e.name == "VRTRasterBand").collect::<Vec<_>>();
+        let mut batch = BatchState::new(self, description, bands, &elements, window, level);
         for b in bands {
             let layout = description.layout.bands[*b - 1].clone();
             let element = &elements[*b - 1];
-            let sources = element
-                .children
-                .iter()
-                .filter(|e| matches!(e.name.as_str(), "SimpleSource" | "ComplexSource" | "AveragedSource" | "KernelFilteredSource"))
-                .collect::<Vec<_>>();
+            let sources = element.children.iter().filter(|e| is_source_element(e));
             let mut inputs: Vec<Vec<f64>> = Vec::new();
             let mut out = fallible::filled(n, layout.nodata.unwrap_or(0.), "a VRT band window")?;
+            let destination = BandWindow { window, data_type: layout.data_type, level, resampled_composite };
             for (source, xml) in layout.sources.iter().zip(sources) {
-                let retained = retained_buffers(&values, &out, &inputs)?;
-                let input = self.source_values(source, xml, window, layout.data_type, level, retained)?;
+                let retained = self.retained_with_sources(&values, &out, &inputs)?;
+                let input = self.source_values(source, xml, destination, retained, &mut batch)?;
                 if element.attr("subClass") == Some("VRTDerivedRasterBand") {
                     let transfer = element
                         .child("SourceTransferType")
                         .map(|e| crate::ops::parse_data_type(e.text.trim()))
                         .transpose()?
                         .unwrap_or(layout.data_type);
-                    check_working_set(
-                        input
-                            .capacity()
-                            .checked_mul(std::mem::size_of::<Option<f64>>())
-                            .and_then(|b| b.checked_add(retained))
-                            .and_then(|b| n.checked_mul(std::mem::size_of::<f64>()).and_then(|n| b.checked_add(n))),
-                    )?;
+                    let needed = input
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<Option<f64>>())
+                        .and_then(|b| b.checked_add(retained))
+                        .and_then(|b| n.checked_mul(std::mem::size_of::<f64>()).and_then(|n| b.checked_add(n)));
+                    check_working_set_or_clear_batch(needed, &mut batch)?;
                     let mut converted = Vec::new();
                     fallible::reserve(&mut converted, n, "a VRT derived input")?;
                     converted
@@ -1449,12 +2986,14 @@ impl Reader {
                 }
             }
             if element.attr("subClass") == Some("VRTDerivedRasterBand") {
-                let retained = retained_buffers(&values, &out, &inputs)?;
-                check_working_set(n.checked_mul(std::mem::size_of::<f64>()).and_then(|b| b.checked_add(retained)))?;
+                let retained = self.retained_with_sources(&values, &out, &inputs)?;
+                let needed = n.checked_mul(std::mem::size_of::<f64>()).and_then(|b| b.checked_add(retained));
+                check_working_set_or_clear_batch(needed, &mut batch)?;
                 out = derived(element, &inputs, out.len())?;
             }
             values.extend(out.into_iter().map(|v| crate::ops::convert_value(v, layout.data_type)));
         }
+        drop(batch);
         for value in &mut values {
             *value = crate::ops::convert_value(*value, data_type);
         }
@@ -1831,6 +3370,384 @@ mod tests {
         HashMap::from([("source.tif".into(), LazyRaster::from(raster()))])
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn relative_vrt_reads_back_through_mixed_separator_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("unit");
+        let library = unit.join("library");
+        let out = unit.join("out");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        crate::write_raster_dataset(&raster(), library.join("a.tif").to_str().unwrap(), &Default::default()).unwrap();
+        let source = "<SimpleSource><SourceFilename relativeToVRT=\"1\">../library/a.tif</SourceFilename><SourceBand>1</SourceBand>\
+            <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"5\" ySize=\"5\"/><DstRect xOff=\"0\" yOff=\"0\" xSize=\"5\" ySize=\"5\"/></SimpleSource>";
+        std::fs::write(out.join("c.vrt"), document(&format!("<VRTRasterBand dataType=\"Float64\">{source}</VRTRasterBand>"))).unwrap();
+        // A forward-slash root joined to a backslash tail, as callers build when they append a native
+        // relative path to a normalized directory.
+        let mixed = format!(r"{}\out\c.vrt", unit.to_string_lossy().replace('\\', "/"));
+        let mut lazy = LazyRaster::open(&mixed).unwrap();
+        assert_eq!(lazy.read().unwrap().raster.data.to_f64_vec(), raster().raster.data.to_f64_vec());
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn remote_vrt_refuses_local_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("host.tif");
+        crate::write_raster_dataset(&raster(), host.to_str().unwrap(), &Default::default()).unwrap();
+        let text = document(&format!("<VRTRasterBand dataType=\"Float64\">{}</VRTRasterBand>", simple_source(&host, "1", None)));
+        let local = dir.path().join("local.vrt");
+        std::fs::write(&local, &text).unwrap();
+        assert_eq!(
+            open_virtual_raster(local.to_str().unwrap()).unwrap().read().unwrap().raster.data.to_f64_vec(),
+            raster().raster.data.to_f64_vec()
+        );
+        let (server, _) = crate::http::test_server(text.into_bytes());
+        for suffix in ["", "?token=synthetic", "#fragment"] {
+            let path = format!("{server}/remote.vrt{suffix}");
+            let result = open_virtual_raster(&path).and_then(|mut raster| raster.read());
+            assert!(result.is_err(), "a directly opened remote VRT must not read a host file");
+            for result in [crate::open_raster(&path).map(|_| ()), crate::open(&path).map(|_| ())] {
+                let error = result.expect_err("an eager open must retain the remote source policy").to_string();
+                assert!(error.contains("local files"), "{error}");
+            }
+        }
+        assert!(crate::stac::AssetReadPolicy::current().is_none());
+    }
+
+    #[test]
+    fn eager_budget_bounds_the_eager_sources_a_vrt_holds_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let (left, right) = (dir.path().join("left.asc"), dir.path().join("right.asc"));
+        for path in [&left, &right] {
+            crate::write_raster_dataset(&raster(), path.to_str().unwrap(), &Default::default()).unwrap();
+        }
+        let one = crate::open_raster_lazy(left.to_str().unwrap()).unwrap();
+        assert!(!one.is_lazy(), "AAIGrid is read eagerly");
+        let one = u64::try_from(crate::declared::lazy_declared_bytes(&one)).unwrap();
+        let source = |path: &Path, x: usize| {
+            simple_source(path, "1", Some([0, 0, 5, 5])).replace("<DstRect xOff=\"0\"", &format!("<DstRect xOff=\"{x}\""))
+        };
+        let band = format!("<VRTRasterBand dataType=\"Float64\">{}{}</VRTRasterBand>", source(&left, 0), source(&right, 5));
+        let vrt = dir.path().join("mosaic.vrt");
+        std::fs::write(&vrt, document(&band).replace("rasterXSize=\"5\"", "rasterXSize=\"10\"")).unwrap();
+        let read = |budget: &crate::declared::EagerBudget| {
+            let mut r = open_virtual_raster_with_eager_budget(vrt.to_str().unwrap(), Some(budget)).unwrap();
+            let values = r.read().unwrap().raster.data.to_f64_vec();
+            (r, values)
+        };
+        // Room for both: both stay open, holding their bytes until the VRT closes.
+        let roomy = crate::declared::EagerBudget::new(4 * one, "TEST_BUDGET");
+        let (reader, expected) = read(&roomy);
+        assert_eq!(roomy.available(), 2 * one);
+        drop(reader);
+        assert_eq!(roomy.available(), 4 * one);
+        // Room for one and a half: the second source closes the first, so one is held at a time.
+        let tight = crate::declared::EagerBudget::new(one + one / 2, "TEST_BUDGET");
+        let (reader, values) = read(&tight);
+        assert_eq!(values, expected);
+        assert_eq!(tight.available(), one / 2);
+        drop(reader);
+        assert_eq!(tight.available(), one + one / 2);
+    }
+
+    #[test]
+    fn implicit_overviews_wait_for_room_under_a_held_eager_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let (left, right) = (dir.path().join("left.asc"), dir.path().join("right.asc"));
+        for path in [&left, &right] {
+            crate::write_raster_dataset(&raster(), path.to_str().unwrap(), &Default::default()).unwrap();
+        }
+        // The first source's `.ovr` gives the VRT its implicit level.
+        let external = crate::ops::overview::OverviewOptions { external: true, levels: vec![2], ..Default::default() };
+        crate::ops::overview::add_overviews(left.to_str().unwrap(), &external).unwrap();
+        let one = u64::try_from(crate::declared::lazy_declared_bytes(&crate::open_raster_lazy(left.to_str().unwrap()).unwrap())).unwrap();
+        let source = |path: &Path, x: usize| {
+            simple_source(path, "1", Some([0, 0, 5, 5])).replace("<DstRect xOff=\"0\"", &format!("<DstRect xOff=\"{x}\""))
+        };
+        let band = format!("<VRTRasterBand dataType=\"Float64\">{}{}</VRTRasterBand>", source(&left, 0), source(&right, 5));
+        let vrt = dir.path().join("mosaic.vrt");
+        std::fs::write(&vrt, document(&band).replace("rasterXSize=\"5\"", "rasterXSize=\"10\"")).unwrap();
+        // Room for one source: reading the right half keeps the right source open.
+        let budget = crate::declared::EagerBudget::new(one + one / 2, "TEST_BUDGET");
+        let mut r = open_virtual_raster_with_eager_budget(vrt.to_str().unwrap(), Some(&budget)).unwrap();
+        r.read_window(Window::new(5, 0, 5, 5), &WindowOptions { bands: vec![1], overview: None }).unwrap();
+        // Listing the levels needs the left source, which does not fit: nothing is listed yet, and
+        // the empty listing is not kept.
+        assert!(r.overviews().is_empty());
+        // Once the left source is open (closing the right one), the level is listed.
+        r.read_window(Window::new(0, 0, 5, 5), &WindowOptions { bands: vec![1], overview: None }).unwrap();
+        assert_eq!(r.overviews(), [(6, 3)]);
+        drop(r);
+        // Held by another reader sharing the budget: this reader holds nothing, and the listing
+        // still waits until the budget has room.
+        let other = budget.hold(one);
+        let r = open_virtual_raster_with_eager_budget(vrt.to_str().unwrap(), Some(&budget)).unwrap();
+        assert!(r.overviews().is_empty());
+        drop(other);
+        assert_eq!(r.overviews(), [(6, 3)]);
+        // Refused by another bound while the budget is held: an open failure like any other,
+        // listed empty for good.
+        let other = budget.hold(1);
+        let r = open_virtual_raster_with_eager_budget(vrt.to_str().unwrap(), Some(&budget)).unwrap();
+        crate::config::with_options(&[(crate::declared::MAX_DECLARED_BYTES_OPTION, "8")], || assert!(r.overviews().is_empty()));
+        drop(other);
+        assert!(r.overviews().is_empty());
+    }
+
+    #[test]
+    fn stac_asset_names_ending_in_vrt_keep_selector_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.tif");
+        crate::write_raster_dataset(&raster(), source.to_str().unwrap(), &Default::default()).unwrap();
+        let vrt = dir.path().join("source.vrt");
+        std::fs::write(
+            &vrt,
+            document(&format!("<VRTRasterBand dataType=\"Float64\">{}</VRTRasterBand>", simple_source(&source, "1", None))),
+        )
+        .unwrap();
+        let item = dir.path().join("item.json");
+        std::fs::write(
+            &item,
+            serde_json::to_vec(&serde_json::json!({
+                "type": "Feature", "stac_version": "1.0.0", "assets": {"dem.vrt": {"href": "source.vrt"}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for selector in [format!("STAC:\"{}\":dem.vrt", item.display()), format!("{}!dem.vrt", item.display())] {
+            let actual = crate::open_raster(&selector).unwrap();
+            assert_eq!(actual.raster.data.to_f64_vec(), raster().raster.data.to_f64_vec());
+            let crate::Dataset::Raster(actual) = crate::open(&selector).unwrap() else { panic!("expected a raster") };
+            assert_eq!(actual.raster.data.to_f64_vec(), raster().raster.data.to_f64_vec());
+        }
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn remote_raw_vrt_cannot_use_opaque_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("host.raw");
+        std::fs::write(&host, [7_u8; 4]).unwrap();
+        let text = format!(
+            "<VRTDataset rasterXSize=\"2\" rasterYSize=\"2\"><VRTRasterBand dataType=\"Byte\" band=\"1\" subClass=\"VRTRawRasterBand\">\
+            <SourceFilename relativeToVRT=\"0\">{}</SourceFilename><ImageOffset>0</ImageOffset><PixelOffset>1</PixelOffset>\
+            <LineOffset>2</LineOffset></VRTRasterBand></VRTDataset>",
+            host.display()
+        );
+        let (server, _) = crate::http::test_server(text.into_bytes());
+        let path = format!("{server}/raw.vrt");
+        assert!(crate::open_raster(&path).is_err());
+        assert!(crate::open(&path).is_err());
+        #[cfg(feature = "gdal")]
+        for name in
+            [path.clone(), format!("{path}?token=synthetic"), format!("{path}#fragment"), format!("/vsizip/{{{server}/raw.zip}}/raw.vrt")]
+        {
+            let result: Result<()> = crate::dataset::gdal_fallback(&name, Err(Error::Unsupported("VRT: VRTRawRasterBand".into())), |_| {
+                panic!("a remote VRT must not be retried through an opaque source parser")
+            });
+            assert!(result.is_err());
+        }
+    }
+
+    #[cfg(all(remote, feature = "gdal"))]
+    #[test]
+    fn remote_vrt_content_cannot_use_opaque_fallback_under_other_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("host.raw");
+        std::fs::write(&raw, [7_u8; 4]).unwrap();
+        let xml = format!(
+            "<VRTDataset rasterXSize=\"2\" rasterYSize=\"2\"><VRTRasterBand dataType=\"Byte\" band=\"1\" subClass=\"VRTRawRasterBand\"><SourceFilename>{}</SourceFilename><ImageOffset>0</ImageOffset><PixelOffset>1</PixelOffset><LineOffset>2</LineOffset></VRTRasterBand></VRTDataset>",
+            raw.display()
+        );
+        for prefix in [String::new(), format!("<?xml version=\"1.0\"?><!--{}-->", " ".repeat(2048))] {
+            let (server, _) = crate::http::test_server(format!("{prefix}{xml}").into_bytes());
+            for name in ["raw", "raw.tif", "raw.dat"] {
+                let path = format!("{server}/{name}");
+                for result in [
+                    crate::open_raster(&path).map(|_| ()),
+                    crate::open(&path).map(|_| ()),
+                    crate::LazyRaster::open(&path).and_then(|mut r| r.read()).map(|_| ()),
+                ] {
+                    assert!(result.is_err(), "remote VRT content must never read a host raw file through GDAL");
+                }
+                let result: Result<()> =
+                    crate::dataset::gdal_fallback(&path, Err(Error::Unsupported("native document refusal".into())), |_| {
+                        panic!("remote XML retried through GDAL")
+                    });
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[cfg(remote)]
+    #[test]
+    #[cfg(feature = "netcdf-hdf5")]
+    fn remote_vrt_subdatasets_read_public_backing_files() {
+        let bytes = crate::memory::write_raster_bytes(&raster(), "source.nc", &Default::default()).unwrap();
+        let (source, seen) = crate::http::test_server(bytes);
+        let selector = format!("NETCDF:\"{source}/source.nc\":Band1");
+        let text =
+            document(&format!("<VRTRasterBand dataType=\"Float64\">{}</VRTRasterBand>", simple_source(Path::new(&selector), "1", None)));
+        let (server, _) = crate::http::test_server(text.into_bytes());
+        crate::config::with_options(&[("GDAL_HTTP_HEADERS", ""), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")], || {
+            let mut opened = open_virtual_raster(&format!("{server}/public.vrt")).unwrap();
+            assert!(seen.lock().unwrap().is_empty());
+            assert_eq!(opened.read().unwrap().raster.data.to_f64_vec(), raster().raster.data.to_f64_vec());
+            assert!(!seen.lock().unwrap().is_empty());
+        });
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn remote_vrt_xml_is_bounded() {
+        use std::io::Write;
+        let mut bytes = document("<VRTRasterBand dataType=\"Byte\"/>").into_bytes();
+        bytes.resize((64 << 20) + 1, b' ');
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        archive
+            .start_file("large.vrt", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated))
+            .unwrap();
+        archive.write_all(&bytes).unwrap();
+        let archive = archive.finish().unwrap().into_inner();
+        let (server, seen) = crate::http::test_server(bytes);
+        let error = open_virtual_raster(&format!("{server}/large.vrt")).unwrap_err().to_string();
+        assert!(error.contains("67108864"), "{error}");
+        for directory in ["collections", "search"] {
+            let path = format!("{server}/{directory}/large.vrt");
+            for result in [crate::open_raster(&path).map(|_| ()), crate::open(&path).map(|_| ())] {
+                let error = result.expect_err("STAC-looking paths must retain the VRT cap").to_string();
+                assert!(error.contains("67108864"), "{error}");
+            }
+        }
+        assert!(seen.lock().unwrap().iter().all(Option::is_some), "VRT locations must use the bounded range reader, not an API request");
+        let (server, _) = crate::http::test_server(archive);
+        let error = open_virtual_raster(&format!("/vsizip/{{{server}/archive.zip}}/large.vrt")).unwrap_err().to_string();
+        assert!(error.contains("67108864"), "{error}");
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn public_remote_vrt_stays_lazy() {
+        for suffix in ["", "?token=synthetic", "#fragment"] {
+            let pixels = crate::memory::write_raster_bytes(&raster(), "source.tif", &Default::default()).unwrap();
+            let (source, seen) = crate::http::test_server(pixels);
+            let text = document(&format!(
+                "<VRTRasterBand dataType=\"Float64\">{}</VRTRasterBand>",
+                simple_source(Path::new(&format!("{source}/source.tif")), "1", None)
+            ));
+            let (server, _) = crate::http::test_server(text.into_bytes());
+            crate::config::with_options(&[("GDAL_HTTP_HEADERS", ""), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")], || {
+                let mut opened = crate::open_raster_lazy(&format!("{server}/public.vrt{suffix}")).unwrap();
+                assert!(seen.lock().unwrap().is_empty(), "opening the VRT must not fetch source pixels");
+                assert_eq!(opened.read().unwrap().raster.data.to_f64_vec(), raster().raster.data.to_f64_vec());
+                assert!(!seen.lock().unwrap().is_empty());
+                assert!(crate::stac::AssetReadPolicy::current().is_none());
+            });
+        }
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn remote_vrt_content_named_as_json_never_reads_host_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("host.tif");
+        crate::write_raster_dataset(&raster(), host.to_str().unwrap(), &Default::default()).unwrap();
+        let xml = document(&format!("<VRTRasterBand dataType=\"Float64\">{}</VRTRasterBand>", simple_source(&host, "1", None)));
+        let mut documents: Vec<Vec<u8>> =
+            [xml.clone(), format!("<?xml version=\"1.0\"?><!--{}-->{xml}", " ".repeat(32768)), xml.replace("VRTDataset", "vrtdataset")]
+                .into_iter()
+                .map(String::into_bytes)
+                .collect();
+        for little in [true, false] {
+            let mut bytes = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
+            bytes.extend(
+                format!("<?xml version=\"1.0\" encoding=\"UTF-16\"?>{xml}")
+                    .encode_utf16()
+                    .flat_map(|unit| if little { unit.to_le_bytes() } else { unit.to_be_bytes() }),
+            );
+            documents.push(bytes);
+        }
+        for bytes in documents {
+            let (server, _) = crate::http::test_server(bytes);
+            for consent in ["NO", "YES"] {
+                crate::config::with_options(&[("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", consent)], || {
+                    for name in ["data.json", "collections/data.json"] {
+                        let result = crate::open(&format!("{server}/{name}"));
+                        assert!(result.is_err(), "remote non-STAC bytes must not reach a host-file VRT reader");
+                    }
+                });
+            }
+        }
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn remote_vrt_requires_cloud_consent() {
+        let pixels = crate::memory::write_raster_bytes(&raster(), "source.tif", &Default::default()).unwrap();
+        let (store, seen) = crate::http::test_server(pixels);
+        let text = document(&format!(
+            "<VRTRasterBand dataType=\"Float64\">{}</VRTRasterBand>",
+            simple_source(Path::new("s3://private/source.tif"), "1", None)
+        ));
+        let (server, _) = crate::http::test_server(text.into_bytes());
+        crate::config::with_options(
+            &[
+                ("AWS_ACCESS_KEY_ID", "test-key"),
+                ("AWS_SECRET_ACCESS_KEY", "test-secret"),
+                ("AWS_REGION", "us-east-1"),
+                ("AWS_NO_SIGN_REQUEST", "NO"),
+                ("AWS_S3_ENDPOINT", &store),
+                ("AWS_VIRTUAL_HOSTING", "FALSE"),
+                ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO"),
+            ],
+            || {
+                let mut opened = open_virtual_raster(&format!("{server}/public.vrt")).unwrap();
+                assert!(opened.overviews().is_empty());
+                let error = opened.read().unwrap_err().to_string();
+                assert!(error.contains("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS"), "{error}");
+                assert!(seen.lock().unwrap().is_empty(), "a forbidden source must receive no request");
+                crate::config::with_options(&[("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "YES")], || {
+                    assert_eq!(opened.read().unwrap().raster.data.to_f64_vec(), raster().raster.data.to_f64_vec());
+                });
+                assert!(opened.read().is_err(), "revoking consent must also refuse cached sources");
+                assert!(crate::stac::AssetReadPolicy::current().is_none());
+            },
+        );
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn cloud_vrt_documents_keep_credential_consent() {
+        crate::config::with_options(
+            &[("GDAL_HTTP_HEADERS", "Authorization: test-secret"), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")],
+            || {
+                for (document, base) in [
+                    ("gs://private/root.vrt", "https://storage.googleapis.com/private/root.vrt"),
+                    ("/vsigs/private/root.vrt", "https://storage.googleapis.com/private/root.vrt"),
+                    ("https://chosen.example/root.vrt", "https://redirected.example/root.vrt"),
+                ] {
+                    let bytes = self::document("<VRTRasterBand dataType=\"Byte\"/>").into_bytes();
+                    let policy = crate::stac::AssetReadPolicy::for_document(document).unwrap();
+                    policy.as_ref().unwrap().observe_response(document, base);
+                    let raster = open_vrt_document(bytes, base, policy, None).unwrap();
+                    let _scope = raster.enter_asset_read().unwrap();
+                    for source in [resolve_reference(base, "source.tif", true), resolve_reference(document, "source.tif", true)] {
+                        let result = crate::stac::AssetReadPolicy::nested(&source);
+                        assert!(
+                            matches!(result, Err(Error::InvalidArgument(ref text)) if text.contains("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS")),
+                            "a cloud or redirected document must not gain ordinary HTTP credential exemptions"
+                        );
+                    }
+                }
+                let policy = crate::stac::AssetReadPolicy::for_document("https://public.example/root.vrt").unwrap().unwrap();
+                let _scope = policy.enter().unwrap();
+                assert!(crate::stac::AssetReadPolicy::nested("https://public.example/source.tif").is_ok());
+            },
+        );
+    }
+
     #[test]
     fn supplied_vrt_documents_resolve_only_within_the_map() {
         let dir = tempfile::tempdir().unwrap();
@@ -1983,7 +3900,75 @@ mod tests {
         assert!(reads_by_window(one(rgb, 20, "nearest")));
         assert!(!reads_by_window(one(rgb, 20, "lanczos")));
         assert!(!reads_by_window(one(&vrt, 20, "nearest")));
+        // Unverified / missing PNG paths do not blindly claim window-read support (Adam7 PNGs are
+        // decoded whole); local PNGs are checked via their 29-byte IHDR interlace byte.
         assert!(!reads_by_window(one("/elsewhere/image.png", 20, "nearest")));
+        let plain_png = at("plain.png");
+        {
+            let mut enc = png::Encoder::new(std::fs::File::create(&plain_png).unwrap(), 8, 8);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&[42u8; 64]).unwrap();
+        }
+        assert!(reads_by_window(one(&plain_png, 20, "nearest")));
+        // Build a minimal Adam7 interlaced 1x1 grayscale PNG (IHDR interlace byte = 1).
+        let adam7_png = at("adam7.png");
+        {
+            use std::io::Write;
+            fn png_chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+                out.extend((data.len() as u32).to_be_bytes());
+                out.extend(kind);
+                out.extend(data);
+                let mut crc = 0xffff_ffffu32;
+                for &b in kind.iter().chain(data.iter()) {
+                    crc ^= b as u32;
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+                    }
+                }
+                out.extend((!crc).to_be_bytes());
+            }
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            z.write_all(&[0, 77]).unwrap();
+            let idat = z.finish().unwrap();
+            let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+            png_chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 1], &mut bytes);
+            png_chunk(b"IDAT", &idat, &mut bytes);
+            png_chunk(b"IEND", &[], &mut bytes);
+            std::fs::write(&adam7_png, bytes).unwrap();
+        }
+        assert!(!reads_by_window(one(&adam7_png, 20, "nearest")));
+        // Unverified / missing JPEG paths and 4-component CMYK JPEGs do not claim window-read
+        // support (CMYK falls back to whole-image decode); local baseline RGB JPEGs do.
+        assert!(!reads_by_window(one("/elsewhere/image.jpg", 20, "nearest")));
+        let rgb_jpg = at("rgb.jpg");
+        {
+            let rgb_raster = crate::drivers::common::make_raster(
+                8,
+                8,
+                3,
+                RasterData::U8(vec![120u8; 8 * 8 * 3]),
+                [0., 1., 0., 8., 0., -1.],
+                Default::default(),
+                None,
+            )
+            .unwrap();
+            crate::drivers::jpeg::write(&rgb_raster, Path::new(&rgb_jpg), Some("85"), false, &[]).unwrap();
+        }
+        assert!(reads_by_window(one(&rgb_jpg, 20, "nearest")));
+        let cmyk_jpg = at("cmyk.jpg");
+        {
+            // Minimal SOI + SOF0 declaring 4 components (CMYK) + EOI: enough for header probe.
+            let cmyk_bytes: [u8; 24] = [
+                0xff, 0xd8, // SOI
+                0xff, 0xc0, 0x00, 0x14, // SOF0, len=20
+                8, 0, 8, 0, 8, 4, // 8-bit, 8x8, 4 components
+                1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0,
+            ];
+            std::fs::write(&cmyk_jpg, cmyk_bytes).unwrap();
+        }
+        assert!(!reads_by_window(one(&cmyk_jpg, 20, "nearest")));
+        assert!(!reads_by_window(one("/elsewhere/image.webp", 20, "nearest")));
         // Supplied sources are judged by how they read: a GeoTIFF read in place does, a VRT
         // downsampling its own source by Lanczos does not.
         let supplied = |name: &str, source: LazyRaster| {
@@ -2002,6 +3987,1225 @@ mod tests {
         assert!(!supplied("nested", open_virtual_raster(&nested).unwrap().shared()));
     }
 
+    /// Writing a 3-band VRT over a wide RGB PNG whose raw strip exceeds `PngWindow`'s 16 MiB
+    /// strip-cache cap must batch bands per strip so the PNG decoder opens once and decodes every
+    /// scanline once (never reopening from row 0 for bands 2 and 3).
+    #[test]
+    fn vrt_write_over_wide_rgb_png_decodes_each_row_once() {
+        use std::sync::atomic::Ordering;
+        let (cols, rows) = (4096usize, 1536usize);
+        // 4096 * 1536 * 3 = 18 MiB > PngWindow's 16 MiB MAX_STRIP_CACHE_BYTES.
+        let mut rgb = Vec::with_capacity(cols * rows * 3);
+        for r in 0..rows {
+            let r_lo = (r & 0xff) as u8;
+            let r_hi = ((r >> 4) & 0xff) as u8;
+            for c in 0..cols {
+                let c_lo = (c & 0xff) as u8;
+                rgb.push(r_lo.wrapping_add(c_lo));
+                rgb.push(r_hi.wrapping_add(c_lo.wrapping_mul(3)));
+                rgb.push(r_lo ^ c_lo);
+            }
+        }
+        let mut encoded = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut encoded, cols as u32, rows as u32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+        }
+        let xml = format!(
+            "<VRTDataset rasterXSize=\"{cols}\" rasterYSize=\"{rows}\">\
+             <GeoTransform>0, 1, 0, {rows}, 0, -1</GeoTransform>\
+             {}</VRTDataset>",
+            (1..=3)
+                .map(|b| format!(
+                    "<VRTRasterBand dataType=\"Byte\" band=\"{b}\">\
+                     <SimpleSource><SourceFilename>wide.png</SourceFilename><SourceBand>{b}</SourceBand>\
+                     <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+                     <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/></SimpleSource></VRTRasterBand>"
+                ))
+                .collect::<String>()
+        );
+
+        // 1. Real VRT write via LazyRaster::write to GeoTIFF (single 18 MiB strip > 16 MiB cache).
+        let (png_lazy, opens, rows_decoded) = crate::drivers::png::open_lazy_png_bytes_instrumented(encoded.clone()).unwrap();
+        let sources = HashMap::from([("wide.png".to_string(), png_lazy)]);
+        let dir = tempfile::tempdir().unwrap();
+        let out_tif = dir.path().join("wide_out.tif");
+        let mut vrt = VirtualRaster::from_xml(&xml).unwrap().into_lazy_with_files(dir.path(), sources).unwrap();
+        assert!(vrt.reads_by_window());
+        vrt.write(out_tif.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+        assert_eq!(opens.load(Ordering::Relaxed), 1, "PNG decoder must open only once during VRT write");
+        assert_eq!(rows_decoded.load(Ordering::Relaxed), rows, "every PNG scanline must decode only once");
+
+        let written = crate::open_raster(out_tif.to_str().unwrap()).unwrap();
+        assert_eq!((written.raster.cols, written.raster.rows, written.raster.bands), (cols, rows, 3));
+        let RasterData::U8(got) = &written.raster.data else { panic!("expected U8 output") };
+        let n = cols * rows;
+        for &(r, c) in &[(0usize, 0usize), (0, cols - 1), (rows / 2, cols / 2), (rows - 1, cols - 1)] {
+            for b in 0..3 {
+                assert_eq!(got[b * n + r * cols + c], rgb[(r * cols + c) * 3 + b], "mismatch at ({r},{c}) band {b}");
+            }
+        }
+
+        // 2. Multi-strip VRT reads (three 512-row strips, each 6 MiB, and two 1536-row-equivalent
+        //    strips via a 2-strip read) also keep decoder_opens == 1 and rows_decoded == rows.
+        let (png_lazy2, opens2, rows_decoded2) = crate::drivers::png::open_lazy_png_bytes_instrumented(encoded).unwrap();
+        let sources2 = HashMap::from([("wide.png".to_string(), png_lazy2)]);
+        let mut vrt2 = VirtualRaster::from_xml(&xml).unwrap().into_lazy_with_files(dir.path(), sources2).unwrap();
+        for y0 in (0..rows).step_by(512) {
+            let h = 512.min(rows - y0);
+            let strip = vrt2.read_window(Window::new(0, y0, cols, h), &WindowOptions::default()).unwrap();
+            assert_eq!((strip.raster.cols, strip.raster.rows, strip.raster.bands), (cols, h, 3));
+        }
+        assert_eq!(opens2.load(Ordering::Relaxed), 1, "multi-strip VRT read must open PNG decoder once");
+        assert_eq!(rows_decoded2.load(Ordering::Relaxed), rows, "multi-strip VRT read must decode every PNG row once");
+    }
+
+    /// The strip of scanlines a PNG source keeps for band-subset reads counts in the VRT's
+    /// working set: a read that fits only without it gives it back and reads, and the VRT reports
+    /// it as memory it retains.
+    #[test]
+    fn png_strip_cache_counts_in_the_vrt_working_set() {
+        let (cols, rows) = (64usize, 256usize);
+        let rgb: Vec<u8> = (0..cols * rows * 3).map(|i| (i % 251) as u8).collect();
+        let mut encoded = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut encoded, cols as u32, rows as u32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+        }
+        let xml = format!(
+            "<VRTDataset rasterXSize=\"{cols}\" rasterYSize=\"{rows}\">{}</VRTDataset>",
+            (1..=3)
+                .map(|b| format!(
+                    "<VRTRasterBand dataType=\"Byte\" band=\"{b}\"><SimpleSource><SourceFilename>rgb.png</SourceFilename>\
+                     <SourceBand>{b}</SourceBand></SimpleSource></VRTRasterBand>"
+                ))
+                .collect::<String>()
+        );
+        let (png_lazy, opens, _) = crate::drivers::png::open_lazy_png_bytes_instrumented(encoded).unwrap();
+        let sources = HashMap::from([("rgb.png".to_string(), png_lazy)]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut vrt = VirtualRaster::from_xml(&xml).unwrap().into_lazy_with_files(dir.path(), sources).unwrap();
+        let band = |b: usize| WindowOptions { bands: vec![b], overview: None };
+        // Band 1 of a 128-row strip: the PNG keeps the strip's three bands for the others.
+        let strip = vrt.read_window(Window::new(0, 0, cols, 128), &band(1)).unwrap();
+        let expected: Vec<f64> = (0..cols * 128).map(|i| f64::from((i * 3 % 251) as u8)).collect();
+        assert_eq!(strip.raster.data.to_f64_vec(), expected);
+        let strip_bytes = 128 * cols * 3;
+        // The strip beyond one scanline (exactly that today; more if the buffer grew amortized).
+        let retained = vrt.retained_bytes();
+        assert!(retained >= strip_bytes - cols * 3, "{retained}");
+        let expected_band = |b: usize, rows: std::ops::Range<usize>| -> Vec<f64> {
+            rows.flat_map(|r| (0..cols).map(move |c| f64::from((((r * cols + c) * 3 + b - 1) % 251) as u8))).collect()
+        };
+        let opened = || opens.load(std::sync::atomic::Ordering::Relaxed);
+        // Band 2 of the strip's last row, under a working set that fits the read alone: with the
+        // strip counted it does not fit, so the strip is given back, and the row is read from the
+        // scanline kept, without reopening the decoder.
+        {
+            let _limit = TestWorkingSetLimit::set(8 * 1024);
+            let row = vrt.read_window(Window::new(0, 127, cols, 1), &band(2)).unwrap();
+            assert_eq!(row.raster.data.to_f64_vec(), expected_band(2, 127..128));
+        }
+        assert_eq!(vrt.retained_bytes(), 0);
+        assert_eq!(opened(), 1);
+        // The strip read again once given back (the kept scanline is its last row): decoded anew
+        // from the first row, every row right.
+        let strip = vrt.read_window(Window::new(0, 0, cols, 128), &band(2)).unwrap();
+        assert_eq!(strip.raster.data.to_f64_vec(), expected_band(2, 0..128));
+        assert_eq!(opened(), 2);
+
+        // Direct 1:1 SimpleSource pass-through needs only the 64-byte u8 output buffer (fitting at
+        // limit 64), and is refused as soon as the limit drops below the read's own 64 bytes.
+        {
+            let _limit = TestWorkingSetLimit::set(64);
+            let row = vrt.read_window(Window::new(0, 0, cols, 1), &band(2)).unwrap();
+            assert_eq!(row.raster.data.to_f64_vec(), expected_band(2, 0..1));
+        }
+        let _limit = TestWorkingSetLimit::set(63);
+        assert!(matches!(vrt.read_window(Window::new(0, 0, cols, 1), &band(2)), Err(Error::ResourceLimit(_))));
+    }
+
+    struct TestWorkingSetLimit(Option<usize>);
+    impl TestWorkingSetLimit {
+        fn set(limit: usize) -> Self {
+            let previous = TEST_WORKING_SET_LIMIT.with(|cell| cell.replace(Some(limit)));
+            Self(previous)
+        }
+    }
+    impl Drop for TestWorkingSetLimit {
+        fn drop(&mut self) {
+            TEST_WORKING_SET_LIMIT.with(|cell| cell.set(self.0));
+        }
+    }
+
+    struct CountingWindowSource {
+        dataset: crate::RasterDataset,
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        read_bands: std::sync::Arc<std::sync::Mutex<Vec<Vec<usize>>>>,
+    }
+    impl WindowSource for CountingWindowSource {
+        fn overviews(&self) -> Vec<(usize, usize)> {
+            Vec::new()
+        }
+        fn reads_by_window(&self) -> bool {
+            true
+        }
+        fn read(&mut self, _level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.read_bands.lock().unwrap().push(bands.to_vec());
+            Ok(crate::cog::cut(&self.dataset.raster, window, bands))
+        }
+    }
+
+    type ReadBandsLog = std::sync::Arc<std::sync::Mutex<Vec<Vec<usize>>>>;
+
+    fn counting_f64_source(
+        cols: usize,
+        rows: usize,
+        bands: usize,
+    ) -> (LazyRaster, std::sync::Arc<std::sync::atomic::AtomicUsize>, ReadBandsLog) {
+        let mut data = Vec::with_capacity(cols * rows * bands);
+        for b in 0..bands {
+            for r in 0..rows {
+                for c in 0..cols {
+                    data.push((b as f64 + 1.0) * 100.0 + (r * cols + c) as f64 * 0.25);
+                }
+            }
+        }
+        let grid = Grid { width: cols, height: rows, geo_transform: [0., 1., 0., rows as f64, 0., -1.] };
+        let dataset = crate::ops::build_raster_data(grid, RasterData::F64(data), bands, None, &Default::default()).unwrap();
+        let header = crate::ops::raster_header(grid, DataType::F64, bands, None, &Default::default()).unwrap();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read_bands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lazy = LazyRaster::from_source(
+            header,
+            Box::new(CountingWindowSource { dataset, reads: reads.clone(), read_bands: read_bands.clone() }),
+        );
+        (lazy, reads, read_bands)
+    }
+
+    /// A `bands`-band `cols` x `rows` source of `data_type` whose band `b` holds `base + 1000 b + i`
+    /// at pixel `i`, counting its reads and the bands of each.
+    fn numbered_source(
+        cols: usize,
+        rows: usize,
+        bands: usize,
+        data_type: DataType,
+        base: f64,
+    ) -> (LazyRaster, std::sync::Arc<std::sync::atomic::AtomicUsize>, ReadBandsLog) {
+        let grid = Grid { width: cols, height: rows, geo_transform: [0., 1., 0., rows as f64, 0., -1.] };
+        let values = (1..=bands).flat_map(|b| (0..cols * rows).map(move |i| base + 1000. * b as f64 + i as f64)).collect();
+        let dataset =
+            crate::ops::build_raster_data(grid, RasterData::from_f64_vec(data_type, values), bands, None, &Default::default()).unwrap();
+        let header = crate::ops::raster_header(grid, data_type, bands, None, &Default::default()).unwrap();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read_bands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let source = CountingWindowSource { dataset, reads: reads.clone(), read_bands: read_bands.clone() };
+        (LazyRaster::from_source(header, Box::new(source)), reads, read_bands)
+    }
+
+    /// A reader of `xml` whose sources are `sources`, by name, and its description.
+    fn supplied_reader(xml: &str, sources: Vec<(&str, LazyRaster)>) -> (VirtualRaster, Reader) {
+        let doc = VirtualRaster::from_xml(xml).unwrap();
+        let reader = Reader {
+            allow_unmapped: false,
+            asset_policy: None,
+            description: std::sync::Arc::new(doc.clone()),
+            mask: None,
+            base: String::new(),
+            sources: sources.into_iter().map(|(name, source)| (name.to_string(), source)).collect(),
+            cached: HashMap::new(),
+            lru: Default::default(),
+            levels: Default::default(),
+            eager_budget: None,
+            held: HashMap::new(),
+            warped_blocks: WarpedBlockCache::default(),
+            parsed_warp: None,
+        };
+        (doc, reader)
+    }
+
+    /// A `kind` source of band `band` of `name`, its `src` rectangle drawn at `dst`.
+    fn rect_source(kind: &str, name: &str, band: usize, src: [usize; 4], dst: [usize; 4]) -> String {
+        let ([sx, sy, sw, sh], [dx, dy, dw, dh]) = (src, dst);
+        format!(
+            "<{kind}><SourceFilename>{name}</SourceFilename><SourceBand>{band}</SourceBand>\
+             <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\
+             <DstRect xOff=\"{dx}\" yOff=\"{dy}\" xSize=\"{dw}\" ySize=\"{dh}\"/></{kind}>"
+        )
+    }
+
+    /// `bands` of `window` at full resolution, copied plainly (`None` when not) and composited.
+    fn plain_and_composited(reader: &mut Reader, doc: &VirtualRaster, window: Window, bands: &[usize]) -> (Option<RasterData>, RasterData) {
+        let level = (doc.layout.width, doc.layout.height);
+        let data_type = crate::ops::common_type(bands.iter().map(|&b| doc.layout.bands[b - 1].data_type));
+        let plain = reader.read_plain_copies(doc, window, bands, level, data_type).unwrap();
+        (plain, reader.read_composited(doc, window, bands, level, false).unwrap())
+    }
+
+    fn vrt(width: usize, height: usize, bands: &[String]) -> String {
+        format!("<VRTDataset rasterXSize=\"{width}\" rasterYSize=\"{height}\">{}</VRTDataset>", bands.concat())
+    }
+
+    /// A mosaic of `SimpleSource`s of its bands' type at full resolution is copied as stored, as
+    /// compositing through `f64` places it: sources drawn in order over the band's nodata, bands
+    /// read from other source bands, sources clipped at their own edges and at the VRT's, a
+    /// source's edge inside the window on either side; each source window is read once, with
+    /// every band read from it.
+    #[test]
+    fn plain_copies_equal_the_composited_mosaic() {
+        let a = |band, dst| rect_source("SimpleSource", "a.tif", band, [0, 0, 5, 4], dst);
+        let b = |band, src, dst| rect_source("SimpleSource", "b.tif", band, src, dst);
+        let band = |i: usize, extra: &str, sources: String| {
+            format!("<VRTRasterBand dataType=\"UInt16\" band=\"{i}\">{extra}{sources}</VRTRasterBand>")
+        };
+        let xml = vrt(
+            9,
+            7,
+            &[
+                // b over a, b reaching the VRT's right edge.
+                band(1, "<NoDataValue>7</NoDataValue>", a(3, [0, 0, 5, 4]) + &b(1, [0, 0, 5, 4], [3, 2, 5, 4])),
+                // b's rectangle past its own right and bottom edges.
+                band(2, "", a(1, [0, 0, 5, 4]) + &b(2, [2, 1, 5, 4], [4, 3, 5, 4])),
+                // a past the VRT's right and bottom edges.
+                band(3, "", a(2, [6, 4, 5, 4])),
+            ],
+        );
+        let windows =
+            [Window::full(9, 7), Window::new(1, 1, 6, 5), Window::new(4, 0, 5, 7), Window::new(0, 3, 4, 2), Window::new(8, 6, 1, 1)];
+        for bands in [&[1, 2, 3][..], &[3, 1], &[2]] {
+            for window in windows {
+                let (source_a, ..) = numbered_source(5, 4, 3, DataType::U16, 0.);
+                let (source_b, ..) = numbered_source(5, 4, 3, DataType::U16, 20000.);
+                let (doc, mut reader) = supplied_reader(&xml, vec![("a.tif", source_a), ("b.tif", source_b)]);
+                let (plain, composited) = plain_and_composited(&mut reader, &doc, window, bands);
+                let plain = plain.unwrap_or_else(|| panic!("{window:?} {bands:?} is copied plainly"));
+                assert_eq!(plain.data_type(), DataType::U16);
+                assert_eq!(plain.to_f64_vec(), composited.to_f64_vec(), "{window:?} {bands:?}");
+            }
+        }
+
+        let (source_a, reads_a, bands_a) = numbered_source(5, 4, 3, DataType::U16, 0.);
+        let (source_b, reads_b, _) = numbered_source(5, 4, 3, DataType::U16, 20000.);
+        let (doc, mut reader) = supplied_reader(&xml, vec![("a.tif", source_a), ("b.tif", source_b)]);
+        let plain = reader.read_plain_copies(&doc, Window::full(9, 7), &[1, 2, 3], (9, 7), DataType::U16).unwrap();
+        let v = plain.unwrap().to_f64_vec();
+        let at = |band: usize, x: usize, y: usize| v[(band - 1) * 63 + y * 9 + x];
+        assert_eq!(at(1, 0, 0), 3000., "a's band 3");
+        assert_eq!(at(1, 4, 3), 21006., "b's band 1 over a");
+        assert_eq!(at(1, 8, 6), 7., "nodata where no source draws");
+        assert_eq!(at(2, 4, 3), 22007., "b's band 2 from its pixel (2, 1)");
+        assert_eq!(at(2, 7, 3), 0., "b's rectangle past its right edge draws nothing");
+        assert_eq!((at(3, 8, 6), at(3, 5, 6)), (2012., 0.), "a's band 2 clipped by the VRT");
+        // a: bands 3 and 1 of its whole window in one read, band 2 of its corner in another.
+        assert_eq!(reads_a.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(*bands_a.lock().unwrap(), vec![vec![3, 1], vec![2]]);
+        assert_eq!(reads_b.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    /// A `SimpleSource`'s NODATA is not applied, by either path; rectangles at fractional offsets
+    /// are copied by nearest where each destination pixel's centre falls in the pixel copied, as
+    /// compositing places them.
+    #[test]
+    fn plain_copies_equal_the_composited_simple_nodata_and_fractional_rects() {
+        let source = |src: [f64; 4], dst: [f64; 4], extra: &str| {
+            let ([sx, sy, sw, sh], [dx, dy, dw, dh]) = (src, dst);
+            format!(
+                "<SimpleSource><SourceFilename>a.tif</SourceFilename><SourceBand>1</SourceBand>{extra}\
+                 <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\
+                 <DstRect xOff=\"{dx}\" yOff=\"{dy}\" xSize=\"{dw}\" ySize=\"{dh}\"/></SimpleSource>"
+            )
+        };
+        let mut copied = 0;
+        let cases = [
+            source([0., 0., 5., 4.], [0., 0., 5., 4.], "<NODATA>1005</NODATA>"),
+            source([0., 0., 5., 4.], [1.25, 0.5, 5., 4.], ""),
+            source([0.4, 0.6, 4., 3.], [2., 1.75, 4., 3.], ""),
+            source([0.5, 0., 4., 4.], [0.5, 0., 4., 4.], ""),
+        ];
+        for sources in cases {
+            let xml = vrt(7, 6, &[format!("<VRTRasterBand dataType=\"UInt16\" band=\"1\">{sources}</VRTRasterBand>")]);
+            let (source_a, ..) = numbered_source(5, 4, 1, DataType::U16, 0.);
+            let (doc, mut reader) = supplied_reader(&xml, vec![("a.tif", source_a)]);
+            for window in [Window::full(7, 6), Window::new(1, 1, 4, 3)] {
+                let (plain, composited) = plain_and_composited(&mut reader, &doc, window, &[1]);
+                if let Some(plain) = plain {
+                    copied += 1;
+                    assert_eq!(plain.to_f64_vec(), composited.to_f64_vec(), "{sources} {window:?}");
+                }
+            }
+        }
+        assert!(copied >= 4, "{copied} plain copies");
+
+        // A same-scale bilinear source is copied, its NaN left where it is, as compositing copies
+        // it without resampling.
+        let grid = Grid { width: 3, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] };
+        let nan = crate::ops::build_raster_data(grid, RasterData::F32(vec![1., f32::NAN, 3.]), 1, None, &Default::default()).unwrap();
+        let bilinear = rect_source("SimpleSource", "a.tif", 1, [0, 0, 3, 1], [0, 0, 3, 1])
+            .replace("<SimpleSource>", "<SimpleSource resampling=\"bilinear\">");
+        let xml = vrt(3, 1, &[format!("<VRTRasterBand dataType=\"Float32\" band=\"1\">{bilinear}</VRTRasterBand>")]);
+        let (doc, mut reader) = supplied_reader(&xml, vec![("a.tif", LazyRaster::from(nan))]);
+        match plain_and_composited(&mut reader, &doc, Window::full(3, 1), &[1]) {
+            (Some(RasterData::F32(plain)), RasterData::F32(composited)) => {
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&plain), bits(&composited));
+                assert_eq!((plain[0], plain[2]), (1., 3.));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A `ComplexSource`'s nodata pixels leave what is below them, in every type and for nodata
+    /// values that the type holds or not, as compositing leaves them.
+    #[test]
+    fn plain_copies_equal_the_composited_nodata() {
+        let types = [
+            ("Byte", DataType::U8),
+            ("Int8", DataType::I8),
+            ("UInt16", DataType::U16),
+            ("Int16", DataType::I16),
+            ("UInt32", DataType::U32),
+            ("Int32", DataType::I32),
+            ("Float32", DataType::F32),
+            ("Float64", DataType::F64),
+        ];
+        let grid = Grid { width: 4, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] };
+        let raster = |data_type, values: [f64; 8]| {
+            let data = RasterData::from_f64_vec(data_type, values.iter().map(|&v| crate::ops::convert_value(v, data_type)).collect());
+            LazyRaster::from(crate::ops::build_raster_data(grid, data, 1, None, &Default::default()).unwrap())
+        };
+        let mut skipped = 0;
+        for (name, data_type) in types {
+            for nodata in ["", "0", "7", "-5", "300", "0.1", "1.5", "nan", "inf", "-3.4028234663852886e+38"] {
+                let tag = if nodata.is_empty() { String::new() } else { format!("<NODATA>{nodata}</NODATA></ComplexSource>") };
+                let source = |file, dst| {
+                    let s = rect_source("ComplexSource", file, 1, [0, 0, 4, 2], dst);
+                    if tag.is_empty() { s } else { s.replace("</ComplexSource>", &tag) }
+                };
+                for band_nodata in ["", "<NoDataValue>9</NoDataValue>"] {
+                    let sources = source("a.tif", [0, 0, 4, 2]) + &source("b.tif", [2, 1, 4, 2]);
+                    let xml = vrt(6, 3, &[format!("<VRTRasterBand dataType=\"{name}\" band=\"1\">{band_nodata}{sources}</VRTRasterBand>")]);
+                    let a = raster(data_type, [0., 7., 1., 2., 3., 4., 5., 6.]);
+                    let b = raster(data_type, [0., 7., f64::NAN, -5., 300., 0.1, 1.5, f64::from(f32::MIN)]);
+                    let (doc, mut reader) = supplied_reader(&xml, vec![("a.tif", a), ("b.tif", b)]);
+                    for window in [Window::full(6, 3), Window::new(1, 1, 4, 2)] {
+                        let (plain, composited) = plain_and_composited(&mut reader, &doc, window, &[1]);
+                        let bits = |d: &RasterData| d.to_f64_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                        let plain = plain.unwrap_or_else(|| panic!("{name} {nodata:?} is copied plainly"));
+                        assert_eq!(bits(&plain), bits(&composited), "{name} {nodata:?} {band_nodata:?} {window:?}");
+                        skipped += usize::from(window.width == 6 && nodata == "7" && plain.to_f64_vec()[9] == 6.);
+                    }
+                }
+            }
+        }
+        assert_eq!(skipped, 2 * types.len(), "b's 7 leaves a's 6 in every type");
+    }
+
+    /// 64-bit integer bands are left to the composited path, which places them through `f64` as
+    /// every other read of them does, so a value past 2^53 reads the same whatever the window.
+    #[test]
+    fn plain_copies_leave_64_bit_integers_to_the_composited_path() {
+        let big = (1i64 << 53) + 1;
+        let grid = Grid { width: 1, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] };
+        let dataset = crate::ops::build_raster_data(grid, RasterData::I64(vec![big]), 1, None, &Default::default()).unwrap();
+        let xml = vrt(
+            1,
+            1,
+            &[format!(
+                "<VRTRasterBand dataType=\"Int64\" band=\"1\">{}</VRTRasterBand>",
+                rect_source("SimpleSource", "a.tif", 1, [0, 0, 1, 1], [0, 0, 1, 1])
+            )],
+        );
+        let (doc, mut reader) = supplied_reader(&xml, vec![("a.tif", LazyRaster::from(dataset))]);
+        match plain_and_composited(&mut reader, &doc, Window::full(1, 1), &[1]) {
+            (None, RasterData::I64(composited)) => assert_eq!(composited, vec![big - 1]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A read the plain copy cannot make, or not within the composited path's memory, is left to
+    /// the composited path.
+    #[test]
+    fn plain_copies_leave_other_reads_to_the_composited_path() {
+        let simple = |band, dst| rect_source("SimpleSource", "a.tif", band, [0, 0, 4, 4], dst);
+        let band = |i: usize, data_type: &str, extra: &str, sources: &str| {
+            format!("<VRTRasterBand dataType=\"{data_type}\" band=\"{i}\"{extra}>{sources}</VRTRasterBand>")
+        };
+        let whole = simple(1, [0, 0, 4, 4]);
+        let cases = [
+            ("another type than the source's", vec![band(1, "Int32", "", &whole)], vec![1]),
+            ("bands of different types", vec![band(1, "UInt16", "", &whole), band(2, "Byte", "", &whole)], vec![1, 2]),
+            (
+                "a scaled ComplexSource",
+                vec![band(
+                    1,
+                    "UInt16",
+                    "",
+                    &rect_source("ComplexSource", "a.tif", 1, [0, 0, 4, 4], [0, 0, 4, 4])
+                        .replace("</ComplexSource>", "<ScaleRatio>2</ScaleRatio></ComplexSource>"),
+                )],
+                vec![1],
+            ),
+            ("a resampled source", vec![band(1, "UInt16", "", &simple(1, [0, 0, 2, 2]))], vec![1]),
+            (
+                "a source's mask",
+                vec![band(1, "UInt16", "", &whole.replace("</SimpleSource>", "<UseMaskBand>true</UseMaskBand></SimpleSource>"))],
+                vec![1],
+            ),
+            ("a mask band as source", vec![band(1, "UInt16", "", &whole.replace("<SourceBand>1<", "<SourceBand>mask,1<"))], vec![1]),
+            (
+                "a kernel",
+                vec![band(
+                    1,
+                    "UInt16",
+                    "",
+                    &rect_source("KernelFilteredSource", "a.tif", 1, [0, 0, 4, 4], [0, 0, 4, 4]).replace(
+                        "</KernelFilteredSource>",
+                        "<Kernel><Size>3</Size><Coefs>0 0 0 0 1 0 0 0 0</Coefs></Kernel></KernelFilteredSource>",
+                    ),
+                )],
+                vec![1],
+            ),
+            (
+                "a derived band",
+                vec![band(
+                    1,
+                    "UInt16",
+                    " subClass=\"VRTDerivedRasterBand\"",
+                    &format!("<PixelFunctionType>sum</PixelFunctionType>{whole}"),
+                )],
+                vec![1],
+            ),
+        ];
+        for (case, bands, read) in cases {
+            let (source, ..) = numbered_source(4, 4, 1, DataType::U16, 0.);
+            let (doc, mut reader) = supplied_reader(&vrt(4, 4, &bands), vec![("a.tif", source)]);
+            let (plain, _) = plain_and_composited(&mut reader, &doc, Window::full(4, 4), &read);
+            assert!(plain.is_none(), "{case}");
+        }
+
+        // Float64 source bands stacked over a band: three fit within the composited path's Float64
+        // output, band and source arrays, a fourth does not.
+        for (count, copied) in [(3, true), (4, false)] {
+            let sources = (1..=count).map(|b| rect_source("SimpleSource", "a.tif", b, [0, 0, 4, 4], [0, 0, 4, 4])).collect::<String>();
+            let (source, ..) = numbered_source(4, 4, count, DataType::F64, 0.);
+            let (doc, mut reader) = supplied_reader(&vrt(4, 4, &[band(1, "Float64", "", &sources)]), vec![("a.tif", source)]);
+            let (plain, composited) = plain_and_composited(&mut reader, &doc, Window::full(4, 4), &[1]);
+            assert_eq!(plain.is_some(), copied, "{count} stacked sources");
+            assert_eq!(composited.to_f64_vec(), (0..16).map(|i| 1000. * count as f64 + f64::from(i)).collect::<Vec<_>>());
+        }
+
+        // Under an eager source budget, which the composited path keeps by reading each source as
+        // it opens it.
+        let plain =
+            |reader: &mut Reader, doc: &VirtualRaster| reader.read_plain_copies(doc, Window::full(4, 4), &[1], (4, 4), DataType::U16);
+        let (source, ..) = numbered_source(4, 4, 1, DataType::U16, 0.);
+        let (doc, mut reader) = supplied_reader(&vrt(4, 4, &[band(1, "UInt16", "", &whole)]), vec![("a.tif", source)]);
+        assert!(plain(&mut reader, &doc).unwrap().is_some());
+        reader.eager_budget = Some(crate::declared::EagerBudget::new(1 << 30, "TEST_BUDGET"));
+        assert!(plain(&mut reader, &doc).unwrap().is_none());
+
+        // Over more sources than the reader keeps open, which the plain copy would open twice.
+        for (count, copied) in [(CACHED_SOURCES, true), (CACHED_SOURCES + 1, false)] {
+            let names = (0..count).map(|i| format!("{i}.tif")).collect::<Vec<_>>();
+            let sources = names.iter().enumerate().map(|(i, name)| rect_source("SimpleSource", name, 1, [0, 0, 1, 1], [i, 0, 1, 1]));
+            let xml = vrt(count, 1, &[band(1, "UInt16", "", &sources.collect::<String>())]);
+            let tiles = names.iter().map(|name| (name.as_str(), numbered_source(1, 1, 1, DataType::U16, 0.).0)).collect();
+            let (doc, mut reader) = supplied_reader(&xml, tiles);
+            let read = reader.read_plain_copies(&doc, Window::full(count, 1), &[1], (count, 1), DataType::U16).unwrap();
+            assert_eq!(read.is_some(), copied, "{count} sources");
+        }
+
+        // Past the working set.
+        let (source, ..) = numbered_source(4, 4, 1, DataType::U16, 0.);
+        let (doc, mut reader) = supplied_reader(&vrt(4, 4, &[band(1, "UInt16", "", &whole)]), vec![("a.tif", source)]);
+        let _limit = TestWorkingSetLimit::set(40);
+        assert!(plain(&mut reader, &doc).unwrap().is_none());
+    }
+
+    /// A source refusing the plain copy's read of several bands leaves them to the composited
+    /// path, which reads them one at a time.
+    #[test]
+    fn plain_copies_leave_a_refused_read_to_the_composited_path() {
+        struct RefuseSeveralBands(crate::RasterDataset);
+        impl WindowSource for RefuseSeveralBands {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                Vec::new()
+            }
+            fn reads_by_window(&self) -> bool {
+                true
+            }
+            fn read(&mut self, _level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+                if bands.len() > 1 {
+                    return Err(Error::ResourceLimit("several bands".into()));
+                }
+                Ok(crate::cog::cut(&self.0.raster, window, bands))
+            }
+        }
+        let grid = Grid { width: 4, height: 3, geo_transform: [0., 1., 0., 3., 0., -1.] };
+        let values = (0..24).map(f64::from).collect::<Vec<_>>();
+        let dataset = crate::ops::build_raster_data(grid, RasterData::F64(values.clone()), 2, None, &Default::default()).unwrap();
+        let header = crate::ops::raster_header(grid, DataType::F64, 2, None, &Default::default()).unwrap();
+        let source = LazyRaster::from_source(header, Box::new(RefuseSeveralBands(dataset)));
+        let band = |b| {
+            format!(
+                "<VRTRasterBand dataType=\"Float64\" band=\"{b}\">{}</VRTRasterBand>",
+                rect_source("SimpleSource", "a.tif", b, [0, 0, 4, 3], [0, 0, 4, 3])
+            )
+        };
+        let (doc, mut reader) = supplied_reader(&vrt(4, 3, &[band(1), band(2)]), vec![("a.tif", source)]);
+        let (plain, composited) = plain_and_composited(&mut reader, &doc, Window::full(4, 3), &[1, 2]);
+        assert!(plain.is_none());
+        assert_eq!(composited.to_f64_vec(), values);
+    }
+
+    /// Sources whose reads leave caches behind (a PNG's strips) grow what the reader retains while
+    /// the plain copy holds its reads: past the working set it leaves the read to the composited
+    /// path, which checks before each source.
+    #[test]
+    fn plain_copies_count_what_their_reads_retain() {
+        struct Retaining(crate::RasterDataset, usize);
+        impl WindowSource for Retaining {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                Vec::new()
+            }
+            fn reads_by_window(&self) -> bool {
+                true
+            }
+            fn retained_bytes(&self) -> usize {
+                self.1
+            }
+            fn release_retained(&mut self) {
+                self.1 = 0;
+            }
+            fn read(&mut self, _level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+                self.1 += 200;
+                Ok(crate::cog::cut(&self.0.raster, window, bands))
+            }
+        }
+        let tile = || {
+            let grid = Grid { width: 4, height: 3, geo_transform: [0., 1., 0., 3., 0., -1.] };
+            let dataset =
+                crate::ops::build_raster_data(grid, RasterData::F64((0..12).map(f64::from).collect()), 1, None, &Default::default())
+                    .unwrap();
+            let header = crate::ops::raster_header(grid, DataType::F64, 1, None, &Default::default()).unwrap();
+            LazyRaster::from_source(header, Box::new(Retaining(dataset, 0)))
+        };
+        let band = format!(
+            "<VRTRasterBand dataType=\"Float64\" band=\"1\">{}{}</VRTRasterBand>",
+            rect_source("SimpleSource", "a.tif", 1, [0, 0, 4, 3], [0, 0, 4, 3]),
+            rect_source("SimpleSource", "b.tif", 1, [0, 0, 4, 3], [4, 0, 4, 3])
+        );
+        let (doc, mut reader) = supplied_reader(&vrt(8, 3, &[band]), vec![("a.tif", tile()), ("b.tif", tile())]);
+        // The output and the two reads take 192 + 192 bytes; the reads then retain 400 more.
+        let _limit = TestWorkingSetLimit::set(500);
+        let read = reader.read_plain_copies(&doc, Window::full(8, 3), &[1], (8, 3), DataType::F64).unwrap();
+        assert!(read.is_none());
+    }
+
+    #[test]
+    fn cached_batch_hit_falls_back_to_single_band_when_kernel_exceeds_limit() {
+        use std::sync::atomic::Ordering;
+        let (cols, rows) = (64usize, 64usize);
+        let xml = format!(
+            "<VRTDataset rasterXSize=\"{cols}\" rasterYSize=\"{rows}\">\
+             <VRTRasterBand dataType=\"Float64\" band=\"1\">\
+               <SimpleSource><SourceFilename>src.tif</SourceFilename><SourceBand>1</SourceBand>\
+                 <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+                 <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+               </SimpleSource>\
+             </VRTRasterBand>\
+             <VRTRasterBand dataType=\"Float64\" band=\"2\">\
+               <KernelFilteredSource><SourceFilename>src.tif</SourceFilename><SourceBand>2</SourceBand>\
+                 <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+                 <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+                 <Kernel normalized=\"1\"><Size>3</Size><Coefs>1 1 1 1 1 1 1 1 1</Coefs></Kernel>\
+               </KernelFilteredSource>\
+             </VRTRasterBand>\
+             </VRTDataset>"
+        );
+        let dir = tempfile::tempdir().unwrap();
+
+        // Generous limit: Band 1 creates a 2-band batch and Band 2 reuses it.
+        let (src_ok, reads_ok, bands_ok) = counting_f64_source(cols, rows, 2);
+        let mut vrt_ok = VirtualRaster::from_xml(&xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), src_ok)]))
+            .unwrap();
+        let baseline = {
+            let _limit = TestWorkingSetLimit::set(512 * 1024);
+            vrt_ok.read().unwrap()
+        };
+        assert_eq!(reads_ok.load(Ordering::Relaxed), 1);
+        assert_eq!(*bands_ok.lock().unwrap(), vec![vec![1, 2]]);
+
+        // Tight limit (300 KiB): Band 1 admits the 2-band batch (224 KiB), Band 2's 3x3 kernel
+        // would need 320 KiB while the batch is cached, so it discards the batch and completes
+        // via the single-band path (288 KiB).
+        let (src_tight, reads_tight, bands_tight) = counting_f64_source(cols, rows, 2);
+        let mut vrt_tight = VirtualRaster::from_xml(&xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), src_tight)]))
+            .unwrap();
+        let got = {
+            let _limit = TestWorkingSetLimit::set(300 * 1024);
+            vrt_tight.read().unwrap()
+        };
+        assert_eq!(reads_tight.load(Ordering::Relaxed), 2);
+        assert_eq!(*bands_tight.lock().unwrap(), vec![vec![1, 2], vec![2]]);
+        assert_eq!(got.raster.data.to_f64_vec(), baseline.raster.data.to_f64_vec());
+    }
+
+    #[test]
+    fn warped_block_cache_charges_entry_overhead_and_bounds_entry_count() {
+        let mut cache = WarpedBlockCache::default();
+        let total = WARPED_BLOCK_CACHE_MAX_ENTRIES + 64;
+        for i in 0..total {
+            cache.insert_with_limit((i, 0), RasterData::U8(vec![(i % 251) as u8]), WARPED_BLOCK_CACHE_MAX_BYTES);
+        }
+        assert_eq!(cache.entries.len(), WARPED_BLOCK_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.bytes, WARPED_BLOCK_CACHE_MAX_ENTRIES * (1 + WARPED_BLOCK_ENTRY_OVERHEAD));
+        assert!(!cache.entries.contains_key(&(0, 0)), "oldest entries should be evicted");
+        assert!(cache.entries.contains_key(&(total - 1, 0)), "newest entry should remain cached");
+    }
+
+    #[test]
+    fn direct_simple_source_falls_back_to_single_band_on_nested_resource_refusal() {
+        struct MultiBandRefusingSource {
+            dataset: crate::RasterDataset,
+            read_bands: ReadBandsLog,
+        }
+        impl WindowSource for MultiBandRefusingSource {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                Vec::new()
+            }
+            fn reads_by_window(&self) -> bool {
+                true
+            }
+            fn read(&mut self, _level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+                self.read_bands.lock().unwrap().push(bands.to_vec());
+                if bands.len() > 1 {
+                    return Err(Error::ResourceLimit("multi-band read exceeds limit".into()));
+                }
+                Ok(crate::cog::cut(&self.dataset.raster, window, bands))
+            }
+        }
+
+        let (cols, rows) = (16usize, 16usize);
+        let dir = tempfile::tempdir().unwrap();
+        let xml = format!(
+            "<VRTDataset rasterXSize=\"{cols}\" rasterYSize=\"{rows}\">\
+             <VRTRasterBand dataType=\"Float64\" band=\"1\">\
+               <SimpleSource><SourceFilename>src.tif</SourceFilename><SourceBand>1</SourceBand>\
+                 <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+                 <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+               </SimpleSource>\
+             </VRTRasterBand>\
+             <VRTRasterBand dataType=\"Float64\" band=\"2\">\
+               <SimpleSource><SourceFilename>src.tif</SourceFilename><SourceBand>2</SourceBand>\
+                 <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+                 <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+               </SimpleSource>\
+             </VRTRasterBand>\
+             </VRTDataset>"
+        );
+        let data: Vec<f64> = (0..cols * rows * 2).map(|i| i as f64 * 0.5).collect();
+        let grid = Grid { width: cols, height: rows, geo_transform: [0., 1., 0., rows as f64, 0., -1.] };
+        let dataset = crate::ops::build_raster_data(grid, RasterData::F64(data.clone()), 2, None, &Default::default()).unwrap();
+        let header = crate::ops::raster_header(grid, DataType::F64, 2, None, &Default::default()).unwrap();
+        let read_bands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lazy = LazyRaster::from_source(header, Box::new(MultiBandRefusingSource { dataset, read_bands: read_bands.clone() }));
+        let mut vrt = VirtualRaster::from_xml(&xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), lazy)]))
+            .unwrap();
+
+        let got = vrt.read().unwrap();
+        assert_eq!(got.raster.data.to_f64_vec(), data);
+        let log = read_bands.lock().unwrap();
+        assert!(log.first() == Some(&vec![1, 2]), "expected direct 2-band attempt first, got {log:?}");
+        assert!(log.contains(&vec![1]) && log.contains(&vec![2]), "expected single-band fallback reads, got {log:?}");
+    }
+
+    #[test]
+    fn batch_retained_accounting_counts_each_live_plane_once() {
+        use std::sync::atomic::Ordering;
+        let retained = 128 * 1024;
+        let plane = 32 * 1024;
+        let owned_f64 = 64 * 1024;
+        let other_batch = 48 * 1024;
+        let two_band_batch = 2 * plane;
+
+        // Single-band borrowed (no other batches): resampling adds `plane` -> `retained + plane`.
+        let r = retained_bytes_for_source_read(retained, 0, Some(plane), false, plane).unwrap();
+        assert_eq!(r, retained);
+        assert_eq!(r + plane, retained + plane);
+
+        // Single-band with owned transformed buffer: resampling adds `owned_f64` -> `retained + plane + owned_f64`.
+        let r = retained_bytes_for_source_read(retained, 0, Some(plane), true, plane).unwrap();
+        assert_eq!(r, retained + plane);
+        assert_eq!(r + owned_f64, retained + plane + owned_f64);
+
+        // Batch creation (2 planes inserted into `batch.cached_bytes`) with borrowed plane:
+        // resampling adds `plane` -> total = `retained + 2 * plane` (sibling plane included once!).
+        let r_create = retained_bytes_for_source_read(retained, two_band_batch, None, false, plane).unwrap();
+        assert_eq!(r_create, retained + plane);
+        assert_eq!(r_create + plane, retained + two_band_batch);
+
+        // Batch cache hit (2 planes + unrelated cached batch) with borrowed plane:
+        // resampling adds `plane` -> total = `retained + other_batch + 2 * plane` (no double count!).
+        let r_hit = retained_bytes_for_source_read(retained, other_batch + two_band_batch, None, false, plane).unwrap();
+        assert_eq!(r_hit, retained + other_batch + plane);
+        assert_eq!(r_hit + plane, retained + other_batch + two_band_batch);
+
+        // Batch creation / hit with owned transformed buffer (kernel or mask):
+        // all batch planes stay in `cached_batch_bytes` and resampling adds `owned_f64`.
+        let r_owned = retained_bytes_for_source_read(retained, two_band_batch, None, true, plane).unwrap();
+        assert_eq!(r_owned, retained + two_band_batch);
+        assert_eq!(r_owned + owned_f64, retained + two_band_batch + owned_f64);
+
+        // End-to-end 2-band Float64 RMS resampling batches both bands in one read and matches
+        // single-band reads bit-for-bit.
+        let (src_cols, src_rows) = (64usize, 64usize);
+        let (dst_cols, dst_rows) = (32usize, 32usize);
+        let xml = format!(
+            "<VRTDataset rasterXSize=\"{dst_cols}\" rasterYSize=\"{dst_rows}\">\
+             {}</VRTDataset>",
+            (1..=2)
+                .map(|b| format!(
+                    "<VRTRasterBand dataType=\"Float64\" band=\"{b}\">\
+                     <SimpleSource resampling=\"rms\"><SourceFilename>src.tif</SourceFilename><SourceBand>{b}</SourceBand>\
+                     <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{src_cols}\" ySize=\"{src_rows}\"/>\
+                     <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{dst_cols}\" ySize=\"{dst_rows}\"/></SimpleSource></VRTRasterBand>"
+                ))
+                .collect::<String>()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (src_batched, reads, read_bands) = counting_f64_source(src_cols, src_rows, 2);
+        let mut vrt_batched = VirtualRaster::from_xml(&xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), src_batched)]))
+            .unwrap();
+        let batched = vrt_batched.read().unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(*read_bands.lock().unwrap(), vec![vec![1, 2]]);
+
+        let (src_single, _, _) = counting_f64_source(src_cols, src_rows, 2);
+        let mut vrt_single = VirtualRaster::from_xml(&xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), src_single)]))
+            .unwrap();
+        let b1 = vrt_single.read_window(Window::full(dst_cols, dst_rows), &WindowOptions { bands: vec![1], ..Default::default() }).unwrap();
+        let b2 = vrt_single.read_window(Window::full(dst_cols, dst_rows), &WindowOptions { bands: vec![2], ..Default::default() }).unwrap();
+        let mut expected = b1.raster.data.to_f64_vec();
+        expected.extend(b2.raster.data.to_f64_vec());
+        assert_eq!(batched.raster.data.to_f64_vec(), expected);
+    }
+
+    #[test]
+    fn reads_by_window_refuses_local_png_and_jpeg_probes_under_remote_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("valid.png");
+        let jpg_path = dir.path().join("valid.jpg");
+        {
+            let mut encoded = Vec::new();
+            let mut enc = png::Encoder::new(&mut encoded, 8, 8);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&[42u8; 8 * 8 * 3]).unwrap();
+            std::fs::write(&png_path, encoded).unwrap();
+        }
+        {
+            let rgb = crate::drivers::common::make_raster(
+                8,
+                8,
+                3,
+                RasterData::U8(vec![99u8; 8 * 8 * 3]),
+                [0., 1., 0., 8., 0., -1.],
+                Default::default(),
+                None,
+            )
+            .unwrap();
+            crate::drivers::jpeg::write(&rgb, &jpg_path, Some("85"), false, &[]).unwrap();
+        }
+
+        let vrt_for = |source: &str| {
+            format!(
+                "<VRTDataset rasterXSize=\"8\" rasterYSize=\"8\">\
+                 <VRTRasterBand dataType=\"Byte\" band=\"1\">\
+                   <SimpleSource><SourceFilename relativeToVRT=\"0\">{source}</SourceFilename><SourceBand>1</SourceBand>\
+                     <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"8\" ySize=\"8\"/>\
+                     <DstRect xOff=\"0\" yOff=\"0\" xSize=\"8\" ySize=\"8\"/>\
+                   </SimpleSource>\
+                 </VRTRasterBand></VRTDataset>"
+            )
+        };
+
+        let png_str = png_path.to_string_lossy().into_owned();
+        let jpg_str = jpg_path.to_string_lossy().into_owned();
+        let png_file_url = format!("file://{}", png_str.replace('\\', "/"));
+        let jpg_file_url = format!("file://{}", jpg_str.replace('\\', "/"));
+
+        // Local VRTs without a remote policy probe the headers and report window-read support.
+        let local_png = VirtualRaster::from_xml(&vrt_for(&png_str)).unwrap().into_lazy_with_files(dir.path(), HashMap::new()).unwrap();
+        let local_jpg = VirtualRaster::from_xml(&vrt_for(&jpg_str)).unwrap().into_lazy_with_files(dir.path(), HashMap::new()).unwrap();
+        assert!(local_png.reads_by_window());
+        assert!(local_jpg.reads_by_window());
+
+        // Remote VRTs naming local host PNG/JPEG files (raw paths or file:// URLs) must return
+        // false immediately without probing disk headers.
+        let remote_doc = "https://remote.example/scene.vrt";
+        let remote_policy = crate::stac::AssetReadPolicy::for_document(remote_doc).unwrap();
+        for target in [&png_str, &jpg_str, &png_file_url, &jpg_file_url] {
+            let remote_vrt = open_vrt_document(vrt_for(target).into_bytes(), remote_doc, remote_policy.clone(), None).unwrap();
+            assert!(!remote_vrt.reads_by_window(), "remote VRT must not probe local file {target}");
+        }
+
+        // An active remote policy scope denies probing both for VRTs opened inside the scope (even
+        // after the scope ends, via retained provenance) and for local VRTs queried inside it.
+        let policy = crate::stac::AssetReadPolicy::for_tests("https://remote.example/item.json", false);
+        let (scoped_png, scoped_jpg) = {
+            let _scope = policy.enter().unwrap();
+            assert!(!local_png.reads_by_window());
+            assert!(!local_jpg.reads_by_window());
+            let p = VirtualRaster::from_xml(&vrt_for(&png_str)).unwrap().into_lazy_with_files(dir.path(), HashMap::new()).unwrap();
+            let j = VirtualRaster::from_xml(&vrt_for(&jpg_str)).unwrap().into_lazy_with_files(dir.path(), HashMap::new()).unwrap();
+            assert!(!p.reads_by_window());
+            assert!(!j.reads_by_window());
+            (p, j)
+        };
+        assert!(!scoped_png.reads_by_window());
+        assert!(!scoped_jpg.reads_by_window());
+        assert!(local_png.reads_by_window());
+        assert!(local_jpg.reads_by_window());
+    }
+
+    #[test]
+    fn derived_band_working_set_checks_account_for_live_batch_and_clear_to_fit() {
+        use std::sync::atomic::Ordering;
+        let (cols, rows) = (64usize, 64usize);
+        let xml = format!(
+            "<VRTDataset rasterXSize=\"{cols}\" rasterYSize=\"{rows}\">\
+             {}</VRTDataset>",
+            (1..=2)
+                .map(|b| format!(
+                    "<VRTRasterBand dataType=\"Float64\" band=\"{b}\" subClass=\"VRTDerivedRasterBand\">\
+                     <PixelFunctionType>sum</PixelFunctionType>\
+                     <SimpleSource><SourceFilename>src.tif</SourceFilename><SourceBand>{b}</SourceBand>\
+                     <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+                     <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/></SimpleSource></VRTRasterBand>"
+                ))
+                .collect::<String>()
+        );
+        let dir = tempfile::tempdir().unwrap();
+
+        // Generous limit (512 KiB): batch is created on band 1 and reused by band 2.
+        let (src_ok, reads_ok, bands_ok) = counting_f64_source(cols, rows, 2);
+        let mut vrt_ok = VirtualRaster::from_xml(&xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), src_ok)]))
+            .unwrap();
+        let baseline = {
+            let _limit = TestWorkingSetLimit::set(512 * 1024);
+            vrt_ok.read().unwrap()
+        };
+        assert_eq!(reads_ok.load(Ordering::Relaxed), 1);
+        assert_eq!(*bands_ok.lock().unwrap(), vec![vec![1, 2]]);
+
+        // Limit 240 KiB: Band 1's source_values admits the 2-band batch (224 KiB <= 240 KiB),
+        // then the derived-input check sees 192 KiB + 64 KiB batch = 256 KiB > 240 KiB, clears
+        // the batch, rechecks 192 KiB <= 240 KiB, and succeeds; Band 2 then reads band 2 alone.
+        let (src_tight, reads_tight, bands_tight) = counting_f64_source(cols, rows, 2);
+        let mut vrt_tight = VirtualRaster::from_xml(&xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), src_tight)]))
+            .unwrap();
+        let got = {
+            let _limit = TestWorkingSetLimit::set(240 * 1024);
+            vrt_tight.read().unwrap()
+        };
+        assert_eq!(reads_tight.load(Ordering::Relaxed), 2);
+        assert_eq!(*bands_tight.lock().unwrap(), vec![vec![1, 2], vec![2]]);
+        assert_eq!(got.raster.data.to_f64_vec(), baseline.raster.data.to_f64_vec());
+
+        // Limit 180 KiB (< 192 KiB unbatched requirement): still returns ResourceLimit.
+        let (src_too_small, _, _) = counting_f64_source(cols, rows, 2);
+        let mut vrt_too_small = VirtualRaster::from_xml(&xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), src_too_small)]))
+            .unwrap();
+        let err = {
+            let _limit = TestWorkingSetLimit::set(180 * 1024);
+            vrt_too_small.read().unwrap_err()
+        };
+        assert!(matches!(err, Error::ResourceLimit(_)), "expected ResourceLimit, got {err:?}");
+    }
+
+    #[test]
+    fn batch_state_precomputes_groups_once_per_source_window() {
+        use std::sync::atomic::Ordering;
+        let (cols, rows, tiles) = (64usize, 64usize, 32usize);
+        let tile_w = cols / tiles;
+        // Reverse tile order between SrcRect and DstRect so every tile computes a distinct
+        // source area for the full window, while Band 1 and Band 2 of tile `t` share one area.
+        let band_xml = |b: usize| {
+            let sources = (0..tiles)
+                .map(|t| {
+                    let dst_x = t * tile_w;
+                    let src_x = (tiles - 1 - t) * tile_w;
+                    format!(
+                        "<SimpleSource><SourceFilename>src.tif</SourceFilename><SourceBand>{b}</SourceBand>\
+                         <SrcRect xOff=\"{src_x}\" yOff=\"0\" xSize=\"{tile_w}\" ySize=\"{rows}\"/>\
+                         <DstRect xOff=\"{dst_x}\" yOff=\"0\" xSize=\"{tile_w}\" ySize=\"{rows}\"/></SimpleSource>"
+                    )
+                })
+                .collect::<String>();
+            format!("<VRTRasterBand dataType=\"Float64\" band=\"{b}\">{sources}</VRTRasterBand>")
+        };
+        let xml = format!("<VRTDataset rasterXSize=\"{cols}\" rasterYSize=\"{rows}\">{}{}</VRTDataset>", band_xml(1), band_xml(2));
+        let dir = tempfile::tempdir().unwrap();
+        let (src, reads, read_bands) = counting_f64_source(cols, rows, 2);
+
+        // Verify BatchState plans all 32 groups in a single pass and empties `siblings`.
+        let doc = VirtualRaster::from_xml(&xml).unwrap();
+        let elements: Vec<_> = doc.root.children.iter().filter(|e| e.name == "VRTRasterBand").collect();
+        let reader = Reader {
+            allow_unmapped: false,
+            asset_policy: None,
+            description: std::sync::Arc::new(doc.clone()),
+            mask: None,
+            base: String::new(),
+            sources: HashMap::from([("src.tif".to_string(), src)]),
+            cached: HashMap::new(),
+            lru: Default::default(),
+            levels: Default::default(),
+            eager_budget: None,
+            held: HashMap::new(),
+            warped_blocks: WarpedBlockCache::default(),
+            parsed_warp: None,
+        };
+        let mut batch = BatchState::new(&reader, &doc, &[1, 2], &elements, Window::full(cols, rows), (cols, rows));
+        let source_key = reader.source_key("src.tif", false);
+        assert_eq!(batch.siblings.get(&source_key).map(Vec::len), Some(tiles * 2));
+        let src_ref = reader.sources.get("src.tif").unwrap();
+        batch.prepare_source(&source_key, (cols, rows), &[], src_ref);
+        assert!(!batch.siblings.contains_key(&source_key), "prepare_source must consume siblings once");
+        assert_eq!(batch.groups.len(), tiles, "each distinct tile area forms one 2-band group");
+        assert!(batch.groups.values().all(|g| g.remaining_bands.iter().copied().collect::<Vec<_>>() == vec![1, 2]));
+        // Subsequent prepare_source calls are O(1) no-ops.
+        batch.prepare_source(&source_key, (cols, rows), &[], src_ref);
+        assert_eq!(batch.groups.len(), tiles);
+
+        // End-to-end read batches each distinct tile across bands 1 and 2 (32 reads instead of 64).
+        let mut vrt = LazyRaster::from_source(
+            crate::ops::raster_header(
+                Grid { width: cols, height: rows, geo_transform: [0., 1., 0., rows as f64, 0., -1.] },
+                DataType::F64,
+                2,
+                None,
+                &Default::default(),
+            )
+            .unwrap(),
+            Box::new(reader),
+        );
+        let got = vrt.read().unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), tiles);
+        assert!(read_bands.lock().unwrap().iter().all(|b| b == &[1, 2]));
+
+        let (src_ref2, _, _) = counting_f64_source(cols, rows, 2);
+        let mut vrt_ref = VirtualRaster::from_xml(&xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), src_ref2)]))
+            .unwrap();
+        let b1 = vrt_ref.read_window(Window::full(cols, rows), &WindowOptions { bands: vec![1], ..Default::default() }).unwrap();
+        let b2 = vrt_ref.read_window(Window::full(cols, rows), &WindowOptions { bands: vec![2], ..Default::default() }).unwrap();
+        let mut expected = b1.raster.data.to_f64_vec();
+        expected.extend(b2.raster.data.to_f64_vec());
+        assert_eq!(got.raster.data.to_f64_vec(), expected);
+    }
+
+    #[test]
+    fn speculative_batch_resource_refusal_retries_single_band() {
+        use std::sync::atomic::Ordering;
+        let (inner_w, inner_h) = (64usize, 64usize);
+        let (outer_w, outer_h) = (32usize, 32usize);
+        // Scaled sources keep the inner VRT off the direct and plain-copy paths, on the composited
+        // one whose working set the limits below are set against.
+        let inner_xml = format!(
+            "<VRTDataset rasterXSize=\"{inner_w}\" rasterYSize=\"{inner_h}\">{}</VRTDataset>",
+            (1..=2)
+                .map(|b| format!(
+                    "<VRTRasterBand dataType=\"Float64\" band=\"{b}\">\
+                     <ComplexSource><SourceFilename>leaf.tif</SourceFilename><SourceBand>{b}</SourceBand>\
+                     <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{inner_w}\" ySize=\"{inner_h}\"/>\
+                     <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{inner_w}\" ySize=\"{inner_h}\"/><ScaleRatio>1</ScaleRatio></ComplexSource></VRTRasterBand>"
+                ))
+                .collect::<String>()
+        );
+        let outer_xml = format!(
+            "<VRTDataset rasterXSize=\"{outer_w}\" rasterYSize=\"{outer_h}\">{}</VRTDataset>",
+            (1..=2)
+                .map(|b| format!(
+                    "<VRTRasterBand dataType=\"Float64\" band=\"{b}\">\
+                     <SimpleSource><SourceFilename>inner.vrt</SourceFilename><SourceBand>{b}</SourceBand>\
+                     <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{inner_w}\" ySize=\"{inner_h}\"/>\
+                     <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{outer_w}\" ySize=\"{outer_h}\"/></SimpleSource></VRTRasterBand>"
+                ))
+                .collect::<String>()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let make_nested = || {
+            let (leaf, reads, bands) = counting_f64_source(inner_w, inner_h, 2);
+            let inner = VirtualRaster::from_xml(&inner_xml)
+                .unwrap()
+                .into_lazy_with_files(dir.path(), HashMap::from([("leaf.tif".to_string(), leaf)]))
+                .unwrap();
+            let outer = VirtualRaster::from_xml(&outer_xml)
+                .unwrap()
+                .into_lazy_with_files(dir.path(), HashMap::from([("inner.vrt".to_string(), inner)]))
+                .unwrap();
+            (outer, reads, bands)
+        };
+
+        // Generous limit: outer batches [1, 2] and inner satisfies it in one 2-band leaf read.
+        let (mut outer_ok, reads_ok, bands_ok) = make_nested();
+        let baseline = {
+            let _limit = TestWorkingSetLimit::set(512 * 1024);
+            outer_ok.read().unwrap()
+        };
+        assert_eq!(reads_ok.load(Ordering::Relaxed), 1);
+        assert_eq!(*bands_ok.lock().unwrap(), vec![vec![1, 2]]);
+
+        // At 176 KiB the inner 64x64 2-band Float64 VRT rejects a 2-band read with ResourceLimit
+        // while each single band fits on its own.
+        let (leaf_probe, _, _) = counting_f64_source(inner_w, inner_h, 2);
+        let mut inner_probe = VirtualRaster::from_xml(&inner_xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("leaf.tif".to_string(), leaf_probe)]))
+            .unwrap();
+        {
+            let _limit = TestWorkingSetLimit::set(176 * 1024);
+            let err = inner_probe
+                .read_window(Window::full(inner_w, inner_h), &WindowOptions { bands: vec![1, 2], ..Default::default() })
+                .unwrap_err();
+            assert!(err.is_resource_refusal(), "expected resource refusal on inner 2-band read, got {err:?}");
+            inner_probe.read_window(Window::full(inner_w, inner_h), &WindowOptions { bands: vec![1], ..Default::default() }).unwrap();
+            inner_probe.read_window(Window::full(inner_w, inner_h), &WindowOptions { bands: vec![2], ..Default::default() }).unwrap();
+        }
+
+        // Outer admits the 2-band batch at ~104 KiB <= 176 KiB, gets ResourceLimit from the inner
+        // 2-band read, treats it as a batch miss, and falls back to single-band reads that match
+        // the baseline pixel-for-pixel.
+        let (mut outer_tight, reads_tight, bands_tight) = make_nested();
+        let got = {
+            let _limit = TestWorkingSetLimit::set(176 * 1024);
+            outer_tight.read().unwrap()
+        };
+        assert_eq!(reads_tight.load(Ordering::Relaxed), 2);
+        assert_eq!(*bands_tight.lock().unwrap(), vec![vec![1], vec![2]]);
+        assert_eq!(got.raster.data.to_f64_vec(), baseline.raster.data.to_f64_vec());
+
+        // When the single-band retry also fails with ResourceLimit, that error propagates.
+        let (mut outer_too_tight, _, _) = make_nested();
+        let err = {
+            let _limit = TestWorkingSetLimit::set(112 * 1024);
+            outer_too_tight.read().unwrap_err()
+        };
+        assert!(err.is_resource_refusal(), "expected single-band ResourceLimit to propagate, got {err:?}");
+
+        // Non-resource-refusal errors from the speculative multi-band read propagate immediately
+        // without falling back to a single-band retry.
+        struct FailMultiBand {
+            reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl WindowSource for FailMultiBand {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                Vec::new()
+            }
+            fn reads_by_window(&self) -> bool {
+                true
+            }
+            fn read(&mut self, _level: usize, _window: Window, bands: &[usize]) -> Result<RasterData> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                if bands.len() > 1 {
+                    return Err(Error::InvalidData("corrupt multi-band block".into()));
+                }
+                Ok(RasterData::F64(vec![0.0; 64 * 64]))
+            }
+        }
+        let fail_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_header = crate::ops::raster_header(
+            Grid { width: inner_w, height: inner_h, geo_transform: [0., 1., 0., inner_h as f64, 0., -1.] },
+            DataType::F64,
+            2,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        let fail_src = LazyRaster::from_source(fail_header, Box::new(FailMultiBand { reads: fail_reads.clone() }));
+        let mut outer_fail = VirtualRaster::from_xml(&outer_xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("inner.vrt".to_string(), fail_src)]))
+            .unwrap();
+        let err = outer_fail.read().unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "expected InvalidData to propagate immediately, got {err:?}");
+        assert_eq!(fail_reads.load(Ordering::Relaxed), 1, "non-resource error must not trigger single-band retry");
+    }
+
+    #[test]
+    fn batch_group_tracks_distinct_remaining_bands_in_order() {
+        let key = BatchKey {
+            supplied: true,
+            path: "src.tif".into(),
+            overview: None,
+            area: (0, 0, 8, 8),
+            data_type: std::mem::discriminant(&DataType::F64),
+        };
+        let mut batch = BatchState {
+            full: (8, 8),
+            level: (8, 8),
+            window: Window::full(8, 8),
+            siblings: HashMap::new(),
+            groups: HashMap::from([(
+                key.clone(),
+                BatchGroup {
+                    remaining_bands: std::collections::VecDeque::from([2, 1, 2, 3]),
+                    remaining_counts: HashMap::from([(1, 1), (2, 2), (3, 1)]),
+                },
+            )]),
+            cached: HashMap::new(),
+            cached_bytes: 0,
+        };
+
+        assert_eq!(batch.planned_batch_summary(&key, 2), Some((3, 4)));
+        assert_eq!(batch.planned_batch_summary(&key, 4), None);
+        assert_eq!(batch.planned_batch_bands(&key), vec![2, 1, 3]);
+
+        // Consuming the first occurrence of band 2 keeps band 2 in remaining_counts (count = 1),
+        // while shifting the ordered deduplicated list to [1, 2, 3].
+        batch.consume_planned(&key, 2);
+        assert_eq!(batch.planned_batch_summary(&key, 1), Some((3, 3)));
+        assert_eq!(batch.planned_batch_bands(&key), vec![1, 2, 3]);
+
+        // Consuming band 1 drops distinct count from 3 to 2.
+        batch.consume_planned(&key, 1);
+        assert_eq!(batch.planned_batch_summary(&key, 1), None);
+        assert_eq!(batch.planned_batch_summary(&key, 2), Some((2, 2)));
+        assert_eq!(batch.planned_batch_bands(&key), vec![2, 3]);
+
+        // Consuming the last occurrence of band 2 leaves only 1 remaining use -> no batch.
+        batch.consume_planned(&key, 2);
+        assert_eq!(batch.planned_batch_summary(&key, 3), None);
+
+        batch.consume_planned(&key, 3);
+        assert!(!batch.groups.contains_key(&key));
+    }
+
     #[test]
     fn source_cache_uses_resolved_references_and_lru() {
         let dir = tempfile::tempdir().unwrap();
@@ -2011,6 +5215,7 @@ mod tests {
                 .unwrap();
         let mut reader = Reader {
             allow_unmapped: true,
+            asset_policy: None,
             description: std::sync::Arc::new(document),
             mask: None,
             base: base.clone(),
@@ -2018,6 +5223,10 @@ mod tests {
             cached: HashMap::new(),
             lru: Default::default(),
             levels: Default::default(),
+            eager_budget: None,
+            held: HashMap::new(),
+            warped_blocks: WarpedBlockCache::default(),
+            parsed_warp: None,
         };
         for index in 0..33 {
             std::fs::write(dir.path().join(format!("{index}.asc")), "ncols 1\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n7\n").unwrap();
@@ -2292,6 +5501,288 @@ mod tests {
 
     fn level(raster: &mut LazyRaster, overview: Option<usize>, window: Window) -> Vec<f64> {
         raster.read_window(window, &WindowOptions { bands: vec![1], overview }).unwrap().raster.data.to_f64_vec()
+    }
+
+    /// Reference: band RasterIO on the #1386 fixture in GDAL 3.13.2.
+    #[test]
+    fn resampled_vrt_uses_source_nodata_without_declaring_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("finite.tif");
+        let nodata = -9999.;
+        let grid = Grid { width: 97, height: 83, geo_transform: [140., 0.01, 0., -30., 0., -0.01] };
+        let pixels = (0..97 * 83).map(|i| if i / 97 < 7 && i % 97 < 11 { nodata } else { (i as f64 / 17.).sin() * 100. }).collect();
+        let ds = crate::ops::build_raster(grid, vec![pixels], DataType::F32, Some(nodata), &Default::default(), crate::ops::convert_value)
+            .unwrap();
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
+        for (tag, extra) in [("SimpleSource", ""), ("ComplexSource", ""), ("ComplexSource", "<UseMaskBand>true</UseMaskBand>")] {
+            let xml = format!(
+                "<VRTDataset rasterXSize=\"97\" rasterYSize=\"83\"><GeoTransform>140,0.01,0,-30,0,-0.01</GeoTransform><VRTRasterBand dataType=\"Float32\">\
+                 <{tag}><SourceFilename>{}</SourceFilename><SourceBand>1</SourceBand>{extra}</{tag}></VRTRasterBand></VRTDataset>",
+                path.display()
+            );
+            let mut vrt = open(&xml);
+            for (resampling, expected) in [
+                (Resampling::Average, [18.972517f32, -26.613281, -1.0262789, 19.842974]),
+                (Resampling::Rms, [60.052414, 67.680595, 77.75731, 72.3356]),
+                (Resampling::Mode, [60.284237, 64.87056, 99.55885, 69.681595]),
+                (Resampling::Bilinear, [-19.71249, -18.50425, -1.7108089, 5.8429847]),
+                (Resampling::Cubic, [-22.98734, -19.03496, -0.97358817, 5.529083]),
+                (Resampling::CubicSpline, [-9.701066, -6.7617493, -1.7608149, 0.15464005]),
+                (Resampling::Lanczos, [-19.798922, -14.076563, 2.0010724, 3.1933067]),
+            ] {
+                let opts = ResampledReadOptions {
+                    bands: vec![1],
+                    window: Some((0., 0., 24., 16.)),
+                    size: (2, 2),
+                    resampling,
+                    ..Default::default()
+                };
+                let (read, masks) = vrt.read_resampled_with_masks(&opts).unwrap();
+                assert_eq!(read.raster.data.to_f64_vec(), expected.map(f64::from), "{tag} {extra} {resampling:?}");
+                assert_eq!(read.band_nodata(1), None);
+                assert_eq!(read.geo_transform(), [140., 0.12, 0., -30., 0., -0.08]);
+                assert_eq!(masks, [255; 4]);
+            }
+            let mut opts = ResampledReadOptions {
+                window: Some((0., 0., 8., 4.)),
+                size: (2, 2),
+                resampling: Resampling::Average,
+                ..Default::default()
+            };
+            let fill = if extra.is_empty() { nodata } else { 0. };
+            assert_eq!(vrt.read_resampled(&opts).unwrap().raster.data.to_f64_vec(), [fill; 4]);
+            opts.resampling = Resampling::Nearest;
+            assert_eq!(vrt.read_resampled(&opts).unwrap().raster.data.to_f64_vec(), [nodata; 4]);
+            opts.resampling = Resampling::Average;
+            opts.size = (8, 4);
+            assert_eq!(vrt.read_resampled(&opts).unwrap().raster.data.to_f64_vec(), [nodata; 32]);
+        }
+    }
+
+    /// GDAL 3.13.2 forwards to each overview when one is available. Without overviews it
+    /// composites the masked sources first and includes the resulting zero background.
+    #[test]
+    fn resampled_mosaic_honors_different_source_nodata() {
+        let dir = tempfile::tempdir().unwrap();
+        for with_overviews in [false, true] {
+            let mut sources = String::new();
+            for (i, (value, nodata)) in [(10., -99.), (20., -999.)].into_iter().enumerate() {
+                let path = dir.path().join(format!("{with_overviews}-{i}.tif"));
+                let grid = Grid { width: 16, height: 16, geo_transform: [0., 1., 0., 16., 0., -1.] };
+                let pixels =
+                    (0..256).map(|j| if (j / 16 < 4 && j % 16 < 4) || (j / 16 < 8 && j % 16 == 0) { nodata } else { value }).collect();
+                let ds = crate::ops::build_raster(
+                    grid,
+                    vec![pixels],
+                    DataType::F32,
+                    Some(nodata),
+                    &Default::default(),
+                    crate::ops::convert_value,
+                )
+                .unwrap();
+                let opts = crate::RasterWriteOptions {
+                    overviews: if with_overviews { vec![2] } else { vec![] },
+                    overview_resampling: Some("average".into()),
+                    ..Default::default()
+                };
+                crate::write_raster_dataset(&ds, path.to_str().unwrap(), &opts).unwrap();
+                sources += &placed_source(&path, [0, 0, 16, 16], [i * 16, 0, 16, 16], "")
+                    .replace("<SimpleSource>", "<ComplexSource><UseMaskBand>true</UseMaskBand>")
+                    .replace("</SimpleSource>", "</ComplexSource>");
+            }
+            let xml = format!(
+                "<VRTDataset rasterXSize=\"32\" rasterYSize=\"16\"><VRTRasterBand dataType=\"Float32\">{sources}</VRTRasterBand></VRTDataset>"
+            );
+            let mut vrt = open(&xml);
+            let opts = ResampledReadOptions { size: (8, 4), resampling: Resampling::Average, ..Default::default() };
+            let data = vrt.read_resampled(&opts).unwrap().raster.data.to_f64_vec();
+            let (lower_first, lower_second) = if with_overviews { (10., 20.) } else { (7.5, 15.) };
+            assert_eq!(&data[..16], &[0., 10., 10., 10., 0., 20., 20., 20., lower_first, 10., 10., 10., lower_second, 20., 20., 20.]);
+            assert_eq!(&data[16..], &[10., 10., 10., 10., 20., 20., 20., 20.].repeat(2));
+        }
+    }
+
+    /// Reference: GDAL 3.13.2 keeps fractional source averages for a floating output or scaling.
+    #[test]
+    fn resampled_complex_source_scales_before_rounding() {
+        let grid = Grid { width: 4, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] };
+        let raster = crate::ops::build_raster(
+            grid,
+            vec![vec![0., 1., 2., 3., 0., 1., 2., 3.]],
+            DataType::I16,
+            None,
+            &Default::default(),
+            crate::ops::convert_value,
+        )
+        .unwrap();
+        for (tag, dtype, extra, expected) in
+            [("SimpleSource", "Float32", "", [0.5, 2.5]), ("ComplexSource", "Int16", "<ScaleRatio>3</ScaleRatio>", [2., 8.])]
+        {
+            let xml = format!(
+                "<VRTDataset rasterXSize=\"4\" rasterYSize=\"2\"><VRTRasterBand dataType=\"{dtype}\">{}</VRTRasterBand></VRTDataset>",
+                source(tag, extra)
+            );
+            let mut vrt = VirtualRaster::from_xml(&xml)
+                .unwrap()
+                .into_lazy(Path::new(""), HashMap::from([("source.tif".into(), LazyRaster::from(raster.clone()))]))
+                .unwrap();
+            let opts = ResampledReadOptions { size: (2, 1), resampling: Resampling::Average, ..Default::default() };
+            assert_eq!(vrt.read_resampled(&opts).unwrap().raster.data.to_f64_vec(), expected);
+        }
+    }
+
+    /// Reference: GDAL 3.13.2 forwards the requested floating buffer type through nested VRTs.
+    #[test]
+    fn resampled_nested_vrt_preserves_fractional_working_samples() {
+        let grid = Grid { width: 4, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] };
+        let raster = crate::ops::build_raster(
+            grid,
+            vec![vec![0., 1., 2., 3., 0., 1., 2., 3.]],
+            DataType::I16,
+            None,
+            &Default::default(),
+            crate::ops::convert_value,
+        )
+        .unwrap();
+        let options = ResampledReadOptions { size: (2, 1), resampling: Resampling::Average, ..Default::default() };
+        for shared in [false, true] {
+            for (name, dtype) in [("Float32", DataType::F32), ("Float64", DataType::F64)] {
+                let xml = format!(
+                    "<VRTDataset rasterXSize=\"4\" rasterYSize=\"2\"><VRTRasterBand dataType=\"Int16\">{}</VRTRasterBand></VRTDataset>",
+                    source("SimpleSource", "")
+                );
+                let mut inner = VirtualRaster::from_xml(&xml)
+                    .unwrap()
+                    .into_lazy(Path::new(""), HashMap::from([("source.tif".into(), LazyRaster::from(raster.clone()))]))
+                    .unwrap();
+                assert_eq!(inner.read_resampled(&options).unwrap().raster.data.to_f64_vec(), [1., 3.]);
+                let inner = if shared { inner.shared() } else { inner };
+                let xml = format!(
+                    "<VRTDataset rasterXSize=\"4\" rasterYSize=\"2\"><VRTRasterBand dataType=\"{name}\">{}</VRTRasterBand></VRTDataset>",
+                    source("SimpleSource", "").replace("source.tif", "inner.vrt")
+                );
+                let mut outer =
+                    VirtualRaster::from_xml(&xml).unwrap().into_lazy(Path::new(""), HashMap::from([("inner.vrt".into(), inner)])).unwrap();
+                let result = outer.read_resampled(&options).unwrap();
+                assert_eq!(result.raster.data.data_type(), dtype);
+                assert_eq!(result.raster.data.to_f64_vec(), [0.5, 2.5], "{name}, shared={shared}");
+            }
+        }
+    }
+
+    /// Reference: GDAL 3.13.2 retains declared-band range and ComplexSource conversions when
+    /// an outer VRT requests floating samples from an inner band.
+    #[test]
+    fn resampled_nested_vrt_retains_declared_band_conversions() {
+        let grid = Grid { width: 4, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] };
+        for (source_type, inner_type, outer_type, tag, extra, row, expected) in [
+            (DataType::I32, "Int16", "Float32", "SimpleSource", "", [40000.; 4], [32767.; 2]),
+            (DataType::I16, "Int16", "Float32", "ComplexSource", "<ScaleRatio>3</ScaleRatio>", [0., 1., 2., 3.], [2., 8.]),
+            (DataType::I16, "Int16", "Float32", "ComplexSource", "<NODATA>-99</NODATA>", [0., 1., 2., 3.], [0.5, 2.5]),
+            (
+                DataType::I16,
+                "Int16",
+                "Float32",
+                "ComplexSource",
+                "<NODATA>-99</NODATA><ScaleOffset>0</ScaleOffset>",
+                [0., 1., 2., 3.],
+                [1., 3.],
+            ),
+            (
+                DataType::I16,
+                "Int16",
+                "Float32",
+                "ComplexSource",
+                "<NODATA>-99</NODATA><ScaleRatio>1</ScaleRatio>",
+                [0., 1., 2., 3.],
+                [1., 3.],
+            ),
+            (DataType::I16, "Int16", "Float32", "ComplexSource", "<UseMaskBand>true</UseMaskBand>", [0., 1., 2., 3.], [1., 3.]),
+            (DataType::I16, "Int16", "Float32", "ComplexSource", "", [0., 1., 2., 3.], [1., 3.]),
+            (DataType::I32, "Float32", "Float64", "SimpleSource", "", [16777217.; 4], [16777217.; 2]),
+            (DataType::I32, "Float32", "Float64", "ComplexSource", "", [16777217.; 4], [16777216.; 2]),
+        ] {
+            let raster =
+                crate::ops::build_raster(grid, vec![row.repeat(2)], source_type, None, &Default::default(), crate::ops::convert_value)
+                    .unwrap();
+            let xml = format!(
+                "<VRTDataset rasterXSize=\"4\" rasterYSize=\"2\"><VRTRasterBand dataType=\"{inner_type}\">{}</VRTRasterBand></VRTDataset>",
+                source(tag, extra)
+            );
+            let inner = VirtualRaster::from_xml(&xml)
+                .unwrap()
+                .into_lazy(Path::new(""), HashMap::from([("source.tif".into(), LazyRaster::from(raster))]))
+                .unwrap();
+            let xml = format!(
+                "<VRTDataset rasterXSize=\"4\" rasterYSize=\"2\"><VRTRasterBand dataType=\"{outer_type}\">{}</VRTRasterBand></VRTDataset>",
+                source("SimpleSource", "").replace("source.tif", "inner.vrt")
+            );
+            let mut outer =
+                VirtualRaster::from_xml(&xml).unwrap().into_lazy(Path::new(""), HashMap::from([("inner.vrt".into(), inner)])).unwrap();
+            let options = ResampledReadOptions { size: (2, 1), resampling: Resampling::Average, ..Default::default() };
+            assert_eq!(outer.read_resampled(&options).unwrap().raster.data.to_f64_vec(), expected, "{tag}, {extra}, {inner_type}");
+        }
+    }
+
+    /// Reference: GDAL 3.13.2 keeps native kernel precision before converting VRT buffers.
+    #[test]
+    fn resampled_vrt_preserves_native_kernel_precision() {
+        let third = f64::from(1.0_f32 / 3.0);
+        for (source_type, output_type, tag, extra, row, expected) in [
+            (DataType::U8, "Float64", "SimpleSource", "", vec![0., 1., 0.], 0.),
+            (DataType::U16, "Float64", "SimpleSource", "", vec![0., 1., 0.], 0.),
+            (DataType::I16, "Float64", "SimpleSource", "", vec![0., 1., 0.], third),
+            (DataType::I16, "Float64", "ComplexSource", "<ScaleRatio>0.1</ScaleRatio>", vec![0., 1., 0.], third * 0.1),
+            (DataType::I32, "Float32", "SimpleSource", "", vec![16777217., 16777218.], 16777218.),
+            (DataType::I32, "Float32", "ComplexSource", "", vec![16777217., 16777218.], 16777218.),
+        ] {
+            let width = row.len();
+            let grid = Grid { width, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] };
+            let raster =
+                crate::ops::build_raster(grid, vec![row], source_type, None, &Default::default(), crate::ops::convert_value).unwrap();
+            let xml = format!(
+                "<VRTDataset rasterXSize=\"{width}\" rasterYSize=\"1\"><VRTRasterBand dataType=\"{output_type}\">{}</VRTRasterBand></VRTDataset>",
+                source(tag, extra)
+            );
+            let mut vrt = VirtualRaster::from_xml(&xml)
+                .unwrap()
+                .into_lazy(Path::new(""), HashMap::from([("source.tif".into(), LazyRaster::from(raster))]))
+                .unwrap();
+            let options = ResampledReadOptions { size: (1, 1), resampling: Resampling::Average, ..Default::default() };
+            assert_eq!(vrt.read_resampled(&options).unwrap().raster.data.to_f64_vec(), [expected], "{tag}, {source_type:?}, {extra}");
+        }
+    }
+
+    /// Reference: GDAL 3.13.2 resamples a derived Float32 band at its native precision before
+    /// supplying a Float64 buffer to an outer ComplexSource.
+    #[test]
+    fn resampled_derived_source_preserves_native_float_kernel_precision() {
+        let grid = Grid { width: 2, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] };
+        let raster = crate::ops::build_raster(
+            grid,
+            vec![vec![16777216., 16777218., 16777216., 16777218.]],
+            DataType::F32,
+            None,
+            &Default::default(),
+            crate::ops::convert_value,
+        )
+        .unwrap();
+        let xml = format!(
+            "<VRTDataset rasterXSize=\"2\" rasterYSize=\"2\"><VRTRasterBand dataType=\"Float32\" subClass=\"VRTDerivedRasterBand\"><PixelFunctionType>sum</PixelFunctionType>{}</VRTRasterBand></VRTDataset>",
+            source("SimpleSource", "")
+        );
+        let inner = VirtualRaster::from_xml(&xml)
+            .unwrap()
+            .into_lazy(Path::new(""), HashMap::from([("source.tif".into(), LazyRaster::from(raster))]))
+            .unwrap();
+        let xml = format!(
+            "<VRTDataset rasterXSize=\"2\" rasterYSize=\"2\"><VRTRasterBand dataType=\"Float64\">{}</VRTRasterBand></VRTDataset>",
+            source("ComplexSource", "<ScaleOffset>-16777216</ScaleOffset>").replace("source.tif", "inner.vrt")
+        );
+        let mut outer =
+            VirtualRaster::from_xml(&xml).unwrap().into_lazy(Path::new(""), HashMap::from([("inner.vrt".into(), inner)])).unwrap();
+        let options = ResampledReadOptions { size: (1, 1), resampling: Resampling::Average, ..Default::default() };
+        assert_eq!(outer.read_resampled(&options).unwrap().raster.data.to_f64_vec(), [0.]);
     }
 
     /// A VRT that maps a source one for one has the source's overviews, and reads each from the
@@ -2689,6 +6180,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn resampled_vrt_reads_only_the_intersecting_source_overview() {
+        let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let grid = Grid { width: 64, height: 64, geo_transform: [0., 1., 0., 64., 0., -1.] };
+        let header = crate::ops::raster_header(grid, DataType::F64, 1, None, &Default::default()).unwrap();
+        let source = LazyRaster::from_source(header, Box::new(Counted { name: 2, overviews: vec![(32, 32)], reads: reads.clone() }));
+        let xml = mosaic(128, 64, &[(Path::new("missing.tif"), 0, 0, 64, 64), (Path::new("counted.tif"), 64, 0, 64, 64)], "");
+        let mut vrt = VirtualRaster::from_xml(&xml)
+            .unwrap()
+            .into_lazy_with_files(Path::new(""), HashMap::from([("counted.tif".into(), source)]))
+            .unwrap();
+        let mut opts =
+            ResampledReadOptions { window: Some((64., 0., 32., 32.)), size: (8, 8), resampling: Resampling::Average, ..Default::default() };
+        assert_eq!(vrt.read_resampled(&opts).unwrap().raster.data.to_f64_vec(), vec![21.; 64]);
+        assert_eq!(*reads.lock().unwrap(), vec![(2, 1, Window::new(0, 0, 17, 17))]);
+        reads.lock().unwrap().clear();
+        opts.overview = OverviewSelection::None;
+        assert_eq!(vrt.read_resampled(&opts).unwrap().raster.data.to_f64_vec(), vec![20.; 64]);
+        assert_eq!(*reads.lock().unwrap(), vec![(2, 0, Window::new(0, 0, 33, 33))]);
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn resampled_vrt_does_not_fetch_disjoint_remote_tiles() {
+        let grid = Grid { width: 512, height: 512, geo_transform: [0., 1., 0., 512., 0., -1.] };
+        let raster =
+            crate::ops::build_raster(grid, vec![vec![7.; 512 * 512]], DataType::F32, None, &Default::default(), crate::ops::convert_value)
+                .unwrap();
+        let opts = crate::RasterWriteOptions { tile_size: Some(64), overviews: vec![2], ..Default::default() };
+        let bytes = crate::memory::write_raster_bytes(&raster, "source.tif", &opts).unwrap();
+        let len = bytes.len();
+        let (disjoint, disjoint_requests) = crate::http::test_server(bytes.clone());
+        let (intersecting, requests) = crate::http::test_server(bytes);
+        let first = format!("{disjoint}/source.tif");
+        let second = format!("{intersecting}/source.tif");
+        let xml = mosaic(1024, 512, &[(Path::new(&first), 0, 0, 512, 512), (Path::new(&second), 512, 0, 512, 512)], "");
+        let mut vrt = open(&xml);
+        let read = ResampledReadOptions {
+            window: Some((512., 0., 64., 64.)),
+            size: (16, 16),
+            resampling: Resampling::Average,
+            ..Default::default()
+        };
+        assert_eq!(vrt.read_resampled(&read).unwrap().raster.data.to_f64_vec(), vec![7.; 256]);
+        assert!(disjoint_requests.lock().unwrap().is_empty());
+        let transferred: usize = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|range| {
+                let (start, end) = range.as_deref().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                (end.parse::<usize>().unwrap() + 1).min(len) - start.parse::<usize>().unwrap()
+            })
+            .sum();
+        assert!(transferred > 0 && transferred < len, "transferred {transferred} of {len} bytes");
+    }
+
     /// A source without the level of a VRT's overview is read from its nearest finer level: of
     /// its overviews of a half and a quarter, the quarter for the VRT's eighth. A source whose
     /// only overview is coarser than the level is read at full resolution.
@@ -2874,6 +6422,7 @@ mod tests {
             let document = VirtualRaster::warped(path.to_str().unwrap(), &options).unwrap();
             let reader = Reader {
                 allow_unmapped: true,
+                asset_policy: None,
                 description: std::sync::Arc::new(document.clone()),
                 mask: None,
                 base: String::new(),
@@ -2881,6 +6430,10 @@ mod tests {
                 cached: HashMap::new(),
                 lru: Default::default(),
                 levels: Default::default(),
+                eager_budget: None,
+                held: HashMap::new(),
+                warped_blocks: WarpedBlockCache::default(),
+                parsed_warp: None,
             };
             let parsed = reader.parse_warp().unwrap();
             assert_eq!(parsed.source_overview, expected_level);
@@ -2905,6 +6458,7 @@ mod tests {
                     let text = document.to_xml().replace(token, &format!("{invalid_level}</OOI>"));
                     let reader = Reader {
                         allow_unmapped: true,
+                        asset_policy: None,
                         description: std::sync::Arc::new(VirtualRaster::from_xml(&text).unwrap()),
                         mask: None,
                         base: String::new(),
@@ -2912,6 +6466,10 @@ mod tests {
                         cached: HashMap::new(),
                         lru: Default::default(),
                         levels: Default::default(),
+                        eager_budget: None,
+                        held: HashMap::new(),
+                        warped_blocks: WarpedBlockCache::default(),
+                        parsed_warp: None,
                     };
                     assert!(reader.parse_warp().is_err());
                 }
@@ -2935,6 +6493,7 @@ mod tests {
             let document = VirtualRaster::warped(path.to_str().unwrap(), &options).unwrap();
             let reader = Reader {
                 allow_unmapped: true,
+                asset_policy: None,
                 description: std::sync::Arc::new(document),
                 mask: None,
                 base: String::new(),
@@ -2942,6 +6501,10 @@ mod tests {
                 cached: HashMap::new(),
                 lru: Default::default(),
                 levels: Default::default(),
+                eager_budget: None,
+                held: HashMap::new(),
+                warped_blocks: WarpedBlockCache::default(),
+                parsed_warp: None,
             };
             let parsed = reader.parse_warp().unwrap();
             assert_eq!(parsed.source_overview, Some(1));
@@ -2986,6 +6549,7 @@ mod tests {
         let document = VirtualRaster::warped(path.to_str().unwrap(), &options).unwrap();
         let reader = Reader {
             allow_unmapped: true,
+            asset_policy: None,
             description: std::sync::Arc::new(document),
             mask: None,
             base: String::new(),
@@ -2993,6 +6557,10 @@ mod tests {
             cached: HashMap::new(),
             lru: Default::default(),
             levels: Default::default(),
+            eager_budget: None,
+            held: HashMap::new(),
+            warped_blocks: WarpedBlockCache::default(),
+            parsed_warp: None,
         };
         let scaled = reader.parse_warp().unwrap().options.rpc.unwrap();
         assert_eq!(scaled.line_off, rpc.line_off / 4.);
@@ -3015,6 +6583,7 @@ mod tests {
         assert!(descendant(warp, "ApproxTransformer").is_none());
         let reader = Reader {
             allow_unmapped: true,
+            asset_policy: None,
             description: std::sync::Arc::new(document),
             mask: None,
             base: String::new(),
@@ -3022,6 +6591,10 @@ mod tests {
             cached: HashMap::new(),
             lru: Default::default(),
             levels: Default::default(),
+            eager_budget: None,
+            held: HashMap::new(),
+            warped_blocks: WarpedBlockCache::default(),
+            parsed_warp: None,
         };
         let parsed = reader.parse_warp().unwrap();
         assert_eq!(parsed.options.error_threshold, 0.);
@@ -3204,6 +6777,280 @@ mod tests {
             assert!(VirtualRaster::from_xml(&xml).is_err(), "{function}");
         }
     }
+
+    /// Tile reads from a pool of the caller's own, as a tile server makes them (#1302). Through
+    /// rayon, a thread of that pool waiting on terrio's would run the pool's next read meanwhile,
+    /// nested in the read waiting, and so on: through `par::install`, until the reads past 64
+    /// are refused.
+    /// It waits on a thread of its own instead, whether its read waits on terrio's work through
+    /// a parallel loop or `par::install` (as a JPEG XL decoder does), or on the pool's start: no
+    /// read runs nested in another.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn reads_from_a_callers_pool_are_not_nested_while_they_wait_on_terrios() {
+        // In a process of its own, so that terrio's pool starts during the first round.
+        crate::par::alone(120, || {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            thread_local! { static IN_PROGRESS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+            // A source whose reads wait on terrio's pool.
+            struct Waiting {
+                installs: bool,
+            }
+            impl WindowSource for Waiting {
+                fn overviews(&self) -> Vec<(usize, usize)> {
+                    Vec::new()
+                }
+                fn read(&mut self, _: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+                    let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+                    if self.installs {
+                        crate::par::install(wait);
+                    } else {
+                        crate::par::map_range(2, |_| wait());
+                    }
+                    Ok(RasterData::F64(vec![1.; window.width * window.height * bands.len()]))
+                }
+            }
+            // A pool of the caller's, as a tile server has: it is not terrio's (see `par`).
+            #[allow(clippy::disallowed_methods)]
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(1).stack_size(256 << 20).build().unwrap();
+            // The first round starts terrio's pool from the caller's worker (building the source
+            // raster asks the pool's size); the others find it started.
+            [false, true, false].into_iter().all(|installs| {
+                let deepest = AtomicUsize::new(0);
+                // A read, counted from before its source is built: reads in progress on a thread
+                // over 1 are nested in one another.
+                let read = || {
+                    let nested = IN_PROGRESS.with(|n| {
+                        n.set(n.get() + 1);
+                        n.get()
+                    });
+                    deepest.fetch_max(nested, Ordering::Relaxed);
+                    let waiting = LazyRaster::from_source(raster(), Box::new(Waiting { installs }));
+                    let vrt = document(&format!("<VRTRasterBand dataType=\"Float64\">{}</VRTRasterBand>", source("SimpleSource", "")));
+                    let sources = HashMap::from([("source.tif".into(), waiting)]);
+                    let read = VirtualRaster::from_xml(&vrt)
+                        .and_then(|v| v.into_lazy(Path::new(""), sources))
+                        .and_then(|mut v| v.read_window(Window::new(0, 0, 2, 2), &Default::default()));
+                    IN_PROGRESS.with(|n| n.set(n.get() - 1));
+                    read
+                };
+                let failures = std::sync::Mutex::new(Vec::new());
+                // Runs the reads on the caller's pool, as its own jobs (see above).
+                #[allow(clippy::disallowed_methods)]
+                pool.install(|| {
+                    rayon::scope(|s| {
+                        for _ in 0..100 {
+                            s.spawn(|_| {
+                                if let Err(e) = read() {
+                                    failures.lock().unwrap().push(e.to_string());
+                                }
+                            });
+                        }
+                    })
+                });
+                let failures = failures.into_inner().unwrap();
+                let deepest = deepest.load(Ordering::Relaxed);
+                eprintln!("installs {installs}: {} failures, reads nested {deepest} deep", failures.len());
+                failures.is_empty() && deepest == 1
+            })
+        });
+    }
+
+    /// Runs `f` on a thread with a 256 MiB stack: 64 VRT reads nested in one another, warped ones
+    /// especially, need more than the stack of a test thread in a debug build.
+    fn on_a_large_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|s| std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, f).unwrap().join().unwrap())
+    }
+
+    /// A warped VRT whose source is itself, or a warped VRT naming it back, is refused when a
+    /// window of it is read, as a chain of more than 64 is; a chain of 64 is read. The warp reads
+    /// its source on the reading thread, not on the pool.
+    #[test]
+    fn cyclic_warped_vrts_are_refused_when_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let georeferenced = crate::ops::build_raster(
+            Grid { width: 5, height: 5, geo_transform: [0., 1., 0., 5., 0., -1.] },
+            vec![(0..25).map(f64::from).collect()],
+            DataType::F64,
+            None,
+            &crate::crs::SpatialRef::from_epsg(4326).unwrap(),
+            crate::ops::convert_value,
+        )
+        .unwrap();
+        let tif = dir.path().join("source.tif");
+        crate::write_raster_dataset(&georeferenced, tif.to_str().unwrap(), &Default::default()).unwrap();
+        let options = WarpOptions { dst_srs: Some(crate::crs::SpatialRef::from_epsg(3857).unwrap()), ..Default::default() };
+        let xml = VirtualRaster::warped(tif.to_str().unwrap(), &options).unwrap().to_xml();
+        let (start, end) = (xml.find("<SourceDataset").unwrap(), xml.find("</SourceDataset>").unwrap() + "</SourceDataset>".len());
+        let write = |name: &str, source: &str| {
+            let text = format!("{}<SourceDataset relativeToVRT=\"1\">{source}</SourceDataset>{}", &xml[..start], &xml[end..]);
+            std::fs::write(dir.path().join(name), text).unwrap();
+            dir.path().join(name).to_str().unwrap().to_string()
+        };
+        let read = |path: &str| {
+            on_a_large_stack(|| open_virtual_raster(path).and_then(|mut r| r.read_window(Window::new(0, 0, 2, 2), &Default::default())))
+        };
+        write("b.vrt", "a.vrt");
+        for path in [write("self.vrt", "self.vrt"), write("a.vrt", "b.vrt")] {
+            let error = read(&path).unwrap_err();
+            assert!(error.to_string().contains("cyclic or excessively nested"), "{error}");
+        }
+        // A chain of `n` warped VRTs ending on the GeoTIFF: 0.vrt warps 1.vrt, and so on.
+        let chain = |n: usize| {
+            let mut first = String::new();
+            for i in (0..n).rev() {
+                first = write(&format!("{i}.vrt"), &if i + 1 == n { "source.tif".into() } else { format!("{}.vrt", i + 1) });
+            }
+            first
+        };
+        read(&chain(64)).unwrap();
+        assert!(read(&chain(65)).unwrap_err().to_string().contains("cyclic or excessively nested"));
+    }
+
+    /// A file VRT naming itself, or another naming it back, is refused when read, as a chain of
+    /// more than 64 is; a chain of 64 is read.
+    #[test]
+    fn file_vrt_cycles_and_chains_over_64_are_refused_when_read() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::write_raster_dataset(&raster(), dir.path().join("source.tif").to_str().unwrap(), &Default::default()).unwrap();
+        let write = |name: &str, source: &str| {
+            let band = format!(
+                "<VRTRasterBand dataType=\"Float64\"><SimpleSource><SourceFilename relativeToVRT=\"1\">{source}</SourceFilename><SourceBand>1</SourceBand></SimpleSource></VRTRasterBand>"
+            );
+            std::fs::write(dir.path().join(name), document(&band)).unwrap();
+            dir.path().join(name).to_str().unwrap().to_string()
+        };
+        let read = |path: &str| on_a_large_stack(|| open_virtual_raster(path).and_then(|mut r| r.read()));
+        for path in [write("self.vrt", "self.vrt"), {
+            write("b.vrt", "a.vrt");
+            write("a.vrt", "b.vrt")
+        }] {
+            let error = read(&path).unwrap_err().to_string();
+            assert!(error.contains("cyclic or excessively nested"), "{error}");
+        }
+        // A chain of `n` VRTs ending on the GeoTIFF: 0.vrt names 1.vrt, and so on.
+        let chain = |n: usize| {
+            let mut first = String::new();
+            for i in (0..n).rev() {
+                first = write(&format!("{i}.vrt"), &if i + 1 == n { "source.tif".into() } else { format!("{}.vrt", i + 1) });
+            }
+            first
+        };
+        assert_eq!(read(&chain(64)).unwrap().raster.data.to_f64_vec(), raster().raster.data.to_f64_vec());
+        assert!(read(&chain(65)).unwrap_err().to_string().contains("cyclic or excessively nested"));
+    }
+
+    #[test]
+    fn direct_simple_source_passthrough_matches_general_path() {
+        use std::sync::atomic::Ordering;
+        let (cols, rows, bands) = (32usize, 24usize, 3usize);
+        let dir = tempfile::tempdir().unwrap();
+        let make_xml = |tag: &str| {
+            format!(
+                "<VRTDataset rasterXSize=\"{cols}\" rasterYSize=\"{rows}\">{}</VRTDataset>",
+                (1..=bands)
+                    .map(|b| format!(
+                        "<VRTRasterBand dataType=\"Float64\" band=\"{b}\">\
+                         <{tag}><SourceFilename>src.tif</SourceFilename><SourceBand>{b}</SourceBand>\
+                         <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+                         <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/></{tag}></VRTRasterBand>"
+                    ))
+                    .collect::<String>()
+            )
+        };
+        let (src_fast, reads_fast, bands_fast) = counting_f64_source(cols, rows, bands);
+        let (src_ref, _, _) = counting_f64_source(cols, rows, bands);
+        let mut vrt_fast = VirtualRaster::from_xml(&make_xml("SimpleSource"))
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), src_fast)]))
+            .unwrap();
+        let mut vrt_ref = VirtualRaster::from_xml(&make_xml("ComplexSource"))
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), src_ref)]))
+            .unwrap();
+
+        for (win, req_bands) in
+            [(Window::new(5, 3, 17, 11), vec![1, 2, 3]), (Window::new(0, 0, 12, 10), vec![3, 1, 2]), (Window::new(8, 6, 9, 7), vec![2, 2])]
+        {
+            let opts = WindowOptions { bands: req_bands.clone(), overview: None };
+            let before = reads_fast.load(Ordering::Relaxed);
+            let got = vrt_fast.read_window(win, &opts).unwrap();
+            let expected = vrt_ref.read_window(win, &opts).unwrap();
+            assert_eq!(reads_fast.load(Ordering::Relaxed) - before, 1, "expected single pass-through read");
+            assert_eq!(got.raster.data.data_type(), expected.raster.data.data_type());
+            assert_eq!(got.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec());
+        }
+        assert_eq!(*bands_fast.lock().unwrap(), vec![vec![1, 2, 3], vec![3, 1, 2], vec![2, 2]]);
+    }
+
+    #[test]
+    fn warped_block_cache_reuses_blocks_and_honors_limits_and_clear() {
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src.tif");
+        let vrt_path = dir.path().join("warped.vrt");
+
+        let (w, h) = (64usize, 64usize);
+        let mut pixels = Vec::with_capacity(3 * w * h);
+        for b in 0..3usize {
+            for y in 0..h {
+                for x in 0..w {
+                    pixels.push(((x * 3 + y * 5 + b * 41) % 256) as u8);
+                }
+            }
+        }
+        let grid = Grid { width: w, height: h, geo_transform: [10.0, 0.01, 0.0, 45.0, 0.0, -0.01] };
+        let srs = crate::crs::SpatialRef::from_epsg(4326).unwrap();
+        let ds = crate::ops::build_raster_data(grid, RasterData::U8(pixels), 3, None, &srs).unwrap();
+        crate::write_raster_dataset(&ds, src_path.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+
+        let opts = WarpOptions {
+            dst_srs: Some(crate::crs::SpatialRef::from_epsg(3857).unwrap()),
+            resampling: Resampling::Bilinear,
+            output_type: Some(DataType::U8),
+            src_nodata: Nodata::None,
+            dst_nodata: Nodata::None,
+            error_threshold: 0.0,
+            ..Default::default()
+        };
+        let warped = VirtualRaster::warped(src_path.to_str().unwrap(), &opts).unwrap();
+        std::fs::write(&vrt_path, warped.to_xml()).unwrap();
+
+        let mut cached = crate::open_raster_lazy(vrt_path.to_str().unwrap()).unwrap();
+        let win_a = Window::new(0, 0, cached.width().min(32), cached.height().min(32));
+        let win_b = Window::new(8, 4, cached.width().saturating_sub(8).min(32), cached.height().saturating_sub(4).min(32));
+        let read_opts = WindowOptions { bands: vec![1, 2, 3], overview: None };
+
+        // First read populates the warped-block cache; overlapping read reuses cached blocks.
+        let a1 = cached.read_window(win_a, &read_opts).unwrap();
+        assert!(cached.retained_bytes() > 0, "warped blocks should be cached");
+        let retained_after_a = cached.retained_bytes();
+        let b1 = cached.read_window(win_b, &read_opts).unwrap();
+        assert_eq!(cached.retained_bytes(), retained_after_a, "overlapping window should hit the same warped block");
+
+        // Compare bit-for-bit against uncached reads (`TERRIO_CACHEMAX=0`).
+        crate::block_cache::set_max_bytes(0);
+        let a_uncached = cached.read_window(win_a, &read_opts).unwrap();
+        assert_eq!(cached.retained_bytes(), 0, "zero cache limit must clear warped block cache");
+        let b_uncached = cached.read_window(win_b, &read_opts).unwrap();
+        assert_eq!(a1.raster.data.as_u8_slice().unwrap(), a_uncached.raster.data.as_u8_slice().unwrap());
+        assert_eq!(b1.raster.data.as_u8_slice().unwrap(), b_uncached.raster.data.as_u8_slice().unwrap());
+
+        // `block_cache::clear()` invalidates cached warped blocks on the next access, and toggling
+        // `TERRIO_WARP_GRID` on the same open reader uses distinct cache slots.
+        crate::block_cache::set_max_bytes(64 << 20);
+        let _ = cached.read_window(win_a, &read_opts).unwrap();
+        let retained_stable = cached.retained_bytes();
+        assert!(retained_stable > 0);
+        crate::config::push_scope(HashMap::from([("TERRIO_WARP_GRID".into(), Some("GDAL".into()))]));
+        let a_gdal = cached.read_window(win_a, &read_opts).unwrap();
+        crate::config::pop_scope();
+        assert!(cached.retained_bytes() > retained_stable, "GDAL mode should use a distinct warped block cache slot");
+        crate::block_cache::clear();
+        let a2 = cached.read_window(win_a, &read_opts).unwrap();
+        assert_eq!(a2.raster.data.as_u8_slice().unwrap(), a_uncached.raster.data.as_u8_slice().unwrap());
+        let _ = a_gdal;
+    }
 }
 
 #[cfg(test)]
@@ -3253,22 +7100,22 @@ mod inventory_tests {
             );
             let vrt =
                 VirtualRaster::from_xml(xml).unwrap().into_lazy(dir.path(), HashMap::from([("unrelated-alias".into(), source)])).unwrap();
-            let mut layer = wbvector::Layer::new("tiles");
-            layer.add_field(wbvector::FieldDef::new("location", wbvector::FieldType::Text));
-            let mut feature = wbvector::Feature::with_geometry(
+            let mut layer = crate::vector::Layer::new("tiles");
+            layer.add_field(crate::vector::FieldDef::new("location", crate::vector::FieldType::Text));
+            let mut feature = crate::vector::Feature::with_geometry(
                 0,
-                wbvector::Geometry::polygon(
+                crate::vector::Geometry::polygon(
                     vec![
-                        wbvector::Coord::xy(0., 0.),
-                        wbvector::Coord::xy(1., 0.),
-                        wbvector::Coord::xy(1., 1.),
-                        wbvector::Coord::xy(0., 1.),
+                        crate::vector::Coord::xy(0., 0.),
+                        crate::vector::Coord::xy(1., 0.),
+                        crate::vector::Coord::xy(1., 1.),
+                        crate::vector::Coord::xy(0., 1.),
                     ],
                     vec![],
                 ),
                 1,
             );
-            feature.attributes[0] = wbvector::FieldValue::Text("vrt-alias".into());
+            feature.attributes[0] = crate::vector::FieldValue::Text("vrt-alias".into());
             layer.push(feature);
             let catalog = crate::catalog::RasterCatalog::from_lazy_layer(
                 layer,
@@ -3328,7 +7175,9 @@ mod inventory_tests {
         // them, as GDAL's `/vsicurl/` cache does. Held, it evicts nothing meanwhile.
         let _cache = crate::http::cache_test_guard();
         let dir = tempfile::tempdir().unwrap();
-        let leaf = dir.path().join("unopened.tif");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let leaf = format!("http://{address}/unopened.tif");
         let source = |name: &str, relative: bool| {
             format!(
                 "<SimpleSource><SourceFilename relativeToVRT=\"{}\">{name}</SourceFilename><SourceBand>1</SourceBand></SimpleSource>",
@@ -3342,10 +7191,8 @@ mod inventory_tests {
         };
         let root = document(format!("{}{}", source("a.vrt", true), source("b.vrt", true)));
         let parent = document(source("nested.vrt", true));
-        let nested = document(source(leaf.to_str().unwrap(), false));
+        let nested = document(source(&leaf, false));
         let expected_bytes = root.len() + 2 * parent.len() + nested.len();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -3385,23 +7232,23 @@ mod inventory_tests {
         });
         let run = || -> Result<()> {
             let url = format!("http://{address}/root.vrt");
-            let mut layer = wbvector::Layer::new("tiles");
-            layer.add_field(wbvector::FieldDef::new("location", wbvector::FieldType::Text));
+            let mut layer = crate::vector::Layer::new("tiles");
+            layer.add_field(crate::vector::FieldDef::new("location", crate::vector::FieldType::Text));
             for name in ["a", "b"] {
-                let mut feature = wbvector::Feature::with_geometry(
+                let mut feature = crate::vector::Feature::with_geometry(
                     layer.features.len() as u64,
-                    wbvector::Geometry::polygon(
+                    crate::vector::Geometry::polygon(
                         vec![
-                            wbvector::Coord::xy(0., 0.),
-                            wbvector::Coord::xy(1., 0.),
-                            wbvector::Coord::xy(1., 1.),
-                            wbvector::Coord::xy(0., 1.),
+                            crate::vector::Coord::xy(0., 0.),
+                            crate::vector::Coord::xy(1., 0.),
+                            crate::vector::Coord::xy(1., 1.),
+                            crate::vector::Coord::xy(0., 1.),
                         ],
                         vec![],
                     ),
                     1,
                 );
-                feature.attributes[0] = wbvector::FieldValue::Text(name.into());
+                feature.attributes[0] = crate::vector::FieldValue::Text(name.into());
                 layer.push(feature);
             }
             let options = crate::catalog::CatalogOptions {
@@ -3419,19 +7266,21 @@ mod inventory_tests {
                 options.clone(),
             )?
             .into_lazy();
-            assert_eq!(catalog.input_paths()?, vec![leaf.to_string_lossy().into_owned()]);
-            assert_eq!(catalog.input_paths()?, vec![leaf.to_string_lossy().into_owned()]);
+            // Overwrite inventory lists local files only. Remote leaves still need their
+            // descriptions checked, without fetching pixels or inventing local targets.
+            assert!(catalog.input_paths()?.is_empty());
+            assert!(catalog.input_paths()?.is_empty());
             assert_eq!(requests.lock().unwrap().len(), 4);
             #[cfg(feature = "sqlite")]
             {
                 for feature in &mut layer.features {
-                    feature.attributes[0] = wbvector::FieldValue::Text(url.clone());
+                    feature.attributes[0] = crate::vector::FieldValue::Text(url.clone());
                 }
                 let index = dir.path().join("remote.gti.gpkg");
                 crate::write_vector(&[layer], index.to_str().unwrap(), &Default::default())?;
                 let catalog = crate::catalog::RasterCatalog::open(index.to_str().unwrap(), options)?.into_lazy();
                 let paths = catalog.input_paths()?;
-                assert!(paths.contains(&leaf.to_string_lossy().into_owned()));
+                assert_eq!(paths, vec![index.to_string_lossy().into_owned()]);
                 // Every document is in the cache: no request.
                 assert_eq!(requests.lock().unwrap().len(), 4);
             }
@@ -3445,7 +7294,7 @@ mod inventory_tests {
         assert!(requests.iter().all(|(path, _)| matches!(path.as_str(), "/root.vrt" | "/a.vrt" | "/b.vrt" | "/nested.vrt")));
         assert_eq!(requests.iter().map(|(_, bytes)| bytes).sum::<usize>(), expected_bytes);
         assert!(expected_bytes < 4096);
-        assert!(!leaf.exists());
+        assert!(!requests.iter().any(|(path, _)| path == "/unopened.tif"), "inventory must never fetch source pixels");
     }
 
     #[test]
@@ -3487,28 +7336,62 @@ mod inventory_tests {
         assert_eq!(paths, vec![archive.to_string_lossy().into_owned()]);
     }
 
-    #[cfg(windows)]
     #[test]
-    fn relative_vrt_reads_back_through_mixed_separator_path() {
+    fn warped_vrt_allows_tagged_rgba_with_default_auto_alpha_and_rejects_explicit_alpha() {
         let dir = tempfile::tempdir().unwrap();
-        let unit = dir.path().join("unit");
-        let library = unit.join("library");
-        let out = unit.join("out");
-        std::fs::create_dir_all(&library).unwrap();
-        std::fs::create_dir_all(&out).unwrap();
-        let tif = library.join("a.tif");
-        let expected: Vec<f64> = (0..25).map(f64::from).collect();
-        let cfg = wbraster::RasterConfig { cols: 5, rows: 5, bands: 1, data_type: wbraster::DataType::F64, ..Default::default() };
-        let ds = crate::RasterDataset::new(wbraster::Raster::from_data(cfg, expected.clone()).unwrap(), false);
-        crate::write_raster_dataset(&ds, tif.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
-        let vrt_path = out.join("c.vrt");
-        let xml = "<VRTDataset rasterXSize=\"5\" rasterYSize=\"5\"><GeoTransform>0,1,0,5,0,-1</GeoTransform>\
-            <VRTRasterBand dataType=\"Float64\"><SimpleSource><SourceFilename relativeToVRT=\"1\">../library/a.tif</SourceFilename>\
-            <SourceBand>1</SourceBand><SrcRect xOff=\"0\" yOff=\"0\" xSize=\"5\" ySize=\"5\"/>\
-            <DstRect xOff=\"0\" yOff=\"0\" xSize=\"5\" ySize=\"5\"/></SimpleSource></VRTRasterBand></VRTDataset>";
-        std::fs::write(&vrt_path, xml).unwrap();
-        let mixed = format!(r"{}\out\c.vrt", unit.to_string_lossy().replace('\\', "/"));
-        let mut lazy = LazyRaster::open(&mixed).unwrap();
-        assert_eq!(lazy.read().unwrap().raster.data.to_f64_vec(), expected);
+        let src_path = dir.path().join("rgba.tif");
+        let vrt_path = dir.path().join("out.vrt");
+
+        let mut data = Vec::with_capacity(4 * 16);
+        data.extend_from_slice(&[10u8; 16]);
+        data.extend_from_slice(&[20u8; 16]);
+        data.extend_from_slice(&[30u8; 16]);
+        data.extend_from_slice(&[255u8; 16]);
+        let grid = crate::ops::Grid { width: 4, height: 4, geo_transform: [500_000.0, 100.0, 0.0, 4_500_000.0, 0.0, -100.0] };
+        let srs = crate::crs::SpatialRef::from_epsg(3857).unwrap();
+        let mut ds = crate::ops::build_raster_data(grid, crate::raster::RasterData::U8(data), 4, None, &srs).unwrap();
+        ds.band_metadata = ["Red", "Green", "Blue", "Alpha"]
+            .into_iter()
+            .map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() })
+            .collect();
+        crate::write_raster_dataset(&ds, src_path.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+
+        // Default Auto alpha and explicit None combinations serialize all 4 bands as ordinary
+        // band mappings without requiring serialized alpha support.
+        for opts in [
+            WarpOptions { size: Some((6, 6)), ..Default::default() },
+            WarpOptions {
+                size: Some((6, 6)),
+                src_alpha: crate::ops::warp::AlphaBand::Auto,
+                dst_alpha: crate::ops::warp::AlphaBand::None,
+                ..Default::default()
+            },
+            WarpOptions {
+                size: Some((6, 6)),
+                src_alpha: crate::ops::warp::AlphaBand::None,
+                dst_alpha: crate::ops::warp::AlphaBand::Auto,
+                ..Default::default()
+            },
+        ] {
+            crate::ops::warp::warp_to_path(
+                &[src_path.to_string_lossy().into_owned()],
+                &opts,
+                vrt_path.to_str().unwrap(),
+                &crate::RasterWriteOptions::default(),
+            )
+            .unwrap();
+            let read_back = crate::open_raster(vrt_path.to_str().unwrap()).unwrap();
+            assert_eq!(read_back.raster.bands, 4);
+            assert_eq!((read_back.raster.cols, read_back.raster.rows), (6, 6));
+        }
+
+        // Explicit alpha options are still rejected for serialized warped VRTs.
+        for opts in [
+            WarpOptions { src_alpha: crate::ops::warp::AlphaBand::Last, ..Default::default() },
+            WarpOptions { dst_alpha: crate::ops::warp::AlphaBand::Last, ..Default::default() },
+        ] {
+            let err = VirtualRaster::warped(src_path.to_str().unwrap(), &opts).unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)), "expected Unsupported, got {err:?}");
+        }
     }
 }

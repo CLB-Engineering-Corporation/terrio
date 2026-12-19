@@ -103,6 +103,11 @@ struct Shared {
     inserts: u64,
 }
 
+/// Computes the maximum cached block count without truncating on narrower address widths.
+fn trim_block_limit<T: TryFrom<u64>>(max_bytes: u64, block_size: u64, max_value: T) -> T {
+    T::try_from(max_bytes / block_size).unwrap_or(max_value)
+}
+
 impl SparseFile {
     /// A file of `len` bytes, none of them fetched yet, in blocks of [`DEFAULT_BLOCK_SIZE`].
     pub fn new(len: u64) -> Self {
@@ -263,7 +268,7 @@ impl SparseFile {
     /// while one is retried.
     pub fn trim(&self, max_bytes: u64) {
         let mut s = self.lock();
-        let max_blocks = (max_bytes / s.block_size) as usize;
+        let max_blocks = trim_block_limit::<usize>(max_bytes, s.block_size, usize::MAX);
         while s.order.len() > max_blocks
             && let Some(old) = s.order.pop_front()
         {
@@ -417,14 +422,16 @@ pub fn grow_ranges(ranges: &[(u64, u64)], least: u64, block: u64, len: u64) -> V
     out.into_iter().map(|(start, end)| (start, end - start)).collect()
 }
 
-/// The least payload worth another server-runtime request. Small windows keep their merged
-/// runs; large reads can fill the request window without multiplying requests in saturated rounds.
-const MIN_PARALLEL_PIECE: u64 = 256 << 10;
+/// The least payload worth another server-runtime request: 1 MiB, as the native HTTP client's
+/// pieces (`SPLIT_RUN_BYTES` in `http.rs`), so that a window's tile rows of under 2 MiB stay a
+/// request each, as terrio's Python module sends them; large reads can fill the request window
+/// without multiplying requests in saturated rounds.
+const MIN_PARALLEL_PIECE: u64 = 1 << 20;
 
 /// Splits a round with fewer runs than request slots, balancing pieces across its largest runs.
 /// Boundaries remain on the sparse file's block grid, with the original final partial block.
 /// No bytes are added or duplicated. `None` leaves an already saturated or small round intact.
-/// Long runs get pieces of at least 256 KiB (or a whole larger block); existing short ranges
+/// Long runs get pieces of at least 1 MiB (or a whole larger block); existing short ranges
 /// remain intact. Ranges that overflow or do not start on the block grid remain for the
 /// caller's usual range validation.
 ///
@@ -486,7 +493,8 @@ mod tests {
     #[test]
     fn parallel_pieces_preserve_ranges_and_partial_blocks() {
         let block = 16 << 10;
-        let ranges = [(2 * block, (5 << 20) + 17), (20 << 20, 2 << 20)];
+        // 11 MiB: at 1 MiB a piece, a 5 MiB run fills only 7 of the 12 slots asserted below.
+        let ranges = [(2 * block, (11 << 20) + 17), (20 << 20, 2 << 20)];
         let pieces = parallel_ranges(&ranges, block).unwrap();
         assert_eq!(pieces.len(), PARALLEL_REQUESTS);
         let mut merged: Vec<(u64, u64)> = Vec::new();
@@ -508,6 +516,17 @@ mod tests {
         }
         assert_eq!(merged, ranges);
         assert!(pieces.iter().map(|&(_, len)| len).max().unwrap() < ranges[0].1);
+    }
+
+    /// A window's tile rows, each a run of 832 KiB (13 blocks of 64 KiB), stay one request each,
+    /// as the native HTTP client sends them. So does a run one block short of 2 MiB; a 2 MiB run
+    /// splits in two.
+    #[test]
+    fn parallel_pieces_leave_runs_under_two_mib_whole() {
+        let block = 64 << 10;
+        assert!(parallel_ranges(&[(7_208_960, 832 << 10), (10_289_152, 832 << 10)], block).is_none());
+        assert!(parallel_ranges(&[(0, (2 << 20) - block)], block).is_none());
+        assert_eq!(parallel_ranges(&[(0, 2 << 20)], block).unwrap(), [(0, 1 << 20), (1 << 20, 1 << 20)]);
     }
 
     #[test]
@@ -628,8 +647,8 @@ pub const PARALLEL_REQUESTS: usize = 12;
 /// A part of an object: its key and range.
 type Part = (String, ObjectRange);
 
-/// The parts fetched (`None`: no such object), and the bytes they hold.
-type Held = (HashMap<Part, Option<Vec<u8>>>, u64);
+/// The parts fetched, grouped by object key (`None`: no such object), and the bytes they hold.
+type Held = (HashMap<String, HashMap<ObjectRange, Option<Vec<u8>>>>, u64);
 
 /// The objects of a store (a Zarr store's metadata documents, chunks and shard parts) fetched by
 /// the caller, as a [`SparseFile`] holds the blocks of one file: a read of a part not fetched
@@ -653,8 +672,6 @@ type Held = (HashMap<Part, Option<Vec<u8>>>, u64);
 pub struct SparseObjects {
     held: Mutex<Held>,
     missing: Mutex<(Vec<Part>, HashSet<Part>)>,
-    /// The requests the caller keeps in flight, when reads should fill them (0: not asked).
-    parallel: std::sync::atomic::AtomicUsize,
 }
 
 impl SparseObjects {
@@ -664,10 +681,34 @@ impl SparseObjects {
     }
 
     /// A part of an object: `None` when the object does not exist, an error recording the part
-    /// when it is not fetched yet.
+    /// when it is not fetched yet. A range inside one held is read from it: a read run again plans
+    /// its runs of a shard afresh, around the chunks it has kept since, and must not fetch bytes
+    /// it holds.
     pub fn get(&self, key: &str, range: ObjectRange) -> io::Result<Option<Vec<u8>>> {
-        if let Some(held) = lock(&self.held).0.get(&(key.to_string(), range)) {
-            return Ok(held.clone());
+        {
+            let held = lock(&self.held);
+            if let Some(parts) = held.0.get(key) {
+                if let Some(part) = parts.get(&range) {
+                    return Ok(part.clone());
+                }
+                if let ObjectRange::At(offset, length) = range
+                    && let Some(end) = offset.checked_add(length)
+                {
+                    for (r, data) in parts {
+                        match (*r, data) {
+                            (ObjectRange::Whole | ObjectRange::At(..), None) => return Ok(None),
+                            (ObjectRange::At(from, _), Some(data)) if offset >= from => {
+                                if let (Ok(a), Ok(b)) = (usize::try_from(offset - from), usize::try_from(end - from))
+                                    && let Some(part) = data.get(a..b)
+                                {
+                                    return Ok(Some(part.to_vec()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
         let mut missing = lock(&self.missing);
         let part = (key.to_string(), range);
@@ -675,20 +716,6 @@ impl SparseObjects {
             missing.0.push(part);
         }
         Err(io::Error::other(format!("{key} ({range:?}) is not fetched yet")))
-    }
-
-    /// Asks reads to split their parts into at least `n` requests where they can, as the caller
-    /// keeps `n` in flight at once: Zarr reads then split the inner chunks of a shard into that
-    /// many runs, rather than runs of up to 1 MiB. Worth it where requests at once are not queued:
-    /// in Node.js, not in browsers, which keep 6 connections to an HTTP/1.1 server such as S3.
-    /// Not asked (0), the default, parts are as reads choose them.
-    pub fn set_parallel_requests(&self, n: usize) {
-        self.parallel.store(n, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The requests reads should fill ([`SparseObjects::set_parallel_requests`]), when asked.
-    pub fn parallel_requests(&self) -> Option<usize> {
-        Some(self.parallel.load(std::sync::atomic::Ordering::Relaxed)).filter(|&n| n > 0)
     }
 
     /// Whether a read missed parts not fetched since.
@@ -704,10 +731,18 @@ impl SparseObjects {
     /// Hands over a part fetched: its bytes, or `None` when the object does not exist.
     pub fn insert(&self, key: &str, range: ObjectRange, data: Option<Vec<u8>>) {
         let mut held = lock(&self.held);
-        let overhead = key.len() as u64 + std::mem::size_of::<(Part, Option<Vec<u8>>)>() as u64;
-        held.1 += overhead + data.as_ref().map_or(0, |d| d.len() as u64);
-        if let Some(old) = held.0.insert((key.to_string(), range), data) {
-            held.1 -= overhead + old.map_or(0, |d| d.len() as u64);
+        let (by_key, bytes) = &mut *held;
+        let entry_overhead = std::mem::size_of::<(ObjectRange, Option<Vec<u8>>)>() as u64;
+        let parts = match by_key.get_mut(key) {
+            Some(parts) => parts,
+            None => {
+                *bytes += key.len() as u64 + std::mem::size_of::<(String, HashMap<ObjectRange, Option<Vec<u8>>>)>() as u64;
+                by_key.entry(key.to_string()).or_default()
+            }
+        };
+        *bytes += entry_overhead + data.as_ref().map_or(0, |d| d.len() as u64);
+        if let Some(old) = parts.insert(range, data) {
+            *bytes -= entry_overhead + old.map_or(0, |d| d.len() as u64);
         }
     }
 
@@ -746,6 +781,31 @@ mod object_tests {
     }
 
     #[test]
+    fn a_range_inside_a_part_held_is_read_from_it() {
+        let objects = SparseObjects::new();
+        objects.insert("c", ObjectRange::At(10, 6), Some(b"abcdef".to_vec()));
+        assert_eq!(objects.get("c", ObjectRange::At(12, 3)).unwrap(), Some(b"cde".to_vec()));
+        assert_eq!(objects.get("c", ObjectRange::At(10, 6)).unwrap(), Some(b"abcdef".to_vec()));
+        assert!(!objects.has_missing());
+        // Not inside it: before it, past its end, of another object, of the whole, in length overflow.
+        for (key, range) in [
+            ("c", ObjectRange::At(9, 2)),
+            ("c", ObjectRange::At(14, 3)),
+            ("d", ObjectRange::At(12, 3)),
+            ("c", ObjectRange::Whole),
+            ("c", ObjectRange::Suffix(3)),
+            ("c", ObjectRange::At(12, u64::MAX)),
+        ] {
+            assert!(objects.get(key, range).is_err(), "{key} {range:?}");
+        }
+        assert_eq!(objects.missing().len(), 6);
+        // A range on an object already known absent returns `Ok(None)` without another fetch.
+        objects.insert("absent", ObjectRange::Whole, None);
+        assert_eq!(objects.get("absent", ObjectRange::At(0, 4)).unwrap(), None);
+        assert!(!objects.has_missing());
+    }
+
+    #[test]
     fn absent_objects_count_toward_cache_budget() {
         let objects = SparseObjects::new();
         objects.insert("missing", ObjectRange::Whole, None);
@@ -754,6 +814,26 @@ mod object_tests {
         objects.insert("missing", ObjectRange::Whole, None);
         objects.insert("missing", ObjectRange::Whole, None);
         let held = lock(&objects.held);
-        assert_eq!(held.1, 7 + std::mem::size_of::<(Part, Option<Vec<u8>>)>() as u64);
+        let expected = 7
+            + std::mem::size_of::<(String, HashMap<ObjectRange, Option<Vec<u8>>>)>() as u64
+            + std::mem::size_of::<(ObjectRange, Option<Vec<u8>>)>() as u64;
+        assert_eq!(held.1, expected);
+    }
+
+    #[test]
+    fn sparse_file_trim_saturates_huge_budget_without_evicting() {
+        // Exercise the 32-bit narrowing path directly: `(1 << 32) as u32` would wrap to 0 and
+        // evict every block, whereas `trim_block_limit` saturates to `u32::MAX`.
+        assert_eq!(trim_block_limit::<u32>(1u64 << 32, 1, u32::MAX), u32::MAX);
+        assert_eq!(trim_block_limit::<u32>(u64::MAX, 1, u32::MAX), u32::MAX);
+        assert_eq!(trim_block_limit::<u32>(64, 16, u32::MAX), 4);
+
+        let f = SparseFile::with_block_size(16, 1);
+        f.insert(0, b"abcd");
+        // A budget larger than `usize::MAX` blocks must keep existing blocks rather than wrapping.
+        f.trim(u64::MAX);
+        let mut buf = [0u8; 4];
+        assert_eq!(f.read_at(0, &mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"abcd");
     }
 }

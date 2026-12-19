@@ -24,8 +24,8 @@ pub mod vrt;
 
 use super::vrt::SourceRead;
 use super::{BandView, Grid, Resampling, build_raster, convert_value, type_range};
+use crate::raster::DataType;
 use crate::{Error, RasterDataset, Result};
-use wbraster::DataType;
 
 /// One spectral input; all inputs contribute to pseudo-panchromatic intensity.
 #[derive(Debug, Clone, Copy)]
@@ -444,6 +444,8 @@ fn process_aligned(
             width: ds.raster.cols,
             height: ds.raster.rows,
             row0: 0,
+            col0: 0,
+            stride: ds.raster.cols,
             src_type: ds.raster.data_type,
             src_rect: rect,
             dst_rect: [0.0, 0.0, grid.width as f64, grid.height as f64],
@@ -480,8 +482,8 @@ fn process_aligned(
                     (rect[0], rect[1], rect[2], rect[3]),
                     (grid.width, grid.height),
                     Some(geometry.origin),
-                    retained,
                     0..grid.height,
+                    retained,
                 )?;
                 for (target, value) in out.iter_mut().zip(averaged) {
                     *target = convert_value(convert_value(value.unwrap_or(source_nodata.unwrap_or(0.0)), ds.raster.data_type), work);

@@ -11,12 +11,12 @@ use crate::cog::{LazyRaster, Window, WindowOptions, WindowSource};
 use crate::crs::SpatialRef;
 use crate::ops::warp::{Nodata, WarpOptions};
 use crate::ops::{Resampling, apply_gt, invert_gt};
+use crate::raster::RasterData;
+use crate::raster::{DataType, Raster, RasterConfig};
+use crate::vector::{FieldValue, Layer};
 use crate::{Error, RasterDataset, Result, VectorOpenOptions};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use wbraster::raster::RasterData;
-use wbraster::{DataType, Raster, RasterConfig};
-use wbvector::{FieldValue, Layer};
 
 // At most 1 MiB retained after a read; larger coverage results belong only to the caller.
 const MASK_CACHE_PIXELS: usize = 1024 * 1024;
@@ -79,17 +79,6 @@ struct Entry {
     order: FieldValue,
     fid: u64,
 }
-#[derive(Clone)]
-struct IndexCell {
-    feature: usize,
-    envelope: rstar::AABB<[f64; 2]>,
-}
-impl rstar::RTreeObject for IndexCell {
-    type Envelope = rstar::AABB<[f64; 2]>;
-    fn envelope(&self) -> Self::Envelope {
-        self.envelope
-    }
-}
 trait IndexReader: Send + Sync {
     fn first(&mut self) -> Result<Layer>;
     fn query(&mut self, bounds: Option<Bounds>) -> Result<Layer>;
@@ -119,7 +108,7 @@ impl IndexReader for FgbIndex {
 }
 enum Index {
     File { path: String, layer: String, reader: Box<dyn IndexReader> },
-    Memory { layer: Box<Layer>, tree: rstar::RTree<IndexCell> },
+    Memory { layer: Box<Layer>, tree: crate::box_tree::BoxTree<usize> },
 }
 /// A named catalog source retained without materializing its pixels.
 /// Paths are opened only when selected and closed on cache eviction. Supplied raster handles
@@ -186,7 +175,9 @@ impl CatalogInput {
 // Unlike ordinary encoded tiles, a VRT can refer to more inputs after open.
 // Both opening and overwrite inventory must keep supplied bytes in the closed-map
 // opener; using the file-enabled opener here would read the host's files.
-fn virtual_bytes(bytes: &[u8], name: &str) -> Result<Option<LazyRaster>> {
+/// Inspects supplied XML and opens VRT bytes with a closed source map.
+/// Ordinary encoded data returns `None`; malformed XML never reaches a file-enabled opener.
+pub(crate) fn virtual_bytes(bytes: &[u8], name: &str) -> Result<Option<LazyRaster>> {
     let text = std::str::from_utf8(bytes);
     // Inspect the full XML prolog: a bounded format sniff can miss a VRT root behind
     // a long comment. Inconclusive XML must not reach the file-enabled fallback.
@@ -254,7 +245,7 @@ fn limited(message: impl std::fmt::Display) -> Error {
 }
 fn extent(layer: &Layer) -> Option<(f64, f64, f64, f64)> {
     let b = layer.extent.clone().or_else(|| {
-        layer.features.iter().filter_map(|f| f.geometry.as_ref()?.bbox()).reduce(|a, b| wbvector::BBox {
+        layer.features.iter().filter_map(|f| f.geometry.as_ref()?.bbox()).reduce(|a, b| crate::vector::BBox {
             min_x: a.min_x.min(b.min_x),
             min_y: a.min_y.min(b.min_y),
             max_x: a.max_x.max(b.max_x),
@@ -321,7 +312,7 @@ impl RasterCatalog {
     pub fn from_sources(layer: Layer, sources: HashMap<String, CatalogInput>, options: CatalogOptions) -> Result<Self> {
         let bounds = extent(&layer);
         let schema = crate::stream::schema_of(&layer);
-        let tree = rstar::RTree::bulk_load(
+        let tree = crate::box_tree::BoxTree::bulk_load(
             layer
                 .features
                 .iter()
@@ -331,7 +322,7 @@ impl RasterCatalog {
                     [b.min_x, b.min_y, b.max_x, b.max_y]
                         .iter()
                         .all(|v| v.is_finite())
-                        .then(|| IndexCell { feature, envelope: rstar::AABB::from_corners([b.min_x, b.min_y], [b.max_x, b.max_y]) })
+                        .then(|| (crate::box_tree::from_corners([b.min_x, b.min_y], [b.max_x, b.max_y]), feature))
                 })
                 .collect(),
         );
@@ -483,7 +474,7 @@ impl RasterCatalog {
         let location = self.schema.schema.field_index(self.options.location_field.as_deref().unwrap_or("location")).unwrap();
         let sort = self.options.sort_field.as_ref().and_then(|name| self.schema.schema.field_index(name));
         let mut rows = Vec::new();
-        let mut add = |feature: &wbvector::Feature| -> Result<()> {
+        let mut add = |feature: &crate::vector::Feature| -> Result<()> {
             // Raster footprints are half-open: touching edges and degenerate bounds
             // contribute no output pixels, for both native and in-memory indexes.
             if let Some(bounds) = bounds
@@ -510,8 +501,8 @@ impl RasterCatalog {
             }
             Index::Memory { layer, tree } => {
                 if let Some(b) = bounds {
-                    for cell in tree.locate_in_envelope_intersecting(rstar::AABB::from_corners([b.0, b.1], [b.2, b.3])) {
-                        add(&layer.features[cell.feature])?;
+                    for &feature in tree.query(crate::box_tree::from_corners([b.0, b.1], [b.2, b.3])) {
+                        add(&layer.features[feature])?;
                     }
                 } else {
                     for feature in &layer.features {
@@ -600,16 +591,8 @@ impl RasterCatalog {
         for entry in entries {
             let resampling = self.options.resampling.unwrap_or_default();
             let (tile, detected_alpha) = self.source(&entry.location)?;
-            let tile_gt = tile.geo_transform();
-            let corners =
-                [(0.0, 0.0), (tile.width() as f64, 0.0), (0.0, tile.height() as f64), (tile.width() as f64, tile.height() as f64)]
-                    .map(|(x, y)| apply_gt(&tile_gt, x, y));
-            let footprint = (
-                corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
-                corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
-                corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
-                corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
-            );
+            let e = tile.extent();
+            let footprint = (e.x_min, e.y_min, e.x_max, e.y_max);
             let same_crs = tile.crs().same_as(&srs) || tile.crs().is_unknown() || srs.is_unknown();
             // A densified envelope conservatively bounds transformed tile edges. If a
             // forward transform crosses its valid domain, keep the whole request and
@@ -738,6 +721,8 @@ impl RasterCatalog {
                     resampling,
                     src_nodata: Nodata::Auto,
                     dst_nodata: Nodata::Values(vec![f64::NAN]),
+                    src_alpha: crate::ops::warp::AlphaBand::None,
+                    dst_alpha: crate::ops::warp::AlphaBand::None,
                     output_type: Some(DataType::F64),
                     error_threshold: 0.0,
                     ..Default::default()
@@ -1198,7 +1183,7 @@ mod lazy_source_tests {
     #[test]
     fn supplied_lazy_sources_read_only_selected_windows_and_outlive_handles() {
         let mut layer = Layer::new("tiles");
-        layer.add_field(wbvector::FieldDef::new("location", wbvector::FieldType::Text));
+        layer.add_field(crate::vector::FieldDef::new("location", crate::vector::FieldType::Text));
         let mut sources = HashMap::new();
         let reads = Arc::new(AtomicUsize::new(0));
         for (i, x) in [0., 10.].into_iter().enumerate() {
@@ -1214,15 +1199,18 @@ mod lazy_source_tests {
             let mut original = LazyRaster::from_source(header, Box::new(Count(reads.clone())));
             sources.insert(name.clone(), original.shared());
             drop(original);
-            let ring = wbvector::geometry::Ring(vec![
-                wbvector::Coord::xy(x, 0.),
-                wbvector::Coord::xy(x + 4., 0.),
-                wbvector::Coord::xy(x + 4., 4.),
-                wbvector::Coord::xy(x, 4.),
-                wbvector::Coord::xy(x, 0.),
+            let ring = crate::vector::geometry::Ring(vec![
+                crate::vector::Coord::xy(x, 0.),
+                crate::vector::Coord::xy(x + 4., 0.),
+                crate::vector::Coord::xy(x + 4., 4.),
+                crate::vector::Coord::xy(x, 4.),
+                crate::vector::Coord::xy(x, 0.),
             ]);
-            let mut feature =
-                wbvector::Feature::with_geometry(i as u64, wbvector::Geometry::Polygon { exterior: ring, interiors: Vec::new() }, 1);
+            let mut feature = crate::vector::Feature::with_geometry(
+                i as u64,
+                crate::vector::Geometry::Polygon { exterior: ring, interiors: Vec::new() },
+                1,
+            );
             feature.attributes[0] = FieldValue::Text(name);
             layer.push(feature);
         }
@@ -1259,7 +1247,7 @@ mod lazy_source_tests {
 #[cfg(all(test, feature = "sqlite"))]
 mod allow_list_tests {
     use super::*;
-    use wbvector::{Coord, Feature, FieldDef, FieldType, Geometry, Ring};
+    use crate::vector::{Coord, Feature, FieldDef, FieldType, Geometry, Ring};
 
     #[test]
     fn a_catalog_opens_only_with_gti_and_its_index_driver_allowed() {
@@ -1270,7 +1258,7 @@ mod allow_list_tests {
             bands: 1,
             cell_size: 1.0,
             data_type: DataType::F64,
-            crs: wbraster::CrsInfo::from_epsg(3857),
+            crs: crate::raster::CrsInfo::from_epsg(3857),
             ..Default::default()
         };
         let tile = Raster::from_data_native(cfg, RasterData::F64(vec![7.0; 16])).unwrap();

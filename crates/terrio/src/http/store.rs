@@ -7,7 +7,9 @@
 //! anonymously for public containers). Plain HTTP servers are listed from their HTML directory
 //! index, as GDAL's `/vsicurl/` lists them.
 
-use super::{Client, Directory, HttpOptions, MAX_REDIRECTS, Remote, agent, redact, resolve_redirect, transient};
+use super::{
+    Client, Directory, HttpOptions, MAX_REDIRECTS, Remote, agent, echoes_redacted, quoted_reply, redact, resolve_redirect, transient,
+};
 use crate::s3::{self, Credentials, S3Object};
 pub(crate) use crate::vsi::listing::ObjectEntry;
 use crate::vsi::listing::{Api, MAX_PAGES, add_implied_directories, html_directory_url, parse_http_date};
@@ -89,6 +91,7 @@ fn list_pages_api(api: Api, recursive: bool, max: Option<u32>, allow_partial: bo
                 let mut client = Client::new(&remote, HttpOptions::from_env());
                 client.missing_ok = true;
                 client.refused_ok = true;
+                client.use_learned_region();
                 client.query = format!("?{}", api.query_limited(token.as_deref(), recursive, max));
                 client.url = format!("{}{}", client.url, client.query);
                 let fetched = client.fetch_range_limited(None, Some(super::MAX_LISTING_PAGE_BYTES as usize))?;
@@ -197,10 +200,17 @@ pub(crate) fn list_html(url: &str) -> Result<Option<Vec<ObjectEntry>>> {
 }
 
 /// The size, date and entity tag of a remote object, from a one-byte range request; `None` when
-/// it does not exist.
+/// it does not exist, or an unsigned request for it is answered 403.
 pub(crate) fn stat(remote: &Remote) -> Result<Option<ObjectStat>> {
+    stat_or_refused(remote, None)
+}
+
+/// [`stat`]; with a hint, any 403 is an error that ends with it.
+pub(crate) fn stat_or_refused(remote: &Remote, refused: Option<&str>) -> Result<Option<ObjectStat>> {
     let mut client = Client::new(remote, HttpOptions::from_env());
     client.missing_ok = true;
+    client.refused_ok = refused.is_some();
+    client.use_learned_region();
     let response = client.send_range(Some("bytes=0-0".to_string()))?;
     let status = response.status().as_u16();
     let header = |n: &str| response.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -211,6 +221,9 @@ pub(crate) fn stat(remote: &Remote) -> Result<Option<ObjectStat>> {
     let total = header("content-range").and_then(|v| super::content_range_total(&v));
     let length = header("content-length").and_then(|v| v.trim().parse::<u64>().ok());
     super::REQUESTS.fetch_add(1, Ordering::Relaxed);
+    if let (403, Some(hint)) = (status, refused) {
+        return Err(super::status_error(&client.url, status, hint));
+    }
     if matches!(status, 403 | 404) {
         return Ok(None);
     }
@@ -381,6 +394,10 @@ fn file_stamp(path: &Path) -> Result<(u64, Option<std::time::SystemTime>)> {
 struct Reply {
     status: u16,
     body: Vec<u8>,
+    /// The entity tag, which completes an upload in parts.
+    etag: Option<String>,
+    /// The bucket's region, once another than the one asked was found.
+    region: Option<String>,
 }
 
 /// The final statuses a write request returns rather than failing with.
@@ -407,14 +424,47 @@ fn write_request(
     payload: Payload,
     accept: Accept,
 ) -> Result<Reply> {
+    write_request_named(method, remote, query, headers, payload, accept, &[])
+}
+
+/// [`write_request`] with extra request names (`named`) whose query may be echoed in a refusal.
+fn write_request_named(
+    method: &str,
+    remote: &Remote,
+    query: &str,
+    headers: &[(String, String)],
+    payload: Payload,
+    accept: Accept,
+    named: &[&str],
+) -> Result<Reply> {
     let auth = match remote {
         Remote::S3(_) => (Credentials::from_env(), s3::region_from_env()),
         Remote::Url(_) => (None, None),
     };
-    write_request_with(method, remote, query, headers, payload, accept, auth)
+    write_request_with(method, remote, query, headers, payload, accept, auth, named)
 }
 
-/// [`write_request`] with the S3 credentials and region given.
+/// Drops cached entries for the original remote and any followed write-redirect destinations when
+/// a write request exits, regardless of outcome.
+struct ForgetOnDrop<'a> {
+    remote: &'a Remote,
+    destinations: Vec<String>,
+}
+
+impl Drop for ForgetOnDrop<'_> {
+    fn drop(&mut self) {
+        super::forget_object(self.remote);
+        for url in self.destinations.drain(..) {
+            super::forget_object(&Remote::Url(url));
+        }
+    }
+}
+
+/// [`write_request`] with the S3 credentials and region given, and what else the request names
+/// (`named`: a batched deletion's keys), which a refusal's reply may repeat too. Whatever its
+/// outcome, what the process-wide cache held of the object and any followed redirect destinations
+/// is dropped ([`super::forget_object`]).
+#[allow(clippy::too_many_arguments)]
 fn write_request_with(
     method: &str,
     remote: &Remote,
@@ -423,7 +473,9 @@ fn write_request_with(
     payload: Payload,
     accept: Accept,
     (creds, mut region): (Option<Credentials>, Option<String>),
+    named: &[&str],
 ) -> Result<Reply> {
+    let mut forget = ForgetOnDrop { remote, destinations: Vec::new() };
     let options = HttpOptions::from_env();
     let agent = agent(&options);
     let (raw_url, azure_bearer) = match remote {
@@ -551,14 +603,26 @@ fn write_request_with(
                 Err(e) => eprintln!("terrio: {method} {} -> {e}", redact(&url)),
             }
         }
+        // A request that failed once it may have been sent is counted, as the reads count theirs,
+        // with no bytes sent: how much of its body left is not known.
+        if let Err(e) = &result
+            && super::may_have_been_sent(e)
+        {
+            super::record_request(&counted, &name, 0, 0);
+        }
         let response = match result {
             Ok(r) => r,
-            Err(e) if attempt < options.max_retry && transient(&e) => {
-                std::thread::sleep(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+            // Not a request the enclosing parallel work cancelled: it would be sent after that work failed.
+            Err(e) if attempt < options.max_retry && transient(&e) && !super::cancelled() => {
+                super::sleep_unless_cancelled(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+                // Cancelled while backing off: the request is not sent again.
+                if super::cancelled() {
+                    return Err(super::http_error(&url, e));
+                }
                 attempt += 1;
                 continue;
             }
-            Err(e) => return Err(Error::Http(format!("{}: {e}", redact(&url)))),
+            Err(e) => return Err(super::http_error(&url, e)),
         };
         let status = response.status().as_u16();
         let header = |n: &str| response.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -568,6 +632,7 @@ fn write_request_with(
             && let Some(r) = header("x-amz-bucket-region")
             && s3::valid_region(&r)
             && region.as_deref() != Some(r.as_str())
+            && !super::cancelled()
         {
             discovered = true;
             region = Some(r);
@@ -577,6 +642,7 @@ fn write_request_with(
         }
         if matches!(status, 307 | 308)
             && let Some(location) = header("location")
+            && !super::cancelled()
         {
             redirects += 1;
             if redirects > MAX_REDIRECTS {
@@ -587,18 +653,29 @@ fn write_request_with(
             if origin.is_none() || origin != crate::vfs::url_origin(&next) {
                 return Err(Error::Http(format!("{}: refusing a cross-origin write redirect", redact(&url))));
             }
+            forget.destinations.push(next.clone());
             url = next;
             continue;
         }
-        if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry {
-            super::record_discarded(&counted, &name, response, length);
-            std::thread::sleep(options.retry_delay.saturating_mul(1 << attempt.min(16)));
-            attempt += 1;
-            continue;
+        if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry && !super::cancelled() {
+            super::sleep_unless_cancelled(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+            // Cancelled while backing off: this answer is the result, and the request is not sent again.
+            if !super::cancelled() {
+                super::record_discarded(&counted, &name, response, length);
+                attempt += 1;
+                continue;
+            }
         }
+        let etag = header("etag");
         let mut body = Vec::new();
-        let _ = response.into_body().into_reader().take(1 << 20).read_to_end(&mut body);
+        let read = response.into_body().into_reader().take(1 << 20).read_to_end(&mut body);
         super::record_request(&counted, &name, body.len() as u64, length);
+        // Status diagnostics remain best-effort, but TLS protocol failures are never swallowed.
+        if let Err(error) = read
+            && super::is_tls_io(&error)
+        {
+            return Err(super::http_io_error(&url, error));
+        }
         if (200..300).contains(&status)
             || (accept == Accept::Missing && status == 404)
             || (accept == Accept::Unimplemented && matches!(status, 400 | 405 | 501))
@@ -614,16 +691,31 @@ fn write_request_with(
                     redact(&url)
                 ))));
             }
-            return Ok(Reply { status, body });
+            return Ok(Reply { status, body, etag, region });
         }
-        let text = String::from_utf8_lossy(&body[..body.len().min(300)]).into_owned();
+        let names = request_names(remote, &url, &forget.destinations, headers);
+        let text = quoted_reply(&body, &names.iter().map(String::as_str).chain(named.iter().copied()).collect::<Vec<_>>());
         let hint = if matches!(remote, Remote::S3(_)) && creds.is_none() && status == 403 {
             " (no AWS credentials found: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile)"
         } else {
             ""
         };
-        return Err(Error::Http(format!("{method} {}: status {status}{hint}: {}", redact(&url), text.trim())));
+        return Err(Error::Http(format!("{method} {}: status {status}{hint}: {text}", redact(&url))));
     }
+}
+
+/// What a write request names, which its reply may repeat (see [`quoted_reply`]): its object's key,
+/// its URL (including followed redirect destinations), and the object it copies
+/// (`x-amz-copy-source`, percent-decoded).
+fn request_names(remote: &Remote, url: &str, destinations: &[String], headers: &[(String, String)]) -> Vec<String> {
+    let mut names = match remote {
+        Remote::S3(object) => vec![object.key.clone(), url.to_string()],
+        Remote::Url(u) => vec![u.clone(), url.to_string()],
+    };
+    names.extend(destinations.iter().cloned());
+    let source = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("x-amz-copy-source"));
+    names.extend(source.map(|(_, value)| crate::vsi::listing::percent_decoded(value)));
+    names
 }
 
 /// A URL with query parameters added (before any SAS token's own).
@@ -666,17 +758,203 @@ fn is_azure(url: &str) -> bool {
 
 /// Uploads a local file (or bytes) to an object.
 pub(crate) fn put(remote: &Remote, payload: Payload) -> Result<()> {
+    put_if(remote, payload, false)
+}
+
+/// [`put`]; with `only_new`, the store refuses the upload when the object is there, whatever the
+/// credentials may read. So does one sent again after a first that arrived but whose answer was lost.
+pub(crate) fn put_if(remote: &Remote, payload: Payload, only_new: bool) -> Result<()> {
     writable(remote)?;
     let len = payload.len()?;
     if len > MAX_SINGLE_UPLOAD {
-        return Err(Error::Unsupported(format!("{len} bytes: uploads larger than 5 GiB (multipart uploads) are not supported")));
+        return match &payload {
+            Payload::File(path, _) => put_parts(remote, path, only_new, PART_SIZE),
+            _ => Err(Error::Unsupported(format!("{len} bytes: uploads from memory larger than 5 GiB are not supported"))),
+        };
     }
-    let headers: Vec<(String, String)> = match remote {
+    let mut headers: Vec<(String, String)> = match remote {
         Remote::Url(_) => vec![("x-ms-blob-type".into(), "BlockBlob".into()), ("x-ms-version".into(), "2021-08-06".into())],
         Remote::S3(_) => Vec::new(),
     };
-    write_request("PUT", remote, "", &headers, payload, Accept::Success)?;
-    Ok(())
+    if only_new {
+        headers.push(("if-none-match".into(), "*".into()));
+    }
+    write_request("PUT", remote, "", &headers, payload, Accept::Success).map(drop).map_err(|e| exists_hint(e, only_new))
+}
+
+/// The error of an upload, which says so when the store refused to replace the object.
+fn exists_hint(e: Error, only_new: bool) -> Error {
+    // 412 from S3, 409 from Azure, or from S3 while another upload of the object is under way.
+    if only_new && matches!(super::error_status(&e), Some(409 | 412)) {
+        return Error::InvalidArgument(format!("{e}: the file exists: remove it first, or allow overwriting"));
+    }
+    e
+}
+
+/// The size of the parts of an upload, the last one apart: S3 takes 5 MiB at least, and some services want
+/// parts of one size.
+const PART_SIZE: u64 = 8 << 20;
+
+/// The most parts of an upload to S3, whose parts are larger when the file needs it.
+const MAX_PARTS: u64 = 10_000;
+
+/// The parts sent at once, each held in memory: fewer when they would hold more than [`PARTS_HELD`]
+/// bytes, and at least one.
+const PARTS_AT_ONCE: u64 = 8;
+const PARTS_HELD: u64 = 256 << 20;
+
+/// How long the answer to a part that was sent is awaited once the upload has failed, or a fork or an
+/// outer operation has cancelled it, so that its abort follows the part. A fork waits as long for the
+/// parts in flight. A part answered later than this may be kept by the store after the abort.
+const PART_ANSWER_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`put_if`] of a local file, in parts sent at once when it is larger than two of them: a connection
+/// to a store is slower than the network of a machine near it.
+pub(crate) fn put_file(remote: &Remote, path: &Path, only_new: bool) -> Result<()> {
+    if std::fs::metadata(path)?.len() <= 2 * PART_SIZE {
+        return put_if(remote, file_payload(path), only_new);
+    }
+    match put_parts(remote, path, only_new, PART_SIZE) {
+        // A store may take the file whole only: an Azure token that may only create blobs, a bucket whose
+        // encryption key needs one more permission for parts, or a service that has no parts. A file that
+        // one request cannot hold would be sent in parts again.
+        // Not a cancelled upload, which would write the file after its cancellation.
+        Err(e)
+            if !super::cancelled()
+                && matches!(super::error_status(&e), Some(400 | 403 | 405 | 501))
+                && std::fs::metadata(path)?.len() <= MAX_SINGLE_UPLOAD =>
+        {
+            put_if(remote, file_payload(path), only_new)
+        }
+        sent => sent,
+    }
+}
+
+/// Uploads a file in parts of `part_size` bytes at least (an S3 multipart upload, the blocks of an Azure
+/// blob). The object is replaced once all have arrived, by the last request. An upload to S3 that
+/// fails is aborted, since the parts of one left incomplete are kept, and billed; Azure drops them.
+fn put_parts(remote: &Remote, path: &Path, only_new: bool, part_size: u64) -> Result<()> {
+    writable(remote)?;
+    let stamp = file_stamp(path)?;
+    let len = stamp.0;
+    let changed = || Error::Io(std::io::Error::other(format!("{}: changed while it was uploaded", path.display())));
+    let cancelled = || Error::Io(std::io::Error::other("the upload in parts was cancelled"));
+    let part_size = part_size.max(len.div_ceil(MAX_PARTS));
+    let count = len.div_ceil(part_size);
+    let s3 = matches!(remote, Remote::S3(_));
+    let version = || if s3 { Vec::new() } else { vec![("x-ms-version".to_string(), "2021-08-06".to_string())] };
+    let (mut upload, mut region) = (String::new(), None);
+    if s3 {
+        let reply = write_request("POST", remote, "?uploads", &[], Payload::Empty, Accept::Success)?;
+        let text = String::from_utf8_lossy(&reply.body);
+        let id = crate::vsi::listing::xml_elements(&text, "UploadId").first().map(|id| crate::vsi::listing::xml_unescape(id.trim()));
+        let id = id.filter(|id| !id.is_empty()).ok_or_else(|| Error::Http("the store gave no id for an upload in parts".into()))?;
+        (upload, region) = (format!("uploadId={}", s3::uri_encode(&id, true)), reply.region);
+    }
+    // In the region the first request found: a part is not sent to another one first.
+    let request = |method: &str, query: &str, headers: &[(String, String)], payload: Payload, accept: Accept| {
+        let auth = if s3 { (Credentials::from_env(), region.clone().or_else(s3::region_from_env)) } else { (None, None) };
+        write_request_with(method, remote, query, headers, payload, accept, auth, &[])
+    };
+    // The blocks of all the uploads of an Azure blob are kept together, so the ids of each start with
+    // bits of its own: no list names the block of another, whose file would be mixed with this one. The
+    // process is hashed too, as a forked one has the keys of its parent. Hexadecimal digits, whose
+    // base64 needs no escape, as many for each block.
+    let own = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), std::process::id());
+    let block = |number: u64| base64(format!("{own:016x}{number:011}").as_bytes());
+    // Sends a part, and returns its entity tag, which S3 gives.
+    let send = |index: u64| -> Result<Option<String>> {
+        use std::io::{Seek, SeekFrom};
+        // No part is started once an enclosing operation or a fork has cancelled the upload.
+        if super::cancelled() {
+            return Err(cancelled());
+        }
+        let (start, number) = (index * part_size, index + 1);
+        let size = part_size.min(len - start);
+        let mut bytes = Vec::with_capacity(size as usize);
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::Start(start))?;
+        if file.take(size).read_to_end(&mut bytes)? as u64 != size {
+            return Err(changed());
+        }
+        let query = if s3 { format!("?partNumber={number}&{upload}") } else { format!("?comp=block&blockid={}", block(number)) };
+        // Answered even when another part has failed, or a fork or an outer operation cancels the upload:
+        // the workers stop taking parts then, but a part already sent is awaited for its answer, up to
+        // PART_ANSWER_GRACE, before the abort. A store that answers later may still keep it.
+        let put = || request("PUT", &query, &version(), Payload::Bytes(bytes), Accept::Success);
+        let reply = super::answered_within(PART_ANSWER_GRACE, put)?;
+        if s3 && reply.etag.is_none() {
+            return Err(Error::Http("the store gave no entity tag for a part of an upload".into()));
+        }
+        Ok(reply.etag)
+    };
+    let complete = || -> Result<()> {
+        let at_once = PARTS_AT_ONCE.min(PARTS_HELD / part_size).max(1);
+        let tags = crate::par::map_waiting(count as usize, at_once as usize, |i| send(i as u64))?;
+        if file_stamp(path)? != stamp {
+            return Err(changed());
+        }
+        // Parts answered within their grace leave a cancelled upload complete: it is not put together.
+        if super::cancelled() {
+            return Err(cancelled());
+        }
+        let mut headers = version();
+        if only_new {
+            headers.push(("if-none-match".into(), "*".into()));
+        }
+        if !s3 {
+            let blocks: String = (1..=count).map(|number| format!("<Latest>{}</Latest>", block(number))).collect();
+            let list = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>{blocks}</BlockList>");
+            let put = || request("PUT", "?comp=blocklist", &headers, Payload::Bytes(list.into()), Accept::Success);
+            return super::answered_within(PART_ANSWER_GRACE, put).map(drop);
+        }
+        let parts: String = (1..)
+            .zip(tags.iter().flatten())
+            .map(|(number, tag)| format!("<Part><PartNumber>{number}</PartNumber><ETag>{tag}</ETag></Part>"))
+            .collect();
+        let list = format!("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{parts}</CompleteMultipartUpload>");
+        // Awaited, as the parts were: a completion cancelled in flight may still replace the object. One
+        // answered later than PART_ANSWER_GRACE fails even when the store has replaced it.
+        let post = || request("POST", &format!("?{upload}"), &headers, Payload::Bytes(list.into()), Accept::Success);
+        let reply = super::answered_within(PART_ANSWER_GRACE, post)?;
+        // S3 answers 200 before it has put the parts together, and an error may follow.
+        let text = String::from_utf8_lossy(&reply.body);
+        if !text.contains("<CompleteMultipartUploadResult") {
+            let names = request_names(remote, "", &[], &[]);
+            let text = quoted_reply(&reply.body, &names.iter().map(String::as_str).collect::<Vec<_>>());
+            return Err(Error::Http(format!("the store did not complete the upload in parts: {text}")));
+        }
+        Ok(())
+    };
+    complete().map_err(|e| {
+        // Sent and awaited even when an enclosing operation or a fork has cancelled the upload, as its
+        // parts were. A cancelled request is not retried by the request itself, so the abort is retried
+        // here then, when the store answers it 429 or 5xx: a busy store would otherwise keep the parts.
+        // Its attempts share one grace, so that a silent store holds a cancelled upload, or a fork, no longer.
+        let abort = || {
+            let until = std::time::Instant::now() + PART_ANSWER_GRACE;
+            let left = || until.saturating_duration_since(std::time::Instant::now());
+            let send = || super::answered_within(left(), || request("DELETE", &format!("?{upload}"), &[], Payload::Empty, Accept::Missing));
+            let options = HttpOptions::from_env();
+            let mut sent = send();
+            for attempt in 0..options.max_retry {
+                let delay = options.retry_delay.saturating_mul(1 << attempt.min(16));
+                let retry = sent
+                    .as_ref()
+                    .is_err_and(|e| super::cancelled() && super::error_status(e).is_some_and(|s| matches!(s, 429 | 500..=504)));
+                if !retry || delay >= left() {
+                    break;
+                }
+                std::thread::sleep(delay);
+                sent = send();
+            }
+            sent
+        };
+        if s3 && let Err(abort) = abort() {
+            crate::warnings::warn(format!("the parts of a failed upload were not removed, and the store may bill them: {abort}"));
+        }
+        exists_hint(e, only_new)
+    })
 }
 
 /// Deletes an object. A missing object is not an error.
@@ -748,7 +1026,13 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
     md5.update(&body);
     let headers = [("content-md5".to_string(), base64(&md5.finish())), ("content-type".to_string(), "application/xml".to_string())];
     let bucket_url = Remote::S3(S3Object { bucket: bucket.to_string(), key: String::new() });
-    let reply = write_request("POST", &bucket_url, "?delete", &headers, Payload::Bytes(body), Accept::Unimplemented)?;
+    // The keys are in the request's body: its reply may repeat them too.
+    let names: Vec<&str> = keys.iter().map(|(key, _)| *key).collect();
+    let reply = write_request_named("POST", &bucket_url, "?delete", &headers, Payload::Bytes(body), Accept::Unimplemented, &names);
+    for (key, _) in keys {
+        super::forget_object(&Remote::S3(S3Object { bucket: bucket.to_string(), key: key.to_string() }));
+    }
+    let reply = reply?;
     let text = String::from_utf8_lossy(&reply.body);
     let code = crate::vsi::listing::xml_elements(&text, "Code").first().map(|c| c.trim().to_string()).unwrap_or_default();
     let unimplemented = match reply.status {
@@ -765,8 +1049,8 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
         return Ok(false);
     }
     if !(200..300).contains(&reply.status) {
-        let text: String = text.chars().take(300).collect();
-        return Err(Error::Http(format!("POST s3://{bucket}/?delete: status {}: {}", reply.status, text.trim())));
+        let text = quoted_reply(&reply.body, &names);
+        return Err(Error::Http(format!("POST s3://{bucket}/?delete: status {}: {text}", reply.status)));
     }
     // Missing keys are deleted already (some services report them). The reply is read up to a
     // size limit, so the count is a lower bound; the first key is always reported.
@@ -781,9 +1065,10 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
     match failed.first() {
         None => Ok(true),
         Some((key, error)) => Err(Error::Http(format!(
-            "DeleteObjects: at least {} key(s) not deleted, the first s3://{bucket}/{key}: {}",
+            "DeleteObjects: at least {} key(s) not deleted, the first {}: {}",
             failed.len(),
-            error.trim_end_matches(": ")
+            crate::vsi::redact_diagnostic_location(&format!("s3://{bucket}/{key}")),
+            echoes_redacted(error.trim_end_matches(": "), &names)
         ))),
     }
 }
@@ -830,7 +1115,9 @@ pub(crate) fn s3_copy(from: &S3Object, to: &S3Object, size: u64) -> Result<()> {
     // S3 may answer 200 with an error in the body.
     let text = String::from_utf8_lossy(&reply.body);
     if reply.status == 200 && text.contains("<Error>") {
-        return Err(Error::Http(format!("copy to s3://{}/{}: {}", to.bucket, to.key, text.trim())));
+        let text = quoted_reply(&reply.body, &[&to.key, &from.key]);
+        let to = crate::vsi::redact_diagnostic_location(&format!("s3://{}/{}", to.bucket, to.key)).into_owned();
+        return Err(Error::Http(format!("copy to {to}: {text}")));
     }
     Ok(())
 }
@@ -843,6 +1130,296 @@ pub(crate) fn file_payload(path: &Path) -> Payload {
 /// A local path's bytes as an upload, with their SHA-256 (hex), computed as they were written.
 pub(crate) fn hashed_file_payload(path: &Path, sha256: String) -> Payload {
     Payload::File(path.to_path_buf(), Some(sha256))
+}
+
+#[cfg(all(test, feature = "zarr"))]
+mod part_tests {
+    use super::*;
+    use crate::drivers::zarr::remote_tests::with_bucket;
+
+    const SIGNED: [(&str, &str); 3] = [("AWS_NO_SIGN_REQUEST", "NO"), ("AWS_ACCESS_KEY_ID", "key"), ("AWS_SECRET_ACCESS_KEY", "secret")];
+
+    fn file(size: usize) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+        file
+    }
+
+    /// An S3 object, and an Azure blob of the same path, at the server the options name.
+    fn remotes() -> [Remote; 2] {
+        let endpoint = format!("http://{}", crate::config::get("AWS_S3_ENDPOINT").unwrap().trim_start_matches("http://"));
+        let object = S3Object { bucket: "bucket".into(), key: "dir/a b.tif".into() };
+        [Remote::S3(object), Remote::Url(format!("{endpoint}/bucket/dir/a%20b.tif"))]
+    }
+
+    /// Runs `f` with each remote, its requests signed or not, and the path of its object.
+    fn each(f: impl Fn(&std::sync::Mutex<crate::drivers::zarr::remote_tests::Bucket>, &Remote)) {
+        for (remote, options) in [(0, &SIGNED[..]), (0, &[]), (1, &[])] {
+            with_bucket(|bucket| {
+                let endpoint = crate::config::get("AWS_S3_ENDPOINT").unwrap();
+                crate::config::with_options(options, || {
+                    crate::config::with_options(&[("CPL_AZURE_ENDPOINT", &endpoint)], || f(bucket, &remotes()[remote]))
+                });
+            });
+        }
+    }
+
+    const PATH: &str = "/bucket/dir/a%20b.tif";
+
+    /// A file sent in parts is the object, whatever its size leaves for the last part, one part after a
+    /// busy store (503) too. No part is left, and no other request is sent.
+    #[test]
+    fn a_file_sent_in_parts_is_the_object() {
+        each(|bucket, remote| {
+            for size in [1, 999, 1000, 1001, 20_000, 20_001] {
+                let file = file(size);
+                bucket.lock().unwrap().requests.clear();
+                bucket.lock().unwrap().busy.insert(format!("{PATH}?partNumber=1&uploadId=id%2F1"));
+                put_parts(remote, file.path(), false, 1000).unwrap();
+                let mut b = bucket.lock().unwrap();
+                assert_eq!(b.objects[PATH], std::fs::read(file.path()).unwrap(), "{size}");
+                assert!(b.parts.is_empty());
+                let (parts, retried) = (size.div_ceil(1000), usize::from(matches!(remote, Remote::S3(_))));
+                // The first and last requests of S3, the last one of Azure.
+                assert_eq!(b.requests.len(), parts + 2 * retried + 1, "{size}: {:?}", b.requests);
+                b.busy.clear();
+            }
+        });
+    }
+
+    /// The blocks of two uploads of one Azure blob do not replace each other, and a third one, complete
+    /// while they are there, is its own file.
+    #[test]
+    fn uploads_of_one_blob_at_once_are_not_mixed() {
+        each(|bucket, remote| {
+            if matches!(remote, Remote::S3(_)) {
+                return;
+            }
+            bucket.lock().unwrap().objects.insert(PATH.into(), b"old".to_vec());
+            for uploads in [1, 2] {
+                // Stopped before the end, by an object that is there: the blocks stay.
+                put_parts(remote, file(20_001).path(), true, 1000).unwrap_err();
+                let b = bucket.lock().unwrap();
+                assert_eq!(b.parts[PATH].len(), uploads * 21);
+                // A blob takes ids of one length only.
+                assert!(b.parts[PATH].keys().all(|id| id.len() == 36 && id.bytes().all(|c| c.is_ascii_alphanumeric())));
+            }
+            let third = file(15_000);
+            put_parts(remote, third.path(), false, 1000).unwrap();
+            assert_eq!(bucket.lock().unwrap().objects[PATH], std::fs::read(third.path()).unwrap());
+        });
+    }
+
+    /// A large file is sent whole when the store refuses its parts, or to start an upload in parts. An
+    /// object is kept when the file is refused whole too, or when it is there and only new ones are written.
+    #[test]
+    fn a_file_whose_parts_are_refused_is_sent_whole() {
+        each(|bucket, remote| {
+            let file = file(2 * PART_SIZE as usize + 1);
+            let queries: &[&str] = if matches!(remote, Remote::S3(_)) { &["uploads", "partNumber="] } else { &["comp=block&blockid="] };
+            for query in queries {
+                for refusal in ["400 Bad Request", "403 Forbidden", "405 Method Not Allowed", "501 Not Implemented"] {
+                    {
+                        let mut b = bucket.lock().unwrap();
+                        b.objects.clear();
+                        (b.refused, b.refusal) = ([format!("{PATH}?{query}")].into(), Some(refusal));
+                    }
+                    put_file(remote, file.path(), true).unwrap();
+                    let b = bucket.lock().unwrap();
+                    assert!(b.objects[PATH] == std::fs::read(file.path()).unwrap(), "{query}: {refusal}");
+                    assert!(b.parts.is_empty(), "{query}: {refusal}");
+                }
+                bucket.lock().unwrap().objects.insert(PATH.into(), b"old".to_vec());
+                let error = put_file(remote, file.path(), true).unwrap_err().to_string();
+                assert!(error.contains("allow overwriting"), "{error}");
+                bucket.lock().unwrap().refused.insert(PATH.into());
+                assert!(put_file(remote, file.path(), false).unwrap_err().to_string().contains("501"));
+                assert_eq!(bucket.lock().unwrap().objects[PATH], b"old");
+            }
+        });
+    }
+
+    /// An upload cancelled while its last part is being received, which is answered within its grace,
+    /// is not put together: the object is kept, and no part is left in S3.
+    #[test]
+    fn an_upload_cancelled_after_its_last_part_is_sent_is_not_completed() {
+        each(|bucket, remote| {
+            let file = file(1000);
+            {
+                let mut b = bucket.lock().unwrap();
+                b.objects.insert(PATH.into(), b"old".to_vec());
+                b.upload_time = std::time::Duration::from_millis(300);
+            }
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let finished = std::sync::atomic::AtomicBool::new(false);
+            let put = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    // Once the part is being received, until the upload returns.
+                    while bucket.lock().unwrap().uploads.0 == 0 && !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                let _scope = crate::http::ReadCancellation::capture_with(flag.clone()).enter();
+                let put = put_parts(remote, file.path(), false, 1000);
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                put
+            });
+            let error = put.unwrap_err().to_string();
+            assert!(error.contains("cancelled"), "{error}");
+            let b = bucket.lock().unwrap();
+            assert_eq!(b.objects[PATH], b"old");
+            assert!(!matches!(remote, Remote::S3(_)) || b.parts.is_empty(), "{:?}", b.requests);
+        });
+    }
+
+    /// An upload cancelled while its completion is being received reports what the store did: it
+    /// succeeds when the object was replaced, and fails when it was not (on S3 too, whose abort may
+    /// arrive first and leave the completion no upload).
+    #[test]
+    fn an_upload_cancelled_while_it_is_completed_reports_the_outcome() {
+        each(|bucket, remote| {
+            let file = file(1000);
+            {
+                let mut b = bucket.lock().unwrap();
+                b.objects.insert(PATH.into(), b"old".to_vec());
+                b.upload_time = std::time::Duration::from_millis(300);
+            }
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let finished = std::sync::atomic::AtomicBool::new(false);
+            let wait = |done: &dyn Fn(&crate::drivers::zarr::remote_tests::Bucket) -> bool| {
+                while !done(&bucket.lock().unwrap()) && !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            let put = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    // The part answered, then the completion being received.
+                    wait(&|b| b.requests.iter().any(|(_, target)| target.contains("partNumber=") || target.contains("blockid=")));
+                    wait(&|b| b.uploads.0 > 0);
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                let _scope = crate::http::ReadCancellation::capture_with(flag.clone()).enter();
+                let put = put_parts(remote, file.path(), false, 1000);
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                put
+            });
+            // A completion the client gave up on would be done by now.
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            let replaced = bucket.lock().unwrap().objects[PATH] != b"old";
+            assert_eq!(put.is_ok(), replaced, "{:?}", put.err());
+            assert!(!matches!(remote, Remote::S3(_)) || bucket.lock().unwrap().parts.is_empty());
+        });
+    }
+
+    /// A file that one request cannot hold is not sent again when its parts are refused.
+    #[test]
+    fn a_file_over_the_single_limit_is_sent_once() {
+        each(|bucket, remote| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            file.as_file().set_len(MAX_SINGLE_UPLOAD + 1).unwrap();
+            let s3 = matches!(remote, Remote::S3(_));
+            let query = if s3 { "partNumber=" } else { "comp=block&blockid=" };
+            {
+                let mut b = bucket.lock().unwrap();
+                (b.refused, b.refusal) = ([format!("{PATH}?{query}")].into(), None);
+                b.requests.clear();
+            }
+            put_file(remote, file.path(), false).unwrap_err();
+            let b = bucket.lock().unwrap();
+            // One upload: one start on S3, and on Azure blocks of one prefix, the upload's own.
+            let uploads = if s3 {
+                b.requests.iter().filter(|(_, target)| target.ends_with("?uploads")).count()
+            } else {
+                let ids = b.requests.iter().filter_map(|(_, target)| target.split_once("blockid=")).map(|(_, id)| &id[..20]);
+                ids.collect::<std::collections::HashSet<_>>().len()
+            };
+            assert_eq!(uploads, 1, "{:?}", b.requests);
+        });
+    }
+
+    /// An upload in parts that fails keeps the object: a part that is refused, a file that is there
+    /// and only new ones are written, and an error after the status. No part is left in S3, not even
+    /// one that was being sent when another was refused, and that the store took after the refusal,
+    /// nor when an enclosing operation had cancelled the upload. A part answered 503 after the refusal
+    /// is not sent again.
+    #[test]
+    fn a_failed_upload_in_parts_keeps_the_object() {
+        each(|bucket, remote| {
+            let file = file(20_001);
+            let s3 = matches!(remote, Remote::S3(_));
+            let part = if s3 { "partNumber=7" } else { "comp=block&blockid=" };
+            let busy = format!("{PATH}?partNumber=3&uploadId=id%2F1");
+            for case in ["refused", "cancelled", "exists", "incomplete"] {
+                if case == "incomplete" && !s3 {
+                    continue;
+                }
+                let refused = case == "refused";
+                {
+                    let mut b = bucket.lock().unwrap();
+                    b.objects.insert(PATH.into(), b"old".to_vec());
+                    b.refused = refused.then(|| format!("{PATH}?{part}")).into_iter().collect();
+                    b.incomplete = case == "incomplete";
+                    // The other parts sent with the refused one arrive after its refusal, one of them busy.
+                    b.upload_time = std::time::Duration::from_millis(if refused {
+                        300
+                    } else if case == "cancelled" {
+                        100
+                    } else {
+                        0
+                    });
+                    // A busy store answers the abort of a cancelled upload 503 once.
+                    b.busy = match case {
+                        "refused" => [busy.clone()].into(),
+                        "cancelled" => [format!("{PATH}?uploadId=id%2F1")].into(),
+                        _ => Default::default(),
+                    };
+                    b.requests.clear();
+                }
+                // Cancelled by an enclosing operation once the upload has started and its first parts are sent.
+                let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let finished = std::sync::atomic::AtomicBool::new(false);
+                let error = std::thread::scope(|scope| {
+                    if case == "cancelled" {
+                        scope.spawn(|| {
+                            let started = |b: &crate::drivers::zarr::remote_tests::Bucket| {
+                                b.requests.iter().any(|(_, target)| target.contains("partNumber=") || target.contains("blockid="))
+                            };
+                            // Until the upload returns, should it fail before any part.
+                            while !started(&bucket.lock().unwrap()) && !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        });
+                    }
+                    // On this thread, which has the options that name the store.
+                    let _scope = crate::http::ReadCancellation::capture_with(flag.clone()).enter();
+                    let put = crate::warnings::capture(|| put_parts(remote, file.path(), case == "exists", 1000));
+                    finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                    put
+                });
+                let (error, warnings) = (error.0.unwrap_err().to_string(), error.1);
+                // The abort is answered, the enclosing cancellation notwithstanding.
+                assert!(!warnings.iter().any(|w| w.contains("not removed")), "{case}: {warnings:?}");
+                let expected = match case {
+                    "refused" => "403",
+                    "cancelled" => "cancelled",
+                    "exists" => "allow overwriting",
+                    _ => "InternalError",
+                };
+                assert!(error.contains(expected), "{case}: {error}");
+                // A part the client gave up on would arrive by now.
+                let time = bucket.lock().unwrap().upload_time;
+                std::thread::sleep(time * 2);
+                let b = bucket.lock().unwrap();
+                assert_eq!(b.objects[PATH], b"old", "{case}");
+                assert!(!s3 || b.parts.is_empty(), "{case}: {:?}", b.requests);
+                if s3 && case == "refused" {
+                    assert_eq!(b.requests.iter().filter(|(_, target)| *target == busy).count(), 1, "{:?}", b.requests);
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -903,8 +1480,135 @@ mod tests {
         (path, headers, body)
     }
 
+    /// A write whose parallel work is cancelled is still answered within the grace it is given, and
+    /// fails at its end when the answer takes longer. It is sent once either way.
+    #[test]
+    fn a_cancelled_write_is_answered_within_its_grace() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for (delay, answered) in [(Duration::from_millis(300), true), (Duration::from_secs(8), false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = Remote::Url(format!("http://{}/a", listener.local_addr().unwrap()));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counted = sent.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(delay);
+                        reply(stream, 200, "")
+                    });
+                }
+            });
+            let _scope = crate::http::ReadCancellation::capture_with(Arc::new(AtomicBool::new(true))).enter();
+            let started = std::time::Instant::now();
+            let options = [("GDAL_HTTP_MAX_RETRY", "2"), ("GDAL_HTTP_RETRY_DELAY", "0")];
+            let written = crate::config::with_options(&options, || {
+                crate::http::answered_within(Duration::from_secs(2), || {
+                    write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7; 10]), Accept::Success, (None, None), &[])
+                })
+            });
+            assert_eq!(written.is_ok(), answered, "{delay:?}: {:?}", written.err());
+            assert!(started.elapsed() < Duration::from_secs(5), "{delay:?}: waited {:?}", started.elapsed());
+            assert_eq!(sent.load(Ordering::SeqCst), 1, "{delay:?}");
+        }
+    }
+
+    /// A write answered 503, or whose connection closes unanswered, is not sent again when its work is
+    /// cancelled while it backs off: the answer, or the error, is its result, as soon as it is cancelled.
+    #[test]
+    fn a_write_cancelled_while_it_backs_off_is_not_sent_again() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for answered in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = Remote::Url(format!("http://{}/a", listener.local_addr().unwrap()));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counted = sent.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    if answered {
+                        reply(stream, 503, "");
+                    } else {
+                        let mut line = String::new();
+                        BufReader::new(stream).read_line(&mut line).unwrap();
+                    }
+                }
+            });
+            let flag = Arc::new(AtomicBool::new(false));
+            let _scope = crate::http::ReadCancellation::capture_with(flag.clone()).enter();
+            let cancel = std::thread::spawn({
+                let (flag, sent) = (flag.clone(), sent.clone());
+                move || {
+                    while sent.load(Ordering::SeqCst) == 0 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    flag.store(true, Ordering::SeqCst);
+                }
+            });
+            // A delay longer than any grace: the cancellation ends it.
+            let options = [("GDAL_HTTP_MAX_RETRY", "3"), ("GDAL_HTTP_RETRY_DELAY", "30")];
+            let started = std::time::Instant::now();
+            let written = crate::config::with_options(&options, || {
+                write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7; 10]), Accept::Success, (None, None), &[])
+            });
+            cancel.join().unwrap();
+            let error = written.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(!answered || error.contains("503"), "{error}");
+            assert_eq!(sent.load(Ordering::SeqCst), 1, "answered: {answered}: {error}");
+            assert!(started.elapsed() < Duration::from_secs(5), "answered: {answered}: waited {:?}", started.elapsed());
+        }
+    }
+
+    /// A fork during writes that are sent and stalled waits for them as long as their grace, and no
+    /// longer: the writes then fail as cancelled.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_fork_waits_for_sent_writes_within_their_grace_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        crate::par::alone(45, || {
+            // The fork protocol, registered before the writes.
+            crate::par::map_waiting(2, 2, Ok).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = Remote::Url(format!("http://{}/a", listener.local_addr().unwrap()));
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counted = sent.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(30));
+                        reply(stream, 200, "")
+                    });
+                }
+            });
+            let writing = std::thread::spawn(move || {
+                crate::par::map_waiting(2, 2, |_| {
+                    crate::http::answered_within(Duration::from_secs(2), || {
+                        write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7; 10]), Accept::Success, (None, None), &[])
+                    })
+                })
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while sent.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let started = std::time::Instant::now();
+            let exit = crate::par::in_child(10, || true);
+            let waited = started.elapsed();
+            let written = writing.join().unwrap();
+            assert!(waited >= Duration::from_millis(1500) && waited < Duration::from_secs(8), "the fork waited {waited:?}");
+            assert!(written.is_err_and(|e| e.to_string().contains("cancelled")));
+            assert_eq!(sent.load(Ordering::SeqCst), 2, "a cancelled write is not sent again");
+            exit == Some(0)
+        });
+    }
+
     #[test]
     fn signed_file_uploads_read_the_file_once_when_they_can() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         use sha2::{Digest, Sha256};
         let tmp = tempfile::tempdir().unwrap();
         let creds = Credentials { access_key_id: "TESTKEY".into(), secret_access_key: "secret".into(), session_token: None };
@@ -933,7 +1637,7 @@ mod tests {
             let server = std::thread::spawn(move || signed_reply(listener.accept().unwrap().0));
             FILE_READS.with(|c| c.set(0));
             ASSUME_HTTPS.with(|c| c.set(https));
-            let sent = write_request_with("PUT", &remote, "", &[], payload, Accept::Success, (Some(creds.clone()), None));
+            let sent = write_request_with("PUT", &remote, "", &[], payload, Accept::Success, (Some(creds.clone()), None), &[]);
             ASSUME_HTTPS.with(|c| c.set(false));
             sent.unwrap();
             let (target, headers, body) = server.join().unwrap();
@@ -957,6 +1661,9 @@ mod tests {
 
     #[test]
     fn unsigned_uploads_fail_when_the_file_changes_while_it_is_sent() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let tmp = tempfile::tempdir().unwrap();
         let creds = Credentials { access_key_id: "TESTKEY".into(), secret_access_key: "secret".into(), session_token: None };
         let path = tmp.path().join("growing");
@@ -984,7 +1691,7 @@ mod tests {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         });
         ASSUME_HTTPS.with(|c| c.set(true));
-        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None));
+        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None), &[]);
         ASSUME_HTTPS.with(|c| c.set(false));
         server.join().unwrap();
         let Err(err) = sent else { panic!("an upload of a file that changed succeeded") };
@@ -993,6 +1700,9 @@ mod tests {
 
     #[test]
     fn unsigned_uploads_fail_when_the_file_is_removed_while_it_is_sent() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let tmp = tempfile::tempdir().unwrap();
         let creds = Credentials { access_key_id: "TESTKEY".into(), secret_access_key: "secret".into(), session_token: None };
         let path = tmp.path().join("removed");
@@ -1020,7 +1730,7 @@ mod tests {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         });
         ASSUME_HTTPS.with(|c| c.set(true));
-        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None));
+        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None), &[]);
         ASSUME_HTTPS.with(|c| c.set(false));
         server.join().unwrap();
         let Err(err) = sent else { panic!("an upload of a file that was removed succeeded") };
@@ -1029,6 +1739,9 @@ mod tests {
 
     #[test]
     fn unsigned_uploads_send_the_whole_file_again_when_retried_or_redirected() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let tmp = tempfile::tempdir().unwrap();
         let creds = Credentials { access_key_id: "TESTKEY".into(), secret_access_key: "secret".into(), session_token: None };
         let path = tmp.path().join("resent");
@@ -1041,7 +1754,7 @@ mod tests {
             [(503, ""), (307, "/other"), (200, "")].map(|(status, location)| reply(listener.accept().unwrap().0, status, location))
         });
         ASSUME_HTTPS.with(|c| c.set(true));
-        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None));
+        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None), &[]);
         ASSUME_HTTPS.with(|c| c.set(false));
         let bodies = server.join().unwrap();
         sent.unwrap();
@@ -1050,6 +1763,9 @@ mod tests {
 
     #[test]
     fn unsigned_retries_send_the_file_as_it_is_then() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let tmp = tempfile::tempdir().unwrap();
         let creds = Credentials { access_key_id: "TESTKEY".into(), secret_access_key: "secret".into(), session_token: None };
         let path = tmp.path().join("edited");
@@ -1082,7 +1798,7 @@ mod tests {
             (first, reply(listener.accept().unwrap().0, 200, ""))
         });
         ASSUME_HTTPS.with(|c| c.set(true));
-        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None));
+        let sent = write_request_with("PUT", &remote, "", &[], file_payload(&path), Accept::Success, (Some(creds), None), &[]);
         ASSUME_HTTPS.with(|c| c.set(false));
         let (first, second) = server.join().unwrap();
         assert!(first == original, "the first attempt sends the file as it was");
@@ -1092,6 +1808,9 @@ mod tests {
 
     #[test]
     fn only_https_uploads_of_large_unhashed_files_leave_the_payload_unsigned() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let file = file_payload(Path::new("large"));
         assert!(!signs_payload("https://bucket.s3.amazonaws.com/key", &file));
         assert!(!signs_payload("HTTPS://bucket.s3.amazonaws.com/key", &file));
@@ -1104,6 +1823,9 @@ mod tests {
 
     #[test]
     fn delete_requests_escape_keys_and_encode_their_digest() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");
@@ -1119,14 +1841,139 @@ mod tests {
 
     #[test]
     fn server_side_copies_refuse_objects_over_the_single_request_limit() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         // Refused before any request is sent: no server is needed.
         let object = S3Object { bucket: "b".into(), key: "k".into() };
         let err = s3_copy(&object, &object, MAX_SINGLE_UPLOAD + 1).unwrap_err();
         assert!(err.to_string().contains("5 GiB"), "{err}");
     }
 
+    /// Catches the copy and the batched deletion of an object whose key holds a `?` naming it
+    /// (`s3://bucket/key`) with what follows the `?`, when the service refuses them.
+    #[test]
+    fn copy_and_delete_errors_name_a_key_without_what_follows_its_query() {
+        let key = "dem.tif?X-Amz-Signature=FAKE";
+        let error = |body: &str| body.as_bytes().to_vec();
+        let (base, _) = crate::http::test_routes(vec![
+            ("/bucket/dem.tif%3FX-Amz-Signature%3DFAKE".into(), 200, Vec::new(), error("<Error><Code>InternalError</Code></Error>")),
+            (
+                "/bucket/".into(),
+                200,
+                Vec::new(),
+                error(&format!(
+                    "<DeleteResult><Error><Key>{key}</Key><Code>AccessDenied</Code><Message>Denied</Message></Error></DeleteResult>"
+                )),
+            ),
+        ]);
+        let scope = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+        crate::config::push_scope(HashMap::from([
+            scope("AWS_S3_ENDPOINT", base.trim_start_matches("http://")),
+            scope("AWS_HTTPS", "NO"),
+            scope("AWS_VIRTUAL_HOSTING", "FALSE"),
+            scope("AWS_NO_SIGN_REQUEST", "YES"),
+        ]));
+        let object = |key: &str| S3Object { bucket: "bucket".into(), key: key.into() };
+        let copied = s3_copy(&object("src.tif"), &object(key), 4).unwrap_err().to_string();
+        let deleted = delete_objects("bucket", &[&[key.to_string()]]).unwrap_err().to_string();
+        crate::config::pop_scope();
+        assert!(copied.contains("copy to s3://bucket/dem.tif?<redacted>: ") && !copied.contains("FAKE"), "{copied}");
+        assert!(deleted.contains("the first s3://bucket/dem.tif?<redacted>: ") && !deleted.contains("FAKE"), "{deleted}");
+    }
+
+    /// Catches a refused write, copy or batched deletion quoting a reply that repeats what follows
+    /// the `?` of the keys or the URL the request names (the target, the copy's source, the
+    /// deletion's keys): the quote shows each up to its `?`, and the service's code and message.
+    /// A batched deletion's refusal (400, 403, and 503 after a retry) repeats its key across the
+    /// excerpt's 300th byte: no part of what follows the `?` is left at the excerpt's end.
+    #[test]
+    fn refusals_quote_a_reply_without_what_follows_the_query_of_the_names_it_repeats() {
+        let route = |path: &str, status: u16, body: &str| (path.to_string(), status, Vec::new(), body.as_bytes().to_vec());
+        let deleted = "del.tif?X-Amz-Signature=FAKE-TOKEN";
+        // The reply, whose 300th byte ends the key's `FAKE`, and what the error quotes of it.
+        let refusal = |code: &str| {
+            let head = format!("<Error><Code>{code}</Code><Message>");
+            let pad = ".".repeat(300 - head.len() - deleted.find("FAKE").unwrap() - 4);
+            (format!("{head}{pad}{deleted}</Message></Error>"), format!("<Code>{code}</Code><Message>{pad}del.tif?<redacted></Message>"))
+        };
+        let (base, requests) = crate::http::test_routes(vec![
+            route(
+                "/bucket/put.tif%3FX-Amz-Algorithm%3DAWS4%26X-Amz-Signature%3DFAKE-TOKEN",
+                403,
+                "<Error><Code>AccessDenied</Code><Message>Access Denied.</Message>\
+                 <Key>put.tif?X-Amz-Algorithm=AWS4&amp;X-Amz-Signature=FAKE-TOKEN</Key>\
+                 <Resource>/bucket/put.tif%3FX-Amz-Algorithm%3DAWS4%26X-Amz-Signature%3DFAKE-TOKEN</Resource></Error>",
+            ),
+            route(
+                "/c/b.tif",
+                403,
+                "<Error><Code>AuthenticationFailed</Code><Message>/c/b.tif?sv=2024&amp;sig=FAKE-TOKEN</Message></Error>",
+            ),
+            route(
+                "/bucket/copy.tif%3FX-Amz-Signature%3DFAKE-TOKEN",
+                200,
+                "<Error><Code>InternalError</Code><Key>copy.tif?X-Amz-Signature=FAKE-TOKEN</Key>\
+                 <CopySource>/bucket/src.tif?X-Amz-Signature=FAKE-TOKEN</CopySource></Error>",
+            ),
+            route("/bucket/plain.tif", 404, "<Error><Code>NoSuchKey</Code><Key>src.tif?X-Amz-Signature=FAKE-TOKEN</Key></Error>"),
+            route(
+                "/bucket/",
+                200,
+                &format!(
+                    "<DeleteResult><Error><Key>{deleted}</Key><Code>AccessDenied</Code><Message>Denied {deleted}</Message></Error></DeleteResult>"
+                ),
+            ),
+            route("/b400/", 400, &refusal("InvalidRequest").0),
+            route("/b403/", 403, &refusal("AccessDenied").0),
+            route("/b503/", 503, &refusal("SlowDown").0),
+        ]);
+        let scope = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+        crate::config::push_scope(HashMap::from([
+            scope("AWS_S3_ENDPOINT", base.trim_start_matches("http://")),
+            scope("AWS_HTTPS", "NO"),
+            scope("AWS_VIRTUAL_HOSTING", "FALSE"),
+            scope("AWS_NO_SIGN_REQUEST", "YES"),
+            scope("TERRIO_HTTP_MAX_RETRY", "1"),
+            scope("TERRIO_HTTP_RETRY_DELAY", "0"),
+        ]));
+        let object = |key: &str| S3Object { bucket: "bucket".into(), key: key.into() };
+        let source = object("src.tif?X-Amz-Signature=FAKE-TOKEN");
+        let errors = [
+            put(&Remote::S3(object("put.tif?X-Amz-Algorithm=AWS4&X-Amz-Signature=FAKE-TOKEN")), Payload::Bytes(vec![1])).unwrap_err(),
+            write_request("PUT", &Remote::Url(format!("{base}/c/b.tif?sv=2024&sig=FAKE-TOKEN")), "", &[], Payload::Empty, Accept::Success)
+                .err()
+                .unwrap(),
+            s3_copy(&source, &object("copy.tif?X-Amz-Signature=FAKE-TOKEN"), 4).unwrap_err(),
+            s3_copy(&source, &object("plain.tif"), 4).unwrap_err(),
+            delete_objects("bucket", &[&[deleted.to_string()]]).unwrap_err(),
+            delete_objects("b400", &[&[deleted.to_string()]]).unwrap_err(),
+            delete_objects("b403", &[&[deleted.to_string()]]).unwrap_err(),
+            delete_objects("b503", &[&[deleted.to_string()]]).unwrap_err(),
+        ]
+        .map(|e| e.to_string());
+        crate::config::pop_scope();
+        for (error, quoted) in errors.iter().zip([
+            "<Code>AccessDenied</Code><Message>Access Denied.</Message><Key>put.tif?<redacted></Key><Resource>/bucket/put.tif%3F<redacted></Resource>".into(),
+            "<Code>AuthenticationFailed</Code><Message>/c/b.tif?<redacted></Message>".into(),
+            "<Code>InternalError</Code><Key>copy.tif?<redacted></Key><CopySource>/bucket/src.tif?<redacted></CopySource>".into(),
+            "<Code>NoSuchKey</Code><Key>src.tif?<redacted></Key>".into(),
+            "AccessDenied: Denied del.tif?<redacted>".into(),
+            refusal("InvalidRequest").1,
+            refusal("AccessDenied").1,
+            refusal("SlowDown").1,
+        ]) {
+            assert!(error.contains(&quoted) && !error.contains("FAKE"), "{error}");
+        }
+        let sent = requests.lock().unwrap().iter().filter(|(line, _)| line.starts_with("POST /b503/?delete ")).count();
+        assert_eq!(sent, 2, "the refused deletion is retried once");
+    }
+
     #[test]
     fn stat_uses_200_headers_without_waiting_for_the_body() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         use std::sync::mpsc;
         for size in [Some(8 * 1024 * 1024), None] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1164,6 +2011,9 @@ mod tests {
 
     #[test]
     fn uploads_refuse_cross_origin_redirects_without_sending_the_payload() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         for status in [307, 308] {
             let target = TcpListener::bind("127.0.0.1:0").unwrap();
             target.set_nonblocking(true).unwrap();
@@ -1195,6 +2045,9 @@ mod tests {
 
     #[test]
     fn a_page_that_is_not_a_listing_fails_only_complete_listings() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/bucket", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -1224,6 +2077,9 @@ mod tests {
     /// a 503 counts its body twice, and the same-origin redirect after it is not counted.
     #[test]
     fn a_write_is_counted_with_the_body_it_sends() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let _serial = crate::http::stats_test_guard();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = listener.local_addr().unwrap().to_string();
@@ -1294,6 +2150,9 @@ mod tests {
     /// endpoint: the host counted is the regional one, with the body once, as the 301 is not counted.
     #[test]
     fn an_s3_write_is_counted_for_its_regional_endpoint() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         const CHILD: &str = "TERRIO_TEST_S3_WRITE_REGION";
         let (bucket, key) = ("sent-bytes-region", "stats/upload.bin");
         let (global, regional) = (format!("{bucket}.s3.amazonaws.com"), format!("{bucket}.s3.eu-west-1.amazonaws.com"));
@@ -1331,7 +2190,7 @@ mod tests {
             ("AWS_S3_ENDPOINT".to_string(), None),
             ("AWS_VIRTUAL_HOSTING".to_string(), None),
         ]));
-        let written = write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7u8; 1000]), Accept::Success, (None, None));
+        let written = write_request_with("PUT", &remote, "", &[], Payload::Bytes(vec![7u8; 1000]), Accept::Success, (None, None), &[]);
         crate::config::pop_scope();
         written.unwrap();
         let expected = Some(crate::http::FetchStats { requests: 1, bytes: 0, sent_bytes: 1000 });
@@ -1343,7 +2202,102 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_whose_connection_closes_unanswered_is_counted() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
+        // The server reads the PUT and its body, then closes: the request counts, with nothing
+        // sent or received, as how much of a failed request's body left is not known.
+        let _serial = crate::http::stats_test_guard();
+        let (base, served) = crate::http::tests::serve_raw(b"");
+        let url = format!("{base}/w/a.bin");
+        crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "0")], || {
+            assert!(write_request("PUT", &Remote::Url(url.clone()), "", &[], Payload::Bytes(vec![7; 32]), Accept::Success).is_err());
+        });
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        let name = format!("/vsicurl/{url}");
+        let stats =
+            crate::http::fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes, s.sent_bytes));
+        assert_eq!(stats, Some((1, 0, 0)));
+    }
+
+    #[test]
+    fn writes_drop_what_the_cache_holds_of_the_object() {
+        let _serial = crate::http::cache_test_guard();
+        let (base, seen) = crate::http::test_routes(vec![("/w/zarr.json".into(), 200, Vec::new(), b"{}".to_vec())]);
+        let document = Remote::Url(format!("{base}/w/zarr.json"));
+        let missing = Remote::Url(format!("{base}/w/.zmetadata"));
+        let read = || {
+            let fetcher = crate::http::ObjectFetcher::new();
+            (fetcher.get_document(&document).unwrap(), fetcher.get_document(&missing).unwrap())
+        };
+        read();
+        read();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // Written with another query string (a signed URL), and written where nothing was: both
+        // documents are requested again, as GDAL forgets what it kept of a file it writes.
+        let signed = Remote::Url(format!("{base}/w/zarr.json?sig=1"));
+        write_request("PUT", &signed, "", &[], Payload::Bytes(b"{}".to_vec()), Accept::Success).unwrap();
+        let _ = write_request("PUT", &missing, "", &[], Payload::Bytes(b"{}".to_vec()), Accept::Success);
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        assert_eq!(read(), (Some(b"{}".to_vec()), None));
+        assert_eq!(seen.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn writes_drop_followed_redirect_destinations_even_on_failure() {
+        let _serial = crate::http::cache_test_guard();
+        let (base, seen) = crate::http::test_routes(vec![
+            ("/container/zarr.json".into(), 200, Vec::new(), b"{}".to_vec()),
+            ("/container/alias".into(), 307, vec![("Location".into(), "/container/zarr.json".into())], Vec::new()),
+            ("/container/fail.json".into(), 200, Vec::new(), b"{}".to_vec()),
+            ("/container/fail-alias".into(), 307, vec![("Location".into(), "/container/fail.json".into())], Vec::new()),
+        ]);
+        let target = Remote::Url(format!("{base}/container/zarr.json"));
+        let alias = Remote::Url(format!("{base}/container/alias"));
+        let fetcher = crate::http::ObjectFetcher::new();
+        // Warm cache for the redirect target.
+        assert_eq!(fetcher.get_document(&target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(fetcher.get_document(&target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // PUT to the alias redirects 307 -> /container/zarr.json (200); target must be forgotten.
+        write_request("PUT", &alias, "", &[], Payload::Bytes(b"{}".to_vec()), Accept::Success).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert_eq!(fetcher.get_document(&target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(seen.lock().unwrap().len(), 4);
+
+        // Now verify a write that fails after following a 307 redirect still invalidates the target.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fail_base = format!("http://{}", listener.local_addr().unwrap());
+        let fail_target = Remote::Url(format!("{fail_base}/container/fail.json"));
+        let fail_alias = Remote::Url(format!("{fail_base}/container/fail-alias"));
+        let server = std::thread::spawn(move || {
+            // 1. Initial GET /container/fail.json -> 200 (cached)
+            let mut s1 = listener.accept().unwrap().0;
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut s1, &mut buf);
+            std::io::Write::write_all(&mut s1, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+            // 2. PUT /container/fail-alias -> 307 /container/fail.json
+            let _ = reply(listener.accept().unwrap().0, 307, "/container/fail.json");
+            // 3. PUT /container/fail.json -> 409 Conflict (fails after following redirect)
+            let _ = reply(listener.accept().unwrap().0, 409, "");
+            // 4. Subsequent GET /container/fail.json must hit the server again (not served from cache)
+            let mut s4 = listener.accept().unwrap().0;
+            let _ = std::io::Read::read(&mut s4, &mut buf);
+            std::io::Write::write_all(&mut s4, b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"v\":2}").unwrap();
+        });
+        assert_eq!(fetcher.get_document(&fail_target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(fetcher.get_document(&fail_target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert!(write_request("PUT", &fail_alias, "", &[], Payload::Bytes(b"{}".to_vec()), Accept::Success).is_err());
+        assert_eq!(fetcher.get_document(&fail_target).unwrap().as_deref(), Some(&b"{\"v\":2}"[..]));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn uploads_follow_same_origin_redirects() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let remote = Remote::Url(format!("http://{}/upload", listener.local_addr().unwrap()));
         let server = std::thread::spawn(move || {
@@ -1358,6 +2312,9 @@ mod tests {
 
     #[test]
     fn azure_bearer_writes_honor_endpoint_origin_and_path_specific_token() {
+        // Writes forget what the process-wide cache holds (and move its document epoch): not while a
+        // test that relies on the cache runs.
+        let _cache = crate::http::cache_eviction_test_guard();
         let capture_headers = |listener: TcpListener| {
             std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();

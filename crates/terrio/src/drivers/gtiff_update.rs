@@ -488,19 +488,29 @@ pub(crate) fn local_file(path: &str) -> Result<PathBuf> {
 struct Temporary {
     path: PathBuf,
     keep: bool,
+    /// Copied into a target that is mounted on its own, rather than an error.
+    copies: bool,
 }
 
 impl Temporary {
-    /// A new, unused name next to `target`: `.name.terrio-<pid>-<n>.tmp`.
+    /// A new, unused name next to `target`: `.name.terrio-<pid>-<n>.tmp`, with the start of a name
+    /// so long that the whole would not be a valid file name.
     fn next_to(target: &Path) -> Result<Self> {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name: String = target.file_name().map(|n| n.to_string_lossy().chars().take(50).collect()).unwrap_or_default();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Closed to others until it gets the permissions of the file it replaces.
+        #[cfg(unix)]
+        if target.exists() {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
         for _ in 0..1000 {
             let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = dir.join(format!(".{name}.terrio-{}-{n}.tmp", crate::process_id()));
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self { path, keep: false }),
+            match options.open(&path) {
+                Ok(_) => return Ok(Self { path, keep: false, copies: false }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -508,9 +518,26 @@ impl Temporary {
         Err(Error::InvalidData("no temporary file name available".into()))
     }
 
-    /// Renames the temporary file over `target`.
+    /// Puts the temporary file in the place of `target`, in one step. A file mounted on its own (into
+    /// a container, say) cannot be replaced: an error, or with `copies`, the temporary file is copied
+    /// into it, and stays where it is when the copy fails.
     fn persist(mut self, target: &Path) -> Result<()> {
-        std::fs::rename(&self.path, target)?;
+        if exchange(&self.path, target) {
+            // The temporary name is now the old file's.
+            let _ = std::fs::remove_file(&self.path);
+        } else {
+            match std::fs::rename(&self.path, target) {
+                Err(e) if self.copies && e.kind() == std::io::ErrorKind::ResourceBusy => {
+                    if let Err(e) = std::fs::copy(&self.path, target) {
+                        self.keep = true;
+                        let finished = self.path.display();
+                        return Err(std::io::Error::new(e.kind(), format!("{e}; the finished file is kept as '{finished}'")).into());
+                    }
+                    return Ok(());
+                }
+                renamed => renamed?,
+            }
+        }
         self.keep = true;
         // The rename itself is durable once the directory is synced (best effort).
         #[cfg(unix)]
@@ -521,6 +548,21 @@ impl Temporary {
         }
         Ok(())
     }
+}
+
+/// Exchanges the names of two files, in one step; `false`, with nothing changed, where that is not
+/// possible (no file at `target`, another system than Linux, a file system without it). A rename
+/// over a file makes ext4 write the whole new file to the disk first, which an exchange does not.
+#[cfg(target_os = "linux")]
+fn exchange(path: &Path, target: &Path) -> bool {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    // An exchange takes a folder too, which a rename refuses.
+    std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) && renameat_with(CWD, path, CWD, target, RenameFlags::EXCHANGE).is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exchange(_: &Path, _: &Path) -> bool {
+    false
 }
 
 impl Drop for Temporary {
@@ -561,10 +603,84 @@ pub(crate) struct Staged {
 }
 
 impl Staged {
+    /// Where the staged file is, to be written.
+    pub(crate) fn path(&self) -> &Path {
+        &self.tmp.path
+    }
+
+    /// For an output, which was written in place before it was staged: [`Staged::persist`] copies it
+    /// into a target that is mounted on its own. An update in place keeps to an error there, as a
+    /// failed copy can cut the target short.
+    pub(crate) fn or_copied(mut self) -> Self {
+        self.tmp.copies = true;
+        self
+    }
+
     /// Renames the staged file over its target.
     pub(crate) fn persist(self) -> Result<()> {
         self.tmp.persist(&self.target)
     }
+}
+
+/// The temporary file beside the file at `path` that a write over it goes to, renamed over it once
+/// the write is finished, so that a write that fails leaves the file as it was. `None`, the write
+/// going to `path` in place (where a failure removes the output), when there is no such file to
+/// keep (a new output, an empty file, a FIFO, a device, a remote or in-memory path) and where a
+/// rename would change what the file is, so that the failed write stays unprotected: a file with
+/// other hard links (they would keep the old content), a file whose owner or group the new file
+/// does not get, and a folder where no file can be created. Any other failure to create the
+/// temporary file is an error, before the old file is touched. An empty file is one a caller
+/// created to name the output (`tempfile`) and may hold open: after a rename its handle would still
+/// read the empty file. The new file has the old one's permissions, but not its extended attributes or
+/// ACLs. On Windows a hard link is not seen, and a file that is open or mapped cannot be replaced:
+/// the finished write is then refused.
+pub(crate) fn stage_existing(path: &str) -> Result<Option<Staged>> {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    let crate::vfs::Location::Local(local) = crate::vfs::Location::parse(path) else { return Ok(None) };
+    let Ok(old) = std::fs::metadata(&local) else { return Ok(None) };
+    if !old.is_file() || old.len() == 0 {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if old.nlink() > 1 {
+            return Ok(None);
+        }
+    }
+    // The temporary file starts empty, with the old file's permissions; the writer opens it again.
+    let staged = match stage_replace(&local, |_| Ok(())) {
+        Ok((_, staged)) => staged.or_copied(),
+        Err(Error::Io(e)) if matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => return Ok(None),
+        Err(e) => return Err(replace_failed(path, e)),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let new = std::fs::metadata(staged.path())?;
+        if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
+            return Ok(None);
+        }
+    }
+    // The writers take their path as text.
+    Ok(staged.path().to_str().is_some().then_some(staged))
+}
+
+/// Whether a write to `path` leaves the file already there as it was when the write fails: no
+/// such file with content (a new output, an empty file, a remote path), or one [`stage_existing`]
+/// stages. A caller that would rather not start a write that can empty the file asks first.
+pub(crate) fn existing_file_survives_a_failed_write(path: &str) -> bool {
+    let crate::vfs::Location::Local(local) = crate::vfs::Location::parse(path) else { return true };
+    let kept = std::fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() > 0);
+    // An error comes before the old file is touched, as the write's own would.
+    !kept || !matches!(stage_existing(path), Ok(None))
+}
+
+/// The failure to write a file beside the one that was there, or to put it in its place (on
+/// Windows, one that is open or mapped), naming the user's file, not the temporary one.
+pub(crate) fn replace_failed(path: &str, error: Error) -> Error {
+    let kind = if let Error::Io(e) = &error { e.kind() } else { std::io::ErrorKind::Other };
+    Error::Io(std::io::Error::new(kind, format!("cannot replace '{path}': {error}")))
 }
 
 /// [`update_file_at`], whose updated copy is staged rather than renamed over the file.
@@ -605,7 +721,8 @@ pub(crate) fn stage_replace<T>(path: &Path, write: impl FnOnce(&mut std::fs::Fil
 pub(crate) fn persist_both(first: Staged, second: Staged) -> Result<()> {
     // A link to (else a copy of) the file `first` replaces, to put back.
     let backup = if first.target.is_file() {
-        let backup = Temporary::next_to(&first.target)?;
+        let mut backup = Temporary::next_to(&first.target)?;
+        backup.copies = first.tmp.copies;
         std::fs::remove_file(&backup.path)?;
         if std::fs::hard_link(&first.target, &backup.path).is_err() {
             std::fs::copy(&first.target, &backup.path)?;
@@ -618,9 +735,7 @@ pub(crate) fn persist_both(first: Staged, second: Staged) -> Result<()> {
     first.persist()?;
     if let Err(error) = second.persist() {
         match backup {
-            Some(backup) => {
-                let _ = backup.persist(&target);
-            }
+            Some(backup) => put_back(backup, &target).map_err(|e| std::io::Error::other(format!("{error}; {e}")))?,
             None => {
                 let _ = std::fs::remove_file(&target);
             }
@@ -630,18 +745,115 @@ pub(crate) fn persist_both(first: Staged, second: Staged) -> Result<()> {
     Ok(())
 }
 
+/// Puts the old file back at `target`; when that fails, it stays where it is, as the error tells.
+fn put_back(mut backup: Temporary, target: &Path) -> Result<()> {
+    let saved = backup.path.clone();
+    backup.keep = true;
+    backup.persist(target).map_err(|e| {
+        std::io::Error::other(format!("the old '{}' could not be put back ({e}) and is kept as '{}'", target.display(), saved.display()))
+    })?;
+    // Still there when it was copied into the target.
+    let _ = std::fs::remove_file(saved);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sample(big: bool) -> Vec<u8> {
-        let cfg = wbraster::RasterConfig { cols: 20, rows: 10, bands: 1, data_type: wbraster::DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data(cfg, (0..200).map(|v| v as f64).collect()).unwrap();
+        let cfg =
+            crate::raster::RasterConfig { cols: 20, rows: 10, bands: 1, data_type: crate::raster::DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data(cfg, (0..200).map(|v| v as f64).collect()).unwrap();
         let opts = super::super::gtiff_write::TiffOptions {
             bigtiff: if big { crate::BigTiffPolicy::Yes } else { crate::BigTiffPolicy::No },
             ..Default::default()
         };
         super::super::gtiff_write::encode(&r, &opts).unwrap()
+    }
+
+    /// A write over a file survives a failure only where the file is staged: a new, empty or remote
+    /// path has nothing to lose, a file with another hard link or in a folder that refuses new
+    /// files is written in place.
+    #[test]
+    #[cfg(unix)]
+    fn an_existing_file_survives_a_failed_write_only_when_it_is_staged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        assert!(existing_file_survives_a_failed_write(&path("new.tif")));
+        assert!(existing_file_survives_a_failed_write("s3://bucket/key.tif"));
+        std::fs::write(path("empty.tif"), b"").unwrap();
+        assert!(existing_file_survives_a_failed_write(&path("empty.tif")));
+        std::fs::write(path("plain.tif"), b"old").unwrap();
+        assert!(existing_file_survives_a_failed_write(&path("plain.tif")));
+        std::fs::hard_link(path("plain.tif"), path("other.tif")).unwrap();
+        assert!(!existing_file_survives_a_failed_write(&path("plain.tif")));
+        // As root, a folder that refuses new files does not refuse them.
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("out.tif"), b"old").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let refuses = std::fs::File::create(locked.join("probe")).is_err();
+        let survives = existing_file_survives_a_failed_write(locked.join("out.tif").to_str().unwrap());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(survives, !refuses);
+    }
+
+    /// While it is written, the new version of a private file is private too; a new file gets the
+    /// usual permissions.
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_file_is_never_more_open_than_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |m: std::fs::Metadata| m.permissions().mode() & 0o777;
+        let (private, usual) = (dir.path().join("private"), dir.path().join("usual"));
+        for path in [&private, &usual] {
+            std::fs::write(path, b"old").unwrap();
+        }
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let written = replace_file(&private, |f| Ok(mode(f.metadata()?))).unwrap();
+        assert_eq!((written, mode(private.metadata().unwrap())), (0o600, 0o600));
+        let new = dir.path().join("new");
+        replace_file(&new, |_| Ok(())).unwrap();
+        assert_eq!(mode(new.metadata().unwrap()), mode(usual.metadata().unwrap()));
+    }
+
+    /// An old file that cannot be put back is kept, and the error names it.
+    #[test]
+    fn an_old_file_that_cannot_be_put_back_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.tif");
+        let backup = |target: &Path| {
+            let backup = Temporary::next_to(target).unwrap();
+            std::fs::write(&backup.path, b"old").unwrap();
+            (backup.path.clone(), backup)
+        };
+        std::fs::write(&target, b"new").unwrap();
+        let (saved, old) = backup(&target);
+        put_back(old, &target).unwrap();
+        assert_eq!((std::fs::read(&target).unwrap(), saved.exists()), (b"old".to_vec(), false));
+        // A folder that is not empty cannot be replaced.
+        std::fs::create_dir_all(dir.path().join("b.tif/full")).unwrap();
+        let (saved, old) = backup(&dir.path().join("b.tif"));
+        let error = put_back(old, &dir.path().join("b.tif")).unwrap_err().to_string();
+        assert!(error.contains(&saved.display().to_string()), "{error}");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"old");
+    }
+
+    /// An exchange swaps two files, or changes nothing where the system cannot, and refuses a folder.
+    #[test]
+    fn an_exchange_swaps_two_files_or_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, folder) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("folder"));
+        std::fs::write(&a, "new").unwrap();
+        std::fs::write(&b, "old").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let expected = if exchange(&a, &b) { ("old", "new") } else { ("new", "old") };
+        assert_eq!((std::fs::read_to_string(&a).unwrap().as_str(), std::fs::read_to_string(&b).unwrap().as_str()), expected);
+        assert!(!exchange(&a, &folder) && !exchange(&a, &dir.path().join("missing")));
+        assert!(a.is_file() && folder.is_dir());
     }
 
     #[test]

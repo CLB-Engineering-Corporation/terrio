@@ -28,6 +28,11 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(set_block_cache_max, m)?)?;
     m.add_function(wrap_pyfunction!(clear_block_cache, m)?)?;
     m.add_function(wrap_pyfunction!(config_options, m)?)?;
+    m.add_function(wrap_pyfunction!(set_max_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(max_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(_enter_thread_limit, m)?)?;
+    m.add_function(wrap_pyfunction!(_exit_thread_limit, m)?)?;
+    m.add_function(wrap_pyfunction!(_scoped_thread_limit, m)?)?;
     Ok(())
 }
 
@@ -142,9 +147,9 @@ fn canonical_driver_name(name: &str) -> String {
     terrio::formats::canonical_driver_name(name)
 }
 
-/// What a dataset's name and first bytes say its format is, as the allow-list judges it:
+/// What a dataset's name and content say its format is, as the allow-list judges it:
 /// `(by_name, by_content)`. Not `terrio.identify`, which is format identification
-/// (`inspection.rs`). The first bytes are read without the GIL.
+/// (`inspection.rs`). The content is read without the GIL.
 #[pyfunction]
 fn identify_drivers(py: Python<'_>, path: &str) -> PyResult<(Vec<String>, Option<String>)> {
     let id = py.detach_result(|| Ok(terrio::formats::identify(path))).py()?;
@@ -173,9 +178,12 @@ fn vector_byte_extension(data: &[u8]) -> PyResult<Option<&'static str>> {
 /// (`host:port`) and per file, named as GDAL names them (`/vsiaz/container/blob`,
 /// `/vsicurl/<url>` without its query string). `requests` and `bytes` are the older names of
 /// `request_count` and `received_bytes`. Every response counts, error responses and their bodies
-/// included, as GDAL counts them. A redirect is not counted, nor the body of its request.
-/// `sent_bytes` counts the bodies of the requests counted: uploads (`PUT`), batch deletes and
-/// `POST` requests such as STAC searches.
+/// included, as GDAL counts them. terrio also counts a request that failed after it may have
+/// reached the server (abandoned by a stopped read, timed out or reset, or its body cut short),
+/// with the bytes it received; not one whose host did not resolve or that could not connect. A
+/// redirect is not counted, nor the body of its request.
+/// `sent_bytes` counts the bodies of the requests answered: uploads (`PUT`), batch deletes and
+/// `POST` requests such as STAC searches. A request that failed unanswered counts no bytes sent.
 #[pyfunction]
 fn network_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     fn counters(d: &Bound<'_, PyDict>, requests: u64, bytes: u64, sent: u64) -> PyResult<()> {
@@ -233,7 +241,8 @@ fn clear_http_cache() {
 
 /// The most bytes of decoded GeoTIFF/COG chunks the process-wide block cache keeps (GDAL's
 /// `gdal.GetCacheMax`): `TERRIO_CACHEMAX`, else `GDAL_CACHEMAX`, else 64 MiB; 0 means the cache is
-/// off. It also keeps the bands lazy GRIB reads decode.
+/// off. It also keeps the bands lazy GRIB reads decode and the Zarr chunks a window read covers in
+/// part.
 #[pyfunction]
 fn block_cache_max() -> u64 {
     terrio::block_cache::max_bytes()
@@ -249,8 +258,84 @@ fn set_block_cache_max(nbytes: i64) -> PyResult<()> {
     Ok(())
 }
 
-/// Empties the block cache of decoded GeoTIFF/COG chunks and GRIB bands, giving its memory back.
+/// Empties the block cache of decoded GeoTIFF/COG chunks, GRIB bands and Zarr chunks, giving its
+/// memory back.
 #[pyfunction]
 fn clear_block_cache() {
     terrio::block_cache::clear();
+}
+
+fn parse_positive_threads(value: &Bound<'_, PyAny>) -> PyResult<usize> {
+    let py = value.py();
+    if value.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(crate::invalid(format!("threads must be a positive integer, not {value:?}")));
+    }
+    match value.extract::<usize>() {
+        Ok(0) => Err(crate::invalid("threads must be a positive integer, not 0")),
+        Ok(threads) => Ok(threads),
+        Err(err)
+            if err.is_instance_of::<pyo3::exceptions::PyTypeError>(py) || err.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) =>
+        {
+            Err(crate::invalid(format!("threads must be a positive integer, not {value:?}")))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Sets the process-wide native worker thread budget before terrio's pool starts.
+///
+/// Must be called at most once, before any parallel terrio operation initializes the thread pool.
+/// Overrides `RAYON_NUM_THREADS`, and forked child processes inherit the limit. Raises
+/// `InvalidArgumentError` when `threads` is not a positive integer, exceeds the supported limit,
+/// was already set, or the pool has already started.
+#[pyfunction]
+#[pyo3(signature = (threads))]
+fn set_max_threads(threads: &Bound<'_, PyAny>) -> PyResult<()> {
+    let threads = parse_positive_threads(threads)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        terrio::set_max_threads(threads).py()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        Err(crate::to_py(terrio::Error::Unsupported("set_max_threads is not supported on WebAssembly".into())))
+    }
+}
+
+/// Returns the explicit process-wide native thread limit set by `set_max_threads`, or `None`
+/// when no explicit limit has been configured. Does not initialize the thread pool.
+#[pyfunction]
+fn max_threads() -> Option<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        terrio::max_threads()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+/// Enters a per-thread scoped concurrency limit and returns an opaque token for
+/// `_exit_thread_limit`.
+#[pyfunction]
+#[pyo3(signature = (threads))]
+fn _enter_thread_limit(threads: &Bound<'_, PyAny>) -> PyResult<usize> {
+    let threads = parse_positive_threads(threads)?;
+    Ok(terrio::__private::enter_thread_limit(threads))
+}
+
+/// Restores the calling thread's scoped concurrency limit from a token returned by
+/// `_enter_thread_limit`.
+#[pyfunction]
+#[pyo3(signature = (previous))]
+fn _exit_thread_limit(previous: usize) {
+    terrio::__private::exit_thread_limit(previous);
+}
+
+/// Returns the active scoped concurrency limit on the calling thread, or `None`.
+#[pyfunction]
+fn _scoped_thread_limit() -> Option<usize> {
+    terrio::__private::scoped_thread_limit()
 }

@@ -9,15 +9,12 @@ mod pyramid;
 use super::raster_tile::{FolderSink, RenderLimits, TileCell, TileReport, render_cell};
 use super::warp::{Nodata, WarpOptions, WarpSource, WarpSourceInfo};
 use super::{Grid, Resampling};
+use crate::box_tree::{self, BoxTree};
 use crate::crs::SpatialRef;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, RasterWriteOptions, Result, Window, WindowOptions};
-use rstar::{
-    AABB, RTree,
-    primitives::{GeomWithData, Rectangle},
-};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use wbraster::raster::RasterData;
 
 /// The source name supplies the default filename prefix, never a persisted URL.
 pub struct RetileSource<'a> {
@@ -346,13 +343,8 @@ pub fn generate(sources: &mut [RetileSource<'_>], o: &RetileOptions, sink: &mut 
     base.raster.rows = ((maxy - miny) / -base_gt[5]).round() as usize;
     base.set_geo_transform(base_gt);
     base.band_nodata.clear();
-    let index = RTree::bulk_load(
-        bounds
-            .iter()
-            .enumerate()
-            .map(|(i, b)| GeomWithData::new(Rectangle::from_aabb(AABB::from_corners([b[0], b[1]], [b[2], b[3]])), i))
-            .collect(),
-    );
+    let index =
+        BoxTree::bulk_load(bounds.iter().enumerate().map(|(i, b)| (box_tree::from_corners([b[0], b[1]], [b[2], b[3]]), i)).collect());
     let mut mosaic = Mosaic { sources, headers: &headers, base, index };
     let mut cache = pyramid::Cache::default();
     let mut report = TileReport { planned: plan.planned, ..Default::default() };
@@ -381,7 +373,7 @@ struct Mosaic<'a, 's> {
     sources: &'a mut [RetileSource<'s>],
     headers: &'a [RasterDataset],
     base: RasterDataset,
-    index: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    index: BoxTree<usize>,
 }
 /// Raw retile copies intentionally ignore physical masks and nodata validity,
 /// matching GDAL's ReadRaster/WriteRaster overdraw. The final pyramid warp applies
@@ -398,6 +390,9 @@ impl WarpSource for Raw<'_> {
         let mut i = self.source.info()?;
         i.raster.raster.crs = self.crs.to_crs_info();
         Ok(i)
+    }
+    fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+        self.source.overview_geo_transform(overview)
     }
     fn read_window(&mut self, w: Window, o: &WindowOptions) -> Result<RasterDataset> {
         let mut d = self.source.read_window(w, o)?;
@@ -436,8 +431,8 @@ impl WarpSource for Mosaic<'_, '_> {
             &self.base.crs(),
         )?;
         out.raster.data = crate::dataset::fallible::raster_data(dtype, n, self.base.nodata().unwrap_or(0.), "retile mosaic window")?;
-        let env = AABB::from_corners([gt[0], gt[3] + w.height as f64 * gt[5]], [gt[0] + w.width as f64 * gt[1], gt[3]]);
-        let mut candidates: Vec<_> = self.index.locate_in_envelope_intersecting(env).map(|e| e.data).collect();
+        let env = box_tree::from_corners([gt[0], gt[3] + w.height as f64 * gt[5]], [gt[0] + w.width as f64 * gt[1], gt[3]]);
+        let mut candidates: Vec<_> = self.index.query(env).copied().collect();
         candidates.sort_unstable();
         for i in candidates {
             let b = extent(&self.headers[i]);
@@ -567,12 +562,12 @@ fn manifests(
                 fid: layer.features.len() as u64 + 1,
                 attributes: vec![crate::FieldValue::Text(name.clone())],
                 geometry: Some(crate::Geometry::Polygon {
-                    exterior: wbvector::Ring(vec![
-                        wbvector::Coord::xy(g[0], g[3]),
-                        wbvector::Coord::xy(x, g[3]),
-                        wbvector::Coord::xy(x, y),
-                        wbvector::Coord::xy(g[0], y),
-                        wbvector::Coord::xy(g[0], g[3]),
+                    exterior: crate::vector::Ring(vec![
+                        crate::vector::Coord::xy(g[0], g[3]),
+                        crate::vector::Coord::xy(x, g[3]),
+                        crate::vector::Coord::xy(x, y),
+                        crate::vector::Coord::xy(g[0], y),
+                        crate::vector::Coord::xy(g[0], g[3]),
                     ]),
                     interiors: Vec::new(),
                 }),
@@ -602,6 +597,7 @@ fn manifests(
 
 /// Write a confined local directory, preserving existing files with resume.
 pub fn to_directory(sources: &mut [RetileSource<'_>], o: &RetileOptions, output: &std::path::Path, resume: bool) -> Result<TileReport> {
+    crate::dataset::ensure_local_output_path(output)?;
     plan(sources, o)?;
     let mut sink = super::raster_tile::folder::DirectorySink::new(output, resume)?;
     generate(sources, o, &mut sink)

@@ -23,7 +23,7 @@ use terrio::vector::FlatGeobufInfo;
 #[cfg(feature = "parquet")]
 use terrio::vector::RowGroupInfo;
 use terrio::{LazyRaster, Window, WindowOptions};
-use terrio_js_fetch::{Fetcher, MAX_PARALLEL, Remote, call, get, server_runtime};
+use terrio_js_fetch::{Fetcher, Remote, call, get};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
@@ -273,11 +273,6 @@ fn open_reader(format: &'static str, file: &SparseFile, name: &str) -> terrio::R
 #[cfg(feature = "zarr")]
 async fn open_zarr(url: String, fetcher: Fetcher, o: OpenUrlOptions) -> Result<RemoteDataset, JsError> {
     let objects = std::sync::Arc::new(SparseObjects::new());
-    // Shard reads split into requests that fill those in flight: worth it where they are not
-    // queued (Node.js, Deno, Bun), not in browsers (see `SparseObjects::set_parallel_requests`).
-    if server_runtime() {
-        objects.set_parallel_requests(MAX_PARALLEL);
-    }
     let state = Rc::new(State {
         remote: Remote::new(SparseFile::new(0), Some(objects.clone()), fetcher, o.cache_size),
         name: url.clone(),
@@ -619,9 +614,14 @@ impl RemoteDataset {
                         #[cfg(feature = "parquet")]
                         Some(Reader::Parquet(_)) => {
                             let bbox = a.bbox.map(|[a, b, c, d]| (a, b, c, d));
-                            let layer =
-                                terrio::vector::read_geoparquet_sparse(&file, &name, a.row_groups.as_deref(), bbox, a.columns.as_deref())?;
-                            Ok(Dataset::from_layers(spatial_filter(vec![layer], a.bbox)?, VectorDriver::Parquet))
+                            let ds = terrio::vector::read_geoparquet_sparse_dataset(
+                                &file,
+                                &name,
+                                a.row_groups.as_deref(),
+                                bbox,
+                                a.columns.as_deref(),
+                            )?;
+                            Ok(Dataset::from_vector(terrio::VectorDataset { layers: spatial_filter(ds.layers, a.bbox)?, ..ds }))
                         }
                         _ => Err(terrio::Error::InvalidArgument("not open".into())),
                     }
@@ -751,7 +751,7 @@ pub async fn open_oapif(url: &str, options: JsValue) -> Result<Dataset, JsError>
         reader.accept_response(&body).map_err(js_err)?;
     }
     let result = reader.finish().map_err(js_err)?;
-    Ok(Dataset::from_layers(result.layers, terrio::formats::VectorDriver::OAPIF))
+    Ok(Dataset::from_vector(result))
 }
 
 async fn oapif_body(response: &JsValue, limit: usize) -> Result<Vec<u8>, JsError> {

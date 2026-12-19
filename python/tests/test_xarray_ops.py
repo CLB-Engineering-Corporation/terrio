@@ -87,6 +87,17 @@ def test_south_up_array_comes_back_south_up(files):
     np.testing.assert_array_equal(hillshade.y.values, flipped.y.values)
 
 
+def test_flipped_array_runs_without_affine_matmul(files, monkeypatch):
+    # affine 2, which the requirement allows, has no `@` for transforms.
+    da = txr.open_rasterio(files["dem"], masked=True).squeeze("band", drop=True)
+    expected = da.terrio.dem("hillshade").values
+    monkeypatch.delattr(Affine, "__matmul__", raising=False)
+    monkeypatch.delattr(Affine, "__rmatmul__", raising=False)
+    flipped = da.isel(y=slice(None, None, -1), x=slice(None, None, -1))
+    hillshade = flipped.terrio.dem("hillshade")
+    np.testing.assert_array_equal(hillshade.values[::-1, ::-1], expected)
+
+
 def test_bands_one_by_one(files):
     da = txr.open_rasterio(files["classes"])
     sieved = da.terrio.sieve(threshold=4)
@@ -384,21 +395,81 @@ def test_zonal_stats_of_a_cube_computes_each_dask_chunk_once(
     xr.testing.assert_identical(got, expected)
 
 
+@pytest.mark.parametrize("flip", [{}, {"y": slice(None, None, -1)}, {"x": slice(None, None, -1)}])
+@pytest.mark.parametrize("zones_crs", ["EPSG:32631", "EPSG:4326"])
+@pytest.mark.parametrize("mode", [{}, {"all_touched": True}, {"fractional": True}])
+def test_zonal_stats_of_a_cube_computes_only_the_chunks_near_a_zone(mode, zones_crs, flip):
+    pytest.importorskip("shapely")
+    rng = np.random.default_rng(0)
+    cube = xr.DataArray(
+        rng.normal(size=(2, 120, 200)),
+        dims=("time", "y", "x"),
+        coords={"y": 4.6e6 - 10 * np.arange(120) - 5.0, "x": 5e5 + 10 * np.arange(200) + 5.0},
+        name="v",
+    )
+    cube = cube.terrio.write_crs("EPSG:32631")
+
+    def box(col, row, width, height):
+        x, y = 5e5 + 10 * col, 4.6e6 - 10 * row
+        corners = [(0, 0), (width, 0), (width, height), (0, height), (0, 0)]
+        return [[[x + 10 * c, y - 10 * r] for c, r in corners]]
+
+    # Two zones far apart in one row of chunks, one over an edge, one off the grid, one empty.
+    boxes = [box(3, 5, 8.5, 6.3), box(170, 8, 5, 5), box(95, 90, 10, 4), box(900, 5, 5, 5)]
+    shapes = [{"type": "Polygon", "coordinates": b} for b in boxes] + [None]
+    features = [{"type": "Feature", "properties": {}, "geometry": g} for g in shapes]
+    zones = terrio.Layer.from_geojson(
+        {"type": "FeatureCollection", "features": features}, crs="EPSG:32631"
+    ).to_crs(zones_crs)
+    calls = []
+
+    def count(block, block_info=None):
+        calls.append(tuple(block_info[None]["chunk-location"]))
+        return block
+
+    lazy = cube.chunk({"time": 1, "y": 40, "x": 50})
+    lazy = lazy.copy(data=lazy.data.map_blocks(count, dtype=lazy.dtype, meta=np.array(())))
+    calls.clear()
+    stats = ["count", "mean", "median"]
+    out = lazy.isel(flip).terrio.zonal_stats(zones, stats=stats, **mode)
+    xr.testing.assert_identical(out, cube.isel(flip).terrio.zonal_stats(zones, stats=stats, **mode))
+    assert np.isfinite(out.sel(statistic="mean").values[:3]).all()
+    near = {(0, 0), (0, 3), (2, 1), (2, 2)}
+    assert sorted(calls) == sorted((t, *at) for t in (0, 1) for at in near)
+
+
+def test_zonal_stats_of_a_dask_cube_in_a_geocentric_crs_equals_the_one_in_memory():
+    pytest.importorskip("shapely")
+    ring = [[0.1, 0.1, 1000], [0.2, 0.1, 1000], [0.2, 0.2, 1000], [0.1, 0.2, 1000]]
+    zones = terrio.Layer.from_geojson(
+        {"type": "Polygon", "coordinates": [[*ring, ring[0]]]}, crs="EPSG:4326"
+    )
+    cube = xr.DataArray(np.ones((1, 240, 120)), dims=("time", "y", "x"), name="v")
+    cube = cube.terrio.write_crs("EPSG:4978")
+    cube = cube.terrio.write_transform(Affine(10.0, 0.0, 6378000.0, 0.0, -100.0, 23000.0))
+    expected = cube.terrio.zonal_stats(zones, stats=["count", "mean"])
+    assert expected.sel(statistic="mean").item() == 1
+    lazy = cube.chunk({"time": 1, "y": 40, "x": 20})
+    xr.testing.assert_identical(lazy.terrio.zonal_stats(zones, stats=["count", "mean"]), expected)
+
+
 def test_zonal_stats_of_a_cube_selects_the_layer_of_any_zones_input(files, cube, tmp_path):
     """`layer=` picks a layer of a VectorDataset as of a path, and names the layer a `Layer`
     must be."""
     pytest.importorskip("shapely")
-    zones = terrio.Layer.from_geojson(files["zones"].to_geojson(), name="fields", crs="EPSG:32611")
+    zones = terrio.Layer.from_geojson(
+        files["zones"].to_geojson(), name="polygons", crs="EPSG:32611"
+    )
     expected = cube.terrio.zonal_stats(zones, stats=["mean"])
     path = str(tmp_path / "zones.gpkg")
     terrio.write_vector(zones, path)
     for src in (zones, path, terrio.open_vector(path)):
-        out = cube.terrio.zonal_stats(src, stats=["mean"], layer="fields")
+        out = cube.terrio.zonal_stats(src, stats=["mean"], layer="polygons")
         np.testing.assert_array_equal(out.values, expected.values)
     with pytest.raises(ValueError, match="no layer named 'roads'"):
         cube.terrio.zonal_stats(zones, stats=["mean"], layer="roads")
     with pytest.raises(ValueError, match="layer= applies to"):
-        cube.terrio.zonal_stats(zones.to_geojson(), stats=["mean"], layer="fields")
+        cube.terrio.zonal_stats(zones.to_geojson(), stats=["mean"], layer="polygons")
 
 
 def test_zonal_stats_of_a_cube_refuses_2d_only_options_by_name(files, cube):
@@ -707,7 +778,7 @@ def test_zonal_stats_uses_the_active_geodataframe_geometry(files, cube):
     gpd = pytest.importorskip("geopandas")
     pytest.importorskip("pyarrow")
     shapely = pytest.importorskip("shapely")
-    frame = files["zones"].to_geopandas().rename_geometry("fields")
+    frame = files["zones"].to_geopandas().rename_geometry("outline")
     frame.insert(
         0, "secondary", gpd.GeoSeries([shapely.box(0, 0, 1, 1)] * len(frame), crs=frame.crs)
     )

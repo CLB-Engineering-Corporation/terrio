@@ -11,9 +11,9 @@
 //! pixel decoding; other drivers use their existing whole-reader fallback.
 //! Vector footprints are layer envelopes, not feature footprints.
 use crate::crs::{SpatialRef, Transformer};
+use crate::vector::Coord;
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, LazyRaster, Result};
 use std::collections::{HashMap, HashSet};
-use wbvector::Coord;
 
 /// Serialization of the original source CRS into an attribute field.
 #[derive(Debug, Clone, Copy, Default)]
@@ -251,7 +251,7 @@ impl VectorIndexSource {
         Self { location: location.into(), layer_index, layer: header }
     }
 }
-fn layer_bounds(layer: &Layer) -> Option<wbvector::BBox> {
+fn layer_bounds(layer: &Layer) -> Option<crate::vector::BBox> {
     layer.extent.clone().or_else(|| {
         layer.features.iter().filter_map(|f| f.geometry.as_ref()?.bbox()).reduce(|mut a, b| {
             a.min_x = a.min_x.min(b.min_x);
@@ -346,6 +346,7 @@ fn index_source_error(path: &str, error: Error) -> Error {
         Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), message)),
         Error::Crs(_) => Error::Crs(message),
         Error::Http(_) => Error::Http(message),
+        Error::Tls(_) => Error::Tls(message),
         Error::Unsupported(_) => Error::Unsupported(message),
         Error::InvalidArgument(_) => Error::InvalidArgument(message),
         Error::ResourceLimit(_) => Error::ResourceLimit(message),
@@ -384,7 +385,7 @@ fn polygon(mut corners: Vec<Coord>, src: &SpatialRef, dst: &SpatialRef, transfor
     if corners.iter().any(|c| !c.x.is_finite() || !c.y.is_finite()) {
         return Err(invalid("index footprint coordinates must be finite"));
     }
-    Ok(Geometry::Polygon { exterior: wbvector::Ring(corners), interiors: Vec::new() })
+    Ok(Geometry::Polygon { exterior: crate::vector::Ring(corners), interiors: Vec::new() })
 }
 fn add(out: &mut DatasetIndex, geometry: Geometry, location: String, crs: &SpatialRef, o: &IndexOptions, extra: Vec<FieldValue>) {
     let mut attributes = vec![FieldValue::Text(location)];
@@ -738,6 +739,7 @@ impl DatasetIndex {
     /// hard-link aliases are detected too).
     #[cfg(fs)]
     pub fn write(&self, path: &str, options: &crate::VectorWriteOptions, overwrite: bool) -> Result<()> {
+        crate::dataset::ensure_local_output(path)?;
         if self.needs_output_resolution() {
             return self.resolved_for_output(path)?.write(path, options, overwrite);
         }
@@ -1177,7 +1179,7 @@ mod tests {
     }
     fn vector(name: &str, index: usize) -> VectorIndexSource {
         let mut layer = Layer::new("source");
-        layer.extent = Some(wbvector::BBox::new(1., 2., 3., 4.));
+        layer.extent = Some(crate::vector::BBox::new(1., 2., 3., 4.));
         layer.schema.add_field(FieldDef::new("id", FieldType::Integer));
         VectorIndexSource { location: name.into(), layer_index: index, layer }
     }
@@ -1381,13 +1383,14 @@ fn read_vector_index_headers(path: &str) -> Result<Vec<Layer>> {
         let db = crate::drivers::sqlite_edit::open_consistent(std::path::Path::new(path))?;
         let (contents, _) = gp::contents(&db)?;
         let table = db.table("gpkg_contents")?;
+        let json_columns = gp::JsonColumns::read(&db)?;
         let mut layers = Vec::new();
         for content in contents {
-            let mut layer = gp::layer_def(&db, &content)?.layer;
+            let mut layer = gp::layer_def(&db, &content, &json_columns)?.layer;
             layer.extent =
                 table.rows.iter().find(|r| table.get(r, "table_name").and_then(Value::as_str) == Some(content.name.as_str())).and_then(
                     |r| {
-                        Some(wbvector::BBox::new(
+                        Some(crate::vector::BBox::new(
                             table.get(r, "min_x")?.as_f64()?,
                             table.get(r, "min_y")?.as_f64()?,
                             table.get(r, "max_x")?.as_f64()?,
@@ -1408,7 +1411,7 @@ fn read_vector_index_headers(path: &str) -> Result<Vec<Layer>> {
         let len = file.metadata()?.len();
         let (info, mut layer) = crate::drivers::vector::flatgeobuf::read_header(&mut file, len)?;
         if let Some([a, b, c, d]) = info.extent {
-            layer.extent = Some(wbvector::BBox::new(a, b, c, d));
+            layer.extent = Some(crate::vector::BBox::new(a, b, c, d));
             return Ok(vec![layer]);
         }
     }

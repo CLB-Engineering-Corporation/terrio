@@ -33,8 +33,33 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   bands) are read the same way, as GDAL's JP2OpenJPEG driver reads them: their resolution levels
   are the overviews, and a window decodes only the tiles, precincts and code blocks it covers.
   Reads at a lower resolution go through the overviews as GDAL's would, with GDAL's choice of
-  overview and its nearest-neighbour arithmetic. Other formats terrio reads (ASCII grids, ERDAS
-  Imagine, ENVI, netCDF, Zarr...) are read whole when opened.
+  overview and its nearest-neighbour arithmetic. Average and RMS on paletted bands use the
+  selected level's colors and return the closest palette index on the core read path.
+  Reads using PAM nodata overrides, explicitly opened overview levels, subclass hooks or
+  other fallback conditions still resample palette indices numerically. Out-of-range integer
+  conversions of palette nodata are unsupported for Average/RMS. Other windowed formats terrio
+  supports (such as Zarr, GeoPackage tile pyramids named by `.gpkg` paths or `GPKG:` selectors
+  (remote ones of at most 256 KiB, and larger remote ones whose tile table lacks an exact tile-key
+  index, are read whole),
+  GRIB, local ENVI, local ERDAS Imagine, local non-interlaced PNG and local 8-bit baseline and
+  progressive JPEGs with one or three components and integer sampling ratios)
+  also open as window sources, while formats
+  without a lazy window reader (such as ASCII grids, GeoPackage gridded coverages, remote PNG/JPEG,
+  interlaced PNG and CMYK/YCCK JPEG) are read whole when opened. A numeric netCDF variable or HDF5
+  dataset named by a local file with a recognized netCDF or HDF5 extension (extensionless files
+  open by content and decode whole) or by an explicit `NETCDF:`/`HDF5:` subdataset name (a remote
+  file is downloaded once per open; with GDAL built, eligible failures fall back to GDAL, which
+  downloads it again, while resource refusals are terminal) is read by window, from the chunks or
+  rows a window covers, except that VRT and STAC sources opened under an eager budget skip the
+  window opener and decode eligible variables whole, a full-extent all-bands natural-order window
+  uses the whole decoder, user-block files opened through the HDF5 driver on targets other than
+  Unix and Windows (such as WASI) are read whole at open so the byte-backed copy is not retained,
+  the netCDF window opener delegates to the ordinary open path on targets without Unix or Windows
+  positional file storage (such as WASI, without guaranteeing that netCDF-4 files open natively
+  there), and complex,
+  pixel-interleaved, geolocated, half-float, and other layouts
+  `docs/formats.md` lists are read whole (while unsupported inputs it lists, such as numeric scalar
+  datasets, are refused by the native reader at open, with an eligible GDAL fallback when built).
 - **Georeferencing.** Rotated and south-up transforms are read and written (a GeoTIFF
   `ModelTransformationTag`, as GDAL writes them) and warped as GDAL warps them; GCPs (GeoTIFF tie
   points) are read and written, and warped with GDAL's GCP transformers: a homography from 4 or 5
@@ -182,7 +207,7 @@ tolerance and 15 known differences:
 |---|---|
 | identical | metadata of every GeoTIFF (profile, tags, band metadata, masks' sources, blocks, overviews, color tables); full, windowed, fractional-window, masked, boundless and out-of-range reads; masks; reads at lower resolution through overviews and upsampled (nearest); `out_dtype`; `sample`, `index`, `xy` and window helpers; files written by `terrio.rio` read back by rasterio (12 profiles, with windowed writes, tags, band metadata, color tables, overviews, `r+` updates) and files written by rasterio read by `terrio.rio`; `MemoryFile`; `features.rasterize` (polygons, lines, points, holes, `all_touched`, `add`), `geometry_mask`, `geometry_window`; `features.shapes` (identical polygons and values, compared as sets); `warp.reproject` with nearest neighbour; rotated and south-up files, GCPs (written, read, `xy` and `rowcol` with GCPs), RPCs, internal masks (tiled, striped, `r+`) and per-band nodata from sidecars; `shutil` and `stack`; `WarpedVRT` reads; `merge` (every method and option); `mask`; the remote COG; CRS helpers, transforms and windows |
 | within tolerance | coordinates transformed by terrio's projection code and PROJ, and the output grids of `calculate_default_transform` and `WarpedVRT` (reprojections of rotated, south-up and GCP sources included), differ in the last digits (relative 1e-15), and so do statistics (sums in another order); `reproject` with bilinear, cubic and Lanczos kernels differs next to nodata pixels (under 1% of pixels); overviews built with `average` and `mode` differ by 1 on a few pixels (GDAL's rounding and tie-breaking) |
-| known differences | reads resampled with bilinear, cubic or average kernels (`out_shape` with `resampling`) differ next to nodata pixels: GDAL 3.12's masked convolution is not the one terrio's kernels implement, and GDAL averages the colors of palette rasters; with a `-inf` nodata, rasterio's boundless masked read masks nothing (terrio.rio masks the pixels outside); GDAL warps a VRT window in its own chunks, so its windowed reads differ from its full reads on 0.01% of pixels (terrio.rio cuts windows from the full warp); GDAL identifies an EPSG code in an ESRI `.prj` where terrio keeps the WKT (the same CRS) |
+| known differences | Reads resampled with bilinear, cubic or average kernels (`out_shape` with `resampling`) can differ next to nodata pixels because of GDAL 3.12's masked convolution and floating-point rounding. Palette Average/RMS on fallback paths (PAM nodata, explicitly opened overviews and subclass hooks) still resamples indices numerically. With a `-inf` nodata, rasterio's boundless masked read masks nothing (terrio.rio masks the pixels outside). GDAL warps a VRT window in its own chunks, so its windowed reads differ from its full reads on 0.01% of pixels (terrio.rio cuts windows from the full warp). GDAL identifies an EPSG code in an ESRI `.prj` where terrio keeps the WKT (the same CRS). |
 
 Run it with:
 
@@ -259,10 +284,12 @@ directory to keep the downloads).
   them. An `RPC_DEM` is read whole into memory, with its horizontal CRS only: GDAL moves the
   heights of a DEM in a compound CRS (a geoid) to the ellipsoid (`RPC_DEM_APPLY_VDATUM_SHIFT`),
   terrio takes them as they are (and refuses a compound `RPC_DEM_SRS` unless
-  `RPC_DEM_APPLY_VDATUM_SHIFT=NO`). `CRS.to_dict(projjson=True)` needs pyproj; without it the
-  PROJ parameters are returned. rasterio's `GCPTransformer` with `tps=True` gives coordinates a
-  few centimetres from GDAL's own thin plate splines (which terrio's match, as `gdalwarp -tps`
-  does).
+  `RPC_DEM_APPLY_VDATUM_SHIFT=NO`). For valid CRSs, `CRS.to_dict(projjson=True)` uses pyproj
+  when installed (returning `{}` if pyproj cannot export the CRS); otherwise terrio writes
+  PROJJSON for CRSs supported by its native exporter, and raises `CRSError` for unsupported
+  cases rather than returning PROJ parameters.
+  rasterio's `GCPTransformer` with `tps=True` gives coordinates a few centimetres from GDAL's
+  own thin plate splines (which terrio's match, as `gdalwarp -tps` does).
 - Lossy GeoTIFF codecs: JPEG in YCbCr decodes as GDAL decodes it; LERC, LZMA and JPEG XL chunks
   are decoded, with parity against GDAL not measured.
 - `r+` rewrites the file (overviews are rebuilt from the updated pixels, where GDAL keeps the old

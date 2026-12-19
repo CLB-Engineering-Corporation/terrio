@@ -41,8 +41,25 @@ https://github.com/opengeos/terrio/issues/973
 It is a Terrio contribution under this repository's MIT license (see LICENSE).
 
 -------------------------------------------------------------------------------
+zune-jpegxl 0.5.2 (https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpegxl)
+-------------------------------------------------------------------------------
+
+crates/terrio/src/drivers/jxl_encoder/{mod,bit_depth,bit_writer,color_convert,encoder,errors}.rs
+adapts src/{lib,bit_depth,bit_writer,color_convert,encoder,errors}.rs. The private
+snapshot builds a long LZ77 run's code in 64 bits, as zune-image commit 97557d0 does
+after 0.5.2, and reserves room for the widest 16-bit codes. Its README records the
+scope and removal condition.
+Copyright (c) zune-image developers
+Licensed under the MIT License (see LICENSES/MIT.txt), one of the crate's MIT,
+Apache-2.0 and Zlib license options.
+
+-------------------------------------------------------------------------------
 GDAL (https://github.com/OSGeo/gdal)
 -------------------------------------------------------------------------------
+
+Palette Average/RMS RasterIO in crates/terrio/src/drivers/gdal_overview.rs is
+adapted from GDAL 3.13.3 gcore/overview.cpp (GDALResampleChunk_AverageOrRMS_T and
+BestColorEntry), by Frank Warmerdam and Even Rouault.
 
 Terrio files derived from GDAL source files (each file's header names them):
   crates/terrio-crs/src/lib.rs
@@ -59,8 +76,10 @@ Terrio files derived from GDAL source files (each file's header names them):
   crates/terrio/src/drivers/hfa.rs
   crates/terrio/src/drivers/hgt.rs
   crates/terrio/src/drivers/jp2.rs
+  crates/terrio/src/drivers/jp2/tile_index.rs
   crates/terrio/src/drivers/netcdf.rs
   crates/terrio/src/drivers/vector/geojson_lists.rs
+  crates/terrio/src/drivers/vector/gml_lists.rs
   crates/terrio/src/drivers/vector/mapinfo.rs
   crates/terrio/src/drivers/vector/osm.rs
   crates/terrio/src/drivers/vector/tab.rs
@@ -116,7 +135,9 @@ Terrio files derived from GDAL source files (each file's header names them):
   crates/terrio/src/ops/vector_grid.rs
   crates/terrio/src/ops/viewshed.rs
   crates/terrio/src/ops/vrt.rs
+  crates/terrio/src/ops/vrt/virtual_raster.rs
   crates/terrio/src/ops/warp.rs
+  crates/terrio/src/ops/warp/lookup.rs
   crates/terrio/src/ops/xyz.rs
   crates/terrio/src/pointcloud/filters/overlay.rs
   crates/terrio/src/pointcloud/grid.rs
@@ -204,6 +225,7 @@ The copyright notices of those source files:
   Copyright (C) 2014 NextGIS
   Copyright (c) 2006, MapShots Inc (www.mapshots.com)
   Copyright (c) 2003, Frank Warmerdam <warmerdam@pobox.com>
+  Copyright (c) 2003, Applied Coherent Technology Corporation, www.actgate.com
   Copyright (c) 2000, 2007, Frank Warmerdam
   Copyright (c) 2001, Frank Warmerdam
   Copyright (c) 2007, Even Rouault <even dot rouault at spatialys.com>
@@ -251,6 +273,10 @@ The copyright notices of those source files:
   Copyright 2007, Mateusz Loskot
   Copyright 2008-2024, Even Rouault <even.rouault at spatialys.com>
   Copyright (c) 2007, Mateusz Loskot
+  Copyright (c) 2005, Frank Warmerdam
+  Copyright (c) 2010-2014, Even Rouault <even dot rouault at spatialys.com>
+  Copyright (c) 1998, Daniel Morissette
+  Copyright (c) 2006, Andrey Kiselev
   Copyright (c) 2014, Even Rouault <even dot rouault at spatialys.com>
   Copyright (c) 2022, Even Rouault <even dot rouault at spatialys.com>
 
@@ -892,22 +918,57 @@ libjpeg-turbo (https://github.com/libjpeg-turbo/libjpeg-turbo)
 -------------------------------------------------------------------------------
 
 Terrio files derived from libjpeg-turbo source files (each file's header names them):
-  crates/terrio/src/jpeg.rs
+  crates/terrio/src/jpeg/color.rs
+  crates/terrio/src/jpeg/decode_simd.rs
+  crates/terrio/src/jpeg/encode.rs
+  crates/terrio/src/jpeg/encode_simd.rs
+  crates/terrio/src/jpeg/entropy.rs
+  crates/terrio/src/jpeg/idct.rs
+  crates/terrio/src/jpeg/markers.rs
+  crates/terrio/src/jpeg/smooth.rs
+  crates/terrio/src/jpeg/stream.rs
+  crates/terrio/src/jpeg/tests.rs (its reference transforms)
 
 The copyright notices of those source files:
   Copyright (C) 1991-1998, Thomas G. Lane.
+  Modification developed 2002-2018 by Guido Vollbeding.
   Copyright (C) 2015, 2020, 2022, 2026, D. R. Commander.
+  Copyright (C) 2015, 2022, 2026, D. R. Commander.
   Copyright (C) 1991-1996, Thomas G. Lane.
+  Copyright (C) 1994-1997, Thomas G. Lane.
+  Copyright (C) 1995-1997, Thomas G. Lane.
   Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
   Copyright (C) 2010, 2015-2016, 2022, 2024-2026, D. R. Commander.
+  Copyright (C) 2010, 2015-2016, 2019-2020, 2022-2026, D. R. Commander.
+  Copyright (C) 2015-2016, 2018-2022, D. R. Commander.
   Copyright (C) 2015, Google, Inc.
+  Copyright (C) 2015, 2020, Google, Inc.
   Copyright (C) 2019-2020, Arm Limited.
   Copyright (C) 1991-1997, Thomas G. Lane.
+  Modified 2002-2009 by Guido Vollbeding.
+  Modified 2011 by Guido Vollbeding.
+  Copyright (C) 2009-2011, 2016, 2019, 2022-2024, 2026, D. R. Commander.
   Copyright (C) 2009, 2011-2012, 2014-2015, 2022, 2024-2025, D. R. Commander.
   Copyright (C) 2013, Linaro Limited.
   Copyright (C) 1994-1998, Thomas G. Lane.
   Copyright (C) 1999, Ken Murchison.
   Copyright (C) 2016, 2022, 2024-2026, D. R. Commander.
+  Copyright (C) 2012, 2015, 2022, 2024, 2026, D. R. Commander.
+  Copyright (C) 2009-2011, 2016, 2018-2019, 2022, D. R. Commander.
+  Copyright (C) 2018, Matthias Räncker.
+  Copyright (C) 1994-1996, Thomas G. Lane.
+  Modified 2003-2008 by Guido Vollbeding.
+  Copyright (C) 1999-2006, MIYASAKA Masaru.
+  Copyright (C) 2009-2012, 2015, 2022, 2024-2025, D. R. Commander.
+  Copyright (C) 2015, 2019, 2022, 2024-2026, D. R. Commander.
+  Copyright (C) 2015, 2020, 2022, D. R. Commander.
+  Copyright (C) 2011, 2014-2015, 2022, 2024-2026, D. R. Commander.
+  Copyright (C) 2009-2011, 2014-2016, 2018-2026, D. R. Commander.
+  Copyright (C) 2009-2011, 2018, 2023-2024, D. R. Commander.
+  Copyright (C) 2022, 2024-2025, D. R. Commander.
+  Copyright (C) 2015, Matthieu Darbois.
+  Copyright (C) 2020, Arm Limited.
+  Copyright (C) 2022, Felix Hanau.
 
 libjpeg-turbo Licenses
 ======================
@@ -1054,6 +1115,46 @@ CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 
+The IJG (Independent JPEG Group) License (README.ijg)
+=====================================================
+
+LEGAL ISSUES
+
+In plain English:
+
+1. We don't promise that this software works. (But if you find any bugs, please let us know!)
+2. You can use this software for whatever you want. You don't have to pay us.
+3. You may not pretend that you wrote this software. If you use it in a program, you must acknowledge somewhere in your documentation that you've used the IJG code.
+
+In legalese:
+
+The authors make NO WARRANTY or representation, either express or implied, with respect to this software, its quality, accuracy, merchantability, or fitness for a particular purpose. This software is provided "AS IS", and you, its user, assume the entire risk as to its quality and accuracy.
+
+This software is copyright (C) 1991-1998, Thomas G. Lane. All Rights Reserved except as specified below.
+
+Permission is hereby granted to use, copy, modify, and distribute this software (or portions thereof) for any purpose, without fee, subject to these conditions:
+
+     (1) If any part of the source code for this software is distributed, then this README file must be included, with this copyright and no-warranty notice unaltered; and any additions, deletions, or changes to the original files must be clearly indicated in accompanying documentation.
+     (2) If only executable code is distributed, then the accompanying documentation must state that "this software is based in part on the work of the Independent JPEG Group".
+     (3) Permission for use of this software is granted only if the user accepts full responsibility for any undesirable consequences; the authors accept NO LIABILITY for damages of any kind.
+
+These conditions apply to any software derived from or based on the IJG code, not just to the unmodified library. If you use our work, you ought to acknowledge us.
+
+Permission is NOT granted for the use of any IJG author's name or company name in advertising or publicity relating to this software or products derived from it. This software may be referred to only as "the Independent JPEG Group's software".
+
+We specifically permit and encourage the use of this software as the basis of commercial products, provided that all warranty or liability claims are assumed by the product vendor.
+
+ansi2knr.c is included in this distribution by permission of L. Peter Deutsch, sole proprietor of its copyright holder, Aladdin Enterprises of Menlo Park, CA. ansi2knr.c is NOT covered by the above copyright and conditions, but instead by the usual distribution terms of the Free Software Foundation; principally, that you must include source code if you redistribute it. (See the file ansi2knr.c for full details.) However, since ansi2knr.c is not needed as part of any program generated from the IJG code, this does not limit you more than the foregoing paragraphs do.
+
+The Unix configuration script "configure" was produced with GNU Autoconf. It is copyright by the Free Software Foundation but is freely distributable. The same holds for its supporting scripts (config.guess, config.sub, ltconfig, ltmain.sh). Another support script, install-sh, is copyright by M.I.T. but is also freely distributable.
+
+It appears that the arithmetic coding option of the JPEG spec is covered by patents owned by IBM, AT&T, and Mitsubishi. Hence arithmetic coding cannot legally be used without obtaining one or more licenses. For this reason, support for arithmetic coding has been removed from the free JPEG software. (Since arithmetic coding provides only a marginal gain over the unpatented Huffman mode, it is unlikely that very many implementations will support it.) So far as we are aware, there are no patent restrictions on the remaining code.
+
+The IJG distribution formerly included code to read and write GIF files. To avoid entanglement with the Unisys LZW patent, GIF reading support has been removed altogether, and the GIF writer has been simplified to produce "uncompressed GIFs". This technique does not use the LZW algorithm; the resulting GIF files are larger than usual, but are readable by all standard GIF decoders.
+
+We are required to state that
+     "The Graphics Interchange Format(c) is the Copyright property of CompuServe Incorporated. GIF(sm) is a Service Mark property of CompuServe Incorporated."
+
 -------------------------------------------------------------------------------
 libavif (https://github.com/AOMediaCodec/libavif)
 -------------------------------------------------------------------------------
@@ -1095,6 +1196,7 @@ c-blosc (https://github.com/Blosc/c-blosc)
 
 Terrio files derived from c-blosc source files (each file's header names them):
   crates/terrio/src/drivers/zarr.rs
+  crates/terrio/src/drivers/zarr/encode.rs
 
 The copyright notices of those source files:
   Copyright (c) 2021  The Blosc Developers <blosc@blosc.org>
@@ -1421,6 +1523,9 @@ crates/terrio/src/drivers/vector/projjson.rs come from the same dataset.
 crates/terrio-crs/src/projjson_db.tsv.zst is derived from the same dataset (EPSG v12.029), through
 PROJ 9.7.1's database, under the same terms; the EPSG method and parameter names and codes in
 crates/terrio-crs/src/projjson_gdal.rs come from it too.
+The seven EPSG reference system names and definitions in
+crates/terrio/src/drivers/vector/ili2db/spatial_ref_sys.tsv, which `ili2gpkg` puts in every
+GeoPackage it creates, come from the same dataset.
 The EPSG names, areas of use and projection method names in
 crates/terrio-crs/data/crs_catalog.tsv.zst are derived from the same dataset (EPSG v13.102),
 through PROJ 9.9.0's database and GDAL (scripts/gen_crs_catalog.py), under the same terms.
@@ -1640,8 +1745,8 @@ Parquet (https://github.com/apache/arrow-rs), whose NOTICE reads:
 Independent JPEG Group
 -------------------------------------------------------------------------------
 
-terrio writes JPEG with the jpeg-encoder crate, which contains code under the IJG license:
-this software is based in part on the work of the Independent JPEG Group.
+terrio's JPEG encoder and decoder are based in part on the work of the Independent JPEG Group
+(see the libjpeg-turbo section above).
 
 -------------------------------------------------------------------------------
 acadrust / ACadSharp
@@ -1934,8 +2039,67 @@ in ras-commander-fast-hdf (MIT, CLB Engineering Corporation).
 wbraster 0.2.1 (https://github.com/jblindsay/whitebox_next_gen)
 -------------------------------------------------------------------------------
 
-crates/terrio/src/drivers/declared_header.rs adapts header layouts from
-src/formats/dted.rs, pcraster.rs, esri_binary.rs and grass_ascii.rs;
-ASCII format detection adapts src/formats/mod.rs.
+Terrio files adapted from wbraster 0.2.1:
+  crates/terrio/src/raster/mod.rs (from src/raster.rs)
+  crates/terrio/src/raster/crs_info.rs (from src/crs_info.rs)
+  crates/terrio/src/raster/error.rs (from src/error.rs)
+  crates/terrio/src/drivers/aig.rs (from src/formats/esri_binary.rs)
+  crates/terrio/src/drivers/dted.rs (from src/formats/dted.rs)
+  crates/terrio/src/drivers/grass_ascii.rs (from src/formats/grass_ascii.rs)
+  crates/terrio/src/drivers/pcraster.rs (from src/formats/pcraster.rs)
+  crates/terrio/src/drivers/surfer_legacy.rs (from src/formats/surfer.rs)
+  crates/terrio/src/drivers/esri_ascii_legacy.rs (from src/formats/esri_ascii.rs and src/io_utils.rs)
+  crates/terrio/src/drivers/declared_header.rs (header layouts from
+    src/formats/dted.rs, pcraster.rs, esri_binary.rs and grass_ascii.rs;
+    ASCII format detection from src/formats/mod.rs)
+
 Copyright (c) 2024 Whitebox Geospatial Inc.
 Licensed under the MIT License (see LICENSES/MIT.txt).
+
+-------------------------------------------------------------------------------
+wbvector 0.1.6 (https://github.com/jblindsay/whitebox_next_gen)
+-------------------------------------------------------------------------------
+
+Terrio files adapted from wbvector 0.1.6:
+  crates/terrio/src/vector/geometry.rs (from src/geometry.rs)
+  crates/terrio/src/vector/feature.rs (from src/feature.rs)
+  crates/terrio/src/vector/error.rs (from src/error.rs)
+
+Copyright (c) 2024 Whitebox Geospatial Inc.
+Licensed under the MIT License (see LICENSES/MIT.txt).
+
+-------------------------------------------------------------------------------
+HyperCoast (https://github.com/opengeos/HyperCoast)
+-------------------------------------------------------------------------------
+
+Terrio files derived from HyperCoast sensor readers and wavelength tables
+(each file's header names them):
+  crates/terrio/src/hyperspectral/mod.rs
+  crates/terrio/src/hyperspectral/glt.rs
+  crates/terrio/src/hyperspectral/tables.rs
+  crates/terrio/src/hyperspectral/sensors/mod.rs
+  crates/terrio/src/hyperspectral/sensors/aviris.rs
+  crates/terrio/src/hyperspectral/sensors/desis.rs
+  crates/terrio/src/hyperspectral/sensors/emit.rs
+  crates/terrio/src/hyperspectral/sensors/enmap.rs
+  crates/terrio/src/hyperspectral/sensors/neon.rs
+  crates/terrio/src/hyperspectral/sensors/pace.rs
+  crates/terrio/src/hyperspectral/sensors/prisma.rs
+  crates/terrio/src/hyperspectral/sensors/tanager.rs
+  crates/terrio/src/hyperspectral/sensors/wyvern.rs
+  python/python/terrio/hyperspectral/__init__.py
+
+Copyright (c) 2024-2026 Qiusheng Wu and HyperCoast contributors
+Licensed under the MIT License (see LICENSES/MIT.txt).
+
+-------------------------------------------------------------------------------
+NASA EMIT-Data-Resources (https://github.com/nasa/EMIT-Data-Resources)
+-------------------------------------------------------------------------------
+
+The EMIT GLT orthorectification and band quality-mask unpacking in
+crates/terrio/src/hyperspectral/glt.rs and crates/terrio/src/hyperspectral/sensors/emit.rs
+adapt EMIT-Data-Resources' python/modules/emit_tools.py (via HyperCoast's hypercoast/emit.py).
+
+Copyright 2022-2024 NASA EMIT-Data-Resources contributors
+Licensed under the Apache License, Version 2.0, reproduced in the
+"Apache License, Version 2.0" section above.

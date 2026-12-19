@@ -10,6 +10,10 @@ The corrected private VP8 encoder adapts the MIT-licensed lossy encoder from
 [webp-rust 0.3.2](https://github.com/mith-mmk/webp-rust) by MITH@mmk. The existing
 dependency supplies its decoder tables; see `NOTICE` for the adapted files.
 
+The corrected private JPEG XL encoder adapts the lossless encoder of
+[zune-jpegxl 0.5.2](https://crates.io/crates/zune-jpegxl) by the zune-image developers, under
+the MIT option of its license; see `NOTICE` for the adapted files.
+
 terrio is released under the MIT License, except its point cloud eigensolver
 (`pointcloud/filters/selfadjoint.rs`), a port of Eigen under MPL-2.0, and its
 coverage-weighted median (`ops/zonal_weighted_median.rs`), adapted from exactextract
@@ -32,10 +36,12 @@ licenses.
 terrio began on the pure-Rust format libraries of
 [whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) by John Lindsay:
 [`wbraster`](https://crates.io/crates/wbraster), [`wbvector`](https://crates.io/crates/wbvector) and
-[`wbprojection`](https://crates.io/crates/wbprojection). They still read and write many of the
-formats terrio supports, and they made a C-free geospatial library in Rust a realistic goal.
-The declaration preflight reader adapts their DTED, PCRaster, Esri binary grid and GRASS ASCII
-header layouts, under the MIT license; see `NOTICE`.
+[`wbprojection`](https://crates.io/crates/wbprojection). They made a C-free geospatial library in
+Rust a realistic goal. terrio's in-memory raster model (`crates/terrio/src/raster/`), legacy
+AIG/DTED/GRASS ASCII/PCRaster/Esri ASCII codecs and declaration preflight reader are adapted from
+`wbraster 0.2.1`, and its in-memory vector model (`crates/terrio/src/vector/`) is adapted from
+`wbvector 0.1.6`, both under the MIT license (see `NOTICE`); `wbprojection` remains a direct
+dependency.
 
 ## GDAL
 
@@ -195,12 +201,12 @@ terrio reads and writes its formats with these crates, among others:
 | Crate | For |
 |---|---|
 | [`tiff`](https://crates.io/crates/tiff), [`png`](https://crates.io/crates/png), [`image-webp`](https://crates.io/crates/image-webp), [`weezl`](https://crates.io/crates/weezl) ([image-rs](https://github.com/image-rs)) | TIFF, PNG and WebP, LZW |
-| [`jpeg-decoder`](https://crates.io/crates/jpeg-decoder), [`jpeg-encoder`](https://crates.io/crates/jpeg-encoder) | JPEG |
+| [`jpeg-decoder`](https://crates.io/crates/jpeg-decoder) | JPEG (fallback for lossless, arithmetic and 12-bit streams) |
 | [`openjp2`](https://crates.io/crates/openjp2) | JPEG 2000, a port of [OpenJPEG](https://www.openjpeg.org) |
 | [`rusty_av1d`](https://crates.io/crates/rusty_av1d) | AVIF, a port of [dav1d](https://code.videolan.org/videolan/dav1d) |
 | [`jxl-oxide`](https://crates.io/crates/jxl-oxide), [`zune-jpegxl`](https://crates.io/crates/zune-jpegxl) | JPEG XL |
 | [`lerc-reader`](https://crates.io/crates/lerc-reader), [`lerc-writer`](https://crates.io/crates/lerc-writer) | LERC |
-| [`flate2`](https://crates.io/crates/flate2), [`zrip`](https://crates.io/crates/zrip), [`zstd`](https://crates.io/crates/zstd), [`lz4_flex`](https://crates.io/crates/lz4_flex), [`lzma-rust2`](https://crates.io/crates/lzma-rust2), [`zip`](https://crates.io/crates/zip) | Compression and archives |
+| [`flate2`](https://crates.io/crates/flate2), [`zrip`](https://crates.io/crates/zrip), [`zstd`](https://crates.io/crates/zstd), [`lz4_flex`](https://crates.io/crates/lz4_flex), [`pco`](https://crates.io/crates/pco), [`lzma-rust2`](https://crates.io/crates/lzma-rust2), [`zip`](https://crates.io/crates/zip) | Compression and archives |
 | [`flatgeobuf`](https://crates.io/crates/flatgeobuf) | FlatGeobuf |
 | [Apache Arrow and Parquet](https://github.com/apache/arrow-rs) | GeoParquet and Arrow |
 | [`netcdf-reader`](https://crates.io/crates/netcdf-reader), [`hdf5-reader`](https://crates.io/crates/hdf5-reader) | netCDF and HDF5 |
@@ -223,8 +229,11 @@ transport adapter from [ureq 3.5.1](https://github.com/algesten/ureq) by
 Martin Algesten. Its custom verifier retains Mozilla-applied trust-anchor
 constraints while adding private roots; see `NOTICE` for the source files.
 
-JPEG writing (through `jpeg-encoder`) is based in part on the work of the Independent JPEG
-Group.
+JPEG encoding and decoding port the colour conversion, chroma downsampling and upsampling,
+integer FDCT and IDCT, reciprocal quantization, Huffman coding, restart marker resynchronization
+and progressive block smoothing of [libjpeg-turbo 3.2.1](https://libjpeg-turbo.org) under the
+IJG License (this software is based in part on the work of the Independent JPEG Group); see
+`NOTICE` for the source files.
 
 Polygon coverage simplification ports JTS's shared-edge topology construction,
 TPVW corner removal and ring rebuilding from commit
@@ -237,6 +246,12 @@ retain exact source paths and copyright notices.
 Coverage-weighted medians adapt the interpolated weighted quantiles of
 [exactextract](https://github.com/isciences/exactextract) (ISciences, Apache-2.0).
 Polygon coverage fractions use Terrio's existing pure-Rust geo topology engine.
+
+## ili2db
+
+The GeoPackage that `interlis-import --ili2db` writes is made to match the output of
+[ili2db](https://github.com/claeis/ili2db)'s `ili2gpkg` 5.3.1: its tables, their declarations
+and its settings. It is written from that output, without translating ili2db's code.
 
 ## Notices and licenses
 

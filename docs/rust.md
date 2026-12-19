@@ -2,7 +2,7 @@
 
 ```toml
 [dependencies]
-terrio = "0.10"
+terrio = "0.15"
 ```
 
 The API reference, with an example on each entry point, is on [docs.rs](https://docs.rs/terrio);
@@ -24,9 +24,9 @@ println!("{}", terrio::info::info(&ds, &Default::default()).to_text());
 ```
 
 - `terrio::open(path)` detects the format and returns a raster or a vector dataset.
-- `terrio::open_raster(path)` returns a `RasterDataset`: a `wbraster::Raster` (band-major typed
+- `terrio::open_raster(path)` returns a `RasterDataset`: a `terrio::Raster` (band-major typed
   pixels, georeferencing, CRS) with its driver and whether nodata is declared.
-- `terrio::open_vector(path, &VectorOpenOptions)` returns a `VectorDataset` of `wbvector::Layer`s.
+- `terrio::open_vector(path, &VectorOpenOptions)` returns a `VectorDataset` of `terrio::Layer`s.
 - `terrio::list_layers(path)` lists layers without reading features where the format allows.
 - `terrio::open_raster_lazy(path)` opens a GeoTIFF or COG by its header; `read_window` decodes only
   the tiles a window touches, from full resolution or an overview. The decoded tiles are cached
@@ -114,13 +114,19 @@ rounds only the final result; categorical methods keep native sample precision).
 rasters carrying a dataset mask, nearest/average/mode use the recursive mask-weighted kernels at
 SOURCE's ceil dimensions, and masked min/max are refused.
 
-COG creation options are those of GDAL's COG driver, and the CLB fork's writer refuses an option
-it would not act on rather than ignoring it: a GeoTIFF option (`TILED`, `BLOCKXSIZE`), an unknown
-key, an `OVERVIEW_COMPRESS`, `OVERVIEW_PREDICTOR`, `OVERVIEW_QUALITY` or `MAX_Z_ERROR_OVERVIEW`
-unlike the image's (overviews are written as the full-resolution image), or
-`TILING_SCHEME`/`GEOTIFF_VERSION` other than their defaults. `NUM_THREADS` is accepted. `LEVEL`
-sets the DEFLATE (1 to 9) or ZSTD (1 to 22) level, also over LERC, and `LERC_ENCODER` chooses
-GDAL's LERC blobs (`GDAL`, the default) or lerc-writer's smallest (`COMPACT`).
+COG creation options are those of GDAL's COG driver; an unknown key is warned about, as upstream does, rather than refused. `NUM_THREADS` is accepted. `LEVEL` sets the DEFLATE (1 to 9) or ZSTD (1 to 22) level, also over LERC, and `LERC_ENCODER` (CLB fork) chooses GDAL's LERC blobs (`GDAL`, the default) or lerc-writer's smallest (`COMPACT`).
+
+A COG written by `LazyRaster::write` from a GeoTIFF with overviews copies them, as GDAL's COG
+driver does with its default `OVERVIEWS=AUTO`: the source's levels at its sizes and pixels (and
+their masks), with none of the computed overviews' resampling. They are read and written a strip
+of rows at a time from a local file to another file; a write over the source file, from memory or
+from a remote source holds an unmasked raster and its copied levels whole when they fit in memory
+(otherwise, or for a masked source, overviews are computed with a warning and `FORCE_USE_EXISTING`
+refuses), and a masked local source whose overviews have no masks of their own is read whole when
+it fits in memory, else its overviews are computed (`FORCE_USE_EXISTING` refuses). The `OVERVIEWS` creation option takes GDAL's values (`AUTO`, `IGNORE_EXISTING`,
+`FORCE_USE_EXISTING`, `NONE`) and `OVERVIEW_COUNT` keeps the first levels. `write_raster_dataset`
+has no source to take overviews from: it computes them, unless the caller supplies them
+(`RasterWriteOptions::overview_data`).
 
 `area_matched`, and `area_matched_mode` for classes, are terrio's own (GDAL 3.13 has no
 equivalent): overviews of a raster with nodata whose valid cells cover the valid area of the
@@ -219,6 +225,14 @@ leaves the feature ID in effect. A different value, incompatible type or ambiguo
 field name is an error. Without the option, a newly written layer still uses an
 eligible integer `fid` attribute or assigns keys from one in feature order, and
 an append continues the existing sequence.
+
+A field named as the key column (ignoring case) that cannot supply the keys, because it is not
+an integer field or its values are not unique and non-null, is an error, as GDAL 3.12 refuses to
+create it; terrio no longer renames it. Name the key column otherwise with
+`VectorWriteOptions::fid_column`, GDAL's `FID` layer creation option (`--lco FID=gpkg_fid`), to
+keep such a field by its name and values. A field renamed because its name is taken (by the
+geometry column, or an earlier field that differs only in case) is written with a numeric suffix
+and reported by `warnings::take`.
 
 The write option uses the IDs present on the `Feature` values. `Feature::fid`
 always holds a number, so the writer cannot distinguish reader-generated IDs from
@@ -536,8 +550,15 @@ For bounded windows and inspectable missing-value statuses, see [Bounded point s
 `sample` keeps its existing behavior. These operations are
 available in the core crate, including WebAssembly builds, without additional features.
 
-`ops::contour::contour` accepts a raster and `ContourOptions` (interval/fixed levels, band,
-nodata override and optional Z coordinates), returning a line layer with IDs and elevations.
+`ops::contour::contour` accepts a raster and `ContourOptions` (interval, exponential or fixed
+levels, band, nodata override and optional Z coordinates), returning a line layer with IDs and
+elevations, or with `polygons` the multipolygons between consecutive levels with IDs and
+lower/upper levels, as `gdal_contour -p`. `ops::contour::contour_lazy` takes a `LazyRaster`
+instead and reads the band a strip of rows at a time, giving the same output without holding the
+raster (a raster in memory, or a source whose windows differ from its whole read, such as a VRT of
+resampled sources, is contoured whole). `terrio::open_raster_lazy_or_whole` opens a path as the
+CLI does: lazily, or whole when the lazy reader refuses it or the path is a `GDAL:` path
+(`OpenedRaster::into_lazy` gives a `LazyRaster` either way).
 `ops::zonal::zonal_stats` accepts a polygon layer, `ZonalSource`s (a `ZonalRaster` and its
 `ZonalBand`s) and `ZonalOptions`. A `ZonalRaster` is an open `LazyRaster` or a path
 (`ZonalRaster::Path`) opened only while it is read, so thousands of files stay within the
@@ -931,6 +952,32 @@ output is not a substitute for an application's geometryless analytical table.
 No event identity, valuation, or application-specific row schema belongs in the
 sampling API. Existing `terrio sample --lazy` also writes normal vector formats,
 including GeoParquet, and retains its options and eager default.
+## GeoPackage stored tables
+
+```rust,no_run
+use terrio::gpkg_tables::{GpkgTables, StoredTableLimits, StoredValue};
+let db = GpkgTables::open("data.gpkg", StoredTableLimits { max_rows: 1_000_000, ..Default::default() })?;
+for table in db.tables() {
+    println!("{} ({}): {} columns", table.name, table.kind.name(), table.columns.len());
+}
+let srs = db.table("gpkg_spatial_ref_sys").ok_or_else(|| terrio::Error::InvalidArgument("no SRS table".into()))?;
+let column = srs.columns.iter().position(|c| c.name.eq_ignore_ascii_case("srs_id")).unwrap_or(0);
+for row in db.rows(&srs.name)? {
+    let row = row?;
+    if let Some(StoredValue::Integer(srs_id)) = row.values.get(column) {
+        println!("{srs_id}");
+    }
+}
+# Ok::<(), terrio::Error>(())
+```
+
+`terrio::gpkg_tables` reads the stored tables of a GeoPackage or any SQLite database apart from
+its vector layers and SQL: every table of the schema, and each table's rows as an iterator that
+reads them as it goes, their values in SQLite's storage classes (`StoredValue`). `GpkgTables::open`
+takes a local, `/vsimem/` or remote path and `GpkgTables::from_bytes` an image in memory;
+`StoredRows::new` holds the database through an `Arc` for an iterator that owns it.
+`StoredTableLimits` bounds every read. The `sqlite` feature is required. See [the policies and
+limits](cli.md#geopackage-stored-tables).
 
 ## Features
 
@@ -939,13 +986,15 @@ features off and names the ones it uses, for a smaller dependency tree, faster b
 smaller WebAssembly module. A COG writer, say:
 
 ```toml
-terrio = { version = "0.10", default-features = false, features = ["geotiff"] }
+terrio = { version = "0.15", default-features = false, features = ["geotiff"] }
 ```
 
-The core, always built, is GeoTIFF and COG (deflate, LZW, PackBits, ZSTD, WebP and JPEG), the
+The core, always built, is GeoTIFF and COG (deflate, LZW, PackBits, ZSTD and JPEG), the
 raw and ASCII rasters (AAIGrid, EHdr, ENVI, ERS, HFA, RST, SAGA, GSBG, XYZ...), PNG, JPEG, VRT,
 STAC, GeoJSON, TopoJSON, Shapefile, KML/KMZ, GML, GPX, CSV, MapInfo, the CRS engine, the
-operations and the streams. The other drivers are features:
+raster operations and the streams; planar vector geometry operations (including
+`terrio::ops::topology`) require `vector-ops`. The other drivers and optional operation sets are
+features:
 
 | Feature | Default | What it adds |
 |---|---|---|
@@ -965,6 +1014,9 @@ operations and the streams. The other drivers are features:
 | `pointcloud` | on | LAS, LAZ, COPC, EPT, PLY and E57 (the `pointcloud` module). |
 | `lerc` | on | LERC-compressed GeoTIFFs, read and written. |
 | `jxl` | on | JPEG XL-compressed GeoTIFFs, read (writing needs no feature). |
+| `webp` | on | WebP: the WebP raster driver, WebP tiles of GeoPackage, MBTiles, PMTiles and tile folders, and WebP-compressed GeoTIFFs, read and written (image-webp, webp-rust). |
+| `crs-fallback` | on | The CRS fallback (wbprojection): projection methods terrio-crs does not implement, GDAL-style WKT and netCDF CF grid mappings built from a CRS's parameters, and loose EPSG identification of WKT and PROJ strings. Without it, those use terrio-crs's EPSG registry alone: the stored WKT is written, and netCDF files carry CRSs other than rotated poles as WKT (`crs_wkt`, `spatial_ref`, beside `long_name`), without CF grid-mapping parameters. Strict EPSG identification (`CrsInfo::from_wkt_strict`) then takes only the code a WKT declares. `raster::CrsInfo::from_wkt_with_policy`, which takes wbprojection's `EpsgIdentifyPolicy`, exists only with it. |
+| `vector-ops` | on | Planar vector geometry operations (`geo`, `rstar`, `spade`): `ops::topology` (buffer, overlay, dissolve, validity, repair, clean), `ops::vector_clip`, `ops::layer_algebra`, `ops::coverage`, `ops::coverage_clean`, `ops::coverage_simplify`, `ops::hull`, `ops::vector_grid`, `ops::simplify::simplify_preserve_topology`, spatial SQL functions (`ST_Area`, `ST_Centroid`, `ST_Intersects`, `ST_Buffer`), fractional zonal statistics, and smoothed point-cloud hexbin boundaries (`HexbinOptions::default()` sets `smooth: true`). Without it, those modules are omitted and calling them through `ops::vector_geom`, `ops::vector_filter`, `ops::pipeline`, `ops::sql`, `ops::zonal`, or `pointcloud::filters::hexbin` (with `smooth: true`) fails with "built without the `vector-ops` feature". |
 | `lzma` | on | LZMA-compressed GeoTIFFs. |
 | `hecras` | on | HEC-RAS geometry and plan HDF files as vector layers, read only (the `HECRAS` driver and the `hecras` module, through the `ras-commander-fast-hdf` engine; needs `netcdf-hdf5`). See [HEC-RAS](hecras.md). |
 | `filegdb` | on | Esri File Geodatabases as vector layers, read only, in pure Rust (the `OpenFileGDB` driver, through the `filegdb` module, which writes them too; native builds only, as a geodatabase is a directory). See [Formats](formats.md#other-vector-formats). |
@@ -975,7 +1027,7 @@ operations and the streams. The other drivers are features:
 | `libzstd-geotiff` | off | GeoTIFF/COG Zstandard (ZSTD and LERC_ZSTD chunks written, ZSTD chunks read) through the zstd C library, natively: levels above 4, which the default `zrip` writes at level 4. Needs a C compiler. |
 | `libzstd-ept` | off | EPT tiles' Zstandard through the zstd C library, natively. |
 | `libzstd-geoparquet` | off | The Zstandard of the GeoParquet pages terrio compresses and decompresses itself through the zstd C library, natively: then the same bytes as `parquet-zstd`'s. |
-| `libzstd` | off | `libzstd-geotiff`, `libzstd-ept` and `libzstd-geoparquet`: every Zstandard path but Zarr's through the zstd C library. |
+| `libzstd` | off | `libzstd-geotiff`, `libzstd-ept` and `libzstd-geoparquet`: every Zstandard path but Zarr's through the zstd C library; GeoParquet `COMPRESSION=ZSTD` then also goes through parquet's own codec (as upstream). |
 | `parquet-zstd` | off | ZSTD GeoParquet pages written by the `parquet` crate's own codec, the zstd C library. Without it terrio compresses the pages in pure Rust (or with `libzstd-geoparquet`), to the same pages. |
 | `ring-fallback` | off | HTTPS with `ring` (needs a C compiler) on x86-64 and AArch64 CPUs without the features `rustls-graviola` needs; without it, HTTPS on such a CPU fails naming them. See [the architecture notes](architecture.md). Implies `remote`. On by default in the CLB fork's `terrio-cli` and Python package. |
 
@@ -983,24 +1035,23 @@ The drivers stay in the API whatever the features (`formats::RasterDriver`,
 `formats::VectorDriver`): those a build leaves out are listed as neither read nor written, and
 opening or writing their files fails with "built without the `zarr` feature". Modules and types
 that belong to one feature (`terrio::arrow`, `terrio::pointcloud`, `terrio::http`,
-`terrio::s3`, `tiles::TileArchive`, `terrio::ndarray`, `RasterArrayExt`, `BandLayout`) exist
+`terrio::s3`, `tiles::TileArchive`, `terrio::ndarray`, `RasterArrayExt`, `BandLayout`, and the
+`vector-ops` operation modules) exist
 only with it.
-
-The `geotiff` build, even without `jxl`, still pulls the JPEG XL decoder and encoder
-(`jxl-oxide`, `zune-jpegxl`): `wbraster`, terrio's raster data model, depends on them through its
-GeoTIFF reader.
 
 ## API stability
 
 terrio is heading for a stable 1.0 API. What to rely on, and the decisions behind it:
 
-- **The data model is `wbraster`'s and `wbvector`'s.** Rasters are `wbraster::Raster`s and vector
-  layers `wbvector::Layer`s, re-exported by terrio (`terrio::Raster`, `terrio::Layer`,
-  `terrio::raster::RasterData`, `terrio::vector::Coord`...). Wrapping them in terrio types would
-  copy every pixel and coordinate through the bindings and the operations for no gain, so terrio
-  exposes them as they are: they are part of terrio's API, and a breaking release of either crate
-  that terrio adopts is a breaking release of terrio. Use them through terrio's re-exports rather
-  than depending on those crates yourself, so that the versions always match.
+- **The data model is `terrio::Raster`, `terrio::Layer`, `terrio::Geometry`,
+  `terrio::crs::SpatialRef`, and `terrio::crs::Transformer`.** Rasters are `terrio::Raster`s
+  (adapted from `wbraster`, owned in `terrio`), vector layers and geometries are `terrio::Layer` /
+  `terrio::Geometry` (adapted from `wbvector`, owned in `terrio`), and CRS definitions /
+  coordinate pipelines are `terrio::crs::SpatialRef` / `terrio::crs::Transformer`, re-exported by
+  terrio (`terrio::Raster`, `terrio::Layer`, `terrio::Geometry`, `terrio::raster::RasterData`,
+  `terrio::vector::Coord`, `terrio::vector::Curve`, `terrio::crs::TransformOptions`...). From 1.0
+  on, breaking changes to these types follow semver (major versions only); before 1.0, breaking
+  changes are kept minimal and noted in the changelog.
 - **Options structs** (`RasterWriteOptions`, `WarpOptions`, `PointReadOptions`...) all implement
   `Default`: build them with `..Default::default()`. New options are added as new fields with a
   default that keeps the old behaviour, which is not considered a breaking change.
@@ -1010,6 +1061,23 @@ terrio is heading for a stable 1.0 API. What to rely on, and the decisions behin
   libraries' errors.
 - **Minimum supported Rust version**: 1.90, raised only when needed, never to a release less
   than six months old (see [Contributing](contributing.md#minimum-supported-rust-version)).
+
+## Huge pages
+
+On Linux, terrio's Python package and its `terrio` command allocate through
+`terrio::HugePageAllocator`, which advises buffers of 4 MiB or more to use transparent huge pages,
+as NumPy does for its arrays. Under the kernel's THP `madvise` mode (the default of some
+distributions), a large raster buffer is otherwise backed by 4 KiB pages, with a page fault every
+4 KiB on its first write. The library does not choose a program's allocator; a Rust program opts
+in with:
+
+```rust
+#[global_allocator]
+static ALLOCATOR: terrio::HugePageAllocator = terrio::HugePageAllocator;
+```
+
+Elsewhere than Linux it is the system allocator. Programs that read JPEG 2000 in WebAssembly need
+`terrio::NullSafeAllocator` (below) instead.
 
 ## WebAssembly
 

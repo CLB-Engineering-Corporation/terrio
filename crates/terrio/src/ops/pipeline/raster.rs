@@ -5,9 +5,9 @@ use crate::ops::{
     overview::OverviewSelection,
     warp::{WarpOptions, WarpSource, WarpSourceInfo},
 };
+use crate::raster::{DataType, RasterData};
 use crate::{Error, LazyRaster, RasterDataset, Result, Window, WindowOptions};
 use std::sync::Mutex;
-use wbraster::{DataType, raster::RasterData};
 
 pub(super) fn clear_statistics(dataset: &mut RasterDataset) {
     dataset.raster.metadata.retain(|(key, _)| !key.starts_with("STATISTICS_"));
@@ -45,23 +45,42 @@ impl View {
             })
             .collect()
     }
+    /// The source level's columns and rows a crop's level samples for a window of it: of each of
+    /// its pixels, the source level's pixel holding its centre (nearest sampling). The crop's level
+    /// is the crop's extent at the level's size (the scaled crop's transform); its centres are
+    /// mapped to the source level by the ratio of their sizes or, of a level the source places
+    /// apart from that scaled transform (a GeoZarr multiscales level's own `spatial:transform`),
+    /// through ground coordinates onto its own grid, the level's edge pixels standing for centres
+    /// past them.
     fn overview_coordinates(&self, source: &LazyRaster, level: usize, window: Window) -> Result<(Vec<usize>, Vec<usize>)> {
         let &(sw, sh) = source.overviews().get(level - 1).ok_or_else(|| Error::InvalidArgument("invalid source overview".into()))?;
         let &(vw, vh) = self.overviews.get(level - 1).ok_or_else(|| Error::InvalidArgument("invalid view overview".into()))?;
-        let axis = |offset: usize, length: usize, start: usize, count: usize, view: usize, full: usize, source: usize| {
-            (start..start + count)
-                .map(|i| {
-                    (((offset as f64 + (i as f64 + 0.5) * length as f64 / view as f64) * source as f64 / full as f64).floor() as usize)
-                        .min(source - 1)
-                })
-                .collect()
-        };
+        let placed = source.placed_level_pixel_map(None, level - 1);
+        // A level placed apart maps centres through its affine map; another by the ratio of the
+        // sizes, multiplied before it is divided (`centre * (3 / 5)` floors otherwise than
+        // `centre * 3 / 5`).
+        let axis =
+            |offset: usize, length: usize, start: usize, count: usize, view: usize, map: Option<(f64, f64)>, full: usize, source: usize| {
+                (start..start + count)
+                    .map(|i| {
+                        let centre = offset as f64 + (i as f64 + 0.5) * length as f64 / view as f64;
+                        let at = match map {
+                            Some((a, b)) => centre * a + b,
+                            None => centre * source as f64 / full as f64,
+                        };
+                        (at.floor().max(0.0) as usize).min(source - 1)
+                    })
+                    .collect()
+            };
         Ok((
-            axis(self.crop.x, self.crop.width, window.x, window.width, vw, self.full_size.0, sw),
-            axis(self.crop.y, self.crop.height, window.y, window.height, vh, self.full_size.1, sh),
+            axis(self.crop.x, self.crop.width, window.x, window.width, vw, placed.map(|[a, b, _, _]| (a, b)), self.full_size.0, sw),
+            axis(self.crop.y, self.crop.height, window.y, window.height, vh, placed.map(|[_, _, a, b]| (a, b)), self.full_size.1, sh),
         ))
     }
-    fn read_data(&self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+    fn read_data(&self, level: usize, window: Window, bands: &[usize], cancel: Option<&crate::cancel::Cancellation>) -> Result<RasterData> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let selected = self.map_bands(bands)?;
         let mut source = self.lock()?;
         if window.width == 0 || window.height == 0 {
@@ -74,15 +93,18 @@ impl View {
                 window.width,
                 window.height,
             );
-            return Ok(source.read_window(window, &WindowOptions { bands: selected, overview: level.checked_sub(1) })?.raster.data);
+            return Ok(source
+                .read_window_with_cancel(window, &WindowOptions { bands: selected, overview: level.checked_sub(1) }, cancel)?
+                .raster
+                .data);
         }
         let (cols, rows) = self.overview_coordinates(&source, level, window)?;
         let options = WindowOptions { bands: selected.clone(), overview: Some(level - 1) };
-        if let Some(data) = source.read_sampled(&cols, &rows, &options)? {
+        if let Some(data) = source.read_sampled_with_cancel(&cols, &rows, &options, cancel)? {
             return Ok(data);
         }
         let bounds = sample_bounds(&cols, &rows);
-        let data = source.read_window(bounds, &options)?.raster.data;
+        let data = source.read_window_with_cancel(bounds, &options, cancel)?.raster.data;
         macro_rules! gather { ($($kind:ident),*) => { match data { $(RasterData::$kind(values) => RasterData::$kind(gather_values(&values, bounds, &cols, &rows, selected.len())),)* } }; }
         Ok(gather!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64))
     }
@@ -118,6 +140,17 @@ impl WindowSource for View {
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.overviews.clone()
     }
+    /// A view of the whole source reads its levels whole (`read_data`), so they keep the source's
+    /// own geotransform. A crop's level is the crop's extent at the level's size, the scaled
+    /// crop's transform (`None`), whose pixels sample the source's level where their centres are
+    /// (`overview_coordinates`), also of a level the source places apart from its scaled full
+    /// resolution. A poisoned lock gives `None` here, and fails the level's read itself.
+    fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        if self.crop != Window::full(self.full_size.0, self.full_size.1) {
+            return None;
+        }
+        self.lock().ok()?.level_geo_transform(Some(overview)).ok()
+    }
     fn level_band_overviews(&self, level: usize) -> Vec<usize> {
         level.checked_sub(1).and_then(|i| self.level_overviews.get(i).cloned()).unwrap_or_default()
     }
@@ -140,7 +173,25 @@ impl WindowSource for View {
         self.lock().is_ok_and(|source| source.reads_by_window())
     }
     fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
-        self.read_data(level, window, bands)
+        self.read_data(level, window, bands, None)
+    }
+    fn read_with_cancel(
+        &mut self,
+        level: usize,
+        window: Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        self.read_data(level, window, bands, cancel)
+    }
+    fn read_for_resampling_with_cancel(
+        &mut self,
+        level: usize,
+        window: Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        self.read_data(level, window, bands, cancel)
     }
     fn read_mask(&mut self, level: usize, window: Window) -> Result<Option<Vec<u8>>> {
         if !self.mask {
@@ -164,12 +215,30 @@ impl WindowSource for View {
         Ok(source.read_mask(bounds, Some(level - 1))?.map(|values| gather_values(&values, bounds, &cols, &rows, 1)))
     }
     fn read_sampled(&mut self, level: usize, cols: &[usize], rows: &[usize], bands: &[usize]) -> Result<Option<RasterData>> {
+        self.read_sampled_with_cancel(level, cols, rows, bands, None)
+    }
+    fn read_sampled_with_cancel(
+        &mut self,
+        level: usize,
+        cols: &[usize],
+        rows: &[usize],
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<Option<RasterData>> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         if level > 0 && self.crop != Window::full(self.full_size.0, self.full_size.1) {
             return Ok(None);
         }
         let cols: Vec<_> = cols.iter().map(|x| x + if level == 0 { self.crop.x } else { 0 }).collect();
         let rows: Vec<_> = rows.iter().map(|y| y + if level == 0 { self.crop.y } else { 0 }).collect();
-        self.lock()?.read_sampled(&cols, &rows, &WindowOptions { bands: self.map_bands(bands)?, overview: level.checked_sub(1) })
+        self.lock()?.read_sampled_with_cancel(
+            &cols,
+            &rows,
+            &WindowOptions { bands: self.map_bands(bands)?, overview: level.checked_sub(1) },
+            cancel,
+        )
     }
 }
 impl StreamedSource for View {
@@ -180,7 +249,7 @@ impl StreamedSource for View {
         self.lock()?.input_paths()
     }
     fn read_rows(&self, window: Window, bands: &[usize]) -> Result<RasterData> {
-        self.read_data(0, window, bands)
+        self.read_data(0, window, bands, None)
     }
 }
 
@@ -285,6 +354,11 @@ impl WindowSource for MaskSource {
     fn whole_read_keeps_metadata(&self) -> bool {
         true
     }
+    /// The mask of a level is placed where the level is (a GeoZarr multiscales level's own
+    /// `spatial:transform`). A poisoned lock gives `None` here, and fails the level's read itself.
+    fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+        self.source.lock().ok()?.level_geo_transform(Some(overview)).ok()
+    }
     fn read(&mut self, level: usize, window: Window, _bands: &[usize]) -> Result<RasterData> {
         let source = self.source.get_mut().map_err(|_| Error::InvalidData("pipeline mask lock poisoned".into()))?;
         Ok(RasterData::U8(source.read_mask(window, level.checked_sub(1))?.unwrap_or_else(|| vec![255; window.width * window.height])))
@@ -321,6 +395,9 @@ impl WarpSource for RawPixels<'_> {
     fn info(&mut self) -> Result<WarpSourceInfo> {
         self.0.info()
     }
+    fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+        WarpSource::overview_geo_transform(self.0, overview)
+    }
     fn has_mask(&mut self) -> Result<bool> {
         Ok(false)
     }
@@ -334,11 +411,15 @@ fn warp_inner(source: &mut LazyRaster, options: &WarpOptions, mask_pixels: bool)
     let mut output = if mask_pixels {
         crate::ops::warp::warp_lazy(source, options)?
     } else {
-        crate::ops::warp::warp_sources(&mut [&mut RawPixels(source)], options)?
+        let raw_options =
+            WarpOptions { src_alpha: crate::ops::warp::AlphaBand::None, dst_alpha: crate::ops::warp::AlphaBand::None, ..options.clone() };
+        crate::ops::warp::warp_sources(&mut [&mut RawPixels(source)], &raw_options)?
     };
     // Independent source metadata survives changes of grid; derived statistics do not.
     output.raster.metadata = original.raster.metadata.clone();
-    output.band_metadata = original.band_metadata.clone();
+    if output.raster.bands == original.raster.bands {
+        output.band_metadata = original.band_metadata.clone();
+    }
     clear_statistics(&mut output);
     output.color_table = original.color_table.clone();
     if !mask_pixels && LazyRaster::has_mask(source) {
@@ -400,10 +481,56 @@ mod tests {
         assert!(!unsaid.geotransform_present() && !unsaid.has_geo_transform(), "a source without its own flag");
     }
 
+    /// A source whose one overview is placed apart from its scaled full resolution.
+    struct PlacedSource;
+    impl WindowSource for PlacedSource {
+        fn overviews(&self) -> Vec<(usize, usize)> {
+            vec![(4, 3)]
+        }
+        fn overview_geo_transform(&self, overview: usize) -> Option<[f64; 6]> {
+            (overview == 0).then_some([105.0, 20.0, 0.0, 195.0, 0.0, -20.0])
+        }
+        fn read(&mut self, _level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+            Ok(RasterData::U8(vec![0; window.width * window.height * bands.len()]))
+        }
+    }
+
+    /// The mask of a level placed apart from its scaled full resolution is placed where the level
+    /// is, and so is the level of a whole view; a crop's level keeps the scaled crop's, sampling
+    /// the placed level where its pixels' centres are.
+    #[test]
+    fn masks_and_views_of_a_placed_level_keep_its_transform() {
+        let cfg = crate::RasterConfig {
+            cols: 8,
+            rows: 6,
+            bands: 1,
+            data_type: DataType::U8,
+            x_min: 100.0,
+            y_min: 140.0,
+            cell_size: 10.0,
+            ..Default::default()
+        };
+        let memory = LazyRaster::from(RasterDataset::new(crate::Raster::from_data(cfg, vec![1.0; 48]).unwrap(), false));
+        let mut source = LazyRaster::from_source(memory.header(), Box::new(PlacedSource));
+        assert_eq!(source.geo_transform(), [100.0, 10.0, 0.0, 200.0, 0.0, -10.0]);
+        let placed = [105.0, 20.0, 0.0, 195.0, 0.0, -20.0];
+        assert_eq!(source.level_geo_transform(Some(0)).unwrap(), placed);
+        assert_eq!(mask_source(&mut source).unwrap().level_geo_transform(Some(0)).unwrap(), placed);
+        let whole = view(source.shared(), vec![], None).unwrap();
+        assert_eq!(whole.level_geo_transform(Some(0)).unwrap(), placed);
+        let crop = view(source.shared(), vec![], Some(Window { x: 2, y: 2, width: 4, height: 4 })).unwrap();
+        // The crop's 2x2 level is the crop's extent, (120, 180) to (160, 140), in 20-unit pixels,
+        // whose centres the placed level's pixels holding them stand for
+        // (`crops_of_offset_multiscales_levels_sample_the_level_where_their_pixels_are` in
+        // `tests/stac_geozarr.rs` checks the values).
+        assert_eq!(crop.overviews(), vec![(2, 2)]);
+        assert_eq!(crop.level_geo_transform(Some(0)).unwrap(), [120.0, 20.0, 0.0, 180.0, 0.0, -20.0]);
+    }
+
     #[test]
     fn pipeline_view_keeps_nested_overviews_of_its_source() {
-        let cfg = wbraster::RasterConfig { cols: 1024, rows: 1024, bands: 2, data_type: DataType::U8, ..Default::default() };
-        let ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U8(vec![7; 2 * 1024 * 1024])).unwrap(), false);
+        let cfg = crate::raster::RasterConfig { cols: 1024, rows: 1024, bands: 2, data_type: DataType::U8, ..Default::default() };
+        let ds = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![7; 2 * 1024 * 1024])).unwrap(), false);
         let memory = LazyRaster::from(ds);
         let source = LazyRaster::from_source(memory.header(), Box::new(NestedSource));
         let pipeline = view(source, vec![1], None).unwrap();

@@ -48,8 +48,10 @@ from terrio.xarray import exceptions  # noqa: E402
 from terrio.xarray._crs import crs_from_user_input, crs_to_cf  # noqa: E402
 from terrio.xarray._io import TerrioArrayWrapper, open_rasterio  # noqa: E402
 from terrio.xarray._merge import merge_arrays, merge_datasets  # noqa: E402
+from terrio.xarray._multidim import open_multidim  # noqa: E402
 from terrio.xarray._ops import rasterize  # noqa: E402
 from terrio.xarray._options import set_options  # noqa: E402
+from terrio.xarray._stac import open_stac  # noqa: E402
 
 
 def register_rio_accessor(force: bool = False) -> bool:
@@ -66,8 +68,9 @@ def register_rio_accessor(force: bool = False) -> bool:
     if "rioxarray" in sys.modules and not force:
         return False
     # `.rio` shares the state of `.terrio`: both see the same
-    _xarray.DataArray.rio = _StateCachedAccessor("terrio", TerrioArray)  # type: ignore[attr-defined]
-    _xarray.Dataset.rio = _StateCachedAccessor("terrio", TerrioDataset)  # type: ignore[attr-defined]
+    # With rioxarray installed, its typed `.rio` accessors make this an assignment of another type.
+    _xarray.DataArray.rio = _StateCachedAccessor("terrio", TerrioArray)  # type: ignore[attr-defined,assignment,unused-ignore]
+    _xarray.Dataset.rio = _StateCachedAccessor("terrio", TerrioDataset)  # type: ignore[attr-defined,assignment,unused-ignore]
     return True
 
 
@@ -81,7 +84,9 @@ __all__ = [
     "exceptions",
     "merge_arrays",
     "merge_datasets",
+    "open_multidim",
     "open_rasterio",
+    "open_stac",
     "rasterize",
     "register_rio_accessor",
     "set_options",

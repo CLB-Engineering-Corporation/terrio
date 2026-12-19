@@ -16,10 +16,10 @@
 
 use super::common::{self, Interleave, Layout, RawRaster};
 use crate::formats::RasterDriver;
+use crate::raster::{DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use std::io::Read;
 use std::path::Path;
-use wbraster::{DataType, Raster};
 
 /// The value of void cells.
 const NODATA: f64 = -32768.0;
@@ -123,7 +123,7 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
 /// Opens an SRTM tile as [`read`] reads it, reading nothing of it now (the file's name and size
 /// make its header): its pixels are read by window.
 pub(crate) fn open(path: &Path) -> Result<RawRaster> {
-    let bad = || Error::InvalidData(format!("{}: not an SRTM HGT tile", path.display()));
+    let bad = || Error::InvalidData(format!("{}: not an SRTM HGT tile", crate::vfs::shown_path(path)));
     let (name, ext) = name_and_extension(path).ok_or_else(bad)?;
     let origin = tile_origin(name).ok_or_else(bad)?;
     let grid = grid(std::fs::metadata(path)?.len()).ok_or_else(bad)?;
@@ -249,8 +249,8 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbraster::CrsInfo;
-    use wbraster::raster::RasterData;
+    use crate::raster::CrsInfo;
+    use crate::raster::RasterData;
 
     #[test]
     fn tile_names() {
@@ -337,11 +337,11 @@ mod tests {
         crate::formats::check_drivers(path, &["HFA".to_string(), "SRTMHGT".to_string()]).unwrap();
         let id = crate::formats::identify_bytes("N37W120.img", &tile_bytes());
         assert_eq!(id.by_content.as_deref(), Some("SRTMHGT"));
-        // Not a tile: another size, or an Imagine header.
+        // Not a tile: another size, or an Imagine header (identified as Imagine).
         assert_eq!(crate::formats::identify_bytes("N37W120.img", &tile_bytes()[1..]).by_content, None);
         let mut imagine = tile_bytes();
         imagine[..15].copy_from_slice(b"EHFA_HEADER_TAG");
-        assert_eq!(crate::formats::identify_bytes("N37W120.img", &imagine).by_content, None);
+        assert_eq!(crate::formats::identify_bytes("N37W120.img", &imagine).by_content.as_deref(), Some("HFA"));
     }
 
     #[test]

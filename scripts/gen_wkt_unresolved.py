@@ -20,9 +20,10 @@ always_xy=True).transform``: to WGS 84, from WGS 84 (the point in WGS 84), and, 
 ETRS89, NAD83 and ETRS89 / UTM zone 32N. ``by_code`` is the same with the EPSG code in place of the
 WKT.
 
-``pending`` cases are those PROJ places by a step terrio does not follow yet: ONGD14 renamed with
-an ID of an authority PROJ does not know (``AUTHORITY["LOCAL","1"]``), from which PROJ's datum
-pivot takes only the geocentric CRS's transformation. EPSG:4901 (ATF (Paris)) is left out: PROJ's
+``pending`` cases are those PROJ places by a step terrio does not follow yet (none since
+opengeos/terrio#1012, item 7: ONGD14 renamed with an ID of an authority PROJ does not know,
+``AUTHORITY["LOCAL","1"]``, from which PROJ's datum pivot takes only the geocentric CRS's
+transformation, is placed so). EPSG:4901 (ATF (Paris)) is left out: PROJ's
 placement of its ESRI WKT applies the Paris prime meridian twice, which terrio does not copy
 (``tests/grads_and_prime_meridians.rs`` checks it is placed as PROJ places EPSG:4901).
 
@@ -71,6 +72,7 @@ SEARCHED = [
     4816,
     5132,
 ]
+# Codes whose variants were pending once, still sampled.
 PENDING_CODES = [7373, 9309, 10831]
 # Searched variants also placed to and from other targets than WGS 84.
 SEARCHED_TO_TARGETS = {
@@ -96,8 +98,9 @@ CUSTOM_BASES = [4269, 4230, 4314, 4277, 4806]
 # A projected CRS PROJ finds by its name, with another false easting.
 CHANGED = 31467
 DEG = 'ANGLEUNIT["degree",0.0174532925199433]'
-# What terrio does not follow yet (see the module's doc comment).
-PENDING = {"7373 esri gcs renamed, local id"}
+# What terrio does not follow yet (see the module's doc comment): none now. A key added here
+# marks its cases `pending`, checked against the code instead of PROJ.
+PENDING = set()
 
 
 # A vertical CRS PROJ has no transformation for, which leaves the horizontal one alone.

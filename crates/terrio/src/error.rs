@@ -2,7 +2,7 @@
 
 /// Whether an I/O adapter retained a failed Terrio HTTP request as its cause.
 pub(crate) fn is_http_io(error: &std::io::Error) -> bool {
-    matches!(error.get_ref().and_then(|source| source.downcast_ref::<Error>()), Some(Error::Http(_)))
+    matches!(error.get_ref().and_then(|source| source.downcast_ref::<Error>()), Some(Error::Http(_) | Error::Tls(_)))
 }
 
 /// A terrio error.
@@ -16,16 +16,22 @@ pub enum Error {
     Io(#[from] std::io::Error),
     /// An error from a raster format driver.
     #[error("{0}")]
-    Raster(#[from] wbraster::RasterError),
+    Raster(#[from] crate::raster::RasterError),
     /// An error from a vector format driver.
     #[error("{0}")]
-    Vector(#[from] wbvector::GeoError),
+    Vector(#[from] crate::vector::GeoError),
     /// A coordinate reference system could not be parsed or used.
     #[error("coordinate reference system: {0}")]
     Crs(String),
     /// An HTTP request failed.
     #[error("HTTP: {0}")]
     Http(String),
+    /// A TLS protocol failure during an HTTPS request, including certificate verification,
+    /// handshakes and record processing. Missing or malformed URL hosts and TLS configuration
+    /// errors, such as an unreadable CA bundle, are `Error::Http`. A certificate name mismatch
+    /// is a TLS verification failure.
+    #[error("TLS: {0}")]
+    Tls(String),
     /// The dataset's format is not recognized, or the operation is not supported for it.
     #[error("{0}")]
     Unsupported(String),
@@ -50,7 +56,7 @@ pub enum Error {
     /// A dataset was found but its contents are not valid.
     #[error("{0}")]
     InvalidData(String),
-    /// The operation was cancelled by its progress callback.
+    /// The operation was cancelled by its progress callback, a cancel token, or a deadline.
     #[error("the operation was cancelled")]
     Cancelled,
 }
@@ -84,10 +90,10 @@ impl Error {
     /// which the operating system's messages ("No such file or directory (os error 2)", "Is a
     /// directory (os error 21)") do not name. Other errors are returned as they are: those of
     /// another file a dataset refers to (a VRT's source), those whose message names `path` already,
-    /// and those of archive members and remote datasets, whose URL may hold a signature. The
-    /// variant and the I/O error's kind, which picks the Python exception, are kept; the OS error
-    /// code is not (`raw_os_error` gives `None` for an error named here), as an I/O error with a
-    /// message of its own has none.
+    /// and those of archive members and remote datasets, whose URL may hold a signature. `path` is
+    /// named as [`crate::vfs::shown_local_path`] shows it. The variant and the I/O error's kind,
+    /// which picks the Python exception, are kept; the OS error code is not (`raw_os_error` gives
+    /// `None` for an error named here), as an I/O error with a message of its own has none.
     pub(crate) fn naming_local_file(self, path: &str) -> Error {
         let Error::Io(e) = self else { return self };
         let caused_by_path = match crate::vfs::Location::parse(path) {
@@ -95,14 +101,16 @@ impl Error {
             crate::vfs::Location::Local(file) => file.is_dir(),
             _ => false,
         };
+        let shown = crate::vfs::shown_local_path(path);
         // Named already: in quotes, as here and in other messages of terrio.
-        if !caused_by_path || e.to_string().contains(&format!("'{path}'")) {
+        if !caused_by_path || e.to_string().contains(&format!("'{shown}'")) {
             return Error::Io(e);
         }
-        Error::Io(std::io::Error::new(e.kind(), format!("'{path}': {e}")))
+        Error::Io(std::io::Error::new(e.kind(), format!("'{shown}': {e}")))
     }
 }
 
+#[cfg(feature = "crs-fallback")]
 impl From<wbprojection::ProjectionError> for Error {
     fn from(e: wbprojection::ProjectionError) -> Self {
         Error::Crs(e.to_string())
@@ -135,6 +143,17 @@ pub type Result<T> = std::result::Result<T, Error>;
 mod tests {
     use super::Error;
     use std::io::ErrorKind;
+
+    /// A TLS or HTTP failure wrapped in an `io::Error` (a body stream's error) is still an HTTP
+    /// I/O error, so it is not turned into `InvalidData` by the TIFF readers.
+    #[test]
+    fn tls_and_http_failures_wrapped_in_io_errors_are_http_io() {
+        for inner in [Error::Http("status 503".into()), Error::Tls("certificate expired".into())] {
+            let wrapped = std::io::Error::other(inner);
+            assert!(super::is_http_io(&wrapped), "{wrapped:?}");
+        }
+        assert!(!super::is_http_io(&std::io::Error::other(Error::InvalidData("x".into()))));
+    }
 
     /// An I/O error about an existing file that is not a directory (it cannot be read), or about a
     /// URL, which may hold a signature, keeps its message. The errors named, and those named

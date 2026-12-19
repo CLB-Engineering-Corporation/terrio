@@ -39,12 +39,12 @@
 
 use super::Resampling;
 use crate::crs::{SpatialRef, Transformer};
+use crate::raster::DataType;
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, LazyRaster, Result, Window, WindowOptions};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use wbraster::DataType;
 
 /// What positions are expressed in.
 #[derive(Debug, Clone, PartialEq)]
@@ -1052,7 +1052,7 @@ impl PixelInfo {
                 attributes.push(float(b.value));
                 attributes.push(float(b.unscaled));
             }
-            let geometry = l.output_xy.map(|[x, y]| Geometry::Point(wbvector::Coord::xy(x, y)));
+            let geometry = l.output_xy.map(|[x, y]| Geometry::Point(crate::vector::Coord::xy(x, y)));
             layer.features.push(Feature { fid: i as u64 + 1, geometry, attributes });
         }
         Ok(layer)
@@ -1069,7 +1069,7 @@ impl PixelInfo {
 mod tests {
     use super::*;
     use crate::RasterDataset;
-    use wbraster::{Raster, RasterConfig};
+    use crate::raster::{Raster, RasterConfig};
 
     fn raster(cols: usize, rows: usize, nodata: Option<f64>) -> LazyRaster {
         let cfg = RasterConfig {
@@ -1100,7 +1100,7 @@ mod tests {
         layer.add_field(FieldDef::new("line", FieldType::Text));
         layer.features.push(Feature {
             fid: 0,
-            geometry: Some(Geometry::Point(wbvector::Coord::xy(2.5, 1.5))),
+            geometry: Some(Geometry::Point(crate::vector::Coord::xy(2.5, 1.5))),
             attributes: vec![FieldValue::Text("survey".into())],
         });
         let info = pixel_info_layer(&mut raster, &layer, &Default::default()).unwrap();

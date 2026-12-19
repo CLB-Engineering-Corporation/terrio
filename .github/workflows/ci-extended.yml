@@ -162,9 +162,9 @@ jobs:
       - uses: mamba-org/setup-micromamba@v3
         with:
           micromamba-binary-path: ${{ runner.temp }}/micromamba-bin/micromamba
-          environment-name: gdal
-          # As in ci.yml's real-data job: the two share the cached environment.
-          create-args: gdal=3.12.2 libgdal-core=3.12.2 proj=9.8.1 libgdal-arrow-parquet libgdal-jp2openjpeg libgdal-netcdf libgdal-hdf5 libgdal-grib numpy pip pytest maturin pyproj pdal laspy lazrs-python pyarrow geopandas shapely
+          environment-name: gdal-3.13
+          # GDAL 3.13.3 on PROJ 9.9.0 matches terrio-crs's EPSG tables and enables GDAL 3.13 suites (as upstream).
+          create-args: gdal=3.13.3 libgdal-core=3.13.3 proj=9.9.0 libgdal-arrow-parquet libgdal-jp2openjpeg libgdal-netcdf libgdal-hdf5 libgdal-grib numpy pip pytest maturin pyproj pdal laspy lazrs-python pyarrow geopandas shapely
           cache-environment: true
       # Restores ci.yml's real-data job's data; only that job saves it.
       - uses: actions/cache/restore@v6

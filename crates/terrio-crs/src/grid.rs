@@ -148,6 +148,9 @@ type TiffDecoder = tiff::decoder::Decoder<GridReader>;
 struct TiffFile {
     /// The decoder and the image it is on.
     decoder: Mutex<(TiffDecoder, usize)>,
+    /// Name of a remote grid so lazy pixel-block I/O errors record `fetch_failed`.
+    #[cfg(remote)]
+    remote_name: Option<String>,
 }
 
 /// One grid with its metadata.
@@ -190,20 +193,21 @@ impl Source {
         }
         match &self.values {
             Values::Null => Some(0.0),
-            Values::Mem(v) => v.get(sample)?.get(y * self.width + x).copied(),
+            Values::Mem(v) => v.get(sample)?.get(y.checked_mul(self.width)?.checked_add(x)?).copied(),
             Values::Tiff(img) => {
                 let row = if img.bottom_up { y } else { self.height - 1 - y };
                 let (bx, ox) = (x / img.block_w, x % img.block_w);
                 let (by, oy) = (row / img.block_h, row % img.block_h);
-                let mut id = (by * img.blocks_per_row + bx) as u32;
+                let mut block_idx = by.checked_mul(img.blocks_per_row)?.checked_add(bx)?;
                 if img.planar {
-                    id += (sample * img.blocks) as u32;
+                    block_idx = block_idx.checked_add(sample.checked_mul(img.blocks)?)?;
                 }
+                let id = u32::try_from(block_idx).ok()?;
                 let block = img.block(id)?;
                 let (w, data) = (&block.0, &block.1);
-                let mut off = ox + oy * w;
+                let mut off = oy.checked_mul(*w)?.checked_add(ox)?;
                 if !img.planar {
-                    off = off * self.samples + sample;
+                    off = off.checked_mul(self.samples)?.checked_add(sample)?;
                 }
                 let raw = *data.get(off)?;
                 match self.scale_offset.get(sample) {
@@ -225,15 +229,34 @@ impl TiffImage {
         if let Some(b) = slot.get() {
             return Some(b);
         }
+        let record_io = |err: &tiff::TiffError| {
+            #[cfg(remote)]
+            if matches!(err, tiff::TiffError::IoError(_))
+                && let Some(name) = self.file.remote_name.as_deref()
+            {
+                record_fetch_failure(name);
+            }
+            let _ = err;
+        };
         let decoded = {
             let mut guard = self.file.decoder.lock().unwrap_or_else(PoisonError::into_inner);
             let (dec, current) = &mut *guard;
             if *current != self.ifd {
-                dec.seek_to_image(self.ifd).ok()?;
+                if let Err(err) = dec.seek_to_image(self.ifd) {
+                    record_io(&err);
+                    return None;
+                }
                 *current = self.ifd;
             }
             let (w, _) = dec.chunk_data_dimensions(id);
-            let values = match dec.read_chunk(id).ok()? {
+            let chunk = match dec.read_chunk(id) {
+                Ok(c) => c,
+                Err(err) => {
+                    record_io(&err);
+                    return None;
+                }
+            };
+            let values = match chunk {
                 tiff::decoder::DecodingResult::F32(v) => v.into_iter().map(f64::from).collect(),
                 tiff::decoder::DecodingResult::F64(v) => v,
                 tiff::decoder::DecodingResult::I16(v) => v.into_iter().map(f64::from).collect(),
@@ -527,7 +550,10 @@ fn parse_gdal_metadata(text: &str) -> HashMap<(i32, String), String> {
             let q = tag[p..].find('"')?;
             Some(tag[p..p + q].to_string())
         };
-        let Some(name) = attr("name") else { break };
+        let Some(name) = attr("name") else {
+            rest = &item[end_value + 1..];
+            continue;
+        };
         let sample = attr("sample").and_then(|s| s.parse().ok()).unwrap_or(-1);
         let value = value.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"");
         out.insert((sample, name), value);
@@ -536,26 +562,61 @@ fn parse_gdal_metadata(text: &str) -> HashMap<(i32, String), String> {
     out
 }
 
+/// The bounds of the TIFF decoder for grids: what one chunk (tile or strip) or one tag's value
+/// may decode to (`decoding_buffer_size`, which tiff 0.11.3 also applies to tag values), and the
+/// compressed bytes read for one chunk (`intermediate_buffer_size`). tiff 0.11.3 parses a file's
+/// first IFD with its default limits, which have the same `decoding_buffer_size`. PROJ's GeoTIFF
+/// grids are tiled 256 x 256, so a chunk of the largest (`de_lgl_bw_BWTA2017.tif`, 3 samples of
+/// `Float32`) is 768 KiB; even the largest image (`us_nga_egm08_25.tif`, 8640 x 4321 `Float32`)
+/// as one uncompressed strip, 149 MB, is within both bounds. Tag values hold at most a few hundred thousand chunk offsets.
+fn grid_tiff_limits() -> tiff::decoder::Limits {
+    let mut limits = tiff::decoder::Limits::default();
+    limits.decoding_buffer_size = 256 << 20;
+    limits.intermediate_buffer_size = 256 << 20;
+    limits
+}
+
+/// Maximum samples per pixel accepted in a GeoTIFF grid. PROJ grids carry 1 to 4 samples
+/// (vertical, horizontal, 3D or velocity shifts); capping bounds per-sample tables on malformed
+/// TIFFs.
+const MAX_GRID_SAMPLES: usize = 64;
+
 /// Reads the images of a PROJ GeoTIFF grid, as PROJ's `GTiffDataset::nextGrid`.
 fn read_tiff(reader: GridReader) -> Option<GridFile> {
-    use tiff::decoder::{Decoder, Limits};
+    read_tiff_named(reader, None)
+}
+
+fn read_tiff_named(reader: GridReader, remote_name: Option<String>) -> Option<GridFile> {
+    #[cfg(not(remote))]
+    let _ = remote_name;
+    use tiff::decoder::Decoder;
     use tiff::tags::Tag;
-    let mut dec = Decoder::new(reader).ok()?.with_limits(Limits::unlimited());
+    let mut dec = Decoder::new(reader).ok()?.with_limits(grid_tiff_limits());
     let mut out = Vec::new();
     let mut infos = Vec::new();
     let mut ifd = 0usize;
     loop {
         let num = |dec: &mut TiffDecoder, t: Tag| dec.find_tag(t).ok().flatten().and_then(|v| v.into_u64().ok());
-        let width = num(&mut dec, Tag::ImageWidth)? as usize;
-        let height = num(&mut dec, Tag::ImageLength)? as usize;
-        let samples = num(&mut dec, Tag::SamplesPerPixel).unwrap_or(1) as usize;
+        let width = usize::try_from(num(&mut dec, Tag::ImageWidth)?).ok()?;
+        let height = usize::try_from(num(&mut dec, Tag::ImageLength)?).ok()?;
+        let samples = usize::try_from(num(&mut dec, Tag::SamplesPerPixel).unwrap_or(1)).ok()?;
+        if samples == 0 || samples > MAX_GRID_SAMPLES {
+            return None;
+        }
         let planar = num(&mut dec, Tag::PlanarConfiguration).unwrap_or(1) == 2 && samples > 1;
-        let subfile_type = num(&mut dec, Tag::NewSubfileType).unwrap_or(0) as u32;
+        let subfile_type = u32::try_from(num(&mut dec, Tag::NewSubfileType).unwrap_or(0)).unwrap_or(0);
         let (block_w, block_h) = match num(&mut dec, Tag::TileWidth) {
-            Some(tw) => (tw as usize, num(&mut dec, Tag::TileLength)? as usize),
-            None => (width, (num(&mut dec, Tag::RowsPerStrip).unwrap_or(height as u64) as usize).min(height)),
+            Some(tw) => (usize::try_from(tw).ok()?, usize::try_from(num(&mut dec, Tag::TileLength)?).ok()?),
+            None => {
+                let rows_per_strip = match num(&mut dec, Tag::RowsPerStrip) {
+                    Some(0) => return None,
+                    Some(r) => usize::try_from(r).unwrap_or(height).min(height),
+                    None => height,
+                };
+                (width, rows_per_strip)
+            }
         };
-        if width == 0 || height == 0 || samples == 0 || block_w == 0 || block_h == 0 {
+        if width == 0 || height == 0 || block_w == 0 || block_h == 0 {
             return None;
         }
         let geokeys = dec.find_tag(Tag::GeoKeyDirectoryTag).ok().flatten().and_then(|v| v.into_u16_vec().ok()).unwrap_or_default();
@@ -620,14 +681,7 @@ fn read_tiff(reader: GridReader) -> Option<GridFile> {
             .and_then(|v| v.into_string().ok())
             .and_then(|s| s.trim_matches(char::from(0)).trim().parse::<f64>().ok())
             .map(|v| v as f32);
-        let mut scale_offset = Vec::new();
-        for smp in 0..samples {
-            let (scale, offset) = (role_value(&text, smp as i32, "scale"), role_value(&text, smp as i32, "offset"));
-            if scale.is_some() || offset.is_some() {
-                scale_offset.resize(samples, (1.0, 0.0));
-                scale_offset[smp] = (scale.unwrap_or(1.0), offset.unwrap_or(0.0));
-            }
-        }
+        let scale_offset = parse_scale_offset(&text, samples);
         let blocks_per_row = width.div_ceil(block_w);
         let blocks = blocks_per_row.checked_mul(height.div_ceil(block_h))?;
         // The chunks the file has: no more blocks than these can be decoded, whatever its size
@@ -657,7 +711,11 @@ fn read_tiff(reader: GridReader) -> Option<GridFile> {
             break;
         }
     }
-    let file = Arc::new(TiffFile { decoder: Mutex::new((dec, ifd.saturating_sub(1))) });
+    let file = Arc::new(TiffFile {
+        decoder: Mutex::new((dec, ifd.saturating_sub(1))),
+        #[cfg(remote)]
+        remote_name,
+    });
     let mut first: Option<Arc<Source>> = None;
     for (
         ext,
@@ -714,20 +772,45 @@ fn read_tiff(reader: GridReader) -> Option<GridFile> {
     Some(GridFile { sources: out, format: Format::Tiff })
 }
 
-/// The value of the `GDAL_METADATA` item of a sample with a role (`scale`, `offset`).
-fn role_value(text: &str, sample: i32, role: &str) -> Option<f64> {
+/// Parses per-sample `scale` and `offset` items from `GDAL_METADATA` in a single pass.
+/// Keeps the first parseable value for each `(sample, role)`.
+fn parse_scale_offset(text: &str, samples: usize) -> Vec<(f64, f64)> {
+    let mut scales: Vec<Option<f64>> = vec![None; samples];
+    let mut offsets: Vec<Option<f64>> = vec![None; samples];
+    let mut any = false;
     let mut rest = text;
     while let Some(start) = rest.find("<Item ") {
         let item = &rest[start..];
-        let end_tag = item.find('>')?;
-        let end_value = item[end_tag..].find('<')? + end_tag;
+        let Some(end_tag) = item.find('>') else { break };
+        let Some(end_value) = item[end_tag..].find('<').map(|i| i + end_tag) else { break };
         let tag = &item[..end_tag];
-        if tag.contains(&format!("sample=\"{sample}\"")) && tag.contains(&format!("role=\"{role}\"")) {
-            return item[end_tag + 1..end_value].trim().parse().ok();
+        let attr = |name: &str| {
+            let p = tag.find(&format!("{name}=\""))? + name.len() + 2;
+            let q = tag[p..].find('"')?;
+            Some(&tag[p..p + q])
+        };
+        if let (Some(sample), Some(role)) = (attr("sample").and_then(|s| s.parse::<usize>().ok()), attr("role"))
+            && sample < samples
+            && let Ok(v) = item[end_tag + 1..end_value].trim().parse::<f64>()
+        {
+            match role {
+                "scale" if scales[sample].is_none() => {
+                    scales[sample] = Some(v);
+                    any = true;
+                }
+                "offset" if offsets[sample].is_none() => {
+                    offsets[sample] = Some(v);
+                    any = true;
+                }
+                _ => {}
+            }
         }
         rest = &item[end_value + 1..];
     }
-    None
+    if !any {
+        return Vec::new();
+    }
+    (0..samples).map(|i| (scales[i].unwrap_or(1.0), offsets[i].unwrap_or(0.0))).collect()
 }
 
 fn read_file(name: &str, bytes: Arc<[u8]>) -> Option<GridFile> {
@@ -835,9 +918,22 @@ fn files() -> &'static FileCache {
     F.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// A late lookup must not overwrite a result cached after a reset. Check while
-/// holding the cache lock so reset either invalidates this write or clears it.
+/// A late lookup must not overwrite a result cached after a reset or hide a grid registered
+/// meanwhile (`register_grid` stores into `registered` before clearing `files`, and locks are
+/// taken in [`hold_for_fork`]'s order: `registered` before `files`).
 fn cache_file_result(name: &str, generation: u64, file: Option<Arc<GridFile>>, warnings: Vec<String>) {
+    if file.is_none() {
+        let names = linked_names(name);
+        let reg = registered().lock().unwrap_or_else(PoisonError::into_inner);
+        if names.iter().any(|n| reg.contains_key(n.as_str())) {
+            return;
+        }
+        let mut cache = files().lock().unwrap_or_else(PoisonError::into_inner);
+        if generation == cache_generation() {
+            cache.insert(name.to_string(), (generation, None, warnings));
+        }
+        return;
+    }
     let mut cache = files().lock().unwrap_or_else(PoisonError::into_inner);
     if generation == cache_generation() {
         cache.insert(name.to_string(), (generation, file, warnings));
@@ -872,7 +968,12 @@ pub fn register_grid(name: &str, bytes: Vec<u8>) {
             failures.remove(n);
         }
     }
+    {
+        let mut s = sets_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        s.retain(|(k, _), _| !names.iter().any(|n| n == k));
+    }
     REGISTRATIONS.fetch_add(1, Ordering::SeqCst);
+    step_grids_cache().lock().unwrap_or_else(PoisonError::into_inner).clear();
     crate::def::forget_definitions();
 }
 
@@ -921,20 +1022,20 @@ pub(crate) fn network_enabled() -> bool {
 
 #[cfg(not(target_family = "wasm"))]
 fn home() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(Into::into)
+    std::env::var_os("HOME").filter(|v| !v.is_empty()).or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty())).map(Into::into)
 }
 
 /// The directory downloaded grids are kept in.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn cache_dir() -> Option<std::path::PathBuf> {
-    if let Some(d) = std::env::var_os("TERRIO_GRID_CACHE") {
+    if let Some(d) = std::env::var_os("TERRIO_GRID_CACHE").filter(|d| !d.is_empty()) {
         return Some(d.into());
     }
-    if let Some(d) = std::env::var_os("XDG_CACHE_HOME") {
+    if let Some(d) = std::env::var_os("XDG_CACHE_HOME").filter(|d| !d.is_empty()) {
         return Some(std::path::PathBuf::from(d).join("terrio").join("grids"));
     }
     if cfg!(windows)
-        && let Some(d) = std::env::var_os("LOCALAPPDATA")
+        && let Some(d) = std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty())
     {
         return Some(std::path::PathBuf::from(d).join("terrio").join("grids"));
     }
@@ -951,7 +1052,9 @@ fn search_dirs() -> Vec<std::path::PathBuf> {
     // download cache), which change the transformations PROJ and terrio pick: their results are
     // those of a machine without grids. Tests needing grids set the search paths or register them.
     if cfg!(test) {
-        std::env::var_os("TERRIO_GRID_DIR").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default()
+        std::env::var_os("TERRIO_GRID_DIR")
+            .map(|v| std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect())
+            .unwrap_or_default()
     } else {
         machine_search_dirs()
     }
@@ -964,14 +1067,14 @@ fn machine_search_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     for var in ["TERRIO_GRID_DIR", "PROJ_DATA", "PROJ_LIB"] {
         if let Some(v) = std::env::var_os(var) {
-            dirs.extend(std::env::split_paths(&v));
+            dirs.extend(std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()));
         }
     }
     // PROJ's user writable directory, where projsync and PROJ's network cache put grids.
-    if let Some(d) = std::env::var_os("XDG_DATA_HOME") {
+    if let Some(d) = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
         dirs.push(std::path::PathBuf::from(d).join("proj"));
     } else if cfg!(windows) {
-        if let Some(d) = std::env::var_os("LOCALAPPDATA") {
+        if let Some(d) = std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()) {
             dirs.push(std::path::PathBuf::from(d).join("proj"));
         }
     } else if let Some(h) = home() {
@@ -981,9 +1084,12 @@ fn machine_search_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
-/// The largest grid file read, larger than any grid on the PROJ CDN.
+/// The largest grid file read, larger than any grid on the PROJ CDN; the same as the download
+/// limit (`network::MAX_GRID_DOWNLOAD_BYTES`).
 #[cfg(not(target_family = "wasm"))]
 const MAX_GRID_BYTES: u64 = 2 << 30;
+#[cfg(remote)]
+const _: () = assert!(MAX_GRID_BYTES == crate::network::MAX_GRID_DOWNLOAD_BYTES);
 
 /// Whether file metadata is that of a grid file that can be read: a regular file of at most
 /// [`MAX_GRID_BYTES`].
@@ -1148,10 +1254,18 @@ fn single_file_name(name: &str) -> bool {
     matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none() && !name.contains(['/', '\\'])
 }
 
+/// Whether a grid name can be put in a CDN URL as is: a single file name of ASCII letters,
+/// digits, `.`, `_` and `-` (as every grid of the PROJ CDN is named), so that no `%`, `?`, `#` or
+/// other character changes the URL's meaning.
+#[cfg(any(remote, test))]
+fn cdn_file_name(name: &str) -> bool {
+    single_file_name(name) && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// The URL of a grid on the PROJ CDN.
 #[cfg(remote)]
 fn cdn_url(name: &str) -> Option<String> {
-    if !single_file_name(name) || !name.ends_with(".tif") {
+    if !cdn_file_name(name) || !name.ends_with(".tif") {
         return None;
     }
     let endpoint =
@@ -1172,22 +1286,76 @@ fn download_whole() -> bool {
 fn open_remote(name: &str) -> Result<GridFile, bool> {
     let url = cdn_url(name).ok_or(true)?;
     let reader = crate::network::open(&url).map_err(|e| e.kind() == std::io::ErrorKind::NotFound)?;
-    read_tiff(GridReader::Remote(reader)).ok_or(false)
+    read_tiff_named(GridReader::Remote(reader), Some(name.to_string())).ok_or(false)
 }
 
+/// Downloads a grid whole into the cache directory and reads it. The download goes to a scratch
+/// file of its own in the cache directory (concurrent downloads of one grid, from threads of one
+/// process or from several processes, never share one), which is removed on failure. It enters
+/// the cache by an atomic rename only once it is no larger than [`MAX_GRID_BYTES`] and reads as a
+/// grid, so the cache never holds a partial, oversized or unreadable download. `Err(true)` when
+/// the grid could not be obtained (a failed request, an oversized download), `Err(false)` when
+/// what was obtained is not a grid.
 #[cfg(remote)]
-fn download(name: &str) -> Option<Arc<[u8]>> {
-    let url = cdn_url(name)?;
-    let dir = cache_dir()?;
-    std::fs::create_dir_all(&dir).ok()?;
-    let tmp = dir.join(format!("{name}.part{}", std::process::id()));
-    if crate::network::download(&url, &tmp).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return None;
+fn download(name: &str) -> Result<GridFile, bool> {
+    let url = cdn_url(name).ok_or(true)?;
+    let dir = cache_dir().ok_or(true)?;
+    std::fs::create_dir_all(&dir).map_err(|_| true)?;
+    let tmp = tempfile::Builder::new().prefix(&format!(".{name}.")).suffix(".part").tempfile_in(&dir).map_err(|_| true)?.into_temp_path();
+    crate::network::download(&url, &tmp).map_err(|_| true)?;
+    let file = verified_download(name, &tmp)?;
+    // A fixed 0644, readable by other users of a shared cache: tempfile creates scratch files
+    // 0600. Grids are public data.
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o644));
+    // The verified grid is used even when it cannot be cached; a later process downloads it again.
+    let _ = tmp.persist(dir.join(name));
+    Ok(file)
+}
+
+/// The grid a download holds, when it is a regular file of at most [`MAX_GRID_BYTES`] that reads
+/// as a grid of its name's format, a GeoTIFF's chunks all within the file (its pixels are decoded
+/// only when used): `Err(true)` when it cannot be read or is larger, `Err(false)` when it is not a
+/// complete grid.
+#[cfg(all(not(target_family = "wasm"), any(remote, test)))]
+fn verified_download(name: &str, path: &std::path::Path) -> Result<GridFile, bool> {
+    let bytes = read_grid_file(path).ok_or(true)?;
+    if !tiff_chunks_within(&bytes) {
+        return Err(false);
     }
-    let path = dir.join(name);
-    std::fs::rename(&tmp, &path).ok()?;
-    read_grid_file(&path)
+    read_file(name, bytes).ok_or(false)
+}
+
+/// Whether every chunk (tile or strip) of every image of a TIFF lies within its bytes; true for
+/// anything that is not a TIFF.
+#[cfg(all(not(target_family = "wasm"), any(remote, test)))]
+fn tiff_chunks_within(bytes: &Arc<[u8]>) -> bool {
+    use tiff::tags::Tag;
+    let signature = bytes.get(..4).unwrap_or_default();
+    if ![b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"].iter().any(|s| signature == &s[..]) {
+        return true;
+    }
+    let Ok(dec) = tiff::decoder::Decoder::new(GridReader::Bytes(Cursor::new(bytes.clone()))) else { return false };
+    let mut dec = dec.with_limits(grid_tiff_limits());
+    let len = bytes.len() as u64;
+    loop {
+        let tags = if dec.get_chunk_type() == tiff::decoder::ChunkType::Tile {
+            (Tag::TileOffsets, Tag::TileByteCounts)
+        } else {
+            (Tag::StripOffsets, Tag::StripByteCounts)
+        };
+        let values = |dec: &mut TiffDecoder, t: Tag| dec.find_tag(t).ok().flatten().and_then(|v| v.into_u64_vec().ok());
+        let (Some(offsets), Some(counts)) = (values(&mut dec, tags.0), values(&mut dec, tags.1)) else { return false };
+        if offsets.len() != counts.len() || offsets.iter().zip(&counts).any(|(&o, &c)| o.checked_add(c).is_none_or(|end| end > len)) {
+            return false;
+        }
+        if !dec.more_images() {
+            return true;
+        }
+        if dec.next_image().is_err() {
+            return false;
+        }
+    }
 }
 
 /// The grid file of a name, read once.
@@ -1269,10 +1437,10 @@ fn load_uncached(name: &str) -> Option<Arc<GridFile>> {
     if bytes.is_none() && fetch {
         // Read as the file fetched (`us_nga_egm96_15.tif` for `egm96_15.gtx`), not as named.
         let got = download(remote_name);
-        if got.is_none() {
+        if matches!(got, Err(true)) {
             record_fetch_failure(name);
         }
-        return got.and_then(|b| read_file(remote_name, b)).map(Arc::new);
+        return got.ok().map(Arc::new);
     }
     bytes.and_then(|b| read_file(name, b)).map(Arc::new)
 }
@@ -1299,9 +1467,9 @@ fn availability() -> &'static Mutex<HashMap<String, (u64, bool)>> {
 }
 
 /// Holds the grids' process-wide locks (settings, grids registered in memory, files read, failed
-/// fetches, availability, grid sets built) across a fork, for [`crate::host::hold_for_fork`]: the forking thread
-/// takes them before the process is copied and lets them go after, so that the child never starts
-/// with one held by a thread it does not have.
+/// fetches, availability, grid sets built, step grid snapshots) across a fork, for
+/// [`crate::host::hold_for_fork`]: the forking thread takes them before the process is copied and
+/// lets them go after, so that the child never starts with one held by a thread it does not have.
 #[cfg(all(unix, not(target_family = "wasm")))]
 pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
     held.push(Box::new(config().lock().unwrap_or_else(PoisonError::into_inner)));
@@ -1310,6 +1478,7 @@ pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
     held.push(Box::new(fetch_failures().lock().unwrap_or_else(PoisonError::into_inner)));
     held.push(Box::new(availability().lock().unwrap_or_else(PoisonError::into_inner)));
     held.push(Box::new(sets_cache().lock().unwrap_or_else(PoisonError::into_inner)));
+    held.push(Box::new(step_grids_cache().lock().unwrap_or_else(PoisonError::into_inner)));
 }
 
 thread_local! {
@@ -1353,13 +1522,28 @@ pub(crate) fn available(name: &str) -> bool {
         return a;
     }
     let a = present_locally(name) || (network_enabled() && cdn_name(name).is_some());
+    if !a {
+        // Hold `registered` before `availability` (matching `hold_for_fork`) so a lookup that
+        // started before `register_grid` cannot cache `false` after `register_grid` cleared the
+        // cache.
+        let names = linked_names(name);
+        let reg = registered().lock().unwrap_or_else(PoisonError::into_inner);
+        if names.iter().any(|n| reg.contains_key(n.as_str())) {
+            return true;
+        }
+        let mut m = availability().lock().unwrap_or_else(PoisonError::into_inner);
+        if generation == cache_generation() {
+            m.insert(name.to_string(), (generation, false));
+        }
+        return false;
+    }
     {
         let mut m = availability().lock().unwrap_or_else(PoisonError::into_inner);
         if generation == cache_generation() {
-            m.insert(name.to_string(), (generation, a));
+            m.insert(name.to_string(), (generation, true));
         }
     }
-    a
+    true
 }
 
 /// Forgets which grids were found, so that the next lookups search again (after the grid
@@ -1377,6 +1561,7 @@ pub fn reset_grid_cache() {
     }
     fetch_failures().lock().unwrap_or_else(PoisonError::into_inner).clear();
     sets_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    step_grids_cache().lock().unwrap_or_else(PoisonError::into_inner).clear();
     crate::def::forget_definitions();
 }
 
@@ -1516,24 +1701,33 @@ pub(crate) fn grid_names(spec: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// The deepest nesting of subgrids read: a grid nested deeper (its parent already at this depth,
+/// top-level grids being at depth 0) makes the file unusable. Real grids nest a few levels (NTv2
+/// files such as Canada's and Australia's, two or three); the bound keeps building and searching
+/// the nesting, both recursive, from exhausting the stack or taking quadratic time on a crafted
+/// file.
+const MAX_SUBGRID_DEPTH: usize = 32;
+
 /// Builds the nesting of a file's grids as PROJ's `insertIntoHierarchy` (and, for NTv2, its
-/// parent names) does.
+/// parent names) does. Empty, with a warning, for subgrids nested deeper than
+/// [`MAX_SUBGRID_DEPTH`].
 fn hierarchy(file: &GridFile, keep: impl Fn(&Source, usize) -> Option<Use>) -> Vec<Grid> {
-    // Grids in an arena: each with its children's indices.
+    // Grids in an arena: each with its children's indices and its depth.
     let mut nodes: Vec<(Grid, Vec<usize>)> = Vec::new();
+    let mut depth: Vec<usize> = Vec::new();
     let mut top: Vec<usize> = Vec::new();
     let mut named: HashMap<String, usize> = HashMap::new();
-    // Inserts a grid under node `at` or one of its descendants whose extent holds it.
-    fn insert_under(nodes: &mut Vec<(Grid, Vec<usize>)>, at: usize, new: usize) {
-        let ext = nodes[new].0.ext;
-        let children = nodes[at].1.clone();
-        for c in children {
-            if nodes[c].0.ext.contains(&ext) {
-                insert_under(nodes, c, new);
-                return;
-            }
+    let too_deep = || {
+        crate::warnings::warn(format!("grid file is not used: subgrids nested deeper than {MAX_SUBGRID_DEPTH} levels"));
+        Vec::new()
+    };
+    // The node under which a grid of extent `ext` goes: `at` or its deepest descendant, first
+    // child first, whose extent holds it.
+    fn insert_point(nodes: &[(Grid, Vec<usize>)], mut at: usize, ext: &Extent) -> usize {
+        while let Some(&c) = nodes[at].1.iter().find(|&&c| nodes[c].0.ext.contains(ext)) {
+            at = c;
         }
-        nodes[at].1.push(new);
+        at
     }
     for (i, (ext, src, name, parent)) in file.sources.iter().enumerate() {
         if file.format == Format::Tiff && src.subfile_type != 0 && src.subfile_type != 2 {
@@ -1542,9 +1736,20 @@ fn hierarchy(file: &GridFile, keep: impl Fn(&Source, usize) -> Option<Use>) -> V
         let Some(usage) = keep(src, i) else { continue };
         let id = nodes.len();
         nodes.push((Grid { ext: *ext, src: src.clone(), usage, children: Vec::new() }, Vec::new()));
+        depth.push(0);
+        // Puts the new grid under node `p`, unless that nests it too deep.
+        let mut nest = |nodes: &mut Vec<(Grid, Vec<usize>)>, p: usize| {
+            depth[id] = depth[p] + 1;
+            nodes[p].1.push(id);
+            depth[id] <= MAX_SUBGRID_DEPTH
+        };
         if file.format == Format::Ntv2 {
             match named.get(parent) {
-                Some(&p) => nodes[p].1.push(id),
+                Some(&p) => {
+                    if !nest(&mut nodes, p) {
+                        return too_deep();
+                    }
+                }
                 None => top.push(id),
             }
             if !name.is_empty() {
@@ -1560,7 +1765,9 @@ fn hierarchy(file: &GridFile, keep: impl Fn(&Source, usize) -> Option<Use>) -> V
             && let Some(&p) = named.get(parent)
             && nodes[p].0.ext.contains(ext)
         {
-            nodes[p].1.push(id);
+            if !nest(&mut nodes, p) {
+                return too_deep();
+            }
             if !name.is_empty() {
                 named.entry(name.clone()).or_insert(id);
             }
@@ -1574,7 +1781,12 @@ fn hierarchy(file: &GridFile, keep: impl Fn(&Source, usize) -> Option<Use>) -> V
         let parent =
             top.iter().copied().find(|&t| (kind.is_empty() || nodes[t].0.src.meta("TYPE", -1) == kind) && nodes[t].0.ext.contains(ext));
         match parent {
-            Some(t) => insert_under(&mut nodes, t, id),
+            Some(t) => {
+                let p = insert_point(&nodes, t, ext);
+                if !nest(&mut nodes, p) {
+                    return too_deep();
+                }
+            }
             None => top.push(id),
         }
     }
@@ -1593,6 +1805,53 @@ fn sets_cache() -> &'static SetsCache {
     crate::host::before_lock();
     static CACHE: OnceLock<SetsCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Shared snapshot of a step's loaded grid sets and (for `Step::GridShift`) matching
+/// `GridShiftKinds`, cached together per grid epoch so both refresh in lockstep.
+#[derive(Debug)]
+pub(crate) struct StepGrids {
+    pub(crate) sets: Arc<[Arc<GridSet>]>,
+    pub(crate) kinds: Option<GridShiftKinds>,
+}
+
+/// Step grid snapshots keyed by load kind (`'h'`, `'v'`, `'g'`, `'k'`) and full `grids=` spec.
+type StepGridsCache = Mutex<HashMap<char, HashMap<String, ((u64, u64), Arc<StepGrids>)>>>;
+
+fn step_grids_cache() -> &'static StepGridsCache {
+    crate::host::before_lock();
+    static CACHE: OnceLock<StepGridsCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns the cached `(sets, kinds)` snapshot for a step's `grids=` spec, reloading when the grid
+/// epoch advances (cache reset or `register_grid`) and bypassing the cache under `without_grids`.
+/// Missing required grids (`None`) are never cached so grids registered later are found.
+pub(crate) fn step_grids(spec: &str, kind: char, load: fn(&str) -> Option<Vec<Arc<GridSet>>>, with_kinds: bool) -> Option<Arc<StepGrids>> {
+    if without_grids_active() {
+        let sets: Arc<[Arc<GridSet>]> = Arc::from(load(spec)?);
+        let kinds = if with_kinds { gridshift_kinds(&sets) } else { None };
+        return Some(Arc::new(StepGrids { sets, kinds }));
+    }
+    let current = epoch();
+    {
+        let cache = step_grids_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((saved, snap)) = cache.get(&kind).and_then(|by_spec| by_spec.get(spec))
+            && *saved == current
+        {
+            return Some(Arc::clone(snap));
+        }
+    }
+    let sets: Arc<[Arc<GridSet>]> = Arc::from(load(spec)?);
+    let kinds = if with_kinds { gridshift_kinds(&sets) } else { None };
+    let snap = Arc::new(StepGrids { sets, kinds });
+    {
+        let mut cache = step_grids_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        if epoch() == current {
+            cache.entry(kind).or_default().insert(spec.to_string(), (current, Arc::clone(&snap)));
+        }
+    }
+    Some(snap)
 }
 
 fn sets<F>(spec: &str, kind: char, build: F) -> Option<Vec<Arc<GridSet>>>
@@ -2533,6 +2792,10 @@ mod tests {
             let _g = sets_cache().lock().unwrap_or_else(PoisonError::into_inner);
             wait();
         });
+        held("step grids", |wait| {
+            let _g = step_grids_cache().lock().unwrap_or_else(PoisonError::into_inner);
+            wait();
+        });
     }
 
     use super::*;
@@ -2545,7 +2808,7 @@ mod tests {
         assert_eq!(m.get(&(-1, "TYPE".into())).map(String::as_str), Some("HORIZONTAL_OFFSET"));
         assert_eq!(m.get(&(0, "DESCRIPTION".into())).map(String::as_str), Some("latitude_offset"));
         assert_eq!(m.get(&(1, "UNITTYPE".into())).map(String::as_str), Some("arc-second"));
-        assert_eq!(role_value(r#"<Item name="x" sample="2" role="scale">0.5</Item>"#, 2, "scale"), Some(0.5));
+        assert_eq!(parse_scale_offset(r#"<Item name="x" sample="2" role="scale">0.5</Item>"#, 3), vec![(1.0, 0.0), (1.0, 0.0), (0.5, 0.0)]);
     }
 
     #[test]
@@ -2654,8 +2917,342 @@ mod tests {
         assert!(single_file_name("C:grid.tif"));
     }
 
+    /// A little-endian TIFF of one `Float32` strip of `width` x `height`, and a private tag
+    /// (65000) of `values` `LONG`s, whose pixel data and tag values are not in the file.
+    fn tiff_claiming(width: u32, height: u32, values: u32) -> Vec<u8> {
+        let entries: [(u16, u16, u32, u32); 11] = [
+            (256, 4, 1, width),
+            (257, 4, 1, height),
+            (258, 3, 1, 32),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 1, 8),
+            (277, 3, 1, 1),
+            (278, 4, 1, height),
+            (279, 4, 1, 8),
+            (339, 3, 1, 3),
+            (65000, 4, values, 8),
+        ];
+        let mut b = b"II*\0".to_vec();
+        b.extend(8u32.to_le_bytes());
+        b.extend((entries.len() as u16).to_le_bytes());
+        for (tag, kind, count, value) in entries {
+            b.extend(tag.to_le_bytes());
+            b.extend(kind.to_le_bytes());
+            b.extend(count.to_le_bytes());
+            b.extend(value.to_le_bytes());
+        }
+        b.extend(0u32.to_le_bytes());
+        b
+    }
+
+    /// The grid TIFF decoder is bounded: a chunk claiming more than the limit is refused before it
+    /// is allocated, as is a tag value larger than its limit, while the chunks of the largest
+    /// grids PROJ ships (tiled 256 x 256, at most 3 `Float32` samples) and even a whole image of
+    /// the largest as one strip are within the bounds.
+    #[test]
+    fn grid_tiff_decoding_is_bounded() {
+        use std::io::Cursor;
+        use tiff::{TiffError, decoder::Decoder, tags::Tag};
+        let limits = grid_tiff_limits();
+        assert!(limits.decoding_buffer_size >= 8640 * 4321 * 4);
+        assert!(limits.decoding_buffer_size >= 256 * 256 * 3 * 4);
+        assert!(limits.decoding_buffer_size < usize::MAX && limits.intermediate_buffer_size < usize::MAX);
+        // One strip of 65536 x 1100 Float32: 275 MiB.
+        let mut dec = Decoder::new(Cursor::new(tiff_claiming(65536, 1100, 1))).unwrap().with_limits(grid_tiff_limits());
+        assert!(matches!(dec.read_chunk(0), Err(TiffError::LimitsExceeded)));
+        // A tag of 80 million LONGs: a 305 MiB value.
+        let mut dec = Decoder::new(Cursor::new(tiff_claiming(1, 1, 80_000_000))).unwrap().with_limits(grid_tiff_limits());
+        assert!(matches!(dec.find_tag(Tag::Unknown(65000)), Err(TiffError::LimitsExceeded)));
+    }
+
+    /// Grid names in CDN URLs are plain file names of the characters PROJ's grids use: nothing
+    /// that would change the URL (`%`, `?`, `#`) or need escaping.
+    #[test]
+    fn cdn_names_are_plain_ascii_file_names() {
+        for name in ["us_nga_egm08_25.tif", "de_lgl_bw_BWTA2017.tif", "au_icsm_GDA94_GDA2020_conformal_and_distortion.tif", "a-b.c_d.tif"] {
+            assert!(cdn_file_name(name), "{name}");
+        }
+        for name in [
+            "grid%2e.tif",
+            "grid.tif?x=1",
+            "grid.tif#frag",
+            "a%2F..%2Fb.tif",
+            "grid name.tif",
+            "gr\u{ef}d.tif",
+            "grid+1.tif",
+            "",
+            "..",
+            "a/b.tif",
+        ] {
+            assert!(!cdn_file_name(name), "{name}");
+        }
+        for grid in &catalog().grids {
+            if grid.name.ends_with(".tif") {
+                assert!(cdn_file_name(grid.name), "{}", grid.name);
+            }
+        }
+    }
+
+    /// A download is used only once it is a readable grid of at most `MAX_GRID_BYTES`: an
+    /// oversized one is refused as a failed fetch, one that is not a grid as no grid.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn downloads_are_verified_before_use() {
+        use tiff::encoder::{TiffEncoder, colortype::Gray32Float};
+        use tiff::tags::Tag;
+        let dir = tempfile::tempdir().unwrap();
+        let mut grid = std::io::Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut grid).unwrap();
+            let mut image = encoder.new_image::<Gray32Float>(2, 2).unwrap();
+            image.encoder().write_tag(Tag::ModelPixelScaleTag, &[1.0f64, 1.0, 0.0][..]).unwrap();
+            image.encoder().write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 0.0, 1.0, 0.0][..]).unwrap();
+            image.write_data(&[0.0f32; 4]).unwrap();
+        }
+        let path = dir.path().join("download.part");
+        std::fs::write(&path, grid.get_ref()).unwrap();
+        assert!(verified_download("grid.tif", &path).is_ok());
+        std::fs::write(&path, b"not a grid").unwrap();
+        assert!(matches!(verified_download("grid.tif", &path), Err(false)));
+        // A grid whose IFD is whole but whose strip lies past the end of the file, as in a
+        // download cut short.
+        let mut cut = grid.get_ref().clone();
+        let ifd = u32::from_le_bytes(cut[4..8].try_into().unwrap()) as usize;
+        let entries = u16::from_le_bytes(cut[ifd..ifd + 2].try_into().unwrap()) as usize;
+        let strip = (0..entries).map(|i| ifd + 2 + 12 * i).find(|&e| cut[e..e + 2] == 273u16.to_le_bytes()).unwrap();
+        assert_eq!(u32::from_le_bytes(cut[strip + 4..strip + 8].try_into().unwrap()), 1);
+        let past_end = cut.len() as u32 + 64;
+        if cut[strip + 2..strip + 4] == 3u16.to_le_bytes() {
+            cut[strip + 2..strip + 4].copy_from_slice(&4u16.to_le_bytes());
+        }
+        cut[strip + 8..strip + 12].copy_from_slice(&past_end.to_le_bytes());
+        std::fs::write(&path, &cut).unwrap();
+        assert!(matches!(verified_download("grid.tif", &path), Err(false)));
+        std::fs::write(&path, grid.get_ref()).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_len(MAX_GRID_BYTES + 1).unwrap();
+        assert!(matches!(verified_download("grid.tif", &path), Err(true)));
+    }
+
+    /// Subgrids nested up to `MAX_SUBGRID_DEPTH` levels are kept; one level deeper, by extents,
+    /// explicit GeoTIFF parents or NTv2 parent names, the file is refused with a warning instead
+    /// of building an unbounded nesting.
+    #[test]
+    fn subgrid_nesting_depth_is_bounded() {
+        let src = Arc::new(Source {
+            values: Values::Null,
+            width: 2,
+            height: 2,
+            samples: 1,
+            meta: HashMap::new(),
+            nodata: None,
+            scale_offset: Vec::new(),
+            first: None,
+            subfile_type: 0,
+            format: Format::Tiff,
+        });
+        let nested = |levels: usize, format: Format, parents: bool| {
+            let sources = (0..=levels)
+                .map(|i| {
+                    let half = 1.0 / (i + 1) as f64;
+                    let ext = Extent { west: -half, south: -half, east: half, north: half, res_x: 0.01, res_y: 0.01, geographic: true };
+                    let parent = if parents && i > 0 { format!("g{}", i - 1) } else { String::new() };
+                    (ext, src.clone(), format!("g{i}"), parent)
+                })
+                .collect();
+            GridFile { sources, format }
+        };
+        let levels = |grids: &[Grid]| {
+            let mut n = 0;
+            let mut g = grids.first();
+            while let Some(grid) = g {
+                g = grid.children.first();
+                n += 1;
+            }
+            n
+        };
+        for (format, parents) in [(Format::Tiff, false), (Format::Tiff, true), (Format::Ntv2, true)] {
+            let grids = hierarchy(&nested(MAX_SUBGRID_DEPTH, format, parents), |_, _| Some(Use::Generic));
+            assert_eq!(levels(&grids), MAX_SUBGRID_DEPTH + 1, "{parents}");
+            let (grids, warnings) =
+                crate::warnings::capture(|| hierarchy(&nested(MAX_SUBGRID_DEPTH + 1, format, parents), |_, _| Some(Use::Generic)));
+            assert!(grids.is_empty(), "{parents}");
+            assert!(warnings.iter().any(|w| w.contains("nested deeper")), "{warnings:?}");
+        }
+    }
+
     #[test]
     fn null_grid_is_obtainable_without_a_file() {
         assert!(obtainable("null"));
+    }
+
+    #[test]
+    fn gdal_metadata_skips_nameless_items_before_named_items() {
+        let m = parse_gdal_metadata(
+            r#"<GDALMetadata><Item sample="0" role="scale">0.5</Item><Item name="TYPE">HORIZONTAL_OFFSET</Item><Item name="DESCRIPTION" sample="0" role="description">latitude_offset</Item></GDALMetadata>"#,
+        );
+        assert_eq!(m.get(&(-1, "TYPE".into())).map(String::as_str), Some("HORIZONTAL_OFFSET"));
+        assert_eq!(m.get(&(0, "DESCRIPTION".into())).map(String::as_str), Some("latitude_offset"));
+    }
+
+    #[test]
+    fn geotiff_grids_reject_excessive_samples_per_pixel() {
+        use std::io::Cursor;
+        use tiff::encoder::{TiffEncoder, colortype::Gray32Float};
+        use tiff::tags::Tag;
+        let mut output = Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut output).unwrap();
+            let mut image = encoder.new_image::<Gray32Float>(2, 2).unwrap();
+            image.encoder().write_tag(Tag::ModelPixelScaleTag, &[1.0f64, 1.0, 0.0][..]).unwrap();
+            image.encoder().write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 0.0, 1.0, 0.0][..]).unwrap();
+            image
+                .encoder()
+                .write_tag(
+                    Tag::Unknown(42112),
+                    r#"<GDALMetadata><Item name="TYPE">VERTICAL_OFFSET</Item><Item sample="0" role="scale">0.5</Item><Item sample="0" role="offset">10.0</Item></GDALMetadata>"#,
+                )
+                .unwrap();
+            image.write_data(&[4.0f32; 4]).unwrap();
+        }
+        let valid_bytes = output.into_inner();
+        let valid = read_tiff(GridReader::Bytes(Cursor::new(valid_bytes.clone().into()))).unwrap();
+        let src = &valid.sources[0].1;
+        assert_eq!(src.meta("TYPE", -1), "VERTICAL_OFFSET");
+        assert_eq!(src.value(0, 0, 0), Some(12.0));
+
+        // Patch SamplesPerPixel (tag 277) in the IFD to 65 (above MAX_GRID_SAMPLES).
+        let mut huge_samples = valid_bytes;
+        let ifd = u32::from_le_bytes(huge_samples[4..8].try_into().unwrap()) as usize;
+        let entries = u16::from_le_bytes(huge_samples[ifd..ifd + 2].try_into().unwrap()) as usize;
+        let spp = (0..entries).map(|i| ifd + 2 + 12 * i).find(|&e| huge_samples[e..e + 2] == 277u16.to_le_bytes()).unwrap();
+        huge_samples[spp + 8..spp + 10].copy_from_slice(&65u16.to_le_bytes());
+        assert!(read_tiff(GridReader::Bytes(Cursor::new(huge_samples.into()))).is_none());
+    }
+
+    #[test]
+    fn tiff_source_value_rejects_overflowing_chunk_and_sample_indices() {
+        use std::io::Cursor;
+        use tiff::decoder::Decoder;
+        use tiff::encoder::{TiffEncoder, colortype::Gray32Float};
+        let mut bytes = Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
+            let image = encoder.new_image::<Gray32Float>(2, 2).unwrap();
+            image.write_data(&[1.0f32; 4]).unwrap();
+        }
+        let dec = Decoder::new(GridReader::Bytes(Cursor::new(bytes.into_inner().into()))).unwrap();
+        let file = Arc::new(TiffFile {
+            decoder: Mutex::new((dec, 0)),
+            #[cfg(remote)]
+            remote_name: None,
+        });
+
+        let make_cache = |w: usize| {
+            let lock = OnceLock::new();
+            let _ = lock.set((w, vec![42.0]));
+            vec![lock]
+        };
+
+        // Planar index overflow: sample * blocks + by * blocks_per_row wraps or panics without checked arithmetic.
+        let planar_overflow = Source {
+            values: Values::Tiff(TiffImage {
+                file: file.clone(),
+                ifd: 0,
+                block_w: 1,
+                block_h: 1,
+                blocks_per_row: 1,
+                blocks: usize::MAX,
+                planar: true,
+                bottom_up: true,
+                cache: make_cache(1),
+            }),
+            width: 2,
+            height: 2,
+            samples: 2,
+            meta: HashMap::new(),
+            nodata: None,
+            scale_offset: Vec::new(),
+            first: None,
+            subfile_type: 0,
+            format: Format::Tiff,
+        };
+        assert_eq!(planar_overflow.value(1, 0, 1), None);
+
+        // Interleaved sample offset overflow: off * samples + sample wraps or panics without checked arithmetic.
+        let sample_overflow = Source {
+            values: Values::Tiff(TiffImage {
+                file: file.clone(),
+                ifd: 0,
+                block_w: 2,
+                block_h: 2,
+                blocks_per_row: 1,
+                blocks: 1,
+                planar: false,
+                bottom_up: true,
+                cache: make_cache(2),
+            }),
+            width: 2,
+            height: 2,
+            samples: usize::MAX,
+            meta: HashMap::new(),
+            nodata: None,
+            scale_offset: Vec::new(),
+            first: None,
+            subfile_type: 0,
+            format: Format::Tiff,
+        };
+        assert_eq!(sample_overflow.value(1, 1, 0), None);
+
+        // On 64-bit targets, a chunk index of 2^32 would truncate to 0 with `as u32` and read cache[0].
+        #[cfg(target_pointer_width = "64")]
+        {
+            let truncating = Source {
+                values: Values::Tiff(TiffImage {
+                    file,
+                    ifd: 0,
+                    block_w: 1,
+                    block_h: 1,
+                    blocks_per_row: (u32::MAX as usize) + 1,
+                    blocks: 1,
+                    planar: false,
+                    bottom_up: true,
+                    cache: make_cache(1),
+                }),
+                width: 2,
+                height: 2,
+                samples: 1,
+                meta: HashMap::new(),
+                nodata: None,
+                scale_offset: Vec::new(),
+                first: None,
+                subfile_type: 0,
+                format: Format::Tiff,
+            };
+            assert_eq!(truncating.value(0, 0, 1), None);
+        }
+    }
+
+    #[test]
+    fn late_negative_cache_writes_do_not_hide_a_registered_grid() {
+        struct Cleanup(&'static str);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                // Remove the synthetic test key even if an assertion panics.
+                registered().lock().unwrap_or_else(PoisonError::into_inner).remove(self.0);
+                files().lock().unwrap_or_else(PoisonError::into_inner).remove(self.0);
+                availability().lock().unwrap_or_else(PoisonError::into_inner).remove(self.0);
+            }
+        }
+        let name = "terrio_test_late_cache_race_grid.gtx";
+        let _cleanup = Cleanup(name);
+        let generation = cache_generation();
+        // Simulate a grid being registered after another lookup captured `generation`.
+        register_grid(name, Vec::new());
+        // A late `None` file result from before registration must not poison `files()`.
+        cache_file_result(name, generation, None, Vec::new());
+        assert!(!files().lock().unwrap_or_else(PoisonError::into_inner).contains_key(name));
+        // Availability must report true once registered and never cache false.
+        assert!(available(name));
     }
 }

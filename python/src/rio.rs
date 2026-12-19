@@ -24,9 +24,11 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(crs_to_proj4, m)?)?;
     m.add_function(wrap_pyfunction!(crs_to_proj4_gdal, m)?)?;
     m.add_function(wrap_pyfunction!(crs_to_wkt1_strict, m)?)?;
+    m.add_function(wrap_pyfunction!(crs_equals, m)?)?;
     m.add_function(wrap_pyfunction!(suggested_grid, m)?)?;
     m.add_function(wrap_pyfunction!(warped_vrt_type, m)?)?;
     m.add_function(wrap_pyfunction!(gcp_transform, m)?)?;
+    m.add_function(wrap_pyfunction!(write_copy_vrt, m)?)?;
     m.add_class::<PyRpcTransformer>()?;
     Ok(())
 }
@@ -184,9 +186,14 @@ impl Reader {
             11 => TagValue::Floats(d.chunks(4).map(|c| f32::from_bits(self.u32(c)) as f64).collect()),
             12 => TagValue::Floats(d.chunks(8).map(|c| f64::from_bits(self.u64(c))).collect()),
             5 => TagValue::Floats(d.chunks(8).map(|c| self.u32(&c[..4]) as f64 / self.u32(&c[4..]).max(1) as f64).collect()),
-            _ => {
-                TagValue::Floats(d.chunks(8).map(|c| self.u32(&c[..4]) as i32 as f64 / (self.u32(&c[4..]) as i32).max(1) as f64).collect())
-            }
+            _ => TagValue::Floats(
+                d.chunks(8)
+                    .map(|c| {
+                        let den = self.u32(&c[4..]) as i32;
+                        self.u32(&c[..4]) as i32 as f64 / if den == 0 { 1 } else { den } as f64
+                    })
+                    .collect(),
+            ),
         }
     }
 }
@@ -223,6 +230,14 @@ fn tags_of(path: &str) -> terrio::Result<Option<Ifds>> {
         Location::Local(_) => None,
         #[cfg(target_arch = "wasm32")]
         Location::Url(_) | Location::S3 { .. } => None,
+        #[cfg(not(target_family = "wasm"))]
+        Location::Subfile { .. } => match loc.open_subfile_reader(path)? {
+            Some(mut r) => {
+                check_tiff(&mut r, path)?;
+                read_ifds(&mut r)?
+            }
+            None => None,
+        },
         _ => {
             let local = terrio::vfs::resolve(path)?;
             let mut f = terrio::vfs::NearSeek::new(std::fs::File::open(local.path())?);
@@ -299,25 +314,28 @@ fn gdal_compat() -> &'static str {
 ///
 /// Returns:
 ///     dict: `epsg` (int or None), `esri` (the ESRI code of a CRS without EPSG code, int or
-///     None), `wkt` (str or None), `proj4` (str or None), `name`
-///     (str or None) and `is_geographic` (bool).
+///     None), `authority` (`(name, code)` or None), `wkt` (str or None), `proj4` (str or None),
+///     `name` (str or None), `is_geographic` (bool), `axes` (tuples of name, abbreviation,
+///     direction, unit name and unit factor) and `projjson` (str or None).
 ///
 /// Raises:
 ///     CRSError: If the CRS cannot be parsed.
 #[pyfunction]
 fn crs_info<'py>(py: Python<'py>, crs: &str) -> PyResult<Bound<'py, PyDict>> {
     let s = SpatialRef::parse_literal(crs).py()?;
+    let c = s.summary(Some(crs));
     let d = PyDict::new(py);
-    d.set_item("epsg", s.epsg)?;
-    d.set_item("esri", s.esri)?;
-    d.set_item("authority", s.authority())?;
-    d.set_item("wkt", s.to_wkt())?;
-    // A WKT given with a PROJ4 extension: that string, as terrio reads it (the one the CRS
-    // computes on), as `proj4`. An authority code keeps none, though its WKT has one.
-    let wkt_given = crs.contains(['[', '(']) && !crs.trim_start().starts_with('+');
-    d.set_item("proj4", if wkt_given { s.proj4_or_extension() } else { s.proj4.clone() })?;
-    d.set_item("name", s.name())?;
-    d.set_item("is_geographic", s.is_geographic())?;
+    d.set_item("epsg", c.epsg)?;
+    d.set_item("esri", c.esri)?;
+    d.set_item("authority", c.authority)?;
+    d.set_item("wkt", c.wkt)?;
+    d.set_item("proj4", c.proj4)?;
+    d.set_item("name", c.name)?;
+    d.set_item("is_geographic", c.is_geographic)?;
+    let axes: Vec<(String, String, String, String, f64)> =
+        c.axes.into_iter().map(|a| (a.name, a.abbrev, a.direction, a.unit_name, a.unit_conversion_factor)).collect();
+    d.set_item("axes", axes)?;
+    d.set_item("projjson", c.projjson)?;
     Ok(d)
 }
 
@@ -411,6 +429,25 @@ fn crs_to_proj4_gdal(crs: &str) -> PyResult<Option<String>> {
 #[pyfunction]
 fn crs_to_wkt1_strict(crs: &str) -> PyResult<Option<String>> {
     SpatialRef::parse_literal(crs).map(|s| s.to_wkt1_strict()).py()
+}
+
+/// Whether two literal CRS definitions are semantically equivalent, matching GDAL 3.12.1
+/// (`OSRIsSameEx`), optionally ignoring axis order.
+///
+/// Args:
+///     a: First CRS definition (authority code, WKT, PROJ or PROJJSON string).
+///     b: Second CRS definition.
+///     ignore_axis_order: Ignore axis-order differences such as `EPSG:4326` vs `OGC:CRS84`.
+///
+/// Returns:
+///     bool: True when both describe the same CRS.
+///
+/// Raises:
+///     CRSError: If either CRS cannot be parsed.
+#[pyfunction]
+#[pyo3(signature = (a, b, ignore_axis_order=false))]
+fn crs_equals(a: &str, b: &str, ignore_axis_order: bool) -> PyResult<bool> {
+    SpatialRef::is_same_definitions(a, b, ignore_axis_order).py()
 }
 
 /// The output grid GDAL suggests for a raster reprojected to another CRS
@@ -630,19 +667,24 @@ fn resampled_read<'py>(
     use numpy::PyUntypedArrayMethods;
     let bands = data.shape().first().copied().unwrap_or(0);
     let src = crate::raster::from_numpy(data)?;
-    let n = region.2 * region.3;
+    let n = region.2.checked_mul(region.3).ok_or_else(|| invalid("the region dimensions overflow"))?;
     let masks: Vec<Option<Vec<u8>>> = match masks {
         Some(m) => {
             let all: Vec<u8> = m.as_array().iter().copied().collect();
-            if all.len() != bands * n {
+            let expected = bands.checked_mul(n).ok_or_else(|| invalid("the mask dimensions overflow"))?;
+            if all.len() != expected {
                 return Err(invalid("the masks do not match the region"));
             }
-            all.chunks(n).map(|c| Some(c.to_vec())).collect()
+            if n == 0 { vec![Some(Vec::new()); bands] } else { all.chunks(n).map(|c| Some(c.to_vec())).collect() }
         }
         None => Vec::new(),
     };
+    let cancel = crate::cancel::current_cancellation(py)?;
+    if let Some(c) = &cancel {
+        c.check().py()?;
+    }
     let w = resampled_window(resampling, raster_size, window, fwindow, buf, block_width, dataset);
-    let out = py.detach_result(|| w.resample(&src, region, bands, masks, nodata)).py()?;
+    let out = py.detach_result(|| w.resample_with_cancel(&src, region, bands, masks, nodata, cancel.as_ref())).py()?;
     crate::raster::to_numpy(py, out, &[bands, buf.1, buf.0])
 }
 
@@ -656,6 +698,107 @@ pub(crate) fn parse_rpc(items: std::collections::HashMap<String, String>) -> PyR
 pub(crate) fn parse_rpc_options(options: Option<std::collections::HashMap<String, String>>) -> PyResult<terrio::ops::rpc::RpcOptions> {
     let items: Vec<(String, String)> = options.unwrap_or_default().into_iter().collect();
     terrio::ops::rpc::RpcOptions::from_options(&items).py()
+}
+
+/// Serializes and writes a single-source GDAL-compatible VRT referencing an existing dataset.
+#[pyfunction]
+fn write_copy_vrt(py: Python<'_>, dst_path: String, spec: &Bound<'_, PyDict>) -> PyResult<()> {
+    use terrio::ops::vrt::{VrtCopyBand, VrtCopyGcp, VrtCopySpec};
+
+    fn get_opt<'py>(d: &Bound<'py, PyDict>, key: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+        d.get_item(key)
+    }
+    fn get_req<'py>(d: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+        d.get_item(key)?.ok_or_else(|| invalid(format!("missing required VRT copy key '{key}'")))
+    }
+    fn extract_pairs(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<(String, String)>> {
+        match get_opt(d, key)? {
+            Some(v) if !v.is_none() => v.extract(),
+            _ => Ok(Vec::new()),
+        }
+    }
+    type MetadataDomain = (String, Vec<(String, String)>);
+
+    fn extract_domains(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<MetadataDomain>> {
+        match get_opt(d, key)? {
+            Some(v) if !v.is_none() => v.extract(),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    let source: String = get_req(spec, "source")?.extract()?;
+    let source_base_dir: Option<String> = get_opt(spec, "source_base_dir")?.map(|v| v.extract()).transpose()?.flatten();
+    let width: usize = get_req(spec, "width")?.extract()?;
+    let height: usize = get_req(spec, "height")?.extract()?;
+    let srs: Option<String> = get_opt(spec, "srs")?.map(|v| v.extract()).transpose()?.flatten();
+    let geo_transform: Option<[f64; 6]> = get_opt(spec, "geo_transform")?.map(|v| v.extract()).transpose()?.flatten();
+    let metadata = extract_pairs(spec, "metadata")?;
+    let metadata_domains = extract_domains(spec, "metadata_domains")?;
+    let gcp_srs: Option<String> = get_opt(spec, "gcp_srs")?.map(|v| v.extract()).transpose()?.flatten();
+    let has_mask: bool = get_opt(spec, "has_mask")?.map(|v| v.extract()).transpose()?.unwrap_or(false);
+    let mask_block_size: (usize, usize) = get_opt(spec, "mask_block_size")?.map(|v| v.extract()).transpose()?.unwrap_or((width, height));
+
+    let mut gcps = Vec::new();
+    if let Some(raw_gcps) = get_opt(spec, "gcps")?
+        && !raw_gcps.is_none()
+    {
+        for item in raw_gcps.cast::<PyList>()? {
+            let gd = item.cast::<PyDict>()?;
+            gcps.push(VrtCopyGcp {
+                id: get_opt(gd, "id")?.map(|v| v.extract()).transpose()?.flatten().unwrap_or_default(),
+                pixel: get_req(gd, "pixel")?.extract()?,
+                line: get_req(gd, "line")?.extract()?,
+                x: get_req(gd, "x")?.extract()?,
+                y: get_req(gd, "y")?.extract()?,
+                z: get_opt(gd, "z")?.map(|v| v.extract()).transpose()?.flatten(),
+                info: get_opt(gd, "info")?.map(|v| v.extract()).transpose()?.flatten(),
+            });
+        }
+    }
+
+    let mut bands = Vec::new();
+    for item in get_req(spec, "bands")?.cast::<PyList>()? {
+        let bd = item.cast::<PyDict>()?;
+        bands.push(VrtCopyBand {
+            data_type: get_req(bd, "data_type")?.extract()?,
+            block_size: get_req(bd, "block_size")?.extract()?,
+            description: get_opt(bd, "description")?.map(|v| v.extract()).transpose()?.flatten(),
+            nodata: get_opt(bd, "nodata")?.map(|v| v.extract()).transpose()?.flatten(),
+            unit: get_opt(bd, "unit")?.map(|v| v.extract()).transpose()?.flatten(),
+            offset: get_opt(bd, "offset")?.map(|v| v.extract()).transpose()?.flatten(),
+            scale: get_opt(bd, "scale")?.map(|v| v.extract()).transpose()?.flatten(),
+            color_interp: get_opt(bd, "color_interp")?.map(|v| v.extract()).transpose()?.flatten(),
+            color_table: get_opt(bd, "color_table")?.map(|v| v.extract()).transpose()?.unwrap_or_default(),
+            metadata: extract_pairs(bd, "metadata")?,
+            metadata_domains: extract_domains(bd, "metadata_domains")?,
+        });
+    }
+
+    let vrt_spec = VrtCopySpec {
+        source,
+        source_base_dir: source_base_dir.map(std::path::PathBuf::from),
+        width,
+        height,
+        srs,
+        geo_transform,
+        metadata,
+        metadata_domains,
+        gcps,
+        gcp_srs,
+        bands,
+        has_mask,
+        mask_block_size,
+    };
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        py.detach_result(move || vrt_spec.write(&dst_path)).py()
+    }
+    // Pyodide: terrio reads no VRT files in WebAssembly, so it writes none either.
+    #[cfg(target_os = "emscripten")]
+    {
+        let _ = (py, vrt_spec, dst_path);
+        Err::<(), _>(terrio::Error::Unsupported("VRT files are not supported in WebAssembly".into())).py()
+    }
 }
 
 /// GDAL's RPC transformer (`GDALCreateRPCTransformerV2`): pixel/line to WGS 84 longitude and

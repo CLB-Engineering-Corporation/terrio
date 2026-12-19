@@ -449,7 +449,7 @@ jobs:
         # does not strand us on an old version. When it bumps, re-read the
         # action's release notes for changes to the scrub, MCP wiring, or the
         # `execution_file` contract that the summary step below parses.
-        uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1 (Claude Code 2.1.220)
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1 (Claude Code 2.1.220)
         with:
           # Use the workflow's GITHUB_TOKEN for GitHub API calls instead of the
           # default OIDC -> Claude GitHub App token exchange. That exchange
@@ -469,6 +469,12 @@ jobs:
           # and posts comments with the minimal-scope GITHUB_TOKEN, never runs the
           # PR's code, and restricts tools via claude_args below.
           allowed_non_write_users: "*"
+          # claude-code-action 1.0.288 and later skip every pull request from a fork
+          # ("Skipped, because allow_fork_prs is not true") unless this is set, and
+          # the check still passes, so nothing shows the review is missing. Fork PRs
+          # are the ones this pull_request_target workflow exists for; the job's `if:`
+          # above decides which are eligible.
+          allow_fork_prs: "true"
           # A dispatched performance-only run is started by github-actions[bot]
           # (bench-comment.yml), which the action refuses unless allowed here.
           # Every other path keeps the human-only default.
@@ -497,11 +503,15 @@ jobs:
 
             Concentrate on the changed lines, but use repository context to judge whether they are correct. Report findings across a range of confidence levels, not only near-certain ones. It is fine to raise a well-reasoned concern even when you are not fully certain, as long as you state your confidence and reasoning. Skip pre-existing issues unrelated to this change.
 
-            Post specific findings as inline review comments on the relevant lines using the create_inline_comment tool. For each comment, briefly explain the issue and, when the fix is small and self-contained, include a committable suggestion block. Group minor nits together rather than posting many separate inline comments.
+            ${{ env.PERF_ONLY != 'true' && 'Look for every kind of finding with the same care. What follows only decides where each one is posted.' || '' }}
+
+            ${{ env.PERF_ONLY == 'true' && 'Post specific findings as inline review comments on the relevant lines using the create_inline_comment tool. For each comment, briefly explain the issue and, when the fix is small and self-contained, include a committable suggestion block. Group minor nits together rather than posting many separate inline comments.' || 'Post a finding as an inline review comment on the relevant lines, using the create_inline_comment tool, when it is about what the code does: a possible bug, a security issue, data loss, a regression or any other change of behaviour, at any confidence level. Code that does something else than the pull request description, the documentation or a comment says is such a finding, not a wording nit. When in doubt, post it inline. Everything listed under Bugs or Security in the summary must have its inline comment. For each inline comment, briefly explain the issue and, when the fix is small and self-contained, include a committable suggestion block.' }}
+
+            ${{ env.PERF_ONLY != 'true' && 'List the other findings in the summary only, without an inline comment: nits, naming, readability, wording that does not misstate the behaviour, missing tests and CLAUDE.md guidelines.' || '' }}
 
             After posting inline comments, end your run by writing the summary as your FINAL MESSAGE. Do not try to post it yourself — you have no tool that can, and a workflow step publishes your final message as the PR comment verbatim. So your final message must be the comment body and nothing else: no preamble, no "I've completed the review", no meta-commentary about the tools you used.
 
-            ${{ env.PERF_ONLY == 'true' && 'That final message is added under the table of the bench comment, so do not repeat the table or the counts. Start it with the heading "#### Why it is slower". For each slower (⚠️) benchmark, write one short paragraph, in plain words a contributor who did not write the change can follow: the benchmark and its change in bold, the change in the diff that most likely causes it (file:line), why that costs more (for example an allocation per pixel, or more cache misses when est. cycles rise more than instructions), your confidence, and the fix when it is clear. Say so when the diff does not explain it. Leave out the other categories and the Change size tables.' || 'That final message must start with the heading "## Code review" and list the findings grouped by category (Bugs, Security, Quality, CLAUDE.md), each with a one-line description and confidence. If you genuinely find nothing worth raising, say so and note what you checked.' }}
+            ${{ env.PERF_ONLY == 'true' && 'That final message is added under the table of the bench comment, so do not repeat the table or the counts. Start it with the heading "#### Why it is slower". For each slower (⚠️) benchmark, write one short paragraph, in plain words a contributor who did not write the change can follow: the benchmark and its change in bold, the change in the diff that most likely causes it (file:line), why that costs more (for example an allocation per pixel, or more cache misses when est. cycles rise more than instructions), your confidence, and the fix when it is clear. Say so when the diff does not explain it. Leave out the other categories and the Change size tables.' || 'That final message must start with the heading "## Code review" and list the findings grouped by category (Bugs, Security, Quality, CLAUDE.md), each with a one-line description and confidence, and with file:line when it has no inline comment. If you genuinely find nothing worth raising, say so and note what you checked.' }}
 
             ${{ env.PERF_ONLY != 'true' && 'End the final message with a "### Change size" table built from `pr-context/stats.json`. It covers the whole PR compared with the base branch, not the latest push, so put its `compared` text in a line under the heading. The table has one row each for files changed (with the added, modified, removed and renamed counts), size before, size after, and the total size change (signed, e.g. "+12.3 KB"). Under it, add a second table from `largest_changes` with one row per file: path, size before, size after and size change. Show sizes in B, KB or MB as fits. Both tables report file sizes, not line counts: never substitute the diff''s added or removed lines for a size. If the stats file says they are unavailable, or `trees_truncated` is true, say so under the table instead of estimating.' || '' }}
 

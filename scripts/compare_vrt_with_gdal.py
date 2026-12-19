@@ -16,6 +16,226 @@ from compare_dem_calc_with_gdal import compare, same_value
 gdal.UseExceptions()
 
 
+def compare_resampled_sources(tmp, terrio, env, template, pixels, transform, projection):
+    """Compare VRT RasterIO and the CLI on USGS terrain with validity edits.
+
+    Args:
+        tmp: Directory for generated fixtures and comparison outputs.
+        terrio: Path to the Terrio CLI executable.
+        env: Environment used for Terrio subprocesses.
+        template: Source raster used to create the terrain fixtures.
+        pixels: Terrain pixel array to modify for validity cases.
+        transform: Source GDAL geotransform.
+        projection: Source CRS in WKT form.
+
+    Yields:
+        dict: A conformance record for each source layout and resampling kernel.
+    """
+    files = []
+    for name, nodata, with_mask in [("finite", -9999, False), ("masked", None, True), ("other", -12345, False)]:
+        path = tmp / f"resampled-{name}.tif"
+        ds = gdal.Translate(str(path), str(template))
+        band = ds.GetRasterBand(1)
+        values = pixels.copy()
+        values[0:8, 0:12] = -9999 if nodata is None else nodata
+        if nodata is None:
+            band.DeleteNoDataValue()
+        else:
+            band.SetNoDataValue(nodata)
+        band.WriteArray(values)
+        if with_mask:
+            band.CreateMaskBand(gdal.GMF_PER_DATASET)
+            valid = np.full(values.shape, 255, dtype=np.uint8)
+            valid[0:8, 0:12] = 0
+            band.GetMaskBand().WriteArray(valid)
+        files.append(path)
+        band = ds = None
+    finite, masked, other = files
+
+    def source(path, tag="SimpleSource", extra="", left=None):
+        """Build a source element referencing a generated terrain fixture.
+
+        Args:
+            path: Path to the source raster.
+            tag: VRT source element name.
+            extra: Additional XML inside the source element.
+            left: Optional horizontal destination offset for a mosaic source.
+
+        Returns:
+            str: The source XML element.
+        """
+        rect = "" if left is None else (
+            '<SrcRect xOff="0" yOff="0" xSize="96" ySize="80"/>'
+            f'<DstRect xOff="{left}" yOff="0" xSize="96" ySize="80"/>'
+        )
+        return f'<{tag}><SourceFilename relativeToVRT="1">{path.name}</SourceFilename><SourceBand>1</SourceBand>{rect}{extra}</{tag}>'
+
+    def compare_case(name, sources, width, window, size, nodata="", kernels=None):
+        """Compare a VRT layout through GDAL RasterIO and Terrio translate.
+
+        Args:
+            name: Case name used for output filenames and labels.
+            sources: Source XML elements for the VRT band.
+            width: Width of the VRT dataset in pixels.
+            window: Source pixel window as x, y, width and height.
+            size: Output width and height.
+            nodata: Optional VRT nodata XML element.
+            kernels: Optional subset of resampling method names.
+
+        Yields:
+            dict: Pixel, validity and georeferencing comparison results.
+        """
+        vrt = tmp / f"resampled-{name}.vrt"
+        vrt.write_text(
+            f'<VRTDataset rasterXSize="{width}" rasterYSize="80"><SRS>{projection}</SRS>'
+            f'<GeoTransform>{",".join(map(str, transform))}</GeoTransform>'
+            f'<VRTRasterBand dataType="Float32" band="1">{nodata}{sources}</VRTRasterBand></VRTDataset>'
+        )
+        ds = gdal.Open(str(vrt))
+        band = ds.GetRasterBand(1)
+        algs = {"average": gdal.GRIORA_Average, "rms": gdal.GRIORA_RMS, "mode": gdal.GRIORA_Mode, "bilinear": gdal.GRIORA_Bilinear,
+                "cubic": gdal.GRIORA_Cubic, "cubicspline": gdal.GRIORA_CubicSpline, "lanczos": gdal.GRIORA_Lanczos}
+        for method in algs if kernels is None else kernels:
+            label = f"VRT resampled {name} {method}"
+            reference = tmp / f"resampled-{name}-{method}-gdal.tif"
+            actual = tmp / f"resampled-{name}-{method}-terrio.tif"
+            try:
+                array = band.ReadAsArray(*window, buf_xsize=size[0], buf_ysize=size[1], resample_alg=algs[method])
+                ref = gdal.GetDriverByName("GTiff").Create(str(reference), *size, 1, gdal.GDT_Float32)
+                x, y, w, h = window
+                sx, sy = w / size[0], h / size[1]
+                a, b, c, d, e, f = transform
+                ref.SetGeoTransform((a + x*b + y*c, b*sx, c*sy, d + x*e + y*f, e*sx, f*sy))
+                ref.SetProjection(projection)
+                if (nd := band.GetNoDataValue()) is not None:
+                    ref.GetRasterBand(1).SetNoDataValue(nd)
+                ref.GetRasterBand(1).WriteArray(array)
+                ref = None
+                cmd = [terrio, "translate", str(vrt), str(actual), "--srcwin", *map(str, window),
+                       "--outsize", *map(str, size), "-r", method]
+                process = subprocess.run(cmd, capture_output=True, text=True, env=env)
+                if process.returncode:
+                    raise RuntimeError(process.stderr)
+                record = compare(str(reference), str(actual), 1e-5)
+                expected, observed = (gdal.Open(str(p)) for p in (reference, actual))
+                record["same_mask"] = bool(np.array_equal(expected.GetRasterBand(1).GetMaskBand().ReadAsArray(),
+                                                          observed.GetRasterBand(1).GetMaskBand().ReadAsArray()))
+                record["same_crs"] = bool(expected.GetSpatialRef().IsSame(observed.GetSpatialRef()))
+                if not (record["same_mask"] and record["same_crs"]):
+                    record["error"] = "resized validity mask or CRS differs"
+            except Exception as error:
+                record = {"error": str(error)}
+            yield {"name": label, **record}
+
+    crop = (0, 0, 61, 47)
+    size = (17, 23)
+    use_mask = "<UseMaskBand>true</UseMaskBand>"
+    yield from compare_case("simple-nodata", source(finite), 96, crop, size)
+    yield from compare_case("complex-nodata", source(finite, "ComplexSource", use_mask), 96, crop, size)
+    yield from compare_case("simple-mask", source(masked), 96, crop, size)
+    yield from compare_case("complex-mask", source(masked, "ComplexSource", use_mask), 96, crop, size)
+    yield from compare_case("declared-nodata", source(finite), 96, crop, size, "<NoDataValue>-9999</NoDataValue>")
+    yield from compare_case("fully-invalid-source", source(finite), 96, (0, 0, 8, 4), (2, 2), kernels=["average", "rms", "mode"])
+    mosaic = source(finite, "ComplexSource", use_mask, 0) + source(other, "ComplexSource", use_mask, 96)
+    yield from compare_case("mosaic-composited", mosaic, 192, (0, 0, 192, 80), (48, 20))
+    for path in [finite, other]:
+        ds = gdal.Open(str(path), gdal.GA_Update)
+        ds.BuildOverviews("AVERAGE", [2])
+        ds = None
+    yield from compare_case("mosaic-overviews", mosaic, 192, (0, 0, 192, 80), (48, 20))
+
+
+def band_items(path):
+    """Read each band's description, scale, offset, unit and default-domain metadata with GDAL.
+
+    Only what the file holds is read (``GDAL_PAM_ENABLED=NO``): no ``.aux.xml`` sidecar.
+
+    Args:
+        path: The raster to read.
+
+    Returns:
+        list: One dictionary per band, scale and offset defaulting to 1 and 0 as for a VRT.
+    """
+    with gdal.config_option("GDAL_PAM_ENABLED", "NO"):
+        ds = gdal.Open(str(path))
+        bands = [ds.GetRasterBand(i + 1) for i in range(ds.RasterCount)]
+        return [{
+            "description": band.GetDescription(),
+            "scale": 1.0 if band.GetScale() is None else band.GetScale(),
+            "offset": 0.0 if band.GetOffset() is None else band.GetOffset(),
+            "unit": band.GetUnitType(),
+            "metadata": band.GetMetadata(),
+        } for band in bands]
+
+
+def compare_band_metadata(tmp, terrio, env, transform, projection):
+    """Compare the band metadata of a VRT as Terrio reads and copies it with GDAL's reading.
+
+    The VRT declares descriptions, default and named metadata domains, scale, offset and unit
+    over USGS terrain whose bands carry their own; GDAL reports the VRT's. ``terrio info
+    --json`` must list GDAL's descriptions and default-domain items, and a GeoTIFF written by
+    ``terrio convert`` must hold what GDAL reads from the VRT, with the same pixels.
+
+    Args:
+        tmp: Directory for generated fixtures and comparison outputs.
+        terrio: Terrio CLI executable.
+        env: Environment for Terrio subprocesses.
+        transform: Source geotransform.
+        projection: Source CRS WKT.
+
+    Returns:
+        dict: The comparison record.
+    """
+    described = tmp / "described.tif"
+    ds = gdal.Translate(str(described), str(tmp / "source.tif"))
+    band = ds.GetRasterBand(1)
+    band.SetDescription("source description")
+    band.SetMetadataItem("SOURCE_ITEM", "1")
+    band.SetScale(9)
+    band.SetOffset(-9)
+    band.SetUnitType("ft")
+    ds = None
+    source = '<SimpleSource><SourceFilename relativeToVRT="1">described.tif</SourceFilename><SourceBand>1</SourceBand></SimpleSource>'
+    path = tmp / "band-metadata.vrt"
+    path.write_text(
+        f'<VRTDataset rasterXSize="96" rasterYSize="80"><SRS>{projection}</SRS>'
+        f'<GeoTransform>{",".join(map(str, transform))}</GeoTransform>'
+        '<Metadata domain="CUSTOM_DS"><MDI key="DOMAIN_KEY">dv</MDI></Metadata>'
+        '<Metadata><MDI key="DS_KEY">ds_value</MDI></Metadata>'
+        '<VRTRasterBand dataType="Float32" band="1">'
+        '<Metadata domain="CUSTOM"><MDI key="C_KEY">c &amp; value</MDI></Metadata>'
+        '<Metadata><MDI key="NETCDF_DIM_time">101</MDI><MDI key="A">1</MDI></Metadata>'
+        '<Metadata><MDI key="a">2</MDI></Metadata>'
+        '<Description>elevation &lt;m&gt;</Description><UnitType>m</UnitType>'
+        f'<Offset>10</Offset><Scale>0.5</Scale>{source}</VRTRasterBand>'
+        f'<VRTRasterBand dataType="Float32" band="2"><Scale>2</Scale>{source}</VRTRasterBand>'
+        f'<VRTRasterBand dataType="Float32" band="3">{source}</VRTRasterBand>'
+        '</VRTDataset>'
+    )
+    actual = tmp / "band-metadata.tif"
+    try:
+        expected = band_items(path)
+        process = subprocess.run([terrio, "info", "--json", str(path)], capture_output=True, text=True, env=env)
+        if process.returncode:
+            raise RuntimeError(process.stderr)
+        info = json.loads(process.stdout)
+        listed = [{"description": band.get("description") or "", "metadata": dict(band.get("metadata", []))}
+                  for band in info["bands"]]
+        process = subprocess.run([terrio, "convert", str(path), str(actual)], capture_output=True, text=True, env=env)
+        if process.returncode:
+            raise RuntimeError(process.stderr)
+        record = compare(str(path), str(actual), 0)
+        copied = band_items(actual)
+        if listed != [{"description": b["description"], "metadata": b["metadata"]} for b in expected]:
+            record["error"] = f"terrio info bands {listed} differ from GDAL's {expected}"
+        elif copied != expected:
+            record["error"] = f"copied bands {copied} differ from GDAL's reading of the VRT {expected}"
+    except Exception as error:
+        record = {"error": str(error)}
+    record["name"] = "VRT band metadata (info and convert to GeoTIFF)"
+    return record
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data")
@@ -129,6 +349,7 @@ def main():
         selector = f'NETCDF:"{nc}":Band1'
         band = f'<VRTRasterBand dataType="Float32"><SimpleSource><SourceFilename relativeToVRT="0">{selector}</SourceFilename><SourceBand>1</SourceBand></SimpleSource></VRTRasterBand>'
         run("VRT netCDF subdataset source", write("netcdf-source", band))
+        records.append(compare_band_metadata(tmp, args.terrio, env, transform, projection))
         masked = tmp / "masked.tif"
         ds = gdal.Translate(str(masked), str(source))
         pixels = values.copy()
@@ -144,6 +365,7 @@ def main():
         run("VRT source mask", write("mask-band", f'<VRTRasterBand dataType="Byte">{mask_source}</VRTRasterBand>'))
         complex_source = source_xml("ComplexSource", "masked.tif", "<UseMaskBand>true</UseMaskBand>")
         run("VRT complex mask", write("complex-mask", f'<VRTRasterBand dataType="Float32"><NoDataValue>-9999</NoDataValue>{complex_source}</VRTRasterBand>'))
+        records.extend(compare_resampled_sources(tmp, args.terrio, env, source, pixels, transform, projection))
         for kind, coefs in [("full", "1 2 1 2 4 2 1 2 1"), ("separable", "1 2 1")]:
             extra = f'<Kernel normalized="1"><Size>3</Size><Coefs>{coefs}</Coefs></Kernel>'
             kernel = source_xml("KernelFilteredSource", "masked.tif", extra)

@@ -13,6 +13,25 @@ pub struct PyLayer {
     pub(crate) inner: Layer,
     /// The KML style table of the dataset the layer came from, for its `@id` style references.
     pub(crate) style_table: StyleTable,
+    /// The OGR types of the fields that hold lists, by name, as the dataset the layer came from
+    /// records them (`terrio::VectorDataset::list_types`).
+    pub(crate) list_types: ListTypes,
+}
+
+/// The OGR types of a layer's list fields, by field name.
+pub(crate) type ListTypes = std::sync::Arc<std::collections::BTreeMap<String, terrio::ops::vector_schema::OgrType>>;
+
+/// The list fields of a layer that still hold JSON text, with their OGR type names
+/// (`IntegerList`, `Integer64List`, `RealList`, `StringList`, with a subtype in parentheses:
+/// `IntegerList(Boolean)`, `RealList(Float32)`).
+fn list_type_names(layer: &Layer, types: &ListTypes) -> Vec<(String, String)> {
+    layer
+        .schema
+        .fields()
+        .iter()
+        .filter(|f| f.field_type == terrio::FieldType::Json)
+        .filter_map(|f| Some((f.name.clone(), types.get(&f.name)?.to_string())))
+        .collect()
 }
 
 /// A dataset's shared styles: each id with its OGR style string.
@@ -37,13 +56,18 @@ pub(crate) fn geojson_crs_name(crs: &str) -> PyResult<Option<String>> {
 
 impl From<Layer> for PyLayer {
     fn from(inner: Layer) -> Self {
-        Self { inner, style_table: StyleTable::default() }
+        Self { inner, style_table: StyleTable::default(), list_types: ListTypes::default() }
     }
 }
 
 /// Apply the same optional consumer-side parser as pyogrio without changing stored CRS.
 pub(crate) fn dataframe_crs(py: Python<'_>, crs: Option<&str>, fallback: Option<&str>, normalize: bool) -> PyResult<Option<String>> {
     py.import("terrio._crs")?.call_method1("dataframe_crs", (crs, normalize, fallback))?.extract()
+}
+
+/// Whether a stored CRS definition has an `init` that names a file, which PROJ would open.
+pub(crate) fn names_init_file(py: Python<'_>, definition: &str) -> PyResult<bool> {
+    py.import("terrio._crs")?.call_method1("names_init_file", (definition,))?.extract()
 }
 
 impl PyLayer {
@@ -103,8 +127,15 @@ impl PyVectorDataset {
     /// Wraps a vector dataset read by terrio.
     pub(crate) fn new(py: Python<'_>, ds: VectorDataset) -> PyResult<Self> {
         let table: StyleTable = std::sync::Arc::new(ds.style_table);
-        let layers =
-            ds.layers.into_iter().map(|l| Py::new(py, PyLayer { inner: l, style_table: table.clone() })).collect::<PyResult<_>>()?;
+        let lists = ds.list_types;
+        let layers = ds
+            .layers
+            .into_iter()
+            .map(|l| {
+                let list_types = ListTypes::new(lists.get(&l.name).cloned().unwrap_or_default());
+                Py::new(py, PyLayer { inner: l, style_table: table.clone(), list_types })
+            })
+            .collect::<PyResult<_>>()?;
         Ok(Self { layers, driver: ds.driver.name().to_string(), style_table: table })
     }
 
@@ -120,6 +151,14 @@ impl PyVectorDataset {
         };
         let borrowed = layer.borrow(py);
         apply(&borrowed.inner)
+    }
+
+    /// The layer of a dataset of one, to be used where it is rather than copied.
+    pub(crate) fn sole_layer(&self, py: Python<'_>) -> Option<Py<PyLayer>> {
+        match self.layers.as_slice() {
+            [layer] => Some(layer.clone_ref(py)),
+            _ => None,
+        }
     }
 
     /// The name of the driver that read the dataset.
@@ -300,10 +339,26 @@ impl PyLayer {
         SpatialRef::from_layer(&self.inner).to_wkt()
     }
 
-    /// The geometry type, such as `"Polygon"`, `"MultiLineString Z"`, `"Unknown"` or `"None"`.
+    /// The geometry type, such as `"Polygon"`, `"MultiLineString Z"`, `"Point M"`, `"Point ZM"`,
+    /// `"Unknown"` or `"None"`.
     #[getter]
     fn geometry_type(&self) -> String {
         terrio::vector::geometry_type_name(&self.inner)
+    }
+
+    /// The fields that hold lists, as a dict of field name to OGR list type: `"IntegerList"`,
+    /// `"Integer64List"`, `"RealList"` or `"StringList"`, with a subtype in parentheses
+    /// (`"IntegerList(Boolean)"`, `"RealList(Float32)"`). Their values are JSON arrays of that
+    /// type (`"Json"` fields). Lists are typed as GDAL types them when the layer is read from
+    /// GeoJSON, GeoJSON text sequences, TopoJSON, GML, GeoParquet, OGC API Features or through
+    /// GDAL; other `"Json"` fields are not listed.
+    #[getter]
+    fn list_types<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, t) in list_type_names(&self.inner, &self.list_types) {
+            d.set_item(name, t)?;
+        }
+        Ok(d)
     }
 
     /// The attribute fields, as a dict of field name to type name (`"Integer"`, `"Float"`,
@@ -344,7 +399,7 @@ impl PyLayer {
     /// Returns:
     ///     dict: The FeatureCollection.
     fn to_geojson<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let text = wbvector::geojson::to_string(self.resolved().as_ref());
+        let text = terrio::vector::to_geojson_string(self.resolved().as_ref());
         py.import("json")?.call_method1("loads", (text,))
     }
 
@@ -364,7 +419,7 @@ impl PyLayer {
             .features
             .iter()
             .map(|f| match &f.geometry {
-                Some(g) => PyBytes::new(py, &g.to_wkb()).into_any(),
+                Some(g) => PyBytes::new(py, &terrio::vector::to_wkb(g)).into_any(),
                 None => py.None().into_bound(py),
             })
             .collect();
@@ -492,7 +547,11 @@ impl PyLayer {
     fn to_crs(&self, py: Python<'_>, crs: &str) -> PyResult<Self> {
         let dst = SpatialRef::parse_literal(crs).py()?;
         let inner = &self.inner;
-        Ok(Self { inner: py.detach_result(|| terrio::vector::reproject_layer(inner, &dst)).py()?, style_table: self.style_table.clone() })
+        Ok(Self {
+            inner: py.detach_result(|| terrio::vector::reproject_layer(inner, &dst)).py()?,
+            style_table: self.style_table.clone(),
+            list_types: self.list_types.clone(),
+        })
     }
 
     /// Creates a layer from GeoJSON.
@@ -523,11 +582,22 @@ impl PyLayer {
     ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
     ///     kmz_resources: KMZ output: files packed into the archive, such as icon images, by the
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
+    ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
+    ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
+    ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
+    ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX`,
+    ///         `COVERING_BBOX_NAME` or `USE_PARQUET_GEO_TYPES`
+    ///         (`ZSTD` in every build; levels outside -7 to 4 are written at the nearest of them
+    ///         without the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
+    ///         tile `MAXZOOM`. A name no writer of the output takes raises
+    ///         `InvalidArgumentError` (outputs other than XLSX and vector tiles take
+    ///         the CSV and GeoJSON names, each for its own format).
     ///     style_table: KML and KMZ output: shared styles, by id, as OGR style strings, for the
     ///         features whose `OGR_STYLE` is `@id`. By default, the table of the dataset the layer
     ///         came from; other formats get each feature's style.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (path, driver=None, *, kmz_resources=None, style_table=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None))]
+    #[pyo3(signature = (path, driver=None, *, kmz_resources=None, style_table=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]
     fn write(
         &self,
         py: Python<'_>,
@@ -540,8 +610,9 @@ impl PyLayer {
         cityjson_version: Option<&str>,
         citygml_version: Option<&str>,
         citygml_lod0_surface: Option<&str>,
+        options: Option<std::collections::BTreeMap<String, String>>,
     ) -> PyResult<()> {
-        let mut options = crate::ops::vector_write_options(driver)?;
+        let mut options = crate::ops::layer_write_options(driver, path, options)?;
         options.preserve_declared_geometry_type = preserve_declared_geometry_type;
         options.preserve_fid = preserve_fid;
         options.cityjson_version = crate::ops::parse_cityjson_version(cityjson_version)?;
@@ -564,6 +635,17 @@ impl PyLayer {
     ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
     ///     kmz_resources: KMZ output: files packed into the archive, such as icon images, by the
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
+    ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
+    ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
+    ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
+    ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX`,
+    ///         `COVERING_BBOX_NAME` or `USE_PARQUET_GEO_TYPES`
+    ///         (`ZSTD` in every build; levels outside -7 to 4 are written at the nearest of them
+    ///         without the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
+    ///         tile `MAXZOOM`. A name no writer of the output takes raises
+    ///         `InvalidArgumentError` (outputs other than XLSX and vector tiles take
+    ///         the CSV and GeoJSON names, each for its own format).
     ///
     /// Returns:
     ///     bytes: The file's contents. Shapefiles require a `.shp.zip` filename and
@@ -575,7 +657,7 @@ impl PyLayer {
     ///     are not guaranteed. Use filesystem writing to retain the schema. Native MapInfo
     ///     output requires `.mif.zip` or `.tab.zip`; bare `.mif` and `.tab` are refused.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (filename="layer.geojson", driver=None, *, kmz_resources=None, style_table=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None))]
+    #[pyo3(signature = (filename="layer.geojson", driver=None, *, kmz_resources=None, style_table=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]
     fn to_bytes<'py>(
         &self,
         py: Python<'py>,
@@ -588,8 +670,9 @@ impl PyLayer {
         cityjson_version: Option<&str>,
         citygml_version: Option<&str>,
         citygml_lod0_surface: Option<&str>,
+        options: Option<std::collections::BTreeMap<String, String>>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let mut options = crate::ops::vector_write_options(driver)?;
+        let mut options = crate::ops::layer_write_options(driver, filename, options)?;
         options.preserve_declared_geometry_type = preserve_declared_geometry_type;
         options.preserve_fid = preserve_fid;
         options.cityjson_version = crate::ops::parse_cityjson_version(cityjson_version)?;
@@ -628,6 +711,21 @@ impl PyVectorDataset {
     #[getter]
     fn style_table(&self) -> Vec<(String, String)> {
         self.style_table.as_ref().clone()
+    }
+
+    /// The fields that hold lists, by layer name, then field name, as each layer's `list_types`
+    /// gives them: `{"roads": {"lanes": "IntegerList"}}`. Layers without one are left out.
+    #[getter]
+    fn list_types<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for layer in &self.layers {
+            let layer = layer.borrow(py);
+            let names = list_type_names(&layer.inner, &layer.list_types);
+            if !names.is_empty() {
+                d.set_item(&layer.inner.name, PyDict::from_sequence(&PyList::new(py, names)?.into_any())?)?;
+            }
+        }
+        Ok(d)
     }
 
     fn __len__(&self) -> usize {
@@ -670,8 +768,19 @@ impl PyVectorDataset {
     ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
     ///     kmz_resources: KMZ output: files packed into the archive, such as icon images, by the
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
+    ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
+    ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` or `COMPOUND_CURVE`,
+    ///         GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`,
+    ///         `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX`,
+    ///         `COVERING_BBOX_NAME` or `USE_PARQUET_GEO_TYPES`
+    ///         (`ZSTD` in every build; levels outside -7 to 4 are written at the nearest of them
+    ///         without the `libzstd` feature), FlatGeobuf `SPATIAL_INDEX`, `TITLE` or `DESCRIPTION`, or vector
+    ///         tile `MAXZOOM`. A name no writer of the output takes raises
+    ///         `InvalidArgumentError` (outputs other than XLSX and vector tiles take
+    ///         the CSV and GeoJSON names, each for its own format).
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (path, driver=None, *, kmz_resources=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None))]
+    #[pyo3(signature = (path, driver=None, *, kmz_resources=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]
     fn write(
         &self,
         py: Python<'_>,
@@ -683,8 +792,9 @@ impl PyVectorDataset {
         cityjson_version: Option<&str>,
         citygml_version: Option<&str>,
         citygml_lod0_surface: Option<&str>,
+        options: Option<std::collections::BTreeMap<String, String>>,
     ) -> PyResult<()> {
-        let mut options = crate::ops::vector_write_options(driver)?;
+        let mut options = crate::ops::layer_write_options(driver, path, options)?;
         options.preserve_declared_geometry_type = preserve_declared_geometry_type;
         options.preserve_fid = preserve_fid;
         options.cityjson_version = crate::ops::parse_cityjson_version(cityjson_version)?;

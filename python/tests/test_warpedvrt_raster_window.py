@@ -555,19 +555,23 @@ def cpus():
 # A WarpedVRT read (of argv[1], with the resampling argv[2]) while another Python thread counts;
 # then, for as long, that thread counting while this one hashes without the GIL (hashlib releases
 # it for large inputs), so that in both a thread other than the counting one keeps a CPU busy.
-# Prints both rates, in a fresh interpreter.
+# The counting thread also notes the time every 256 counts. Prints both rates and the longest
+# stretch of the read in which the count did not advance, in a fresh interpreter.
 COUNTING = """
 import hashlib, json, sys, threading, time
 import terrio.rio
 from terrio.rio.enums import Resampling
 from terrio.rio.vrt import WarpedVRT
 
-count, stop, started = [0], threading.Event(), threading.Event()
+STAMP = 256
+count, stamps, stop, started = [0], [], threading.Event(), threading.Event()
 
 def counting():
     started.set()
     while not stop.is_set():
         count[0] += 1
+        if count[0] % STAMP == 0:
+            stamps.append(time.perf_counter())
 
 payload = bytes(1 << 22)
 with terrio.rio.open(sys.argv[1]) as src:
@@ -580,16 +584,18 @@ with terrio.rio.open(sys.argv[1]) as src:
             started.wait()
             first, start = count[0], time.perf_counter()
             vrt.read(1)
-            read, took = count[0], time.perf_counter() - start
-            start = time.perf_counter()
-            while time.perf_counter() - start < took:
+            read, end = count[0], time.perf_counter()
+            took = end - start
+            while time.perf_counter() - end < took:
                 hashlib.sha256(payload).digest()
-            hashed, spent = count[0], time.perf_counter() - start
+            hashed, spent = count[0], time.perf_counter() - end
         finally:
             stop.set()
             thread.join()
+times = [start] + [t for t in stamps if start < t < end] + [end]
+stall = max(b - a for a, b in zip(times, times[1:]))
 print(json.dumps({"read": took, "during": (read - first) / took,
-                  "alone": (hashed - read) / spent, "paths": paths}))
+                  "alone": (hashed - read) / spent, "stall": stall, "paths": paths}))
 """
 
 
@@ -604,6 +610,12 @@ def test_the_counting_interpreter_ends_when_its_read_fails(tmp_path):
 # The shortest read whose counting rates the GIL test compares, in seconds: 20 of the GIL's
 # 5 ms switch intervals (`sys.getswitchinterval()`), so that each rate spans many of them.
 MIN_READ = 0.1
+# How many times the GIL test reads until both of its bounds hold. A shared CI runner can slow the
+# count during one read alone: a macOS runner measured 0.487 of the hashing rate while the longest
+# stop was 0.8% of the read. A step that holds the GIL stops the count for a quarter of the read
+# or more, so it fails the stall bound on every attempt (and is expected to miss the rate bound,
+# measured at about a third). Every attempt must also read for at least `MIN_READ`.
+ATTEMPTS = 3
 
 
 @pytest.mark.skipif(cpus() < 2, reason="the warp and the counting thread need a CPU each")
@@ -616,19 +628,48 @@ def test_a_warped_vrt_lets_other_threads_run_while_it_warps(tmp_path, method, co
     # thread of the warp's pool: with cubic resampling from uncompressed tiles the warp takes most
     # of the read, with nearest from DEFLATE tiles reading the window does. Meanwhile another
     # Python thread counts, then counts for as long while the reading thread hashes without the
-    # GIL: with the GIL released while the window is read and warped, it counts about as fast
-    # during the read as during the hashing, and at least half as fast; held through either step,
-    # a third as fast or less. Both rates come from one process, one after the other, each with
-    # one other thread busy, so a busy machine slows both alike. The raster is 2048 x 2048, or
-    # 4096 x 4096 where the smaller one reads in under `MIN_READ`; a read shorter still is too
-    # short to compare the rates, and the test is skipped.
+    # GIL. With the GIL released while the source window is chosen, read and warped, the count
+    # never stands still for more than milliseconds (the GIL's switch interval, the scheduler);
+    # a step that holds the GIL stops it for as long as the step lasts, so it must not stand
+    # still for an eighth of the read. Measured on two CPUs, the longest stop was 1.4% of the
+    # read with the GIL released, and a quarter or more with it held through either step. The
+    # count also runs at least half as fast during the read as during the hashing (about as
+    # fast when released, a third as fast with the warp holding the GIL); the rates come from
+    # one process, one after the other, each with one other thread busy, so a busy machine
+    # slows both alike, but they alone miss a held window read, which slows the count less.
+    # The raster is 2048 x 2048, or 4096 x 4096 where the smaller one reads in under `MIN_READ`;
+    # a read shorter still is too short to compare the rates, and the test is skipped.
+    env = {**os.environ, "RAYON_NUM_THREADS": "1"}
     for n in (2048, 4096):
         data = (np.arange(n * n, dtype="uint32") % 997).astype("float32").reshape(1, n, n)
         path = write(tmp_path / f"{n}.tif", data, compress=compress)
-        out = run(COUNTING, path, method, env={**os.environ, "RAYON_NUM_THREADS": "1"})
+        out = run(COUNTING, path, method, env=env)
         if out["read"] >= MIN_READ:
             break
     else:
         pytest.skip(f"a read of {n} x {n} took {out['read']:.3f} s, too short to compare rates")
-    assert out["during"] > out["alone"] / 2, out
+
+    def holds(out):
+        """Whether one measurement is long enough and meets both GIL bounds.
+
+        Args:
+            out: The counting interpreter's measurement.
+
+        Returns:
+            True when the read lasted `MIN_READ` or longer, the count never stood still for an
+            eighth of it, and the count ran at least half as fast as while hashing.
+        """
+        return (
+            out["read"] >= MIN_READ
+            and out["stall"] < out["read"] / 8
+            and out["during"] > out["alone"] / 2
+        )
+
+    tries = [out]
+    while len(tries) < ATTEMPTS and not holds(out):
+        out = run(COUNTING, path, method, env=env)
+        tries.append(out)
+    assert out["read"] >= MIN_READ, tries
+    assert out["stall"] < out["read"] / 8, tries
+    assert out["during"] > out["alone"] / 2, tries
     assert out["paths"] and all(out["paths"]), out

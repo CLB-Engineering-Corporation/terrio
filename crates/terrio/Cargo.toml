@@ -23,13 +23,16 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-terrio-crs = { workspace = true, features = ["wbprojection-fallback"] }
-wbraster.workspace = true
-wbvector.workspace = true
-wbprojection.workspace = true
-geo.workspace = true
-rstar.workspace = true
-spade.workspace = true
+terrio-crs.workspace = true
+# Additional projection methods, GDAL-style WKT and CF grid mappings from CRS parameters, and
+# loose EPSG identification (`crs-fallback`).
+wbprojection = { workspace = true, optional = true }
+# Vector geometry operations: topology, clipping, coverage cleaning/simplification,
+# hulls, layer algebra, topology-preserving simplification, vector gridding, spatial SQL,
+# and fractional zonal statistics (`vector-ops`).
+geo = { workspace = true, optional = true }
+rstar = { workspace = true, optional = true }
+spade = { workspace = true, optional = true }
 thiserror.workspace = true
 serde.workspace = true
 shlex.workspace = true
@@ -48,6 +51,7 @@ arrow-buffer = { workspace = true, optional = true }
 arrow-select = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 quick-xml.workspace = true
+memchr.workspace = true
 encoding_rs.workspace = true
 half.workspace = true
 flate2.workspace = true
@@ -57,6 +61,8 @@ fdeflate.workspace = true
 weezl.workspace = true
 png.workspace = true
 lz4_flex = { workspace = true, optional = true }
+pco = { workspace = true, optional = true }
+bytemuck.workspace = true
 zrip.workspace = true
 netcdf-reader = { workspace = true, optional = true }
 hdf5-reader = { workspace = true, optional = true }
@@ -65,15 +71,14 @@ jpeg-decoder.workspace = true
 laz = { workspace = true, optional = true }
 e57 = { workspace = true, optional = true }
 delaunator = { workspace = true, optional = true }
-jpeg-encoder.workspace = true
-image-webp.workspace = true
-webp-rust.workspace = true
+# WebP: the WebP driver, WebP tiles of GeoPackage, MBTiles and PMTiles, and WebP GeoTIFF chunks.
+image-webp = { workspace = true, optional = true }
+webp-rust = { workspace = true, optional = true }
 # JPEG 2000, in WebAssembly builds too (see `drivers::jp2` for the allocator it links against).
 openjp2 = { workspace = true, optional = true }
 lerc-reader = { workspace = true, optional = true }
 lerc-core = { workspace = true, optional = true }
 lerc-writer = { workspace = true, optional = true }
-zune-jpegxl.workspace = true
 zune-core.workspace = true
 jxl-oxide = { workspace = true, optional = true }
 # Data parallelism: natively, and in WebAssembly built with threads (`atomics`), where the host
@@ -97,17 +102,17 @@ ndarray = { workspace = true, optional = true }
 
 # Every driver is on by default (`drivers` and `remote`). Zstandard is pure Rust (`zrip`); the
 # zstd C library is opt-in (`libzstd-*`). A build with `default-features = false` keeps the core:
-# GeoTIFF and COG (deflate, LZW, PackBits, ZSTD, WebP, JPEG, JPEG XL), the raw and ASCII rasters
-# (AAIGrid, EHdr, ENVI, ERS, HFA, RST, SAGA, GSBG, XYZ...), PNG, JPEG, VRT, GeoJSON, Shapefile,
-# KML/KMZ, GML, GPX, CSV, MapInfo, the CRS engine and the operations, without C (Zstandard with
-# `zrip`). `default-features = false, features = ["drivers"]` is every driver without remote
-# inputs. Disabled drivers stay in the API (`RasterDriver`, `VectorDriver`) and fail with "built
-# without the `...` feature".
+# GeoTIFF and COG (deflate, LZW, PackBits, ZSTD, JPEG), the raw and ASCII rasters (AAIGrid, EHdr,
+# ENVI, ERS, HFA, RST, SAGA, GSBG, XYZ...), PNG, JPEG, VRT, GeoJSON, Shapefile, KML/KMZ, GML, GPX,
+# CSV, MapInfo, the CRS engine and the raster operations (planar vector geometry operations require
+# `vector-ops`), without C (Zstandard with `zrip`). `default-features = false, features =
+# ["drivers"]` is every driver without remote inputs. Disabled drivers stay in the API
+# (`RasterDriver`, `VectorDriver`) and fail with "built without the `...` feature".
 [features]
 default = ["drivers", "remote"]
 ## Every format driver: the default features but `remote`, so pure Rust (no C compiler needed)
 ## natively as in WebAssembly.
-drivers = ["cad", "geotiff", "parquet", "avif", "netcdf-hdf5", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "xlsx", "filegdb"]
+drivers = ["cad", "geotiff", "parquet", "avif", "netcdf-hdf5", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "crs-fallback", "vector-ops", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx", "filegdb"]
 ## GeoTIFF and COG reading and writing. Always built (it is the core): the feature exists so that
 ## `features = ["geotiff"]` states what a build needs.
 geotiff = []
@@ -131,13 +136,16 @@ ring-fallback = ["remote", "rustls/ring"]
 ## AVIF tiles of PMTiles and MBTiles archives.
 avif = ["tiles", "dep:rusty_av1d"]
 ## NetCDF, HDF5 and HDF-EOS reading, netCDF writing.
-netcdf-hdf5 = ["dep:netcdf-reader", "dep:hdf5-reader"]
+netcdf-hdf5 = ["dep:netcdf-reader", "dep:hdf5-reader", "dep:rust-hdf5"]
 ## HEC-RAS geometry (`.g##.hdf`) and plan (`.p##.hdf`) HDF files as vector layers (read only),
 ## through the ras-commander-fast-hdf engine and its Arrow layers. With `parquet` too, the
 ## direct HEC-RAS HDF to archive GeoParquet path (`hecras::archive`).
 ## Needs `netcdf-hdf5`: HEC-RAS files stay readable as HDF5 rasters, and in-memory opens find
 ## the root `File Type` with terrio's HDF5 reader.
 hecras = ["netcdf-hdf5", "dep:ras-commander-fast-hdf", "ras-commander-fast-hdf/arrow", "dep:arrow-array", "dep:arrow-schema"]
+## Hyperspectral sensor I/O (EMIT, PACE, NEON, PRISMA, Tanager, AVIRIS, EnMAP, DESIS, Wyvern),
+## GLT orthorectification, wavelength selection and spectral extraction.
+hyperspectral = ["netcdf-hdf5"]
 ## XLSX and XLSM workbooks as vector layers (pure Rust).
 xlsx = []
 ## Esri File Geodatabases (`.gdb` directories), in pure Rust: the read-only `OpenFileGDB` vector
@@ -158,12 +166,27 @@ grib = ["dep:rust-aec"]
 lerc = ["dep:lerc-reader", "dep:lerc-core", "dep:lerc-writer"]
 ## JPEG XL-compressed GeoTIFFs, read with jxl-oxide (writing them needs no feature).
 jxl = ["dep:jxl-oxide"]
+## WebP: the WebP raster driver, WebP tiles of GeoPackage, MBTiles, PMTiles and tile folders, and
+## WebP-compressed GeoTIFF chunks (read and written), with image-webp and webp-rust.
+webp = ["dep:image-webp", "dep:webp-rust", "tiff/webp"]
+## The CRS fallback, wbprojection: projection methods terrio-crs does not implement, GDAL-style
+## WKT and netCDF CF grid mappings built from a CRS's parameters, and loose EPSG identification
+## of WKT and PROJ strings. Without it, terrio-crs's EPSG registry alone: the stored WKT is
+## written, and netCDF files carry CRSs other than rotated poles as WKT (`crs_wkt`,
+## `spatial_ref`), without CF grid-mapping parameters.
+crs-fallback = ["dep:wbprojection", "terrio-crs/wbprojection-fallback"]
+## Planar vector geometry operations, through geo, rstar and spade: topology (buffer,
+## overlay, dissolve, validity, repair, clean), polygon clipping, layer algebra, coverage
+## validation, cleaning and simplification, convex and concave hulls, topology-preserving
+## simplification, point gridding, spatial SQL (`ST_Area`, `ST_Centroid`, `ST_Intersects`,
+## `ST_Buffer`), and fractional zonal statistics.
+vector-ops = ["dep:geo", "dep:rstar", "dep:spade"]
 ## Point clouds: LAS, LAZ, COPC, EPT, E57, PLY (the `pointcloud` module).
 pointcloud = ["dep:laz", "dep:e57", "dep:delaunator"]
 ## Raster and vector tiles: MBTiles, PMTiles and MVT (the `tiles` module).
 tiles = ["sqlite"]
 ## Zarr v2 and v3.
-zarr = ["dep:lz4_flex"]
+zarr = ["dep:lz4_flex", "dep:pco"]
 ## GeoPackage (vector and raster tiles), SQLite/SpatiaLite and the SQLite store of MBTiles.
 sqlite = ["dep:memmap2"]
 ## Zstandard of GeoTIFF/COG chunks (ZSTD and LERC_ZSTD writing, ZSTD reading) with the zstd C
@@ -182,8 +205,9 @@ libzstd-ept = ["dep:zstd"]
 ## build.
 libzstd-geoparquet = ["dep:zstd"]
 ## Every Zstandard path above with the zstd C library: `libzstd-geotiff`, `libzstd-ept` and
-## `libzstd-geoparquet` (upstream's `libzstd`).
-libzstd = ["libzstd-geotiff", "libzstd-ept", "libzstd-geoparquet"]
+## `libzstd-geoparquet`, plus GeoParquet's `COMPRESSION=ZSTD` through parquet's codec (upstream's
+## `libzstd`).
+libzstd = ["libzstd-geotiff", "libzstd-ept", "libzstd-geoparquet", "parquet?/zstd"]
 ## Open any format GDAL reads, through the same data model, when terrio has no driver for it.
 gdal = ["dep:gdal", "dep:gdal-sys", "dep:chrono"]
 ## Raster pixels as `ndarray` arrays without copying them: borrowed and mutable views, owned
@@ -193,6 +217,7 @@ gdal = ["dep:gdal", "dep:gdal-sys", "dep:chrono"]
 ndarray = ["dep:ndarray"]
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+rust-hdf5 = { workspace = true, optional = true }
 # Memory-mapped reads of SQLite files (`sqlite`) and OSM PBF files (`osm`).
 memmap2 = { workspace = true, optional = true }
 # The `libzstd-*` features' zstd C library, natively (in WebAssembly, `zrip` whatever the features).
@@ -217,18 +242,24 @@ tempfile.workspace = true
 rustls-graviola = { workspace = true, optional = true }
 
 # Elsewhere (no release is built for these), HTTPS with `ring`, which needs a C compiler.
+# `ureq` already inherits `rustls-no-provider` and `rustls-webpki-roots` from the workspace;
+# do not enable ureq's `rustls` feature here, which pulls in `aws-lc-rs`/`aws-lc-sys` (CMake).
 [target.'cfg(all(not(target_family = "wasm"), not(any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
-ureq = { workspace = true, optional = true, features = ["rustls"] }
 rustls = { workspace = true, optional = true, features = ["ring"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+# The exchange of two file names, without `unsafe`.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    # The memory the process can use (`usable_memory`): physical memory and job object limits.
     "Win32_System_JobObjects",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -237,11 +268,13 @@ windows-sys = { workspace = true, features = [
 same-file.workspace = true
 
 [dev-dependencies]
+jpeg-encoder.workspace = true
 tempfile.workspace = true
 webpki-root-certs.workspace = true
 
+# Windows tests create a job object for memory limits and mark large test files sparse on NTFS.
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { workspace = true, features = ["Win32_Security"] }
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_Ioctl", "Win32_System_SystemServices"] }
 
 # The bounded-memory test of compressed XLSX workbooks maps its input.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
@@ -252,6 +285,10 @@ gungraun.workspace = true
 [[bench]]
 name = "instructions"
 harness = false
+
+[[example]]
+name = "geometry_probe"
+required-features = ["vector-ops"]
 
 [[example]]
 name = "xlsx_workbook"
@@ -280,6 +317,11 @@ required-features = ["filegdb"]
 [[example]]
 name = "sample_columns"
 required-features = ["parquet"]
+# The `rust` tool of scripts/perf_matrix.py: its reads through the Rust API (GeoTIFF, Zarr and GeoParquet).
+[[example]]
+name = "perf_matrix_reader"
+required-features = ["parquet"]
+test = true
 
 # Integration tests. Most are modules of one binary (tests/merged/main.rs). A file that sets driver
 # allow-lists, environment variables, configuration or CRS settings, reads process-wide counters,
@@ -288,6 +330,16 @@ required-features = ["parquet"]
 [[test]]
 name = "merged"
 path = "tests/merged/main.rs"
+
+[[test]]
+name = "vector_open_filters"
+path = "tests/vector_open_filters.rs"
+required-features = ["flatgeobuf", "sqlite"]
+
+[[test]]
+name = "flatgeobuf_remote_open_vector"
+path = "tests/flatgeobuf_remote_open_vector.rs"
+required-features = ["flatgeobuf"]
 
 [[test]]
 name = "allowed_drivers_option"
@@ -332,6 +384,10 @@ path = "tests/declared_size.rs"
 [[test]]
 name = "ehdr_overviews"
 path = "tests/ehdr_overviews.rs"
+
+[[test]]
+name = "hfa_lazy_overviews"
+path = "tests/hfa_lazy_overviews.rs"
 
 [[test]]
 name = "entry_allow_list"
@@ -411,6 +467,14 @@ name = "hgt_allow_list"
 path = "tests/hgt_allow_list.rs"
 
 [[test]]
+name = "warp_band_info"
+path = "tests/warp_band_info.rs"
+
+[[test]]
+name = "lazy_assign"
+path = "tests/lazy_assign.rs"
+
+[[test]]
 name = "lazy_reads"
 path = "tests/lazy_reads.rs"
 
@@ -455,6 +519,14 @@ name = "remote_zarr"
 path = "tests/remote_zarr.rs"
 
 [[test]]
+name = "remote_zarr_inflight"
+path = "tests/remote_zarr_inflight.rs"
+
+[[test]]
+name = "shapefile_remote"
+path = "tests/shapefile_remote.rs"
+
+[[test]]
 name = "shapefile_archive"
 path = "tests/shapefile_archive.rs"
 
@@ -479,12 +551,34 @@ name = "tiles"
 path = "tests/tiles.rs"
 
 [[test]]
+name = "vector_cursor_limits"
+path = "tests/vector_cursor_limits.rs"
+required-features = ["flatgeobuf"]
+
+[[test]]
+name = "vector_cursor_reference"
+path = "tests/vector_cursor_reference.rs"
+required-features = ["flatgeobuf", "sqlite"]
+
+[[test]]
 name = "vector_stream_ranges"
 path = "tests/vector_stream_ranges.rs"
 
 [[test]]
 name = "wfs_service"
 path = "tests/wfs_service.rs"
+
+[[test]]
+name = "whole_read_memory"
+path = "tests/whole_read_memory.rs"
+
+[[test]]
+name = "lazy_png_jpeg_memory"
+path = "tests/lazy_png_jpeg_memory.rs"
+
+[[test]]
+name = "lazy_png_jpeg_cwd"
+path = "tests/lazy_png_jpeg_cwd.rs"
 
 [[test]]
 name = "zarr_input_limits"
@@ -498,3 +592,13 @@ path = "tests/zonal_scoped_options.rs"
 name = "lzw_write_reuse"
 path = "tests/lzw_write_reuse.rs"
 required-features = ["geotiff"]
+
+[[test]]
+name = "netcdf_incremental"
+path = "tests/netcdf_incremental.rs"
+required-features = ["netcdf-hdf5"]
+
+[[test]]
+name = "netcdf_hdf5_windows"
+path = "tests/netcdf_hdf5_windows.rs"
+required-features = ["netcdf-hdf5"]

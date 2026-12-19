@@ -3,19 +3,21 @@
 
 mod analysis;
 mod arrow;
+mod cancel;
 #[cfg(not(target_os = "emscripten"))]
 mod cli;
 mod cog_writer;
 mod config;
 mod dataset_files;
 mod focal;
+mod geometry;
 mod geoparquet;
 mod gpkg_maintenance;
+mod gpkg_tables;
 mod grid;
 #[cfg(feature = "hecras")]
 mod hecras;
-#[cfg(target_os = "linux")]
-mod hugepage_alloc;
+mod hyperspectral;
 mod inspection;
 mod manage;
 mod multidim;
@@ -40,9 +42,15 @@ mod vector;
 mod vector_dataset;
 mod vector_geom;
 mod vsi;
+mod zarr_writer;
 
 use pyo3::prelude::*;
 use pyo3::types::PyType;
+
+/// Large buffers backed by transparent huge pages: see [`terrio::HugePageAllocator`].
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: terrio::HugePageAllocator = terrio::HugePageAllocator;
 
 /// Remove URL credentials from user-facing diagnostics without changing I/O locations.
 #[pyfunction]
@@ -56,10 +64,10 @@ pub(crate) fn to_py(e: terrio::Error) -> PyErr {
         terrio::Error::Io(io) if io.get_ref().is_some_and(|inner| inner.is::<Panicked>()) => "InternalError",
         terrio::Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => "NotFoundError",
         e if e.is_resource_refusal() => "ResourceLimitError",
-        terrio::Error::Io(_) | terrio::Error::Http(_) => "TerrioIOError",
+        terrio::Error::Io(_) | terrio::Error::Http(_) | terrio::Error::Tls(_) => "TerrioIOError",
         terrio::Error::Crs(_) => "CRSError",
         terrio::Error::InvalidArgument(_) => "InvalidArgumentError",
-        terrio::Error::Unsupported(_) => "UnsupportedError",
+        terrio::Error::Unsupported(_) | terrio::Error::Vector(terrio::vector::GeoError::UnsupportedWkbType(_)) => "UnsupportedError",
         terrio::Error::Raster(_) | terrio::Error::Vector(_) | terrio::Error::InvalidData(_) => "InvalidDataError",
         terrio::Error::Cancelled => "CancelledError",
         _ => "TerrioError",
@@ -197,10 +205,10 @@ fn pass_on(py: Python<'_>, warnings: Vec<String>, logger: &std::sync::Mutex<Opti
     }
 }
 
-/// The bytes of memory the process can use, as GDAL counts them (`CPLGetUsablePhysicalRAM`: the
-/// physical memory, less under a cgroup, job or address-space limit), which reads refuse windows
-/// past, on Linux, Windows and macOS; `None` where it cannot be read. A ceiling from total RAM and
-/// process limits, not the memory free now.
+/// The bytes of memory the process can use, which reads refuse windows past: the physical
+/// memory, less under a cgroup's memory limit or an address-space limit (Linux, as GDAL's
+/// `CPLGetUsablePhysicalRAM` counts them), the innermost job object's memory limits (Windows), or an
+/// address-space limit (macOS); `None` where it cannot be read.
 #[pyfunction]
 fn usable_memory() -> Option<u64> {
     terrio::usable_memory()
@@ -264,7 +272,9 @@ fn _terrio(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<raster::PyRaster>()?;
     m.add_class::<raster::PyGeoTiffWriter>()?;
     m.add_class::<cog_writer::PyCogWriter>()?;
+    m.add_class::<zarr_writer::PyZarrWriter>()?;
     m.add_class::<vector::PyLayer>()?;
+    geometry::register(m)?;
     m.add_function(wrap_pyfunction!(vector::geojson_crs_name, m)?)?;
     m.add_class::<vector::PyVectorDataset>()?;
     m.add_class::<arrow::PyArrowTable>()?;
@@ -274,6 +284,7 @@ fn _terrio(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_set_http_retry_logger, m)?)?;
     m.add_function(wrap_pyfunction!(_set_warp_nodata_logger, m)?)?;
     ops::register(m)?;
+    cancel::register(m)?;
     analysis::register(m)?;
     config::register(m)?;
     manage::register(m)?;
@@ -282,6 +293,8 @@ fn _terrio(m: &Bound<'_, PyModule>) -> PyResult<()> {
     inspection::register(m)?;
     grid::register(m)?;
     gpkg_maintenance::register(m)?;
+    gpkg_tables::register(m)?;
+    hyperspectral::register(m)?;
     multidim::register(m)?;
     terrain::register(m)?;
     tile_index::register(m)?;

@@ -8,10 +8,10 @@ use super::{PansharpenExtent, PansharpenNodata, PansharpenOptions, Plan, Spectra
 use crate::cog::WindowSource;
 use crate::ops::vrt::xml;
 use crate::ops::{Resampling, data_type_name, parse_data_type};
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, RasterDataset, RasterWriteOptions, Result, Window, WindowOptions};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
-use wbraster::raster::RasterData;
 
 #[derive(Debug, Clone)]
 struct Source {
@@ -319,19 +319,33 @@ impl PansharpenVrt {
     /// VRT declares more than `TERRIO_MAX_DECLARED_BYTES` or `TERRIO_MAX_BANDS` allow.
     pub fn into_lazy(self, base: &Path, sources: HashMap<String, LazyRaster>) -> Result<LazyRaster> {
         crate::ops::vrt::validate_supplied_sources(&self.root, &sources)?;
-        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, false)?;
+        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, false, None)?;
         crate::declared::check_lazy(&r)?;
         Ok(r)
     }
     /// Open a trusted description with filesystem and network source resolution enabled.
     pub fn into_lazy_with_files(self, base: &Path, sources: HashMap<String, LazyRaster>) -> Result<LazyRaster> {
-        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, true)?;
+        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, true, None)?;
         crate::declared::check_lazy(&r)?;
         Ok(r)
     }
-    pub(crate) fn into_lazy_reference(self, base: &str, sources: HashMap<String, LazyRaster>, allow_unmapped: bool) -> Result<LazyRaster> {
+    pub(crate) fn into_lazy_reference(
+        self,
+        base: &str,
+        sources: HashMap<String, LazyRaster>,
+        allow_unmapped: bool,
+        eager_budget: Option<crate::declared::EagerBudget>,
+    ) -> Result<LazyRaster> {
         let _depth = OpenDepth::enter()?;
-        let mut cache = Cache { allow_unmapped, base: base.into(), supplied: sources, sources: HashMap::new(), recent: VecDeque::new() };
+        let mut cache = Cache {
+            allow_unmapped,
+            base: base.into(),
+            supplied: sources,
+            sources: HashMap::new(),
+            recent: VecDeque::new(),
+            eager_budget,
+            held: HashMap::new(),
+        };
         let mut headers = Vec::with_capacity(self.spectral.len() + 1);
         headers.push(cache.get(&self.pan)?.header());
         for source in &self.spectral {
@@ -384,10 +398,26 @@ impl PansharpenVrt {
             })
             .collect::<Result<Vec<_>>>()?;
         header.driver = crate::formats::RasterDriver::VRT;
-        if let Some(metadata) = self.root.child("Metadata") {
-            header.raster.metadata =
-                metadata.children.iter().filter_map(|e| e.attr("key").map(|key| (key.to_string(), e.text.clone()))).collect();
-        }
+        header.geotransform_present = Some(self.root.child("GeoTransform").is_some() || headers[0].geotransform_present.unwrap_or(true));
+        // What each output band's element declares, found by its number as for nodata above. Its
+        // `<ColorInterp>` is read as for a plain VRT band (GDAL's name, without case; `Undefined`
+        // when absent, empty or unknown): GDAL does not take it from the spectral source band.
+        let mut domains = Vec::new();
+        header.band_metadata = (0..self.outputs.len())
+            .map(|i| {
+                let element = self
+                    .root
+                    .children
+                    .iter()
+                    .find(|e| e.name == "VRTRasterBand" && e.attr("band").and_then(|v| v.trim().parse::<usize>().ok()) == Some(i + 1));
+                let mut band = element.map(|e| crate::ops::vrt::declared_band_metadata(e, i, &mut domains)).unwrap_or_default();
+                let color_interp = element.and_then(|e| e.child("ColorInterp")).map(|c| crate::geotiff::color_interpretation(&c.text));
+                band.color_interp = Some(color_interp.unwrap_or("Undefined").to_string());
+                band
+            })
+            .collect();
+        header.metadata_domains = domains;
+        crate::ops::vrt::declared_dataset_metadata(&self.root, &mut header);
         Ok(LazyRaster::from_source(header, Box::new(Reader { description: self, layout, headers, cache })))
     }
 }
@@ -398,6 +428,10 @@ struct Cache {
     sources: HashMap<String, LazyRaster>,
     supplied: HashMap<String, LazyRaster>,
     recent: VecDeque<String>,
+    /// Bounds the eager sources `sources` holds together (see [`crate::declared::EagerBudget`]).
+    eager_budget: Option<crate::declared::EagerBudget>,
+    /// What each eager source in `sources` holds of `eager_budget`, released with the source.
+    held: HashMap<String, crate::declared::EagerHold>,
 }
 impl Cache {
     fn get(&mut self, source: &Source) -> Result<&mut LazyRaster> {
@@ -409,13 +443,22 @@ impl Cache {
         }
         let key = crate::ops::vrt::resolve_reference(&self.base, &source.name, source.relative);
         if !self.sources.contains_key(&key) {
-            let raster = crate::open_raster_lazy(&key)?;
+            let has_cached = !self.sources.is_empty();
+            let (raster, hold) = crate::declared::open_source_to_keep(&key, self.eager_budget.as_ref(), has_cached, || {
+                self.sources.clear();
+                self.recent.clear();
+                self.held.clear();
+            })?;
             if self.sources.len() >= 32
                 && let Some(name) = self.recent.pop_front()
             {
                 self.sources.remove(&name);
+                self.held.remove(&name);
             }
             self.sources.insert(key.clone(), raster);
+            if let Some(hold) = hold {
+                self.held.insert(key.clone(), hold);
+            }
         }
         self.recent.retain(|name| name != &key);
         self.recent.push_back(key.clone());
@@ -431,6 +474,10 @@ struct Reader {
 impl WindowSource for Reader {
     fn overviews(&self) -> Vec<(usize, usize)> {
         Vec::new()
+    }
+    /// The VRT's own `<Metadata>` items describe the whole image, as GDAL reports them.
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
     }
     fn block_size(&self) -> Option<(usize, usize)> {
         // XML block sizes are validated hints; request processing uses fixed,
@@ -576,8 +623,8 @@ mod tests {
     use super::*;
     use crate::ops::vrt::VirtualRaster;
     use crate::ops::{Grid, raster_header};
+    use crate::raster::DataType;
     use std::sync::{Arc, Mutex};
-    use wbraster::DataType;
 
     struct Counted {
         requests: Arc<Mutex<Vec<Window>>>,
@@ -711,6 +758,8 @@ mod tests {
                 sources: HashMap::new(),
                 supplied: HashMap::new(),
                 recent: VecDeque::new(),
+                eager_budget: None,
+                held: HashMap::new(),
             },
         };
         assert!(reader.read(0, Window::new(0, 0, usize::MAX, 2), &[]).unwrap_err().to_string().contains("window size overflow"));
@@ -733,6 +782,8 @@ mod tests {
             sources: HashMap::new(),
             supplied: HashMap::from([("uploaded".into(), LazyRaster::from(header(1, 1.)))]),
             recent: VecDeque::new(),
+            eager_budget: None,
+            held: HashMap::new(),
         };
         let sources = (0..33)
             .map(|i| {
@@ -773,6 +824,8 @@ mod tests {
             sources: HashMap::new(),
             supplied: HashMap::new(),
             recent: VecDeque::new(),
+            eager_budget: None,
+            held: HashMap::new(),
         };
         assert_eq!(cache.get(&Source { name: name.clone(), relative: false, band: 1 }).unwrap().width(), 1);
         assert_eq!(cache.get(&Source { name, relative: true, band: 1 }).unwrap().width(), 2);

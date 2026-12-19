@@ -1,7 +1,7 @@
 //! Numeric snapshots through the existing format writers.
 use super::*;
 
-fn valid_fill(value: &Value, dtype: DataType) -> bool {
+pub(super) fn valid_fill(value: &Value, dtype: DataType) -> bool {
     if matches!(dtype, DataType::F32 | DataType::F64) {
         if matches!(value.as_str(), Some("NaN" | "Infinity" | "-Infinity")) {
             return true;
@@ -49,6 +49,78 @@ pub(super) fn validate_options(options: &NetcdfWriteOptions) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn validate_attribute(attrs: &Value, name: &str, dtype: DataType) -> Result<()> {
+    let value = attrs.get(name).ok_or_else(|| bad(format!("missing attribute '{name}'")))?;
+    let valid = match value {
+        Value::Array(values) => values.iter().all(|v| valid_fill(v, dtype)),
+        v => valid_fill(v, dtype),
+    };
+    if !valid {
+        return Err(bad(format!("attribute '{name}' is not representable in its declared type")));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_fill_type(array_type: DataType, fill_type: DataType) -> Result<()> {
+    if array_type != fill_type {
+        return Err(bad("_FillValue attribute type must match its array data type"));
+    }
+    Ok(())
+}
+
+/// Reconciles model auxiliary coordinates with CF metadata without rebinding scoped names.
+/// Dimension indexing variables are implicit; legacy attribute-only associations stay intact.
+pub(crate) fn coordinate_attribute(info: &ArrayInfo, names: &std::collections::HashSet<String>) -> Result<Option<String>> {
+    use std::collections::BTreeSet;
+    let indexes: BTreeSet<_> = info.dimensions.iter().filter_map(|d| d.indexing_variable.as_deref()).collect();
+    let mut model = BTreeSet::new();
+    for name in &info.coordinates {
+        let path = coordinate_reference_path(info, name, names)
+            .ok_or_else(|| bad(format!("array '{}' has an unresolved coordinate '{name}'", info.path)))?;
+        if !indexes.contains(path.as_str()) {
+            model.insert(path);
+        }
+    }
+    let Some(explicit) = info.attributes.get("coordinates") else {
+        if model.is_empty() {
+            return Ok(None);
+        }
+        let references = model
+            .into_iter()
+            .map(|path| {
+                // Prefer local names for readers such as GDAL that do not discover
+                // absolute CF references, unless group shadowing would rebind one.
+                let name = path.rsplit('/').next().unwrap_or_default();
+                let reference = if coordinate_reference_path(info, name, names).as_ref() == Some(&path) { name.to_owned() } else { path };
+                if reference.chars().any(char::is_whitespace) {
+                    return Err(bad(format!("array '{}' has a coordinate reference containing whitespace: '{reference}'", info.path)));
+                }
+                Ok(reference)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(Some(references.join(" ")));
+    };
+    if model.is_empty() {
+        return Ok(explicit.as_str().map(str::to_owned));
+    }
+    let raw = explicit.as_str().ok_or_else(|| bad(format!("array '{}' coordinates attribute must be text", info.path)))?;
+    // Tokens that resolve to no array in this dataset are kept verbatim: a read-back file can
+    // carry references to variables the reader skipped or that were already dangling in the
+    // source, and they cannot rebind to another array because the output has the same names.
+    let mut declared = BTreeSet::new();
+    for name in raw.split_whitespace() {
+        if let Some(path) = coordinate_reference_path(info, name, names)
+            && !indexes.contains(path.as_str())
+        {
+            declared.insert(path);
+        }
+    }
+    if declared != model {
+        return Err(bad(format!("array '{}' coordinates attribute conflicts with its declared auxiliary coordinates", info.path)));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
 pub(super) fn validate(dataset: &Dataset) -> Result<()> {
     fn valid(path: &str) -> bool {
         path == "/"
@@ -64,6 +136,12 @@ pub(super) fn validate(dataset: &Dataset) -> Result<()> {
             return Err(bad("group paths must be unique absolute names without empty, . or .. components"));
         }
         for a in &g.arrays {
+            if a.info.chunks.as_ref().is_some_and(|c| c.len() != a.info.dimensions.len() || c.contains(&0)) {
+                return Err(bad(format!("array '{}' chunks must give one positive size per dimension", a.info.path)));
+            }
+            // An imported `_FillValue` may be stored with another type than its variable, which
+            // netCDF-C permits. Exports write it in the array's type, so only its value must be
+            // representable there. Declared schemas still require matching types.
             if let Some(fill) = a.info.attributes.get("_FillValue")
                 && !valid_fill(fill, a.info.data_type)
             {
@@ -101,7 +179,73 @@ pub(super) fn validate(dataset: &Dataset) -> Result<()> {
         }
         Ok(())
     }
-    dimensions(&dataset.root, &mut std::collections::HashMap::new())
+    dimensions(&dataset.root, &mut std::collections::HashMap::new())?;
+    let names = dataset.root.array_paths_recursive().into_iter().map(str::to_owned).collect();
+    for array in dataset.root.arrays_recursive() {
+        coordinate_attribute(&array.info, &names)?;
+    }
+    Ok(())
+}
+
+/// A neighboring staging directory is owner-restricted on Unix; the file keeps its creation mode.
+#[cfg(all(feature = "netcdf-hdf5", not(target_family = "wasm")))]
+pub(super) struct StagedNetcdf {
+    pub file: tempfile::NamedTempFile,
+    #[cfg(unix)]
+    final_permissions: std::fs::Permissions,
+    _directory: tempfile::TempDir,
+}
+#[cfg(all(feature = "netcdf-hdf5", not(target_family = "wasm")))]
+impl StagedNetcdf {
+    pub fn new(parent: &std::path::Path) -> Result<Self> {
+        let mut directory_builder = tempfile::Builder::new();
+        directory_builder.prefix(".terrio-nc-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            directory_builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = directory_builder.tempdir_in(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A umask may remove owner write/search too. Only restore owner access
+            // to this private directory, preserving inherited bits such as setgid.
+            let mut permissions = directory.path().metadata()?.permissions();
+            permissions.set_mode(permissions.mode() | 0o700);
+            std::fs::set_permissions(directory.path(), permissions)?;
+        }
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Apply the caller's umask at creation, as for an ordinary output file.
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let file = builder.tempfile_in(directory.path())?;
+        #[cfg(unix)]
+        let final_permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = file.as_file().metadata()?.permissions();
+            // The backend reopens this path. Temporarily restore only owner access
+            // inside the private directory, then publish with the original filtered mode.
+            file.as_file().set_permissions(std::fs::Permissions::from_mode(permissions.mode() | 0o600))?;
+            permissions
+        };
+        Ok(Self {
+            file,
+            #[cfg(unix)]
+            final_permissions,
+            _directory: directory,
+        })
+    }
+    pub fn persist(self, destination: &std::path::Path) -> Result<()> {
+        #[cfg(unix)]
+        self.file.as_file().set_permissions(self.final_permissions)?;
+        self.file.persist_noclobber(destination).map_err(|e| e.error)?;
+        Ok(())
+    }
 }
 
 /// Keep inferred chunk buffers below 8 MiB regardless of array rank.
@@ -115,13 +259,23 @@ pub(crate) fn default_chunks(shape: &[usize], dtype: DataType) -> Vec<usize> {
     chunks
 }
 pub(super) fn write(dataset: &Dataset, destination: &str) -> Result<()> {
-    write_with_options(dataset, destination, &NetcdfWriteOptions::default())
+    write_impl(dataset, destination, None)
 }
+/// The fork's snapshot writer with explicit options (`Dataset::write_netcdf`). A `.nc` output is
+/// always encoded by the buffered `hdf5_write` encoder, never by the streaming
+/// [`NetcdfWriter`](super::NetcdfWriter), so its bytes stay those of earlier fork releases: a
+/// consumer (fim-stage-axis) compares its own writer's output with them byte for byte.
 pub(super) fn write_with_options(dataset: &Dataset, destination: &str, options: &NetcdfWriteOptions) -> Result<()> {
+    write_impl(dataset, destination, Some(options))
+}
+fn write_impl(dataset: &Dataset, destination: &str, options: Option<&NetcdfWriteOptions>) -> Result<()> {
+    crate::dataset::ensure_local_output(destination)?;
     validate(dataset)?;
-    validate_options(options)?;
+    if let Some(options) = options {
+        validate_options(options)?;
+    }
     if destination.to_ascii_lowercase().ends_with(".zarr") {
-        if options.deflate.is_some() {
+        if options.is_some_and(|o| o.deflate.is_some()) {
             return Err(bad("NetCDF deflate options require a .nc destination"));
         }
         #[cfg(feature = "zarr")]
@@ -143,15 +297,22 @@ pub(super) fn write_with_options(dataset: &Dataset, destination: &str, options: 
         if std::path::Path::new(destination).exists() {
             return Err(bad("destination already exists"));
         }
-        let bytes = netcdf_bytes(dataset, options)?;
+        #[cfg(not(target_family = "wasm"))]
+        if options.is_none() && super::netcdf_writer::can_stream(dataset) {
+            return super::netcdf_writer::snapshot(dataset, destination);
+        }
+        let bytes = match options {
+            Some(options) => fork_netcdf_bytes(dataset, options)?,
+            None => netcdf_bytes(dataset, &NetcdfWriteOptions::default())?,
+        };
         #[cfg(not(target_family = "wasm"))]
         {
             use std::io::Write;
             let path = std::path::Path::new(destination);
             let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-            temporary.write_all(&bytes)?;
-            temporary.persist_noclobber(path).map_err(|e| e.error)?;
+            let mut temporary = StagedNetcdf::new(parent)?;
+            temporary.file.write_all(&bytes)?;
+            temporary.persist(path)?;
         }
         #[cfg(target_family = "wasm")]
         {
@@ -204,7 +365,21 @@ pub(crate) fn sample(value: &Value, t: DataType) -> Vec<u8> {
     }
 }
 #[cfg(feature = "netcdf-hdf5")]
-pub(super) fn netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> Result<Vec<u8>> {
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(super) fn netcdf_metadata(dataset: &Dataset) -> Result<crate::drivers::hdf5_write::File> {
+    netcdf_metadata_with_options(dataset, &NetcdfWriteOptions::default(), false)
+}
+/// The snapshot's HDF5 objects without payloads; `options.deflate` compresses chunked arrays.
+/// `fork_bytes` keeps the attributes of the fork's options snapshots
+/// ([`Dataset::write_netcdf`], [`Dataset::to_netcdf_bytes_with_options`]) as earlier fork
+/// releases wrote them: no `coordinates` attribute is synthesized or moved from the model's
+/// auxiliary coordinates, so those files stay byte-identical (fim-stage-axis compares them).
+#[cfg(feature = "netcdf-hdf5")]
+fn netcdf_metadata_with_options(
+    dataset: &Dataset,
+    options: &NetcdfWriteOptions,
+    fork_bytes: bool,
+) -> Result<crate::drivers::hdf5_write::File> {
     use crate::drivers::hdf5_write::{self, Attr, H5Type, Values};
     use std::collections::BTreeMap;
     fn dtype(t: DataType) -> H5Type {
@@ -375,6 +550,7 @@ pub(super) fn netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> R
             .collect()
     }
     let arrays = dataset.root.arrays_recursive();
+    let names = dataset.root.array_paths_recursive().into_iter().map(str::to_owned).collect();
     let mut dimensions = Vec::new();
     fn dims(group: &Group, out: &mut Vec<Dimension>) {
         for d in &group.dimensions {
@@ -408,6 +584,10 @@ pub(super) fn netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> R
     for array in &arrays {
         let shape = array.shape();
         let mut attributes = attrs(&array.info.attributes, &array.attribute_types, &mut committed);
+        if !fork_bytes && let Some(coordinates) = coordinate_attribute(&array.info, &names)? {
+            attributes.retain(|a| a.name != "coordinates");
+            attributes.push(Attr::text("coordinates", &coordinates));
+        }
         let fill = sample(&array.info.attributes["_FillValue"], array.info.data_type);
         if array.info.attributes.get("_FillValue").is_some() {
             attributes.retain(|a| a.name != "_FillValue");
@@ -432,7 +612,7 @@ pub(super) fn netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> R
             shape: (!shape.is_empty()).then(|| shape.iter().map(|&n| n as u64).collect()),
             max_shape: unlimited
                 .then(|| array.info.dimensions.iter().map(|d| if d.unlimited { u64::MAX } else { d.size as u64 }).collect()),
-            data: array.read()?.bytes,
+            data: Vec::new(),
             fill,
             storage: hdf5_write::Storage {
                 deflate: chunks.as_ref().and(options.deflate),
@@ -465,7 +645,7 @@ pub(super) fn netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> R
                     dtype: H5Type::Int { size: 4, signed: true },
                     shape: Some(vec![d.size as u64]),
                     max_shape: d.unlimited.then_some(vec![u64::MAX]),
-                    data: vec![0; d.size.checked_mul(4).ok_or_else(|| bad("dimension scale byte length overflows"))?],
+                    data: Vec::new(),
                     fill: vec![0; 4],
                     storage: hdf5_write::Storage { chunks: d.unlimited.then_some(vec![d.size.clamp(1, 256) as u64]), deflate: None },
                     attrs: vec![scale_text("NAME", &format!("This is a netCDF dimension but not a netCDF variable. {}", d.size))],
@@ -540,7 +720,37 @@ pub(super) fn netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> R
     if let Some((name, _)) = file.datatypes.iter().find(|(_, t)| !hdf5_write::datatype_fits(t)) {
         return Err(bad(format!("compound type {name} is too large for a netCDF-4 object header (64 KiB)")));
     }
-    Ok(hdf5_write::encode(&file))
+    Ok(file)
+}
+
+#[cfg(feature = "netcdf-hdf5")]
+pub(super) fn netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> Result<Vec<u8>> {
+    netcdf_bytes_with(dataset, options, false)
+}
+/// The bytes of the fork's options snapshots, kept byte-stable (see [`netcdf_metadata_with_options`]).
+#[cfg(feature = "netcdf-hdf5")]
+pub(super) fn fork_netcdf_bytes(dataset: &Dataset, options: &NetcdfWriteOptions) -> Result<Vec<u8>> {
+    netcdf_bytes_with(dataset, options, true)
+}
+#[cfg(feature = "netcdf-hdf5")]
+fn netcdf_bytes_with(dataset: &Dataset, options: &NetcdfWriteOptions, fork_bytes: bool) -> Result<Vec<u8>> {
+    let mut file = netcdf_metadata_with_options(dataset, options, fork_bytes)?;
+    let arrays = dataset.root.arrays_recursive();
+    for (i, item) in file.datasets.iter_mut().enumerate() {
+        item.data = if let Some(array) = arrays.get(i) {
+            array.read()?.bytes
+        } else {
+            vec![
+                0;
+                item.shape
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .try_fold(4usize, |n, &s| n.checked_mul(s as usize).ok_or_else(|| bad("dimension scale byte length overflows")))?
+            ]
+        };
+    }
+    Ok(crate::drivers::hdf5_write::encode(&file))
 }
 
 #[cfg(all(test, any(feature = "netcdf-hdf5", feature = "zarr")))]

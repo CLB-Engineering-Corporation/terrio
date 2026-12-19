@@ -8,6 +8,9 @@
 //! Reading behaves like GDAL's CSV driver opened with `AUTODETECT_TYPE=YES` and the
 //! `X_POSSIBLE_NAMES` / `Y_POSSIBLE_NAMES` / `GEOM_POSSIBLE_NAMES` open options set to common
 //! names. Writing follows GDAL's `GEOMETRY=AS_WKT` (the default) or `GEOMETRY=AS_XY`.
+//! `GEOMETRY=AS_EWKT`, a terrio extension that GDAL's CSV driver does not have, writes the WKT
+//! column as PostGIS EWKT (`SRID=2180;POLYGON ((...))`) with the EPSG code of the layer CRS, and
+//! reading a WKT column whose geometries all carry one `SRID=n;` prefix gives the layer EPSG:n.
 //! Repeated headers are given distinct case-sensitive names with `_2`, `_3`, ... suffixes.
 //! On collision, generated geometry columns use reserved `__terrio_*` headers, recognized only
 //! as a leading geometry block under default inference. Ordinary suffixed attributes keep their
@@ -15,9 +18,9 @@
 
 use super::unique_column_names;
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, Result};
 use std::collections::HashSet;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// How [`CsvOptions`] writes geometries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -27,6 +30,12 @@ pub enum CsvGeometry {
     AsWkt,
     /// `X`, `Y` (and `Z`) first columns, for point layers (GDAL's `GEOMETRY=AS_XY`).
     AsXy,
+    /// A first `WKT` column with each geometry as PostGIS extended WKT, `SRID=<EPSG code>;` and
+    /// the WKT, so that the CRS survives a PostgreSQL `COPY` into a geometry column. The layer
+    /// CRS must have an EPSG code. A terrio extension: GDAL's CSV driver has no
+    /// `GEOMETRY=AS_EWKT` (its layer creation option list in GDAL 3.13.0's `ogrcsvdriver.cpp`
+    /// offers `AS_WKT`, `AS_XYZ`, `AS_XY` and `AS_YX`).
+    AsEwkt,
     /// No geometry columns.
     None,
 }
@@ -80,7 +89,8 @@ impl CsvOptions {
     /// Sets an option by its GDAL name: the open options `X_POSSIBLE_NAMES`, `Y_POSSIBLE_NAMES`,
     /// `Z_POSSIBLE_NAMES`, `GEOM_POSSIBLE_NAMES` (comma-separated), `AUTODETECT_TYPE`,
     /// `KEEP_GEOM_COLUMNS` (YES/NO) and `SEPARATOR` (COMMA, SEMICOLON, TAB, PIPE or a character),
-    /// and the creation option `GEOMETRY` (AS_WKT, AS_XY, NONE). Returns `false` for other names.
+    /// and the creation option `GEOMETRY` (AS_WKT, AS_XY, NONE, and terrio's AS_EWKT). Returns
+    /// `false` for other names.
     pub fn set(&mut self, key: &str, value: &str) -> Result<bool> {
         let list = || value.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
         let yes = || matches!(value.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1");
@@ -106,13 +116,31 @@ impl CsvOptions {
                 self.geometry = match value.to_ascii_uppercase().as_str() {
                     "AS_WKT" => CsvGeometry::AsWkt,
                     "AS_XY" => CsvGeometry::AsXy,
+                    "AS_EWKT" => CsvGeometry::AsEwkt,
                     "NONE" => CsvGeometry::None,
-                    _ => return Err(Error::InvalidArgument(format!("unknown CSV GEOMETRY '{value}' (AS_WKT, AS_XY, NONE)"))),
+                    _ => return Err(Error::InvalidArgument(format!("unknown CSV GEOMETRY '{value}' (AS_WKT, AS_XY, AS_EWKT, NONE)"))),
                 }
             }
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// Sets a layer creation option by its GDAL name: `GEOMETRY` and `SEPARATOR`, which the
+    /// writer uses. Returns `false` for other names, the open-only options of
+    /// [`set`](Self::set) among them.
+    ///
+    /// ```
+    /// let mut options = terrio::CsvOptions::default();
+    /// assert!(options.set_creation("SEPARATOR", "SEMICOLON")?);
+    /// assert!(!options.set_creation("X_POSSIBLE_NAMES", "lon")?);
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
+    pub fn set_creation(&mut self, key: &str, value: &str) -> Result<bool> {
+        if !matches!(key.to_ascii_uppercase().as_str(), "GEOMETRY" | "SEPARATOR") {
+            return Ok(false);
+        }
+        self.set(key, value)
     }
 }
 
@@ -204,7 +232,7 @@ pub fn parse(text: &str, name: &str, options: &CsvOptions) -> Result<Layer> {
     let mut layer = decoder.layer.clone();
     let mut rows = Records::new(text.as_bytes(), sep);
     rows.next_record()?;
-    let mut fid = 0;
+    let mut fid = 1;
     while let Some(r) = rows.next_record()? {
         if let Some(f) = decoder.feature(fid, &r) {
             layer.push(f);
@@ -214,8 +242,14 @@ pub fn parse(text: &str, name: &str, options: &CsvOptions) -> Result<Layer> {
     Ok(layer)
 }
 
+/// The records the first pass hands to the threads at a time, or as many as hold this many bytes
+/// (rows with large geometries), whichever comes first.
+const SCAN_BATCH: usize = 16384;
+const SCAN_BATCH_BYTES: usize = 64 << 20;
+
 /// The rows of a CSV file, read as a stream: a first pass infers the field types, geometry
-/// columns and CRS (as [`parse`] does over the whole text), the second decodes the rows.
+/// columns and CRS (as [`parse`] does over the whole text; the threads each scan a share of the
+/// records read, and the shares are merged in order), the second decodes the rows.
 pub(crate) struct CsvStream {
     /// The layer, without its features.
     pub layer: Layer,
@@ -225,6 +259,12 @@ pub(crate) struct CsvStream {
 }
 
 impl CsvStream {
+    /// Whether any row has a geometry, or the file has coordinate columns: a CSV without either has
+    /// no geometry field.
+    pub(crate) fn has_geometry_field(&self) -> bool {
+        self.decoder.has_geometry || self.layer.geom_type.is_some()
+    }
+
     /// Opens a CSV file, scanning it once.
     pub(crate) fn open(path: &str, options: &CsvOptions) -> Result<Self> {
         let options = file_options(path, options);
@@ -252,16 +292,29 @@ impl CsvStream {
         let header_bytes = header;
         // Decoded once the encoding is known.
         scan.start(&header_bytes.iter().map(|f| String::from_utf8_lossy(f).into_owned()).collect::<Vec<_>>(), &options);
-        while let Some(r) = rows.next_record()? {
-            utf8 &= r.iter().all(|f| std::str::from_utf8(f).is_ok());
-            scan.add(&r);
+        let mut batch = Vec::with_capacity(SCAN_BATCH);
+        let mut batch_bytes = 0;
+        loop {
+            let next = rows.next_record()?;
+            let done = next.is_none();
+            batch_bytes += next.iter().flatten().map(Vec::len).sum::<usize>();
+            batch.extend(next);
+            if batch.len() == SCAN_BATCH || batch_bytes >= SCAN_BATCH_BYTES || done {
+                utf8 &= scan.add_batch(&batch);
+                batch.clear();
+                batch_bytes = 0;
+            }
+            if done {
+                break;
+            }
         }
         let header: Vec<String> = header_bytes.iter().map(|f| decode_field(f, utf8)).collect();
         let decoder = scan.finish(header, name, &options, utf8);
         let mut layer = decoder.layer.clone();
         // As GDAL's CSV driver, the CRS of a `.prj` file next to it (which GDAL writes with
-        // CREATE_CSVT=YES), for a layer with geometries.
-        if options.crs.is_none() && decoder.has_geometry {
+        // CREATE_CSVT=YES), for a layer with geometries. EWKT SRIDs take precedence: they are
+        // stored with the rows themselves, and different ones leave the CRS unset.
+        if options.crs.is_none() && decoder.has_geometry && !decoder.srids_decide_crs {
             let prj = std::path::Path::new(path).with_extension("prj");
             if let Some(crs) = std::fs::read(&prj).ok().and_then(|b| SpatialRef::parse_literal(String::from_utf8_lossy(&b).trim()).ok()) {
                 crs.apply_to_layer(&mut layer);
@@ -269,7 +322,7 @@ impl CsvStream {
         }
         let mut rows = Records::new(open()?, sep);
         rows.next_record()?;
-        Ok(Self { layer, decoder, rows, fid: 0 })
+        Ok(Self { layer, decoder, rows, fid: 1 })
     }
 
     /// The features of the next `max` rows at most; `None` at the end.
@@ -336,6 +389,36 @@ impl TypeInference {
         });
     }
 
+    /// Adds the values another `TypeInference` saw: the join of the two, as if its values had been
+    /// added to this one.
+    fn merge(&mut self, other: &Self) {
+        if other.text {
+            self.text = true;
+        }
+        if self.text {
+            return;
+        }
+        self.t = match (self.t, other.t) {
+            (None, t) | (t, None) => t,
+            (Some(a), Some(b)) if a == b => Some(a),
+            (Some(FieldType::Integer), Some(FieldType::Float)) | (Some(FieldType::Float), Some(FieldType::Integer)) => {
+                Some(FieldType::Float)
+            }
+            (Some(FieldType::Date), Some(FieldType::DateTime)) | (Some(FieldType::DateTime), Some(FieldType::Date)) => {
+                Some(FieldType::DateTime)
+            }
+            _ => {
+                self.text = true;
+                return;
+            }
+        };
+    }
+
+    /// Makes the column text, whatever its other values are.
+    pub(crate) fn set_text(&mut self) {
+        self.text = true;
+    }
+
     /// The type inferred.
     pub(crate) fn field_type(&self) -> FieldType {
         if self.text { FieldType::Text } else { self.t.unwrap_or(FieldType::Text) }
@@ -356,6 +439,101 @@ struct WktCandidate {
     is_wkt: Option<bool>,
     any: bool,
     lonlat: bool,
+    /// The EWKT `SRID=n;` prefixes of its geometries.
+    srid: SridScan,
+}
+
+/// The EWKT SRIDs of a WKT column's geometries, as the scan finds them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SridScan {
+    /// No geometry yet.
+    #[default]
+    Unseen,
+    /// Every geometry is plain WKT (or `SRID=0;`, PostGIS's unknown SRID).
+    Plain,
+    /// Every geometry has this SRID.
+    Same(u32),
+    /// Geometries with different SRIDs, or with and without one.
+    Mixed,
+    /// A geometry whose `SRID=` prefix does not hold a valid SRID.
+    Invalid,
+}
+
+impl SridScan {
+    /// The state after the geometries of `other` followed this one's.
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unseen, o) => o,
+            (s, Self::Unseen) => s,
+            (Self::Invalid, _) | (_, Self::Invalid) => Self::Invalid,
+            (Self::Plain, Self::Plain) => Self::Plain,
+            (Self::Same(a), Self::Same(b)) if a == b => self,
+            _ => Self::Mixed,
+        }
+    }
+
+    /// The state after a geometry with this SRID prefix.
+    fn add(self, prefix: SridPrefix) -> Self {
+        match (self, prefix) {
+            (Self::Invalid, _) | (_, SridPrefix::Malformed) => Self::Invalid,
+            (Self::Unseen | Self::Plain, SridPrefix::Absent) => Self::Plain,
+            (Self::Unseen, SridPrefix::Srid(code)) => Self::Same(code),
+            (Self::Same(a), SridPrefix::Srid(b)) if a == b => self,
+            _ => Self::Mixed,
+        }
+    }
+}
+
+/// What a WKT column's EWKT SRIDs decide about the layer CRS.
+enum SridCrs {
+    /// Nothing: no SRIDs, or one that gives no EPSG CRS. Such an SRID is often a PostGIS custom
+    /// `spatial_ref_sys` entry (a local or legacy code), whose definition only a `.prj` sidecar
+    /// can supply, so the sidecar and, without one, the WGS 84 inference apply as for plain WKT.
+    /// Different or malformed SRIDs are [`SridCrs::Unset`] instead: the rows contradict each
+    /// other or cannot be read, so no CRS describes them all.
+    Undecided,
+    /// No CRS: different SRIDs, or a malformed one.
+    Unset,
+    /// The EPSG CRS of the one SRID.
+    Epsg(SpatialRef),
+}
+
+impl SridCrs {
+    /// Whether the SRIDs decide the CRS, so that neither a `.prj` sidecar nor the WGS 84
+    /// inference applies.
+    fn decides(&self) -> bool {
+        !matches!(self, Self::Undecided)
+    }
+}
+
+/// The EWKT `SRID=n;` prefix of a geometry's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SridPrefix {
+    /// No prefix, or `SRID=0;` (PostGIS's unknown SRID).
+    Absent,
+    /// A nonzero SRID.
+    Srid(u32),
+    /// A prefix without a nonnegative integer SRID that fits a `u32`.
+    Malformed,
+}
+
+/// The EWKT `SRID=n;` prefix of `text`.
+fn ewkt_prefix_srid(text: &str) -> SridPrefix {
+    let code = match super::wkt::split_srid_prefix(text) {
+        None => return SridPrefix::Absent,
+        Some((code, Some(_))) => code,
+        Some((_, None)) => return SridPrefix::Malformed,
+    };
+    // Digits only, as PostGIS reads the prefix: no sign (`u32` parsing alone takes `+`) and no
+    // whitespace around the code.
+    if code.is_empty() || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return SridPrefix::Malformed;
+    }
+    match code.parse::<u32>() {
+        Ok(0) => SridPrefix::Absent,
+        Ok(code) => SridPrefix::Srid(code),
+        Err(_) => SridPrefix::Malformed,
+    }
 }
 
 /// What a scan of a CSV file's rows finds: the geometry columns, the field types, whether the
@@ -401,7 +579,7 @@ impl CsvScan {
             && options.z_possible_names.is_empty()
             && options.geom_possible_names.is_empty();
         if options.geom_possible_names.is_empty() && header.first().is_some_and(|h| geometry_marker(h, "__terrio_wkt")) {
-            self.wkt = vec![WktCandidate { column: 0, is_wkt: None, any: false, lonlat: true }];
+            self.wkt = vec![WktCandidate { column: 0, is_wkt: None, any: false, lonlat: true, srid: SridScan::Unseen }];
         }
         if default_names && let Some(has_z) = marked_coordinates(header) {
             (self.x_col, self.y_col, self.z_col) = (Some(0), Some(1), has_z.then_some(2));
@@ -412,7 +590,7 @@ impl CsvScan {
                 .iter()
                 .enumerate()
                 .filter(|(_, h)| matches_name(h, &options.geom_possible_names, GEOM_NAMES))
-                .map(|(column, _)| WktCandidate { column, is_wkt: None, any: false, lonlat: true })
+                .map(|(column, _)| WktCandidate { column, is_wkt: None, any: false, lonlat: true, srid: SridScan::Unseen })
                 .collect::<Vec<_>>()
         };
         if !options.geom_possible_names.is_empty() {
@@ -428,6 +606,55 @@ impl CsvScan {
         (self.x_col, self.y_col) = (x_col, y_col);
         if x_col.is_none() && self.wkt.is_empty() {
             self.wkt = wkt_candidates();
+        }
+    }
+
+    /// Adds records in order, spread over the threads: each takes a share, from `self`'s state
+    /// before the batch, and the shares are merged in order. Returns whether every field is UTF-8.
+    fn add_batch(&mut self, records: &[Vec<Vec<u8>>]) -> bool {
+        let size = crate::par::chunk_len(records.len(), 16);
+        let blank = self.blank();
+        let parts = crate::par::map_range_coarse(records.len().div_ceil(size), |i| {
+            let mut part = blank.clone();
+            let share = &records[i * size..records.len().min((i + 1) * size)];
+            let utf8 = share.iter().all(|r| r.iter().all(|f| std::str::from_utf8(f).is_ok()));
+            share.iter().for_each(|r| part.add(r));
+            (part, utf8)
+        });
+        let mut utf8 = true;
+        for (part, ok) in &parts {
+            utf8 &= ok;
+            self.merge(part);
+        }
+        utf8
+    }
+
+    /// This scan's columns, before any row.
+    fn blank(&self) -> Self {
+        let wkt = self.wkt.iter().map(|c| WktCandidate { column: c.column, lonlat: true, ..Default::default() }).collect();
+        Self {
+            x_col: self.x_col,
+            y_col: self.y_col,
+            z_col: self.z_col,
+            wkt,
+            types: vec![TypeInference::default(); self.types.len()],
+            any_xy: false,
+            lonlat_xy: true,
+        }
+    }
+
+    /// Adds what `later`, a scan of rows after this one's, found.
+    fn merge(&mut self, later: &Self) {
+        for (t, o) in self.types.iter_mut().zip(&later.types) {
+            t.merge(o);
+        }
+        self.any_xy |= later.any_xy;
+        self.lonlat_xy &= later.lonlat_xy;
+        for (c, o) in self.wkt.iter_mut().zip(&later.wkt) {
+            c.is_wkt = c.is_wkt.or(o.is_wkt);
+            c.any |= o.any;
+            c.lonlat &= o.lonlat;
+            c.srid = c.srid.merge(o.srid);
         }
     }
 
@@ -458,9 +685,17 @@ impl CsvScan {
             if c.is_wkt.is_none() {
                 c.is_wkt = Some(g.is_some());
             }
-            if let Some(g) = g {
-                c.any = true;
-                c.lonlat &= in_lonlat(&g).unwrap_or(true);
+            let prefix = ewkt_prefix_srid(v);
+            match g {
+                Some(g) => {
+                    c.any = true;
+                    c.lonlat &= in_lonlat(&g).unwrap_or(true);
+                    c.srid = c.srid.add(prefix);
+                }
+                // A cell that does not parse still declares an SRID when it has a prefix; other
+                // text (`n/a`) does not count.
+                None if prefix != SridPrefix::Absent => c.srid = c.srid.add(prefix),
+                None => {}
             }
         }
     }
@@ -495,12 +730,47 @@ impl CsvScan {
             Some(c) => (c.any, c.lonlat),
             None => (false, true),
         };
-        match &options.crs {
-            Some(crs) => crs.apply_to_layer(&mut layer),
-            None if has_geometry && lonlat => layer.set_crs_epsg(Some(4326)),
-            None => {}
+        // EWKT geometries that all carry one SRID give the layer that EPSG CRS (a terrio
+        // extension: GDAL 3.12.1's CSV driver ignores EWKT as invalid WKT).
+        let srid = wkt.map_or(SridScan::Unseen, |c| c.srid);
+        // An explicit CRS comes first: the SRIDs then decide nothing and are not reported. Without
+        // geometries, as for a `.prj` sidecar, they decide nothing either.
+        let srid = if options.crs.is_some() || !has_geometry { SridScan::Unseen } else { srid };
+        let srid_crs = match srid {
+            SridScan::Same(code) => match SpatialRef::from_epsg(code) {
+                Ok(crs) => SridCrs::Epsg(crs),
+                Err(e) => {
+                    crate::warnings::warn(format!(
+                        "CSV: the geometries' SRID {code} gives no EPSG CRS ({e}); the layer CRS is not taken from it (a .prj sidecar or the WGS 84 inference may apply instead)"
+                    ));
+                    SridCrs::Undecided
+                }
+            },
+            SridScan::Mixed => {
+                crate::warnings::warn(
+                    "CSV: the WKT column's geometries have different EWKT SRIDs, or some have none; the layer CRS is not set".into(),
+                );
+                SridCrs::Unset
+            }
+            SridScan::Invalid => {
+                crate::warnings::warn(
+                    "CSV: an EWKT SRID= prefix in the WKT column is not a valid SRID (an integer that fits a u32); the layer CRS is not set"
+                        .into(),
+                );
+                SridCrs::Unset
+            }
+            SridScan::Unseen | SridScan::Plain => SridCrs::Undecided,
+        };
+        // SRIDs that decide leave neither a `.prj` sidecar nor the WGS 84 inference to apply.
+        let srids_decide_crs = srid_crs.decides();
+        match (&options.crs, srid_crs) {
+            (Some(crs), _) => crs.apply_to_layer(&mut layer),
+            (None, SridCrs::Epsg(crs)) => crs.apply_to_layer(&mut layer),
+            (None, SridCrs::Unset) => {}
+            (None, SridCrs::Undecided) if has_geometry && lonlat => layer.set_crs_epsg(Some(4326)),
+            (None, SridCrs::Undecided) => {}
         }
-        RowDecoder { layer, fields, x_col: self.x_col, y_col: self.y_col, z_col: self.z_col, wkt_col, utf8, has_geometry }
+        RowDecoder { layer, fields, x_col: self.x_col, y_col: self.y_col, z_col: self.z_col, wkt_col, utf8, has_geometry, srids_decide_crs }
     }
 }
 
@@ -514,6 +784,9 @@ struct RowDecoder {
     wkt_col: Option<usize>,
     utf8: bool,
     has_geometry: bool,
+    /// Whether the geometries' EWKT SRIDs decide the layer CRS: one SRID sets it, different
+    /// ones leave it unset. A `.prj` sidecar is then not read.
+    srids_decide_crs: bool,
 }
 
 impl RowDecoder {
@@ -581,15 +854,6 @@ impl<R: std::io::Read> Records<R> {
         Ok(!self.eof)
     }
 
-    fn next_byte(&mut self) -> Result<Option<u8>> {
-        if !self.fill()? {
-            return Ok(None);
-        }
-        let b = self.buf[self.pos];
-        self.pos += 1;
-        Ok(Some(b))
-    }
-
     fn peek(&mut self) -> Result<Option<u8>> {
         Ok(if self.fill()? { Some(self.buf[self.pos]) } else { None })
     }
@@ -601,31 +865,66 @@ impl<R: std::io::Read> Records<R> {
         }
         let mut fields = Vec::new();
         let mut field = Vec::new();
+        // Whether `field` holds nothing but whitespace: only then does a quote open a quoted
+        // field (anywhere else in a field it is a literal character).
+        let mut blank = true;
         let mut quoted = false;
-        while let Some(b) = self.next_byte()? {
+        let add = |field: &mut Vec<u8>, blank: &mut bool, bytes: &[u8]| {
+            *blank = *blank && bytes.iter().all(u8::is_ascii_whitespace);
+            field.extend_from_slice(bytes);
+        };
+        // Whole runs of ordinary bytes are copied at a time.
+        loop {
+            if !self.fill()? {
+                break;
+            }
+            let rest = &self.buf[self.pos..self.len];
             if quoted {
-                if b == b'"' {
-                    if self.peek()? == Some(b'"') {
-                        field.push(b'"');
-                        self.pos += 1;
-                    } else {
-                        quoted = false;
-                    }
+                let Some(q) = memchr::memchr(b'"', rest) else {
+                    add(&mut field, &mut blank, rest);
+                    self.pos = self.len;
+                    continue;
+                };
+                add(&mut field, &mut blank, &rest[..q]);
+                self.pos += q + 1;
+                if self.peek()? == Some(b'"') {
+                    add(&mut field, &mut blank, b"\"");
+                    self.pos += 1;
                 } else {
-                    field.push(b);
+                    quoted = false;
                 }
-            } else if b == b'"' && field.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let end = memchr::memchr3(self.sep, b'\n', b'\r', rest).unwrap_or(rest.len());
+            let run = &rest[..end];
+            if blank
+                && let Some(i) = run.iter().position(|b| !b.is_ascii_whitespace())
+                && run[i] == b'"'
+            {
+                field.clear();
+                quoted = true;
+                self.pos += i + 1;
+                continue;
+            }
+            add(&mut field, &mut blank, run);
+            self.pos += end;
+            if end == rest.len() {
+                continue;
+            }
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            if b == b'"' && blank {
+                // A quote separator still opens a quoted field where a quote may.
                 field.clear();
                 quoted = true;
             } else if b == self.sep {
                 fields.push(std::mem::take(&mut field));
-            } else if b == b'\n' || b == b'\r' {
+                blank = true;
+            } else {
                 if b == b'\r' && self.peek()? == Some(b'\n') {
                     self.pos += 1;
                 }
                 break;
-            } else {
-                field.push(b);
             }
         }
         fields.push(field);
@@ -693,6 +992,8 @@ pub fn to_string(layer: &Layer, options: &CsvOptions) -> Result<String> {
 pub(crate) struct CsvEncoder {
     sep: char,
     mode: CsvGeometry,
+    /// The `SRID=n;` prefix of each geometry, for [`CsvGeometry::AsEwkt`].
+    srid_prefix: String,
     has_z: bool,
     header: Vec<String>,
     fields: usize,
@@ -707,11 +1008,13 @@ impl CsvEncoder {
         if mode == CsvGeometry::AsXy && profile.geometry.non_point {
             return Err(Error::InvalidArgument("CSV: writing geometries as X/Y columns needs a point layer".into()));
         }
-        if mode != CsvGeometry::None && !SpatialRef::from_layer(layer).is_unknown() {
+        let srid_prefix = if mode == CsvGeometry::AsEwkt { format!("SRID={};", ewkt_srid(layer)?) } else { String::new() };
+        // EWKT records the CRS as its EPSG code.
+        if !matches!(mode, CsvGeometry::None | CsvGeometry::AsEwkt) && !SpatialRef::from_layer(layer).is_unknown() {
             crate::warnings::warn("CSV does not store this layer's CRS or write a .prj sidecar: supply a matching .prj or use a format that stores CRS definitions".into());
         }
         let mut header: Vec<String> = match mode {
-            CsvGeometry::AsWkt => vec!["WKT".into()],
+            CsvGeometry::AsWkt | CsvGeometry::AsEwkt => vec!["WKT".into()],
             CsvGeometry::AsXy if has_z => vec!["X".into(), "Y".into(), "Z".into()],
             CsvGeometry::AsXy => vec!["X".into(), "Y".into()],
             CsvGeometry::None => vec![],
@@ -719,7 +1022,7 @@ impl CsvEncoder {
         // Geometry inference is case-insensitive, whereas distinct attribute names are not.
         let occupied: HashSet<String> = layer.schema.fields().iter().map(|f| f.name.trim().to_ascii_lowercase()).collect();
         match mode {
-            CsvGeometry::AsWkt
+            CsvGeometry::AsWkt | CsvGeometry::AsEwkt
                 if occupied.contains("wkt")
                     || (X_NAMES.iter().any(|name| occupied.contains(*name)) && Y_NAMES.iter().any(|name| occupied.contains(*name))) =>
             {
@@ -735,7 +1038,7 @@ impl CsvEncoder {
         }
         header.extend(layer.schema.fields().iter().map(|f| f.name.clone()));
         let header = unique_column_names(header);
-        Ok(Self { sep, mode, has_z, header, fields: layer.schema.len() })
+        Ok(Self { sep, mode, srid_prefix, has_z, header, fields: layer.schema.len() })
     }
 
     /// The header line.
@@ -753,6 +1056,10 @@ impl CsvEncoder {
             cells.clear();
             match (mode, &f.geometry) {
                 (CsvGeometry::AsWkt, g) => cells.push(g.as_ref().map(super::wkt::format).unwrap_or_default()),
+                // A null geometry stays an empty cell, which `COPY ... CSV` loads as NULL.
+                (CsvGeometry::AsEwkt, g) => {
+                    cells.push(g.as_ref().map(|g| format!("{}{}", self.srid_prefix, super::wkt::format(g))).unwrap_or_default())
+                }
                 (CsvGeometry::AsXy, Some(Geometry::Point(c))) => {
                     cells.push(fmt_f64(c.x));
                     cells.push(fmt_f64(c.y));
@@ -775,6 +1082,23 @@ impl CsvEncoder {
             }
             push_row(out, cells.iter().map(String::as_str), sep);
         }
+    }
+}
+
+/// The SRID that [`CsvGeometry::AsEwkt`] writes: the EPSG code of the layer CRS.
+fn ewkt_srid(layer: &Layer) -> Result<u32> {
+    let crs = SpatialRef::from_layer(layer);
+    if crs.is_unknown() {
+        return Err(Error::InvalidArgument(
+            "CSV GEOMETRY=AS_EWKT needs a layer CRS with an EPSG code, and this layer has no CRS: assign one (CLI: --a-srs) or write GEOMETRY=AS_WKT".into(),
+        ));
+    }
+    match crs.authority() {
+        Some(("EPSG", code)) => Ok(code),
+        _ => Err(Error::InvalidArgument(format!(
+            "CSV GEOMETRY=AS_EWKT needs a layer CRS with an EPSG code, and {} has none: reproject to an EPSG CRS (CLI: --t-srs) or write GEOMETRY=AS_WKT",
+            crs.label()
+        ))),
     }
 }
 
@@ -814,6 +1138,162 @@ mod tests {
         assert!(crate::warnings::take().is_empty());
     }
 
+    /// A layer in EPSG:2180 with a polygon and a null geometry.
+    fn epsg_2180_polygon_layer() -> Layer {
+        let options = CsvOptions { keep_geom_columns: false, ..Default::default() };
+        let mut layer =
+            parse("WKT,id\n\"POLYGON ((500000 300000,500100 300000,500100 300100,500000 300000))\",1\n,2\n", "parcels", &options).unwrap();
+        SpatialRef::from_epsg(2180).unwrap().apply_to_layer(&mut layer);
+        layer
+    }
+
+    #[test]
+    fn ewkt_writes_the_epsg_code_as_srid_without_the_crs_warning() {
+        let layer = epsg_2180_polygon_layer();
+        let options = CsvOptions { geometry: CsvGeometry::AsEwkt, ..Default::default() };
+        crate::warnings::take();
+        let text = to_string(&layer, &options).unwrap();
+        assert!(crate::warnings::take().is_empty());
+        // A null geometry stays an empty cell, which COPY ... CSV loads as NULL.
+        assert_eq!(text, "WKT,id\n\"SRID=2180;POLYGON ((500000 300000,500100 300000,500100 300100,500000 300000))\",1\n,2\n");
+        let back = parse(&text, "parcels", &Default::default()).unwrap();
+        assert!(crate::warnings::take().is_empty());
+        assert_eq!(back.crs_epsg(), Some(2180));
+        assert_eq!(back.features[0].geometry, layer.features[0].geometry);
+        assert_eq!(back.features[1].geometry, None);
+        // AS_WKT keeps warning that the CRS is lost.
+        to_string(&layer, &Default::default()).unwrap();
+        assert_eq!(crate::warnings::take().len(), 1);
+    }
+
+    #[test]
+    fn ewkt_option_parses_and_xlsx_refuses_it() {
+        let mut options = CsvOptions::default();
+        assert!(options.set("geometry", "as_ewkt").unwrap());
+        assert_eq!(options.geometry, CsvGeometry::AsEwkt);
+        let error = options.set("GEOMETRY", "AS_EWKB").unwrap_err().to_string();
+        assert!(error.contains("AS_EWKT"), "{error}");
+        #[cfg(feature = "xlsx")]
+        {
+            let xlsx = crate::XlsxOptions { geometry: CsvGeometry::AsEwkt, ..Default::default() };
+            let mut layer = epsg_2180_polygon_layer();
+            let error = super::super::xlsx::geometry_header(&layer, &xlsx).unwrap_err().to_string();
+            assert!(error.contains("AS_EWKT is a CSV option"), "{error}");
+            // Also when every geometry is null.
+            layer.features.iter_mut().for_each(|f| f.geometry = None);
+            assert!(super::super::xlsx::geometry_header(&layer, &xlsx).is_err());
+        }
+    }
+
+    #[test]
+    fn ewkt_refuses_a_layer_crs_without_an_epsg_code() {
+        let options = CsvOptions { geometry: CsvGeometry::AsEwkt, ..Default::default() };
+        let mut layer = epsg_2180_polygon_layer();
+        layer.set_crs_epsg(None);
+        layer.set_crs_wkt(None);
+        let error = to_string(&layer, &options).unwrap_err().to_string();
+        assert!(error.contains("has no CRS"), "{error}");
+        SpatialRef::parse("+proj=tmerc +lat_0=0 +lon_0=7.3 +k=0.9999 +x_0=400000 +y_0=0 +ellps=GRS80 +units=m +no_defs")
+            .unwrap()
+            .apply_to_layer(&mut layer);
+        let error = to_string(&layer, &options).unwrap_err().to_string();
+        assert!(error.contains("needs a layer CRS with an EPSG code"), "{error}");
+        // A layer without geometries writes no geometry column and needs no CRS.
+        let table = parse("id\n1\n", "table", &Default::default()).unwrap();
+        assert_eq!(to_string(&table, &options).unwrap(), "id\n1\n");
+    }
+
+    #[test]
+    fn ewkt_srids_set_the_layer_crs_only_when_they_agree() {
+        // The SRID takes precedence over the longitude/latitude inference of WGS 84.
+        let l = parse("WKT,id\nSRID=4258;POINT (19 52),1\nsrid=4258;POINT (20 51),2\n", "t", &Default::default()).unwrap();
+        assert_eq!(l.crs_epsg(), Some(4258));
+        assert_eq!(l.features[1].geometry, Some(Geometry::point(20., 51.)));
+        // SRID=0 is PostGIS's unknown SRID: plain WKT.
+        let l = parse("WKT\nSRID=0;POINT (19 52)\n", "t", &Default::default()).unwrap();
+        assert_eq!(l.crs_epsg(), Some(4326));
+        crate::warnings::take();
+        for mixed in [
+            "WKT\nSRID=2180;POINT (1 2)\nSRID=4326;POLYGON ((1 2\n",
+            "WKT\nSRID=2180;POINT (1 2)\nSRID=2177;POINT (1 2)\n",
+            "WKT\nSRID=2180;POINT (1 2)\nPOINT (1 2)\n",
+        ] {
+            let l = parse(mixed, "t", &Default::default()).unwrap();
+            assert_eq!(l.crs_epsg(), None, "{mixed}");
+            assert_eq!(l.features.len(), 2);
+            let warnings = crate::warnings::take();
+            assert!(warnings.len() == 1 && warnings[0].contains("different EWKT SRIDs"), "{warnings:?}");
+        }
+        // SRID prefixes without geometries give no CRS.
+        for text in ["WKT\nSRID=2180;\n", "__terrio_wkt\nSRID=2180;\n"] {
+            assert_eq!(parse(text, "t", &Default::default()).unwrap().crs_epsg(), None, "{text}");
+        }
+        crate::warnings::take();
+        // Other text that does not parse leaves one SRID deciding.
+        assert_eq!(parse("WKT\nSRID=2180;POINT (1 2)\nn/a\n", "t", &Default::default()).unwrap().crs_epsg(), Some(2180));
+        assert!(crate::warnings::take().is_empty());
+        // An unknown code falls back to the inference without an SRID.
+        let l = parse("WKT\nSRID=999999;POINT (1 2)\n", "t", &Default::default()).unwrap();
+        assert_eq!(l.crs_epsg(), Some(4326));
+        assert!(crate::warnings::take()[0].contains("gives no EPSG CRS"));
+        // A malformed prefix declares an SRID it does not give: no CRS, with a warning.
+        for malformed in [
+            "WKT\nSRID=2180.0;POINT (1 2)\n",
+            "WKT\nSRID=abc;POINT (1 2)\n",
+            "WKT\nSRID=+2180;POINT (1 2)\n",
+            "WKT\nSRID= 2180;POINT (1 2)\n",
+            "WKT\nSRID=99999999999;POINT (1 2)\n",
+            // The second row does not parse, but its prefix still declares a bad SRID.
+            "WKT\nSRID=2180;POINT (1 2)\nSRID=abcPOINT (3 4)\n",
+        ] {
+            let l = parse(malformed, "t", &Default::default()).unwrap();
+            assert_eq!(l.crs_epsg(), None, "{malformed}");
+            assert!(l.features[0].geometry.is_some(), "{malformed}");
+            assert!(crate::warnings::take().iter().any(|w| w.contains("not a valid SRID")), "{malformed}");
+        }
+        // An explicit CRS takes precedence, and the SRIDs are then not reported.
+        let options = CsvOptions { crs: Some(SpatialRef::from_epsg(2177).unwrap()), ..Default::default() };
+        crate::warnings::take();
+        for text in [
+            "WKT\nSRID=2180;POINT (1 2)\n",
+            "WKT\nSRID=2180;POINT (1 2)\nSRID=2177;POINT (1 2)\n",
+            "WKT\nSRID=abc;POINT (1 2)\n",
+            "WKT\nSRID=999999;POINT (1 2)\n",
+        ] {
+            assert_eq!(parse(text, "t", &options).unwrap().crs_epsg(), Some(2177), "{text}");
+            assert!(crate::warnings::take().is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn ewkt_srid_takes_precedence_over_a_prj_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("parcels.csv");
+        std::fs::write(&csv, "WKT,id\nSRID=2180;POINT (500000 300000),1\n").unwrap();
+        std::fs::write(dir.path().join("parcels.prj"), SpatialRef::from_epsg(32633).unwrap().to_wkt().unwrap()).unwrap();
+        let read_file = |text: &str| {
+            std::fs::write(&csv, text).unwrap();
+            read(csv.to_str().unwrap(), &CsvOptions::default()).unwrap().crs_epsg()
+        };
+        assert_eq!(read(csv.to_str().unwrap(), &CsvOptions::default()).unwrap().crs_epsg(), Some(2180));
+        // Different SRIDs leave the CRS unset rather than taking the sidecar's.
+        std::fs::write(&csv, "WKT,id\nSRID=2180;POINT (500000 300000),1\nSRID=4326;POINT (10 46),2\n").unwrap();
+        crate::warnings::take();
+        assert_eq!(read(csv.to_str().unwrap(), &CsvOptions::default()).unwrap().crs_epsg(), None);
+        assert!(crate::warnings::take().iter().any(|w| w.contains("different EWKT SRIDs")));
+        // So do a mix of prefixed and plain WKT, and a malformed prefix.
+        for text in
+            ["WKT,id\nSRID=2180;POINT (500000 300000),1\nPOINT (500000 300000),2\n", "WKT,id\nSRID=2180.0;POINT (500000 300000),1\n"]
+        {
+            assert_eq!(read_file(text), None, "{text}");
+            assert!(!crate::warnings::take().is_empty(), "{text}");
+        }
+        // An unknown SRID is ignored, so the sidecar applies as without one.
+        std::fs::write(&csv, "WKT,id\nSRID=999999;POINT (500000 300000),1\n").unwrap();
+        assert_eq!(read(csv.to_str().unwrap(), &CsvOptions::default()).unwrap().crs_epsg(), Some(32633));
+        crate::warnings::take();
+    }
+
     #[test]
     fn reads_long_multibyte_text() {
         // Byte 10 of this name falls inside a character; the date check must not slice there (#159).
@@ -843,6 +1323,22 @@ mod tests {
         assert_eq!(l.features[0].geometry, Some(Geometry::point(-122.5, 45.25)));
         assert_eq!(l.features[0].attributes[3], FieldValue::Text("A, quoted".into()));
         assert_eq!(l.features[1].attributes[3], FieldValue::Text("say \"hi\"".into()));
+    }
+
+    /// GDAL 3.12 numbers data records from one, including across stream batches.
+    #[test]
+    fn feature_ids_start_after_the_header() {
+        let text = "name,WKT\none,POINT (1 2)\ntwo,POINT (3 4)\n";
+        let options = CsvOptions::default();
+        let layer = parse(text, "points", &options).unwrap();
+        assert_eq!(layer.features.iter().map(|f| f.fid).collect::<Vec<_>>(), [1, 2]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.csv");
+        std::fs::write(&path, text).unwrap();
+        let mut stream = CsvStream::open(path.to_str().unwrap(), &options).unwrap();
+        assert_eq!(stream.next_rows(1).unwrap().unwrap()[0].fid, 1);
+        assert_eq!(stream.next_rows(1).unwrap().unwrap()[0].fid, 2);
     }
 
     #[test]
@@ -911,5 +1407,176 @@ mod tests {
         // Without geometries, no CRS.
         std::fs::write(&csv, "id\n1\n").unwrap();
         assert_eq!(read(path, &CsvOptions::default()).unwrap().crs_epsg(), None);
+    }
+
+    /// The records of `data`, one byte at a time: the reference of [`Records::next_record`].
+    fn records_by_byte(data: &[u8], sep: u8) -> Vec<Vec<Vec<u8>>> {
+        let (mut i, mut records) = (0, Vec::new());
+        while i < data.len() {
+            let (mut fields, mut field, mut quoted) = (Vec::new(), Vec::new(), false);
+            while i < data.len() {
+                let b = data[i];
+                i += 1;
+                if quoted {
+                    if b != b'"' {
+                        field.push(b);
+                    } else if data.get(i) == Some(&b'"') {
+                        field.push(b'"');
+                        i += 1;
+                    } else {
+                        quoted = false;
+                    }
+                } else if b == b'"' && field.iter().all(u8::is_ascii_whitespace) {
+                    field.clear();
+                    quoted = true;
+                } else if b == sep {
+                    fields.push(std::mem::take(&mut field));
+                } else if b == b'\n' || b == b'\r' {
+                    if b == b'\r' && data.get(i) == Some(&b'\n') {
+                        i += 1;
+                    }
+                    break;
+                } else {
+                    field.push(b);
+                }
+            }
+            fields.push(field);
+            records.push(fields);
+        }
+        records
+    }
+
+    /// Records are cut as a byte-by-byte reading cuts them, whatever the buffer's size.
+    #[test]
+    fn records_match_a_byte_by_byte_reading() {
+        let alphabet = *b"ab ,;\t\"\"\n\r\n\xc3\xa9";
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for round in 0..4000 {
+            let len = round % 48;
+            let data: Vec<u8> = (0..len)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    alphabet[(seed >> 33) as usize % alphabet.len()]
+                })
+                .collect();
+            for sep in *b",\t\n\r\"" {
+                let expected = records_by_byte(&data, sep);
+                for buffer in [1, 2, 3, 5, 64] {
+                    let mut rows = Records::new(&data[..], sep);
+                    rows.buf = vec![0; buffer];
+                    let mut got = Vec::new();
+                    while let Some(r) = rows.next_record().unwrap() {
+                        got.push(r);
+                    }
+                    assert_eq!(got, expected, "{:?}, separator {:?}, buffer {buffer}", String::from_utf8_lossy(&data), sep as char);
+                }
+            }
+        }
+    }
+
+    /// Merging the types two parts of a column's values give is adding the values in order.
+    #[test]
+    fn merged_type_inference_is_sequential() {
+        let values = ["", "1", "1.5", "2020-01-01", "2020-01-01 10:00:00", "x"];
+        let mut sequences: Vec<Vec<&str>> = vec![vec![]];
+        for _ in 0..4 {
+            let longer: Vec<_> = sequences.iter().flat_map(|s| values.iter().map(move |v| [s.clone(), vec![*v]].concat())).collect();
+            sequences.extend(longer);
+        }
+        let infer = |values: &[&str]| {
+            let mut t = TypeInference::default();
+            values.iter().for_each(|v| t.add(v));
+            t
+        };
+        for all in &sequences {
+            for cut in 0..=all.len() {
+                let mut merged = infer(&all[..cut]);
+                merged.merge(&infer(&all[cut..]));
+                assert_eq!(merged.field_type(), infer(all).field_type(), "{all:?} cut at {cut}");
+            }
+        }
+    }
+
+    /// Merging the SRIDs two parts of a column's geometries give is adding them in order.
+    #[test]
+    fn merged_srid_scan_is_sequential() {
+        let prefixes = [SridPrefix::Absent, SridPrefix::Srid(4326), SridPrefix::Srid(3857), SridPrefix::Malformed];
+        let mut sequences: Vec<Vec<SridPrefix>> = vec![vec![]];
+        for _ in 0..4 {
+            let longer: Vec<_> = sequences.iter().flat_map(|s| prefixes.iter().map(move |p| [s.clone(), vec![*p]].concat())).collect();
+            sequences.extend(longer);
+        }
+        let scan = |prefixes: &[SridPrefix]| prefixes.iter().fold(SridScan::Unseen, |s, p| s.add(*p));
+        for all in &sequences {
+            for cut in 0..=all.len() {
+                assert_eq!(scan(&all[..cut]).merge(scan(&all[cut..])), scan(all), "{all:?} cut at {cut}");
+            }
+        }
+    }
+
+    /// The first pass hands rows to the threads in batches, but what a row far into the file holds
+    /// still decides the layer: a value that contradicts the type, a coordinate outside longitudes
+    /// and latitudes, a different SRID, a byte that is not UTF-8. The layer is as the whole text
+    /// read in order gives it.
+    #[test]
+    fn a_late_row_decides_the_layer_as_in_a_serial_read() {
+        let rows = 3 * SCAN_BATCH + 5;
+        let dir = tempfile::tempdir().unwrap();
+        let read_file = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let mut stream = CsvStream::open(path.to_str().unwrap(), &CsvOptions::default()).unwrap();
+            let mut layer = stream.layer.clone();
+            while let Some(features) = stream.next_rows(100_000).unwrap() {
+                layer.features.extend(features);
+            }
+            layer
+        };
+        let types = |l: &Layer| l.schema.fields().iter().map(|f| f.field_type).collect::<Vec<_>>();
+        let build = |header: &str, row: &dyn Fn(usize) -> String, last: &str| {
+            let mut text = format!("{header}\n");
+            (0..rows).for_each(|i| text.push_str(&format!("{}\n", row(i))));
+            text.push_str(last);
+            text.push('\n');
+            text
+        };
+        let check = |name: &str, text: &str| {
+            let streamed = read_file(name, text.as_bytes());
+            let serial = parse(text, name, &CsvOptions::default()).unwrap();
+            assert_eq!(
+                streamed.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect::<Vec<_>>(),
+                serial.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect::<Vec<_>>(),
+                "{name}"
+            );
+            assert_eq!(streamed.crs_epsg(), serial.crs_epsg(), "{name}");
+            assert_eq!(format!("{:?}", streamed.features), format!("{:?}", serial.features), "{name}");
+            streamed
+        };
+
+        let text = build("id,when,note", &|i| format!("{i},2024-01-02,n{i}"), "x,2024-01-02 10:00:00,last");
+        let layer = check("late_text.csv", &text);
+        assert_eq!(types(&layer), [FieldType::Text, FieldType::DateTime, FieldType::Text]);
+        assert_eq!(layer.features[0].attributes[0], FieldValue::Text("0".into()));
+
+        let text = build("id,value", &|i| format!("{i},{i}"), "1,2.5");
+        assert_eq!(types(&check("late_real.csv", &text)), [FieldType::Integer, FieldType::Float]);
+
+        let text = build("lon,lat", &|i| format!("{},{}", i % 90, i % 45), "200,10");
+        assert_eq!(check("late_projected.csv", &text).crs_epsg(), None);
+        let text = build("lon,lat", &|i| format!("{},{}", i % 90, i % 45), "90,45");
+        assert_eq!(check("lonlat.csv", &text).crs_epsg(), Some(4326));
+
+        let text = build("WKT,id", &|i| format!("\"POINT ({} {})\",{i}", i % 90, i % 45), "\"POINT (5000 10)\",last");
+        assert_eq!(check("late_wkt.csv", &text).crs_epsg(), None);
+        let text = build("WKT,id", &|i| format!("\"SRID=4326;POINT ({} {})\",{i}", i % 90, i % 45), "\"SRID=3857;POINT (1 2)\",last");
+        assert_eq!(check("late_srid.csv", &text).crs_epsg(), None);
+        let text = build("WKT,id", &|i| format!("\"SRID=4326;POINT ({} {})\",{i}", i % 90, i % 45), "\"SRID=4326;POINT (1 2)\",last");
+        assert_eq!(check("same_srid.csv", &text).crs_epsg(), Some(4326));
+
+        let mut bytes = build("id,name", &|i| format!("{i},plain"), "").into_bytes();
+        bytes.pop();
+        bytes.extend_from_slice(b"1,caf\xe9\n");
+        let layer = read_file("late_latin1.csv", &bytes);
+        assert_eq!(layer.features.last().unwrap().attributes[1], FieldValue::Text("caf\u{e9}".into()));
     }
 }

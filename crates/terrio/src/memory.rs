@@ -8,10 +8,11 @@
 //! where needed to keep a standalone document or an explicit archive; other native writes use
 //! temporary files. WebAssembly uses in-memory codecs for the formats that have one:
 //!
-//! - reading: GeoTIFF, Esri ASCII grid, JPEG 2000 (JP2 and J2K), GeoPackage (vector layers and rasters), PMTiles and
-//!   MBTiles (raster and vector tiles), MVT tiles, GeoJSON, TopoJSON,
-//!   FlatGeobuf, CSV, XLSX, GeoParquet, KML, KMZ, GML, GPX, DWG, DXF, OSM PBF and XML, and zip archives of these,
-//!   and Shapefile and MapInfo (MIF/MID and TAB) in zip archives (or their `.shp` or `.mif` alone);
+//! - reading: GeoTIFF, ERDAS Imagine (`.img`), Esri ASCII grid, JPEG 2000 (JP2 and J2K),
+//!   GeoPackage (vector layers and rasters), PMTiles and MBTiles (raster and vector tiles), MVT
+//!   tiles, GeoJSON, TopoJSON, FlatGeobuf, CSV, XLSX, GeoParquet, KML, KMZ, GML, GPX, DWG, DXF,
+//!   OSM PBF and XML, and zip archives of these, and Shapefile and MapInfo (MIF/MID and TAB) in
+//!   zip archives (or their `.shp` or `.mif` alone);
 //! - writing: GeoTIFF and COG (with lossless compressions), Esri ASCII grid, JPEG 2000, GeoPackage (vector
 //!   layers and rasters), PMTiles and MBTiles, GeoJSON, TopoJSON, FlatGeobuf, CSV, XLSX, GeoParquet, KML, KMZ, GML (without
 //!   its schema), GPX, DWG, DXF and Shapefile ZIP archives (`.shp.zip`).
@@ -32,8 +33,8 @@
 //! ```
 
 use crate::formats::{Kind, RasterDriver, VectorDriver, extension};
+use crate::vector::Layer;
 use crate::{Dataset, Error, LazyRaster, RasterDataset, RasterWriteOptions, Result, VectorDataset, VectorOpenOptions, VectorWriteOptions};
-use wbvector::Layer;
 
 pub use crate::drivers::vector::geojson::parse as parse_geojson_layer;
 pub use crate::drivers::vector::shapefile::to_zip_bytes as write_shapefile_zip_bytes;
@@ -48,7 +49,7 @@ pub use crate::drivers::vector::shapefile::to_zip_bytes as write_shapefile_zip_b
 /// ymax` is swapped. Each is reported as a warning.
 ///
 /// ```no_run
-/// let fields = terrio::memory::parse_geometries(r#"{"type": "Point", "coordinates": [2.35, 48.85]}"#, "fields")?; // WGS 84
+/// let points = terrio::memory::parse_geometries(r#"{"type": "Point", "coordinates": [2.35, 48.85]}"#, "points")?; // WGS 84
 /// let mut zone = terrio::memory::parse_geometries("POLYGON ((0 0, 10 0, 10 10, 0 0))", "zone")?;
 /// terrio::crs::SpatialRef::parse("EPSG:32631")?.apply_to_layer(&mut zone); // WKT: the caller's CRS
 /// # Ok::<(), terrio::Error>(())
@@ -85,7 +86,7 @@ pub fn parse_geometries(text: &str, name: &str) -> Result<Layer> {
             .ok_or_else(|| Error::InvalidData("WKT: not a valid or non-empty geometry".into()))?;
         let mut layer = Layer::new(name);
         layer.geom_type = Some(geometry.geom_type());
-        layer.push(wbvector::Feature::with_geometry(0, geometry, 0));
+        layer.push(crate::vector::Feature::with_geometry(0, geometry, 0));
         return Ok(layer);
     }
     parse_geojson_layer(text.as_bytes(), name)
@@ -153,7 +154,7 @@ pub fn parse_geometry_text(text: &str, name: &str) -> Result<Layer> {
 ///
 /// ```no_run
 /// let options = terrio::VectorOpenOptions::default();
-/// let file = terrio::memory::open_vector_or_geometries("fields.gpkg", &options)?; // a path
+/// let file = terrio::memory::open_vector_or_geometries("zones.gpkg", &options)?; // a path
 /// let text = terrio::memory::parse_geometries("POINT (1 2)", "geometries")?; // the same as text
 /// let parsed = terrio::memory::open_vector_or_geometries("POINT (1 2)", &options)?;
 /// assert_eq!(parsed.layers[0].features.len(), text.features.len());
@@ -359,8 +360,8 @@ pub fn open_raster_bytes(bytes: Vec<u8>, name: &str) -> Result<RasterDataset> {
     }
 }
 
-/// Opens a raster from its bytes for reading by window. GeoTIFFs are decoded one window at a time;
-/// other formats are decoded whole.
+/// Opens a raster from its bytes for reading by window. GeoTIFF, ERDAS Imagine (`.img`), JPEG 2000,
+/// PNG, JPEG, GRIB and tile archives are decoded on demand; other formats are decoded whole.
 pub fn open_raster_lazy_bytes(bytes: Vec<u8>, name: &str) -> Result<LazyRaster> {
     let r = open_raster_lazy_bytes_unchecked(bytes, name)?;
     // What it declares (see `crate::declared`), from its header when it is read by window.
@@ -391,6 +392,34 @@ fn open_raster_lazy_bytes_unchecked(bytes: Vec<u8>, name: &str) -> Result<LazyRa
         // Found by its content whatever its name: read only if the GRIB driver is allowed.
         crate::drivers::check_recognised(RasterDriver::GRIB, name)?;
         return crate::drivers::grib::open_lazy_bytes(bytes);
+    }
+    if crate::drivers::png::is_png_bytes(&bytes) {
+        crate::drivers::check_recognised(RasterDriver::PNG, name)?;
+        match crate::drivers::png::open_lazy_png_bytes(bytes)? {
+            crate::drivers::LazyOpen::Lazy(r) => return Ok(r),
+            crate::drivers::LazyOpen::Eager(b) => return open_raster_bytes(b, name).map(LazyRaster::from),
+        }
+    }
+    // Two bytes do not make a JPEG: the allow-list is checked once the headers parse (or fail for
+    // resources) as JPEG; other streams continue to the checks below, as before lazy JPEG reads.
+    let bytes = if crate::drivers::jpeg::is_jpeg_bytes(&bytes) {
+        match crate::drivers::jpeg::open_lazy_bytes(bytes) {
+            Ok(crate::drivers::LazyOpen::Lazy(r)) => {
+                crate::drivers::check_recognised(RasterDriver::JPEG, name)?;
+                return Ok(r);
+            }
+            Ok(crate::drivers::LazyOpen::Eager(b)) => b,
+            Err(e) => {
+                crate::drivers::check_recognised(RasterDriver::JPEG, name)?;
+                return Err(e);
+            }
+        }
+    } else {
+        bytes
+    };
+    if crate::drivers::hfa::is_hfa_bytes(&bytes) {
+        crate::drivers::check_recognised(RasterDriver::HFA, name)?;
+        return crate::drivers::hfa::open_lazy_bytes(bytes);
     }
     if codec::is_tiff(&bytes) {
         if let Some(r) = LazyRaster::from_tiff_bytes(bytes)? {
@@ -494,7 +523,8 @@ pub fn write_raster_bytes(ds: &RasterDataset, name: &str, options: &RasterWriteO
             if let Some(d) = crate::gdal_backend::driver_for_path(name, false) {
                 return crate::gdal_backend::write_raster_bytes(ds, name, &d, &options.creation_options);
             }
-            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{name}': give it explicitly")));
+            let shown = crate::vfs::shown_local_path(name);
+            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{shown}': give it explicitly")));
         }
     };
     // JP2 byte exports, including WASM, retain the source's absent transform just as
@@ -553,7 +583,8 @@ pub fn write_vector_bytes(layers: &[Layer], name: &str, options: &VectorWriteOpt
                 crate::dataset::ensure_vector_options_apply(options, None)?;
                 return crate::gdal_backend::write_vector_bytes(layers, name, &d, &[], &[]);
             }
-            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{name}': give it explicitly")));
+            let shown = crate::vfs::shown_local_path(name);
+            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{shown}': give it explicitly")));
         }
     };
     crate::dataset::ensure_vector_options_apply(options, Some(driver))?;
@@ -695,6 +726,9 @@ pub(crate) mod codec {
         if crate::drivers::vector::citygml::looks_like(json) {
             return Some(VectorDriver::CityGML);
         }
+        if crate::drivers::vector::interlis::looks_like(json) {
+            return Some(VectorDriver::Interlis);
+        }
         // The protocol buffer of a query shares `.pbf` with OpenStreetMap; `.osm.pbf` is OpenStreetMap's.
         if matches!(VectorDriver::for_extension(name), None | Some(VectorDriver::OSM))
             && !name.to_ascii_lowercase().ends_with(".osm.pbf")
@@ -790,6 +824,10 @@ pub(crate) mod codec {
             }
             return crate::drivers::hdf5::read_bytes(bytes, name, None).map(Dataset::Raster);
         }
+        if crate::drivers::hfa::is_hfa_bytes(&bytes) {
+            crate::drivers::check_recognised(RasterDriver::HFA, name)?;
+            return crate::drivers::hfa::read_bytes(bytes).map(Dataset::Raster);
+        }
         if is_tiff(&bytes) {
             let mut r = LazyRaster::from_tiff_bytes(bytes)?.ok_or_else(|| Error::InvalidData(format!("'{name}' is not a valid TIFF")))?;
             return r.read().map(Dataset::Raster);
@@ -834,7 +872,8 @@ pub(crate) mod codec {
         }
         if RasterDriver::for_extension(name) == Some(RasterDriver::AAIGrid) {
             crate::drivers::declared_header::check_ascii_bytes(&bytes)?;
-            let raster = wbraster::formats::esri_ascii::parse(Cursor::new(&bytes), name)?;
+            // Pass empty source so in-memory buffers never probe host `.prj` sidecars.
+            let raster = crate::drivers::esri_ascii_legacy::parse(Cursor::new(&bytes), "")?;
             return Ok(Dataset::Raster(RasterDataset::with_driver(raster, RasterDriver::AAIGrid, true)));
         }
         let driver = vector_driver(&bytes, name).ok_or_else(|| Error::Unsupported(format!("'{name}': format not recognized")))?;
@@ -1021,11 +1060,12 @@ pub(crate) mod codec {
                 })?;
                 // Complex bands as complex samples, as the file writer stores them.
                 opts.complex = ds.complex;
+                opts.band_nodata = ds.resolved_band_nodata();
                 encode(&ds.raster, &opts)
             }
             RasterDriver::AAIGrid => {
                 let mut out = Vec::new();
-                wbraster::formats::esri_ascii::write_to(&mut out, &ds.raster)?;
+                crate::drivers::esri_ascii_legacy::write_to(&mut out, &ds.raster)?;
                 Ok(out)
             }
             #[cfg(feature = "sqlite")]
@@ -1042,7 +1082,17 @@ pub(crate) mod codec {
                 )?;
                 // The nodata value goes to a `.aux.xml` sidecar, the two files zipped as the file
                 // drivers' output is.
-                let Some(xml) = crate::drivers::common::pam_xml(None, ds.nodata(), ds.raster.bands) else { return Ok(jp2) };
+                let pam_color_table = if ds.raster.bands == 1 { inherited.color_table.as_slice() } else { &[] };
+                let Some(xml) = crate::drivers::common::pam_xml_with_bands(
+                    None,
+                    ds.nodata(),
+                    ds.raster.bands,
+                    &crate::drivers::jp2::sidecar_items(&ds.raster.metadata, &inherited.creation_options),
+                    &inherited.band_metadata,
+                    pam_color_table,
+                ) else {
+                    return Ok(jp2);
+                };
                 let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
                 let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
                 zip.start_file(format!("{table}.jp2"), opts)?;
@@ -1151,8 +1201,8 @@ mod tests {
     }
 
     use super::*;
-    use wbraster::raster::RasterData;
-    use wbraster::{DataType, Raster};
+    use crate::raster::RasterData;
+    use crate::raster::{DataType, Raster};
 
     #[test]
     fn geometries_as_text_read_from_geojson_lists_bounds_and_wkt() {
@@ -1167,7 +1217,7 @@ mod tests {
         // Boxes out of order: across the antimeridian for longitudes, else swapped; warned.
         let _ = crate::warnings::take();
         let across = parse_geometries("[170, 0, -170, 2]", "zones").unwrap();
-        assert!(matches!(&across.features[0].geometry, Some(wbvector::Geometry::MultiPolygon(p)) if p.len() == 2));
+        assert!(matches!(&across.features[0].geometry, Some(crate::vector::Geometry::MultiPolygon(p)) if p.len() == 2));
         assert_eq!(parse_geometries("[0, 2, 2, 0]", "zones").unwrap().features[0].geometry, one.features[0].geometry);
         let projected = parse_geometries("[500002, 0, 500000, 2]", "zones").unwrap();
         assert_eq!(projected.features[0].geometry, parse_geometries("[500000, 0, 500002, 2]", "zones").unwrap().features[0].geometry);
@@ -1177,7 +1227,7 @@ mod tests {
         assert_eq!(wkt.features[0].geometry, one.features[0].geometry);
         assert!(is_geometry_text(" POINT (1 2)") && is_geometry_text("[0, 0, 1, 1]") && is_geometry_text("{}"));
         assert!(is_geometry_text("polygon z ((0 0 0, 1 0 0, 0 0 0") && is_geometry_text("POINT EMPTY"), "WKT's shape, valid or not");
-        assert!(!is_geometry_text("fields.gpkg") && !is_geometry_text("point.gpkg") && !is_geometry_text("s3://b/k.fgb"));
+        assert!(!is_geometry_text("zones.gpkg") && !is_geometry_text("point.gpkg") && !is_geometry_text("s3://b/k.fgb"));
         // Text meant as geometries that does not parse names both readings.
         let error = parse_geometry_text("POLYGON ((0 0, 1 0", "zones").unwrap_err().to_string();
         assert!(error.contains("neither an existing file nor valid geometries"), "{error}");
@@ -1565,13 +1615,64 @@ mod tests {
         assert_eq!(open(Some("GTiff,Zarr")), Ok("Zarr"));
     }
 
+    /// A band 1 given as Undefined reads back as Gray when the photometric is gray, in a GeoTIFF
+    /// or COG, as GDAL 3.13.3's `Create` + `SetColorInterpretation`, update and `CreateCopy` of a
+    /// `MEM` dataset do. Three or four Byte bands keep every Undefined: GDAL writes them as RGB
+    /// samples, so the override stays. Other overrides are kept.
     #[test]
-    fn memory_codec_preserves_color_overrides() {
-        let mut ds = raster(1, DataType::U8);
-        ds.band_metadata = vec![crate::BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() }];
-        let bytes = codec::write_raster(&ds, RasterDriver::GTiff, &RasterWriteOptions::default(), "raster").unwrap();
-        let back = crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap().header();
-        assert_eq!(back.band_color_interp(1), "Undefined");
+    fn memory_codec_color_overrides_follow_gdal() {
+        let (u, g) = ("Undefined", "Gray");
+        let cases: [(usize, DataType, &[&str]); 8] = [
+            (1, DataType::U8, &[g]),
+            (1, DataType::U16, &[g]),
+            (1, DataType::F32, &[g]),
+            (2, DataType::U8, &[g, u]),
+            (3, DataType::U8, &[u, u, u]),
+            (4, DataType::U8, &[u, u, u, u]),
+            (3, DataType::U16, &[g, u, u]),
+            (5, DataType::U8, &[g, u, u, u, u]),
+        ];
+        let read = |ds: &RasterDataset, driver| {
+            let bytes = codec::write_raster(ds, driver, &RasterWriteOptions::default(), "raster").unwrap();
+            let back = crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap().header();
+            (1..=ds.raster.bands).map(|b| back.band_color_interp(b).to_string()).collect::<Vec<_>>()
+        };
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            for (bands, dt, expected) in cases {
+                let mut ds = raster(bands, dt);
+                ds.band_metadata = vec![crate::BandMetadata { color_interp: Some(u.into()), ..Default::default() }; bands];
+                assert_eq!(read(&ds, driver), expected, "{driver:?} {bands} {dt:?}");
+            }
+            // Another band with an entry of its own keeps band 1's Undefined; Alpha does not.
+            let mixed: [(DataType, &[&str], &[&str]); 4] = [
+                (DataType::U16, &[u, "Green", "Blue"], &[u, "Green", "Blue"]),
+                (DataType::U16, &[u, u, "Blue"], &[u, u, "Blue"]),
+                (DataType::U16, &[u, "Alpha"], &[g, "Alpha"]),
+                (DataType::F32, &[u, u, u, "Alpha"], &[g, u, u, "Alpha"]),
+            ];
+            for (dt, given, expected) in mixed {
+                let mut ds = raster(given.len(), dt);
+                ds.band_metadata =
+                    given.iter().map(|c| crate::BandMetadata { color_interp: Some((*c).into()), ..Default::default() }).collect();
+                assert_eq!(read(&ds, driver), expected, "{driver:?} {dt:?} {given:?}");
+            }
+            // With PHOTOMETRIC=MINISBLACK given, three and four Byte bands read Gray first, as GDAL.
+            for bands in [3, 4] {
+                let mut ds = raster(bands, DataType::U8);
+                ds.band_metadata = vec![crate::BandMetadata { color_interp: Some(u.into()), ..Default::default() }; bands];
+                let options =
+                    RasterWriteOptions { creation_options: vec![("PHOTOMETRIC".into(), "MINISBLACK".into())], ..Default::default() };
+                let bytes = codec::write_raster(&ds, driver, &options, "raster").unwrap();
+                let back = crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap().header();
+                let colors: Vec<_> = (1..=bands).map(|b| back.band_color_interp(b).to_string()).collect();
+                assert_eq!(colors[0], g, "{driver:?} {bands} Byte bands, PHOTOMETRIC=MINISBLACK");
+                assert!(colors[1..].iter().all(|c| c == u), "{driver:?} {bands} Byte bands, PHOTOMETRIC=MINISBLACK: {colors:?}");
+            }
+            let mut ds = raster(2, DataType::U8);
+            ds.band_metadata =
+                ["Gray", "Alpha"].map(|c| crate::BandMetadata { color_interp: Some(c.into()), ..Default::default() }).to_vec();
+            assert_eq!(read(&ds, driver), [g, "Alpha"], "{driver:?} gray and alpha");
+        }
     }
 
     #[test]
@@ -1587,7 +1688,7 @@ mod tests {
         };
         let ds = open_vector_bytes(kml.as_bytes().to_vec(), "a.kml", &Default::default()).unwrap();
         assert_eq!(ds.style_table, [("base".to_string(), style.to_string())]);
-        assert_eq!(field(&ds), wbvector::FieldValue::Text("@base".into()));
+        assert_eq!(field(&ds), crate::vector::FieldValue::Text("@base".into()));
         let options = VectorWriteOptions { style_table: ds.style_table.clone(), ..Default::default() };
         for name in ["o.kml", "o.kmz"] {
             let back = open_vector_bytes(write_vector_bytes(&ds.layers, name, &options).unwrap(), name, &Default::default()).unwrap();
@@ -1598,7 +1699,7 @@ mod tests {
         assert!(matches!(write_vector_bytes(&ds.layers, "o.geojson", &options), Err(Error::InvalidArgument(_))));
         let mut resolved = ds.clone();
         resolved.resolve_styles();
-        assert_eq!(field(&resolved), wbvector::FieldValue::Text(style.into()));
+        assert_eq!(field(&resolved), crate::vector::FieldValue::Text(style.into()));
     }
 
     #[test]
@@ -1617,7 +1718,7 @@ mod tests {
     fn raster(bands: usize, dt: DataType) -> RasterDataset {
         let (cols, rows) = (5, 3);
         let data = RasterData::from_f64_vec(dt, (0..cols * rows * bands).map(|v| v as f64).collect());
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands,
@@ -1713,8 +1814,8 @@ mod tests {
 
     #[test]
     fn geopackage_mixed_measures_are_optional_and_nulls_do_not_change_layout() {
+        use crate::vector::Coord;
         use crate::{Feature, Geometry};
-        use wbvector::Coord;
         for (second, expected) in [(Some(Geometry::point(4., 5.)), 2), (None, 1)] {
             let mut layer = Layer::new("mixed").with_epsg(4326);
             layer.features = vec![
@@ -1745,7 +1846,7 @@ mod tests {
         let mut layer = Layer::new("mixed").with_epsg(4326);
         layer.geom_type = Some(GeometryType::Point);
         layer.features = vec![
-            Feature { fid: 1, attributes: vec![], geometry: Some(Geometry::Point(wbvector::Coord::xyz(1., 2., 3.))) },
+            Feature { fid: 1, attributes: vec![], geometry: Some(Geometry::Point(crate::vector::Coord::xyz(1., 2., 3.))) },
             Feature { fid: 2, attributes: vec![], geometry: Some(Geometry::point(4., 5.)) },
         ];
         for preserve in [false, true] {
@@ -1775,7 +1876,7 @@ mod tests {
         collection.features.push(Feature {
             fid: 1,
             attributes: vec![],
-            geometry: Some(Geometry::MultiPoint(vec![wbvector::Coord::xy(1., 2.)])),
+            geometry: Some(Geometry::MultiPoint(vec![crate::vector::Coord::xy(1., 2.)])),
         });
         let bytes = write_vector_bytes(&[collection], "valid.gpkg", &options).unwrap();
         let report = crate::gpkg_validate::validate_gpkg_bytes(&bytes, &Default::default()).unwrap();
@@ -1784,8 +1885,8 @@ mod tests {
 
     #[test]
     fn geopackage_typed_empty_polygons_have_valid_wkb_in_mixed_z_layers() {
+        use crate::vector::{Coord, Ring};
         use crate::{Feature, Geometry};
-        use wbvector::{Coord, Ring};
         let empty = || Geometry::polygon(vec![], vec![]);
         for geometry in [empty(), Geometry::MultiPolygon(vec![(Ring(vec![]), vec![])]), Geometry::GeometryCollection(vec![empty()])] {
             let mut layer = Layer::new("polygons").with_epsg(4326);
@@ -1906,6 +2007,29 @@ mod tests {
         assert_eq!(back.layers[0].crs_epsg(), Some(4326));
     }
 
+    /// A GeoPackage attribute table read from memory keeps its rows under a spatial filter, as a
+    /// local file does and as GDAL does for a layer without a geometry field: through the
+    /// GeoPackage reader's own filter and through the shared one a URL's bytes take.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn geopackage_attribute_table_in_memory_ignores_the_spatial_filter() {
+        use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Layer};
+        let mut layer = Layer::new("rows");
+        layer.add_field(FieldDef::new("id", FieldType::Integer));
+        for id in 0..3 {
+            let mut f = Feature::new();
+            f.attributes = vec![FieldValue::Integer(id)];
+            layer.features.push(f);
+        }
+        let bytes = codec::write_vector(&[layer], VectorDriver::GPKG, &Default::default()).unwrap();
+        let bytes_again = bytes.clone();
+        let options = crate::VectorOpenOptions { spatial_filter: Some((0.0, 0.0, 1.0, 1.0)), ..Default::default() };
+        let Dataset::Vector(v) = codec::open(bytes, "rows.gpkg", &options).unwrap() else { panic!() };
+        assert_eq!(v.layers[0].features.len(), 3);
+        let layers = crate::drivers::vector::read_bytes(bytes_again, "rows.gpkg", VectorDriver::GPKG, &options).unwrap().unwrap();
+        assert_eq!(layers[0].features.len(), 3);
+    }
+
     #[test]
     fn jpeg2000_codec_round_trips() {
         for (bands, dt) in [(1, DataType::I16), (3, DataType::U8), (2, DataType::U16)] {
@@ -1983,6 +2107,14 @@ mod tests {
             assert!(files.iter().any(|(n, _)| n == ".zgroup"));
             let back = open_zarr_store(files).unwrap();
             assert_eq!(back.raster.data.to_f64_vec(), ds.raster.data.to_f64_vec());
+            // GDAL's COMPRESS creation option chooses the codec of a store written to memory too.
+            let options = RasterWriteOptions { creation_options: vec![("COMPRESS".into(), "ZSTD".into())], ..Default::default() };
+            let zipped = write_raster_bytes(&ds, "x.zarr", &options).unwrap();
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zipped.clone())).unwrap();
+            let zarray: serde_json::Value = serde_json::from_reader(zip.by_name("x.zarr/x/.zarray").unwrap()).unwrap();
+            assert_eq!(zarray["compressor"]["id"], "zstd");
+            let Dataset::Raster(back) = codec::open(zipped, "x.zip", &Default::default()).unwrap() else { panic!() };
+            assert_eq!(back.raster.data.to_f64_vec(), ds.raster.data.to_f64_vec());
         }
     }
 
@@ -1991,7 +2123,7 @@ mod tests {
         let (cols, rows) = (40, 33);
         let make = |bands: usize, dt: DataType| {
             let v: Vec<f64> = (0..cols * rows * bands).map(|i| ((i * 7) % 200) as f64).collect();
-            let cfg = wbraster::RasterConfig { cols, rows, bands, nodata: -1.0, data_type: dt, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols, rows, bands, nodata: -1.0, data_type: dt, ..Default::default() };
             RasterDataset::new(Raster::from_data_native(cfg, RasterData::from_f64_vec(dt, v)).unwrap(), false)
         };
         let cases = [
@@ -2020,7 +2152,7 @@ mod tests {
         assert!(back.raster.data.to_f64_vec().iter().zip(ds.raster.data.to_f64_vec()).all(|(a, b)| (a - b).abs() <= 0.5));
         for (bands, tile) in [(3, Some(32)), (1, None)] {
             let v: Vec<f64> = (0..cols * rows * bands).map(|i| ((i % cols) * 3 + (i / cols % rows) * 2) as f64).collect();
-            let cfg = wbraster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
             let ds = RasterDataset::new(Raster::from_data_native(cfg, RasterData::from_f64_vec(DataType::U8, v)).unwrap(), false);
             let options = RasterWriteOptions { compression: Some("JPEG".into()), tile_size: tile, ..Default::default() };
             let bytes = codec::write_raster(&ds, RasterDriver::GTiff, &options, "x").unwrap();
@@ -2080,7 +2212,7 @@ mod tests {
                 assert_eq!(l.crs_epsg(), Some(4326), "{name}");
                 assert_eq!(l.features[0].geometry, v.layers[0].features[0].geometry, "{name}");
                 let i = l.schema.fields().iter().position(|f| f.name == "name").unwrap();
-                assert_eq!(l.features[0].attributes[i], wbvector::FieldValue::Text("Zürich".into()), "{name}");
+                assert_eq!(l.features[0].attributes[i], crate::vector::FieldValue::Text("Zürich".into()), "{name}");
             }
         }
     }
@@ -2200,5 +2332,16 @@ mod tests {
         // No budget is left behind for later, unrelated archives.
         let fresh = zip_of(&[("c", &[b'z'; 2000])]);
         assert_eq!(LimitedZip::open(std::io::Cursor::new(fresh)).unwrap().read_name("c", u64::MAX).unwrap().len(), 2000);
+    }
+
+    #[test]
+    fn in_memory_ascii_grid_does_not_read_host_prj_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secret.prj"), "SECRET_HOST_CONTENT").unwrap();
+        let name = dir.path().join("secret.asc");
+        let asc = b"ncols 2\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n".to_vec();
+        let ds = open_raster_bytes(asc, name.to_str().unwrap()).unwrap();
+        assert!(ds.raster.crs.is_unknown());
+        assert!(ds.raster.metadata.is_empty());
     }
 }

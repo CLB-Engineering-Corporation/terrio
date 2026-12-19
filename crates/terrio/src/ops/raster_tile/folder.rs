@@ -10,8 +10,8 @@ use crate::ops::{
     Resampling,
     warp::{Nodata, WarpOptions, WarpSource, WarpSourceInfo},
 };
+use crate::raster::RasterData;
 use crate::{DataType, RasterDataset, RasterWriteOptions, Window, WindowOptions};
-use wbraster::raster::RasterData;
 
 /// Where lower-zoom tiles take their pixels from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -117,7 +117,8 @@ fn format(options: &TileOptions) -> Result<(crate::formats::RasterDriver, &'stat
     use crate::formats::RasterDriver;
     match options.format.to_ascii_lowercase().as_str() {
         "png" => Ok((RasterDriver::PNG, "png")),
-        "webp" => Ok((RasterDriver::WEBP, "webp")),
+        // Fails in a build without the `webp` feature, before any tile is planned.
+        "webp" => RasterDriver::WEBP.ensure_built().map(|()| (RasterDriver::WEBP, "webp")),
         "gtiff" | "tiff" | "tif" => Ok((RasterDriver::GTiff, "tif")),
         _ => Err(Error::Unsupported("folder tiles support PNG, WEBP and GTiff".into())),
     }
@@ -587,6 +588,9 @@ impl WarpSource for MosaicSource {
     fn info(&mut self) -> Result<WarpSourceInfo> {
         WarpSource::info(&mut self.raster)
     }
+    fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+        WarpSource::overview_geo_transform(&mut self.raster, overview)
+    }
     fn has_mask(&mut self) -> Result<bool> {
         Ok(self.mask.is_some())
     }
@@ -721,6 +725,9 @@ impl WarpSource for ColorSource<'_> {
         ds.band_metadata.clear();
         ds.color_table.clear();
         Ok(info)
+    }
+    fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+        self.source.overview_geo_transform(overview)
     }
     fn read_window(&mut self, window: Window, options: &WindowOptions) -> Result<RasterDataset> {
         if !options.bands.is_empty() {
@@ -869,29 +876,51 @@ fn finish_color(ds: &RasterDataset, dtype: DataType, alpha: bool, nodata: Option
 fn encode_png(ds: &RasterDataset) -> Result<Vec<u8>> {
     let r = &ds.raster;
     let colors = [png::ColorType::Grayscale, png::ColorType::GrayscaleAlpha, png::ColorType::Rgb, png::ColorType::Rgba];
-    let mut bytes = Vec::new();
-    let err = |e: png::EncodingError| Error::InvalidData(format!("PNG tile: {e}"));
+    let trns = if r.bands == 1
+        && let Some(nd) = ds.nodata()
+        && (0.0..=255.0).contains(&nd)
+        && nd.fract() == 0.0
     {
-        let mut encoder = png::Encoder::new(&mut bytes, r.cols as u32, r.rows as u32);
-        encoder.set_color(colors[r.bands - 1]);
-        encoder.set_depth(png::BitDepth::Eight);
-        if r.bands == 1
-            && let Some(nd) = ds.nodata()
-            && (0.0..=255.0).contains(&nd)
-            && nd.fract() == 0.0
-        {
-            encoder.set_trns((nd as u16).to_be_bytes().to_vec());
-        }
-        let n = r.cols * r.rows;
-        let pixels: Vec<u8> = (0..n).flat_map(|i| (0..r.bands).map(move |b| r.data.get_f64(b * n + i) as u8)).collect();
-        let mut writer = encoder.write_header().map_err(err)?;
-        writer.write_image_data(&pixels).map_err(err)?;
-        writer.finish().map_err(err)?;
-    }
+        Some((nd as u16).to_be_bytes())
+    } else {
+        None
+    };
+    let mut bytes = Vec::new();
+    let opts = crate::drivers::png::PngEncodeOptions {
+        width: r.cols,
+        height: r.rows,
+        color_type: colors[r.bands - 1],
+        bit_depth: png::BitDepth::Eight,
+        level: crate::deflate_compress::Level::DEFAULT,
+        palette: None,
+        trns: trns.as_ref().map(|b| b.as_slice()),
+    };
+    let n = r.cols * r.rows;
+    let cols = r.cols;
+    let bands = r.bands;
+    crate::drivers::png::write_png_rows(
+        &mut bytes,
+        &opts,
+        |y, row| {
+            let row_off = y * cols;
+            for c in 0..cols {
+                for b in 0..bands {
+                    row[c * bands + b] = r.data.get_f64(b * n + row_off + c) as u8;
+                }
+            }
+        },
+        |e| Error::InvalidData(format!("PNG tile: {e}")),
+    )?;
     Ok(bytes)
 }
 
+#[cfg(not(feature = "webp"))]
+fn encode_webp(_ds: &RasterDataset) -> Result<Vec<u8>> {
+    Err(Error::disabled("webp"))
+}
+
 /// Lossless WebP; gray (and gray-alpha) tiles are stored as RGB(A), which WebP requires.
+#[cfg(feature = "webp")]
 fn encode_webp(ds: &RasterDataset) -> Result<Vec<u8>> {
     let r = &ds.raster;
     if r.bands >= 3 {
@@ -915,6 +944,7 @@ fn encode_webp(ds: &RasterDataset) -> Result<Vec<u8>> {
 /// tiles; `resume` trusts their contents and does not verify that options match.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub fn to_directory(source: &mut dyn WarpSource, options: &TileOptions, output: &std::path::Path, resume: bool) -> Result<TileReport> {
+    crate::dataset::ensure_local_output_path(output)?;
     // Validate before creating output directories.
     let info = source.info()?;
     let (planned, _) = plan(&info.raster, options)?;
@@ -977,6 +1007,7 @@ impl FolderSink for DirectorySink<'_> {
 }
 impl<'a> DirectorySink<'a> {
     pub(crate) fn new(root: &'a std::path::Path, resume: bool) -> Result<Self> {
+        crate::dataset::ensure_local_output_path(root)?;
         if root.exists() {
             if !resume {
                 return Err(invalid("root directory exists; use resume to fill missing tiles"));
@@ -1004,7 +1035,7 @@ mod tests {
         }
     }
     fn source() -> crate::LazyRaster {
-        let config = wbraster::RasterConfig {
+        let config = crate::raster::RasterConfig {
             cols: 3,
             rows: 3,
             bands: 1,
@@ -1016,7 +1047,7 @@ mod tests {
             ..Default::default()
         };
         crate::LazyRaster::from(RasterDataset::new(
-            wbraster::Raster::from_data(config, vec![0., 1., 2., 3., 4., 5., 6., 7., 8.]).unwrap(),
+            crate::raster::Raster::from_data(config, vec![0., 1., 2., 3., 4., 5., 6., 7., 8.]).unwrap(),
             true,
         ))
     }
@@ -1253,7 +1284,7 @@ mod tests {
             x_min: 0.2,
             y_min: 0.2,
             cell_size: 1.0,
-            crs: wbraster::CrsInfo::from_epsg(4326),
+            crs: crate::raster::CrsInfo::from_epsg(4326),
             ..Default::default()
         };
         let mut values = vec![0.0; 64];
@@ -1539,6 +1570,15 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "webp"))]
+    #[test]
+    fn webp_tiles_are_refused_by_a_build_without_webp() {
+        let options = TileOptions { format: "webp".into(), ..options() };
+        let err = plan(&source().header(), &options).unwrap_err();
+        assert!(err.to_string().contains("built without the `webp` feature"), "{err}");
+    }
+
+    #[cfg(feature = "webp")]
     #[test]
     fn webp_tiles_are_lossless_and_gray_tiles_are_stored_as_rgb() {
         let options = TileOptions { format: "webp".into(), ..options() };
@@ -1675,7 +1715,7 @@ mod tests {
             bands: 3,
             data_type: DataType::U8,
             cell_size: 100.0,
-            crs: wbraster::CrsInfo::from_epsg(3857),
+            crs: crate::raster::CrsInfo::from_epsg(3857),
             ..Default::default()
         };
         let values = (0..3 * 64).map(|i| f64::from((i * 7 % 251) as u32)).collect();
@@ -1755,7 +1795,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "webp", not(target_family = "wasm")))]
     fn resume_rebuilds_a_gray_webp_parent_from_rgb_children() {
         // Gray WebP tiles are stored as RGB, and opaque ones without alpha: decoding must
         // recover the gray tile layout before the parent is resampled.

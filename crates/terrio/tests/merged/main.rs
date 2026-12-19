@@ -18,6 +18,12 @@ mod catalog;
 mod citygml;
 #[path = "../cityjson.rs"]
 mod cityjson;
+#[path = "../cog_copy_overviews.rs"]
+mod cog_copy_overviews;
+#[path = "../cog_statistics.rs"]
+mod cog_statistics;
+#[path = "../color_table_categories_rat.rs"]
+mod color_table_categories_rat;
 #[path = "../crs_compat.rs"]
 mod crs_compat;
 #[path = "../csv_writing.rs"]
@@ -44,10 +50,14 @@ mod geocentric;
 mod geojson_lists;
 #[path = "../geolocation_warp.rs"]
 mod geolocation_warp;
+#[path = "../geometry_api.rs"]
+mod geometry_api;
 #[path = "../geopackage.rs"]
 mod geopackage;
 #[path = "../geoparquet_arrow.rs"]
 mod geoparquet_arrow;
+#[path = "../geoparquet_bbox_geometry.rs"]
+mod geoparquet_bbox_geometry;
 #[path = "../georeferencing.rs"]
 mod georeferencing;
 #[path = "../geotiff_complex.rs"]
@@ -56,8 +66,14 @@ mod geotiff_complex;
 mod geotiff_compound_crs;
 #[path = "../geotiff_unit_names.rs"]
 mod geotiff_unit_names;
+#[path = "../gml_lists.rs"]
+mod gml_lists;
+#[path = "../gml_open_options.rs"]
+mod gml_open_options;
 #[path = "../gpkg_layers_writer.rs"]
 mod gpkg_layers_writer;
+#[path = "../gpkg_tables.rs"]
+mod gpkg_tables;
 #[path = "../grib.rs"]
 mod grib;
 #[path = "../hdf5_compound.rs"]
@@ -72,10 +88,20 @@ mod hecras_driver;
 mod hecras_results;
 #[path = "../hecras_synthetic.rs"]
 mod hecras_synthetic;
+#[path = "../hfa_band_metadata.rs"]
+mod hfa_band_metadata;
+#[path = "../hyperspectral.rs"]
+mod hyperspectral;
+#[path = "../icechunk_remote.rs"]
+mod icechunk_remote;
 #[path = "../identify_features.rs"]
 mod identify_features;
 #[path = "../io_hardening.rs"]
 mod io_hardening;
+#[cfg(feature = "jp2")]
+#[path = "../jp2_gdal_metadata_box.rs"]
+mod jp2_gdal_metadata_box;
+#[cfg(feature = "vector-ops")]
 #[path = "../jts_behavior.rs"]
 mod jts_behavior;
 #[path = "../layer_selection.rs"]
@@ -92,6 +118,11 @@ mod operation_band_nodata;
 mod ops_correctness;
 #[path = "../ops_real_data.rs"]
 mod ops_real_data;
+#[path = "../pam_band_metadata.rs"]
+mod pam_band_metadata;
+#[cfg(feature = "parquet")]
+#[path = "../parquet_lists.rs"]
+mod parquet_lists;
 #[path = "../parquet_zstd.rs"]
 mod parquet_zstd;
 #[path = "../pointcloud.rs"]
@@ -100,6 +131,8 @@ mod pointcloud;
 mod pointcloud_features;
 #[path = "../pointcloud_more.rs"]
 mod pointcloud_more;
+#[path = "../pointcloud_vpc.rs"]
+mod pointcloud_vpc;
 #[path = "../pointcloud_write_filters.rs"]
 mod pointcloud_write_filters;
 #[path = "../processing.rs"]
@@ -144,10 +177,13 @@ mod stac_geozarr;
 mod stacta;
 #[path = "../tiff_limits.rs"]
 mod tiff_limits;
+#[cfg(feature = "vector-ops")]
 #[path = "../topology.rs"]
 mod topology;
 #[path = "../transformer_thread_exit.rs"]
 mod transformer_thread_exit;
+#[path = "../translate_overview_window_remote.rs"]
+mod translate_overview_window_remote;
 #[path = "../unreferenced_writes.rs"]
 mod unreferenced_writes;
 #[path = "../user_crs.rs"]
@@ -158,6 +194,10 @@ mod vector_ops;
 mod vector_pc_hardening;
 #[path = "../vector_sql.rs"]
 mod vector_sql;
+#[path = "../vertical_ring_closure.rs"]
+mod vertical_ring_closure;
+#[path = "../vrt_band_metadata.rs"]
+mod vrt_band_metadata;
 #[path = "../white_is_zero.rs"]
 mod white_is_zero;
 #[path = "../wkt2.rs"]

@@ -190,8 +190,9 @@ export class RemoteFile {
       // Tried again with GET below.
     }
     if (h && (h.status === 404 || h.status === 410)) return null;
-    const headSize = h && h.status >= 200 && h.status < 300 && h.length !== null ? Number(h.length) : NaN;
-    if (Number.isFinite(headSize) && headSize < WHOLE_BELOW) return RemoteFile.whole(url);
+    const rawLength = h && h.status >= 200 && h.status < 300 && typeof h.length === "string" ? h.length.trim() : "";
+    const headSize = /^\d+$/.test(rawLength) ? Number(rawLength) : NaN;
+    if (Number.isSafeInteger(headSize) && headSize < WHOLE_BELOW) return RemoteFile.whole(url);
     let first;
     try {
       first = get(url, 0, BLOCK);
@@ -418,7 +419,9 @@ export class Wasi {
   resolve(fd, path, { create = false } = {}) {
     const base = this.fds.get(fd);
     if (!base || base.kind !== "dir") return E.BADF;
-    const parts = [];
+    // Start from the descriptor's own directory path so relative `..` can ascend to parent folders
+    // while still refusing to escape the preopened root `/`.
+    const parts = base.node === this.root || !base.path ? [] : base.path.split("/").filter(Boolean);
     for (const part of path.split("/")) {
       if (part === "" || part === ".") continue;
       if (part === "..") {
@@ -426,9 +429,7 @@ export class Wasi {
         parts.pop();
       } else parts.push(part);
     }
-    // Directories are resolved from the root, so that `..` stays within it.
-    const start = base.path ? base.path.split("/").filter(Boolean) : [];
-    const full = base.node === this.root ? parts : [...start, ...parts];
+    const full = parts;
     let parent = null, node = this.root, name = "";
     for (let i = 0; i < full.length; i++) {
       if (!isDir(node)) return E.NOTDIR;
@@ -593,16 +594,20 @@ export class Wasi {
         self.view().setUint32(nread, self.readInto(entry, iovs, count, Number(offset)), true);
         return E.SUCCESS;
       }),
-      fd_seek: (fd, offset, whence, newPtr) => {
+      fd_seek: guard((fd, offset, whence, newPtr) => {
         const entry = file(fd);
         if (!entry) return self.fds.has(fd) ? E.SPIPE : E.BADF;
-        const base = whence === 0 ? 0 : whence === 1 ? entry.pos : entry.node.size;
-        const pos = base + Number(offset);
-        if (pos < 0) return E.INVAL;
-        entry.pos = pos;
-        self.view().setBigUint64(newPtr, BigInt(pos), true);
+        let base;
+        if (whence === 0) base = 0n;
+        else if (whence === 1) base = BigInt(entry.pos);
+        else if (whence === 2) base = BigInt(entry.node.size);
+        else return E.INVAL;
+        const pos = base + BigInt(offset);
+        if (pos < 0n || pos > BigInt(Number.MAX_SAFE_INTEGER)) return E.INVAL;
+        entry.pos = Number(pos);
+        self.view().setBigUint64(newPtr, pos, true);
         return E.SUCCESS;
-      },
+      }),
       fd_tell: (fd, ptr) => {
         const entry = file(fd);
         if (!entry) return E.BADF;
@@ -613,14 +618,18 @@ export class Wasi {
       fd_sync: () => E.SUCCESS,
       fd_datasync: () => E.SUCCESS,
       fd_advise: () => E.SUCCESS,
-      fd_allocate: (fd, offset, len) => {
+      fd_allocate: guard((fd, offset, len) => {
         const entry = file(fd);
         if (!entry) return E.BADF;
         if (entry.node.readonly) return E.ROFS;
-        const end = Number(offset) + Number(len);
-        if (end > entry.node.size) entry.node.truncate(end);
+        const off = BigInt(offset), length = BigInt(len);
+        if (off < 0n || length < 0n) return E.INVAL;
+        const end = off + length;
+        if (end > BigInt(Number.MAX_SAFE_INTEGER)) return E.INVAL;
+        const endNum = Number(end);
+        if (endNum > entry.node.size) entry.node.truncate(endNum);
         return E.SUCCESS;
-      },
+      }),
       fd_fdstat_get: (fd, ptr) => {
         const entry = self.fds.get(fd);
         if (!entry) return E.BADF;
@@ -645,13 +654,15 @@ export class Wasi {
         self.filestat(ptr, entry.node, entry.node ? "" : "char");
         return E.SUCCESS;
       },
-      fd_filestat_set_size: (fd, size) => {
+      fd_filestat_set_size: guard((fd, size) => {
         const entry = file(fd);
         if (!entry) return E.BADF;
         if (entry.node.readonly) return E.ROFS;
-        entry.node.truncate(Number(size));
+        const target = BigInt(size);
+        if (target < 0n || target > BigInt(Number.MAX_SAFE_INTEGER)) return E.INVAL;
+        entry.node.truncate(Number(target));
         return E.SUCCESS;
-      },
+      }),
       fd_filestat_set_times: () => E.SUCCESS,
       fd_prestat_get: (fd, ptr) => {
         const entry = self.fds.get(fd);
@@ -765,6 +776,8 @@ export class Wasi {
         if (!from.parent || !to.parent) return E.BUSY;
         // The remote mount (and anything in it) is neither moved nor replaced.
         if (from.parent.readonly || !to.parent || to.parent.readonly || from.node.readonly || (to.node && to.node.readonly)) return E.ROFS;
+        // POSIX rename(2): renaming a directory or hardlink to the same underlying node is a no-op.
+        if (from.node === to.node) return E.SUCCESS;
         if (to.node && isDir(to.node) && !isDir(from.node)) return E.ISDIR;
         if (isDir(from.node) && to.node && !isDir(to.node)) return E.NOTDIR;
         // A folder moved into itself would make a cycle.
@@ -772,6 +785,15 @@ export class Wasi {
         if (to.node instanceof MemDir && to.node.entries.size) return E.NOTEMPTY;
         from.parent.entries.delete(from.name);
         to.parent.entries.set(to.name, from.node);
+        // Keep open directory descriptors anchored to the directory's new path after a rename.
+        if (isDir(from.node)) {
+          const oldPrefix = `${from.path}/`;
+          for (const entry of self.fds.values()) {
+            if (entry.kind !== "dir" || !entry.path) continue;
+            if (entry.path === from.path) entry.path = to.path;
+            else if (entry.path.startsWith(oldPrefix)) entry.path = `${to.path}${entry.path.slice(from.path.length)}`;
+          }
+        }
         return E.SUCCESS;
       }),
       path_readlink: guard((fd, pathPtr, pathLen) => {

@@ -65,8 +65,11 @@ def rasters(tmp: Path) -> terrio.Raster:
     driver: str = r.driver
     overviews: list[tuple[int, int]] = r.overviews
     lazy: bool = r.is_lazy
+    ct: list[tuple[int, int, int, int]] | None = r.color_table
+    cats: list[str] = r.band_categories(1)
+    rat: dict[str, Any] | None = r.band_rat(1)
     print(dtype, nodata, crs, wkt is not None, x0, xres, y0, yres, res, driver, overviews, lazy)
-    print(min_x, min_y, max_x, max_y)
+    print(min_x, min_y, max_x, max_y, ct, cats, rat)
 
     band1 = r.read(1)
     window = r.read([1, 2], window=(0, 0, 4, 3))
@@ -164,6 +167,69 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
     collection: dict[str, Any] = layer.to_geojson()
     geo: dict[str, Any] = layer.__geo_interface__
     wkb: list[bytes | None] = layer.to_wkb()
+    geom: terrio.Geometry = terrio.Geometry.from_gml(
+        "<gml:Point><gml:pos>1 2</gml:pos></gml:Point>",
+        accept_unclosed_ring=False,
+    )
+    geom_wkb: bytes = geom.to_wkb()
+    geom_wkt: str = terrio.Geometry.from_wkb(bytearray(geom_wkb)).to_wkt()
+    geom_gml: str = terrio.Geometry.from_wkt(geom_wkt).to_gml(
+        crs="EPSG:25832",
+        srs_name_format="ogc_urn",
+        gml_id="g1",
+        namespace_decl=True,
+        compound_curve="curve",
+    )
+    print(
+        geom.geometry_type,
+        geom.is_curved,
+        geom.has_arcs,
+        geom.is_empty,
+        geom.has_z,
+        geom.has_m,
+        geom.bounds,
+        len(geom_gml),
+    )
+    _ = geom.to_linear(4.0).to_curve().to_multi().to_single().force_to("MultiPoint")
+    fg_json: str = geom.to_jsonfg()
+    gj_json: str = terrio.Geometry.from_geojson(fg_json).to_geojson(
+        allow_curve=False, rfc7946=True, max_angle_step_deg=4.0
+    )
+    ewkb_bytes: bytes = geom.to_ewkb(25832)
+    ewkb_geom, ewkb_srid = terrio.Geometry.from_ewkb(ewkb_bytes)
+    _ = ewkb_geom.reproject("EPSG:25832", "EPSG:4326", only_best=False)
+    wkb1: bytes = terrio.gml_to_wkb(geom_gml, srid=25832)
+    gml1: str = terrio.wkb_to_gml(wkb1, crs="EPSG:25832", compound_curve="curve")
+    wkb2: bytes = terrio.geojson_to_wkb(gj_json)
+    gj1: str = terrio.wkb_to_geojson(wkb2, allow_curve=True)
+    wkb3: bytes = terrio.reproject_wkb(wkb2, "EPSG:25832", "EPSG:4326", only_best=False)
+    tr = terrio.Transformer("EPSG:25832", "EPSG:4326", only_best=False)
+    wkb3_reused: bytes = tr.transform_wkb(wkb2)
+    _tr_inv: terrio.Transformer = tr.inverse()
+    _geom_reused: terrio.Geometry = tr.transform_geometry(ewkb_geom)
+    _ = (wkb3_reused, _tr_inv.src_crs, _tr_inv.dst_crs, _tr_inv.is_identity, _geom_reused)
+    wkb4: bytes = terrio.to_linear_wkb(terrio.to_curve_wkb(wkb3))
+    wkb5: bytes = terrio.to_single_wkb(terrio.to_multi_wkb(wkb4))
+    wkb6: bytes = terrio.wkb_to_ewkb(terrio.force_to_wkb(wkb5, "MultiPoint"), srid=4326)
+    curved1: bool = terrio.is_curved_wkb(wkb6)
+    arcs1: bool = terrio.is_curved_wkb(wkb6, arcs_only=True)
+    bounds1 = terrio.wkb_bounds(wkb6)
+    wkb_batch: list[bytes | None] = terrio.geojson_to_wkb([gj1, None])
+    gml_batch: list[str | None] = terrio.wkb_to_gml(wkb_batch)
+    curved_batch: list[bool | None] = terrio.is_curved_wkb(wkb_batch)
+    arcs_batch: list[bool | None] = terrio.is_curved_wkb(wkb_batch, arcs_only=True)
+    bounds_batch = terrio.wkb_bounds(wkb_batch)
+    print(
+        ewkb_srid,
+        len(gml1),
+        curved1,
+        arcs1,
+        bounds1,
+        len(gml_batch),
+        curved_batch,
+        arcs_batch,
+        bounds_batch,
+    )
     columns: dict[str, list[Any]] = layer.columns()
     print(fields, collection["type"], geo["type"], len(wkb), sorted(columns))
     reprojected = layer.to_crs("EPSG:4326")
@@ -173,6 +239,10 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
     _ = algebra.to_geojson()
 
     contours: terrio.Layer = terrio.contour(raster, interval=10, with_z=True)
+    bands: terrio.Layer = terrio.contour(
+        raster, levels=["min", 100, "max"], polygons=True, max_field_name="top"
+    )
+    _ = bands.to_geojson()
     footprint: terrio.Layer = terrio.footprint(
         raster, bands=[1], intersection=True, attributes={"source": "typed"}
     )
@@ -374,10 +444,15 @@ def rio(tmp: Path) -> None:
         nodata=-1,
         tiled=True,
     ) as dst:
+        writer_base: rasterio.io.DatasetWriterBase = dst
+        assert isinstance(writer_base, rasterio.io.DatasetReaderBase)
+        assert not isinstance(writer_base, rasterio.io.BufferedDatasetWriterBase)
         dst.write(data)
         dst.update_tags(source="usage")
         dst.build_overviews([2], Resampling.nearest)
     with rasterio.open(path) as src:
+        reader_base: rasterio.io.DatasetReaderBase = src
+        assert isinstance(reader_base, rasterio.io.DatasetReaderBase)
         window = Window(5, 5, 20, 10)
         part = src.read(1, window=window, masked=True)
         small = src.read(out_shape=(1, 20, 25), resampling=Resampling.bilinear)
@@ -391,6 +466,9 @@ def rio(tmp: Path) -> None:
         reproject(rasterio.band(src, 1), out, dst_transform=dst_t, dst_crs="EPSG:4326")
         polys = list(shapes(src.read(1) // 500, transform=src.transform))
         print(values, out.shape, len(polys))
+    with rasterio.io.MemoryFile() as mem:
+        mem_base: rasterio.io.MemoryFileBase = mem
+        assert isinstance(mem_base, rasterio.io.MemoryFileBase)
     mask = rasterize(
         [({"type": "Point", "coordinates": (500100.0, 4099900.0)}, 1)],
         (40, 50),
@@ -423,7 +501,23 @@ def xarray_api(tmp: Path) -> None:
     reprojected.terrio.to_raster(str(tmp / "xr_4326.tif"), compress="DEFLATE")
     merged = txr.merge_arrays([opened, opened])
     ds = xr.open_dataset(str(tmp / "xr.tif"), engine="terrio")
-    print(acc.crs, acc.transform(), acc.resolution(), merged.shape, ds.terrio.crs)
+    cube = txr.open_stac(
+        [
+            {
+                "id": "item",
+                "bbox": [-180.0, -90.0, 180.0, 90.0],
+                "properties": {"datetime": "2023-07-05T00:00:00Z"},
+                "assets": {"data": {"href": str(tmp / "xr.tif")}},
+            }
+        ],
+        ["data"],
+        geometry=(left, bottom, right, top),
+        crs="EPSG:32611",
+        mask_and_scale=True,
+        chunks=True,
+    )
+    assert isinstance(cube, xr.Dataset)
+    print(acc.crs, acc.transform(), acc.resolution(), merged.shape, ds.terrio.crs, cube.sizes)
 
 
 def rpf_metadata_api(
@@ -434,11 +528,37 @@ def rpf_metadata_api(
     return toc, report
 
 
+def hyperspectral_api(tmp: Path) -> None:
+    """Exercises `SpectralCube` and `terrio.hyperspectral` typing."""
+    tif = tmp / "wyvern_dragonette-001_typed.tif"
+    arr = np.ones((23, 2, 2), dtype=np.float32)
+    terrio.Raster.from_array(arr, TRANSFORM, crs="EPSG:32610").write(str(tif))
+    sensor: str = terrio.detect_hyperspectral_sensor(tif)
+    cube: terrio.SpectralCube = terrio.open_hyperspectral(tif)
+    sub: terrio.SpectralCube = cube.select_wavelengths([500.0, 600.0], method="nearest")
+    data: NDArray[np.float32] = sub.read()
+    profile: dict[str, Any] = sub.extract_pixel(0, 0)
+    raster: terrio.Raster = sub.to_raster()
+    print(sensor, cube.shape, data.shape, len(profile["values"]), raster.count)
+
+
+def thread_budget_api(threads: int) -> int | None:
+    """Exercises `set_max_threads`, `max_threads`, and `thread_limit` typing."""
+    terrio.set_max_threads(threads)
+    current: int | None = terrio.max_threads()
+    with terrio.thread_limit(threads):
+        pass
+    return current
+
+
 def main() -> None:
     """Runs every example in a temporary directory."""
+    current_max: int | None = terrio.max_threads()
+    print(current_max)
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
-        raster = rasters(tmp)
+        with terrio.thread_limit(2):
+            raster = rasters(tmp)
         filled_dem: terrio.Raster = terrio.fill_nodata(
             raster, max_distance=20, interpolation="nearest", smoothing_iterations=1
         )
@@ -447,6 +567,7 @@ def main() -> None:
         points(tmp)
         rio(tmp)
         xarray_api(tmp)
+        incremental_netcdf(tmp)
     try:
         terrio.open_raster("does-not-exist.tif")
     except terrio.NotFoundError as e:
@@ -467,6 +588,27 @@ def analysis_adapters(
     means: NDArray[Any] = stream.finish()["mean"]
     print(means, reducer.feature_count, reducer.stats)
     return zonal, parts
+
+
+def incremental_netcdf(directory: Path) -> None:
+    schema: dict[str, Any] = {
+        "dimensions": [{"name": "time", "size": 0, "unlimited": True, "indexing_variable": "time"}],
+        "arrays": [
+            {"name": "time", "data_type": "Int64", "dimensions": ["time"]},
+            {"name": "value", "data_type": "Float32", "dimensions": ["time"]},
+        ],
+    }
+    path = directory / "incremental.nc"
+    with terrio.NetcdfWriter.create(path, schema, deflate=1) as writer:
+        writer.append(
+            "time",
+            {
+                "time": np.array([9007199254741001], dtype="int64"),
+                "value": np.array([0], dtype="float32"),
+            },
+        )
+    with terrio.NetcdfWriter.open_update(path) as writer:
+        writer.write_window("value", [0], np.array([-1], dtype="float32"))
 
 
 if __name__ == "__main__":

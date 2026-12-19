@@ -30,12 +30,12 @@
 
 use super::xlsx_options::{XlsxColumnWidth, XlsxFieldTypes, XlsxHeaders, XlsxOptions};
 use super::{csv, datetime, wkt, xml};
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::{CsvGeometry, Error, Result};
 use quick_xml::events::{BytesStart, Event};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// Excel's limits on a worksheet.
 pub(super) const MAX_ROWS: usize = 1_048_576;
@@ -1321,6 +1321,7 @@ pub(super) fn geometry_header(layer: &Layer, options: &XlsxOptions) -> Result<Ve
     let geometries = || layer.features.iter().filter_map(|f| f.geometry.as_ref());
     Ok(match options.geometry {
         CsvGeometry::None => vec![],
+        CsvGeometry::AsEwkt => return Err(Error::InvalidArgument("XLSX: GEOMETRY=AS_EWKT is a CSV option; write AS_WKT or AS_XY".into())),
         _ if geometries().next().is_none() => vec![],
         CsvGeometry::AsWkt => vec!["WKT"],
         CsvGeometry::AsXy => {

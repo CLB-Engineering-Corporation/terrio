@@ -23,9 +23,9 @@
 //! lists.
 
 use crate::crs::SpatialRef;
+use crate::vector::{FieldDef, FieldType, FieldValue, GeometryType, Layer};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use wbvector::{FieldDef, FieldType, FieldValue, GeometryType, Layer};
 
 /// The width an `Integer64` field declares when it has none of its own: DBF's width of GDAL's
 /// 64-bit integer fields. Integer fields at least 10 wide are 64-bit, as in GDAL's DBF reader.
@@ -692,7 +692,7 @@ pub fn set_field_type(layer: &Layer, selector: &FieldSelector, to: OgrType) -> R
     }
     let from: Vec<OgrType> = targets.iter().map(|&i| ogr_type(layer, i)).collect();
     let mut out = layer.clone();
-    out.schema = wbvector::Schema::new();
+    out.schema = crate::vector::Schema::new();
     for (i, f) in fields.iter().enumerate() {
         if targets.contains(&i) {
             let mut def = field_def(&f.name, to, f.width, f.precision);
@@ -900,9 +900,13 @@ pub fn parse_geometry_type(s: &str) -> Result<(Option<GeometryType>, bool, bool)
         "MULTILINESTRING" => Some(GeometryType::MultiLineString),
         "MULTIPOLYGON" => Some(GeometryType::MultiPolygon),
         "GEOMETRYCOLLECTION" => Some(GeometryType::GeometryCollection),
-        "CURVE" | "CIRCULARSTRING" | "COMPOUNDCURVE" | "SURFACE" | "CURVEPOLYGON" | "MULTICURVE" | "MULTISURFACE" | "POLYHEDRALSURFACE"
-        | "TIN" | "TRIANGLE" => {
-            return Err(Error::Unsupported(format!("geometry type '{s}': curve and surface types are not supported")));
+        "CIRCULARSTRING" => Some(GeometryType::CircularString),
+        "COMPOUNDCURVE" | "CURVE" => Some(GeometryType::CompoundCurve),
+        "CURVEPOLYGON" | "SURFACE" => Some(GeometryType::CurvePolygon),
+        "MULTICURVE" => Some(GeometryType::MultiCurve),
+        "MULTISURFACE" => Some(GeometryType::MultiSurface),
+        "POLYHEDRALSURFACE" | "TIN" | "TRIANGLE" => {
+            return Err(Error::Unsupported(format!("geometry type '{s}': TIN and polyhedral surface types are not supported")));
         }
         _ => return Err(Error::InvalidArgument(format!("unknown geometry type '{s}'"))),
     };
@@ -952,7 +956,8 @@ fn export_schema_typed(
     type_of: &dyn Fn(&Layer, usize) -> OgrType,
 ) -> OgrSchema {
     let (geom_name, fid) = driver_columns(driver);
-    let geojson = matches!(driver, Some(crate::formats::VectorDriver::GeoJSON | crate::formats::VectorDriver::GeoJSONSeq));
+    use crate::formats::VectorDriver as D;
+    let geojson = matches!(driver, Some(D::GeoJSON | D::GeoJSONSeq | D::TopoJSON));
     let layers = layers
         .iter()
         .enumerate()
@@ -967,7 +972,7 @@ fn export_schema_typed(
                         name: Some(f.name.clone()),
                         field_type: Some(t.field_type.name().into()),
                         sub_type: (t.subtype != OgrFieldSubType::None).then(|| t.subtype.name().into()),
-                        // GDAL's GeoJSON readers give every boolean field of a GeoJSON layer, scalar or list, a width of 1.
+                        // GDAL's GeoJSON readers (TopoJSON's among them) give every boolean field, scalar or list, a width of 1.
                         width: if t.subtype == OgrFieldSubType::Boolean && geojson {
                             Some(1)
                         } else {
@@ -1083,8 +1088,12 @@ fn declared_schema(d: &crate::drivers::vector::gpkg_read::DeclaredLayer) -> Sche
     let fields = d
         .columns
         .iter()
-        .map(|c| {
-            let (t, width) = declared_type(&c.decl);
+        .zip(d.layer.schema.fields())
+        .map(|(c, field)| {
+            let (mut t, width) = declared_type(&c.decl);
+            if field.field_type == FieldType::Json {
+                t.subtype = OgrFieldSubType::Json;
+            }
             SchemaField {
                 name: Some(c.name.clone()),
                 field_type: Some(t.field_type.name().into()),
@@ -1226,13 +1235,24 @@ pub struct CreateOptions {
 /// GeoPackages. Z and M flags of empty layers are not recorded (terrio's writers take them
 /// from the features), with a warning.
 pub fn create(layers: &[CreatedLayer], path: &str, o: &CreateOptions) -> Result<()> {
+    // An object is kept, as a local file is, unless replacing it is allowed: also when it appears after the look.
+    crate::vsi::only_new_objects(!o.overwrite, || create_dataset(layers, path, o))
+}
+
+fn create_dataset(layers: &[CreatedLayer], path: &str, o: &CreateOptions) -> Result<()> {
     use crate::formats::VectorDriver;
     if layers.is_empty() {
         return Err(Error::InvalidArgument("no layer to create".into()));
     }
-    let exists = std::path::Path::new(path).exists();
+    // An object that is replaced is not looked for: credentials that cannot read could not tell.
+    let exists = if crate::vsi::Node::writable_prefix(path).is_some() {
+        !(o.overwrite && !o.update) && crate::vsi::file_output_exists(path)?
+    } else {
+        std::path::Path::new(path).exists()
+    };
     if exists && !o.update && !o.overwrite {
-        return Err(Error::InvalidArgument(format!("'{path}' already exists: give overwrite (to replace it) or update (to add layers)")));
+        let shown = crate::vfs::shown_local_path(path);
+        return Err(Error::InvalidArgument(format!("'{shown}' already exists: give overwrite (to replace it) or update (to add layers)")));
     }
     for c in layers {
         if c.z || c.m {
@@ -1247,7 +1267,8 @@ pub fn create(layers: &[CreatedLayer], path: &str, o: &CreateOptions) -> Result<
     if exists && o.update {
         let existing = crate::list_layers(path)?;
         if let Some(l) = plain.iter().find(|l| existing.iter().any(|e| e.eq_ignore_ascii_case(&l.name))) {
-            return Err(Error::InvalidArgument(format!("'{path}' already has a layer named '{}'", l.name)));
+            let shown = crate::vfs::shown_local_path(path);
+            return Err(Error::InvalidArgument(format!("'{shown}' already has a layer named '{}'", l.name)));
         }
         if driver != Some(VectorDriver::GPKG) {
             return Err(Error::Unsupported("layers can only be added to an existing GeoPackage".into()));
@@ -1339,7 +1360,7 @@ pub fn parse_field_spec(spec: &str) -> Result<FieldDef> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Feature, Geometry};
+    use crate::vector::{Feature, Geometry};
 
     fn layer(defs: &[(&str, FieldType)], rows: Vec<Vec<FieldValue>>) -> Layer {
         let mut l = Layer::new("t");
@@ -1450,7 +1471,7 @@ mod tests {
     #[test]
     fn schema_round_trips() {
         let mut l = layer(&[("name", FieldType::Text), ("n", FieldType::Integer)], vec![]);
-        l.schema = wbvector::Schema::new();
+        l.schema = crate::vector::Schema::new();
         l.add_field(FieldDef::new("name", FieldType::Text).width(20));
         l.add_field(field_def("n", OgrType::parse("Integer64").unwrap(), 0, 0));
         l.add_field(field_def("ok", OgrType::parse("Boolean").unwrap(), 0, 0));

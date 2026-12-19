@@ -22,6 +22,7 @@ use super::vector::{
 };
 use super::{MAX_GM, TileWriteOptions, mbtiles, pmtiles};
 use crate::formats::VectorDriver;
+use crate::vector::{Feature, FieldValue, Geometry, Layer, Schema};
 use crate::{Error, Result};
 use serde_json::json;
 use std::cmp::Ordering;
@@ -30,7 +31,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use wbvector::{Feature, FieldValue, Geometry, Layer, Schema};
 
 /// Default in-memory run buffer budget before flushing a sorted run file to disk (128 MiB).
 const DEFAULT_RUN_BUDGET_BYTES: usize = 128 << 20;
@@ -453,6 +453,16 @@ fn geometry_bbox(g: &Geometry) -> Option<Rect> {
                     extend(x0, y0);
                     extend(x1, y1);
                 }
+            }
+        }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => {
+            if let Some(bb) = g.bbox() {
+                extend(bb.min_x, bb.min_y);
+                extend(bb.max_x, bb.max_y);
             }
         }
     }
@@ -1188,7 +1198,7 @@ impl VectorTileStreamWriter {
 mod tests {
     use super::*;
     use crate::tiles::{ArchiveKind, TileArchive, vector};
-    use wbvector::{Coord, FieldDef, FieldType, Geometry, Layer};
+    use crate::vector::{Coord, FieldDef, FieldType, Geometry, Layer};
 
     fn sample_layers() -> Vec<Layer> {
         let mut pts = Layer::new("places").with_epsg(4326);
@@ -1503,7 +1513,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gpkg_path = dir.path().join("raster_only.gpkg");
         let gpkg_str = gpkg_path.to_str().unwrap();
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 4,
             rows: 4,
             bands: 1,
@@ -1523,6 +1533,12 @@ mod tests {
         let mut opts = crate::stream::ConvertOptions::default();
         opts.write.driver = Some(VectorDriver::PMTiles);
         assert!(!crate::stream::can_convert_stream(gpkg_str, pm_path.to_str().unwrap(), &opts));
+        // A remote one too, read in place to tell.
+        #[cfg(remote)]
+        {
+            let (base, _) = crate::http::test_server(std::fs::read(&gpkg_path).unwrap());
+            assert!(!crate::stream::can_convert_stream(&format!("{base}/raster_only.gpkg"), pm_path.to_str().unwrap(), &opts));
+        }
     }
 
     #[test]

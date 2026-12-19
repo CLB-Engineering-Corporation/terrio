@@ -5,6 +5,7 @@
 //! CRSs and polygon geometries. Newly constructed topology is two-dimensional; validity reports
 //! and already-valid geometries returned by repair retain their original Z/M coordinates.
 
+use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Result};
 use geo::algorithm::buffer::{BufferStyle, LineCap, LineJoin};
 use geo::algorithm::kernels::{Kernel, Orientation, RobustKernel};
@@ -12,7 +13,6 @@ use geo::{BooleanOps, BoundingRect, Buffer, MakeValid, Orient, Validation};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
 use std::collections::HashMap;
-use wbvector::{Coord, Ring};
 
 use super::geometry::{header, unique_field};
 
@@ -49,8 +49,9 @@ pub fn buffer(layer: &Layer, options: &BufferOptions) -> Result<Layer> {
     }
     let mut out = header(layer, Some(GeometryType::MultiPolygon));
     let angle = std::f64::consts::FRAC_PI_2 / options.quadrant_segments as f64;
-    let style = BufferStyle::new(options.distance).line_cap(LineCap::Round(angle)).line_join(LineJoin::Round(angle));
-    for f in &layer.features {
+    // A style holds an `Rc`, so threads cannot share one: each piece of work makes its own.
+    let new_style = || BufferStyle::new(options.distance).line_cap(LineCap::Round(angle)).line_join(LineJoin::Round(angle));
+    let buffer_feature = |f: &Feature, style: &BufferStyle<f64>| -> Result<Feature> {
         let geometry = f
             .geometry
             .as_ref()
@@ -63,8 +64,10 @@ pub fn buffer(layer: &Layer, options: &BufferOptions) -> Result<Layer> {
                 checked_output(from_polygons(result))
             })
             .transpose()?;
-        out.features.push(Feature { fid: f.fid, geometry, attributes: attributes(layer, f) });
-    }
+        Ok(Feature { fid: f.fid, geometry, attributes: attributes(layer, f) })
+    };
+    out.features =
+        crate::par::map_init(&layer.features, new_style, |style, f| buffer_feature(f, style)).into_iter().collect::<Result<_>>()?;
     Ok(out)
 }
 
@@ -249,8 +252,10 @@ pub fn validity(layer: &Layer) -> Layer {
 /// Repairs invalid polygons with an odd-even triangulated fill, possibly returning a
 /// MultiPolygon. Collapsed area parts are dropped; fully collapsed polygons become empty
 /// MultiPolygons. Degenerate lines become empty lines. Collections are repaired recursively.
-/// Already-valid geometries retain Z/M exactly; repaired geometry is XY-only. Null geometries,
-/// attributes and IDs are preserved. Non-finite XY or a failed repair returns an error.
+/// Already-valid geometries (including curved geometries) are returned unchanged and retain Z/M
+/// exactly; invalid curved geometries are linearized before repair, and repaired geometry is
+/// XY-only. Null geometries, attributes and IDs are preserved. Non-finite XY or a failed repair
+/// returns an error.
 ///
 /// ```no_run
 /// let ds = terrio::open_vector("polygons.gpkg", &Default::default())?;
@@ -353,6 +358,7 @@ fn collapsed_reason(g: &Geometry) -> Option<String> {
     match g {
         Geometry::Polygon { exterior, interiors } => ring(exterior).or_else(|| interiors.iter().find_map(ring)),
         Geometry::MultiPolygon(ps) => ps.iter().find_map(|(e, i)| ring(e).or_else(|| i.iter().find_map(ring))),
+        Geometry::CurvePolygon { .. } | Geometry::MultiSurface(_) => collapsed_reason(&g.to_linear()),
         Geometry::GeometryCollection(gs) => gs.iter().find_map(collapsed_reason),
         _ => None,
     }
@@ -426,9 +432,17 @@ fn repair(g: &Geometry) -> Result<Geometry> {
             let p = polygons(g, 0)?.make_valid().map_err(|e| Error::InvalidData(format!("polygon repair failed: {e}")))?;
             from_polygons(p)
         }
+        Geometry::CurvePolygon { .. } | Geometry::MultiSurface(_) => {
+            let linear = g.to_linear();
+            let p = polygons(&linear, 0)?.make_valid().map_err(|e| Error::InvalidData(format!("polygon repair failed: {e}")))?;
+            from_polygons(p)
+        }
         Geometry::LineString(cs) => Geometry::LineString(clean_line(cs, 0.0, false)?),
         Geometry::MultiLineString(lines) => {
             Geometry::MultiLineString(lines.iter().map(|l| clean_line(l, 0.0, false)).collect::<Result<_>>()?)
+        }
+        Geometry::CircularString(_) | Geometry::CompoundCurve(_) | Geometry::MultiCurve(_) => {
+            return repair(&g.to_linear());
         }
         Geometry::GeometryCollection(gs) => Geometry::GeometryCollection(
             gs.iter().map(repair).collect::<Result<Vec<_>>>()?.into_iter().filter(|g| !g.all_coords().is_empty()).collect(),
@@ -472,6 +486,9 @@ fn clean_line(cs: &[Coord], grid: f64, ring: bool) -> Result<Vec<Coord>> {
 }
 
 fn clean_geometry(g: &Geometry, grid: f64) -> Result<Geometry> {
+    if g.is_curved() {
+        return clean_geometry(&g.to_linear(), grid);
+    }
     Ok(match g {
         Geometry::Point(c) => Geometry::Point(clean_coord(c, grid)?),
         Geometry::LineString(cs) => Geometry::LineString(clean_line(cs, grid, false)?),
@@ -524,10 +541,18 @@ fn clean_geometry(g: &Geometry, grid: f64) -> Result<Geometry> {
                 .filter(|g| !g.all_coords().is_empty())
                 .collect(),
         ),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     })
 }
 
 pub(super) fn to_geo(g: &Geometry) -> geo::Geometry<f64> {
+    if g.is_curved() {
+        return to_geo(&g.to_linear());
+    }
     let coord = |c: &Coord| geo::Coord { x: c.x, y: c.y };
     let line = |cs: &[Coord]| geo::LineString(cs.iter().map(coord).collect());
     let poly = |e: &Ring, i: &[Ring]| geo::Polygon::new(line(&e.0), i.iter().map(|r| line(&r.0)).collect());
@@ -539,6 +564,11 @@ pub(super) fn to_geo(g: &Geometry) -> geo::Geometry<f64> {
         Geometry::MultiLineString(ls) => geo::MultiLineString(ls.iter().map(|cs| line(cs)).collect()).into(),
         Geometry::MultiPolygon(ps) => geo::MultiPolygon(ps.iter().map(|(e, i)| poly(e, i)).collect()).into(),
         Geometry::GeometryCollection(gs) => geo::Geometry::GeometryCollection(geo::GeometryCollection(gs.iter().map(to_geo).collect())),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 

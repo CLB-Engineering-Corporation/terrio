@@ -23,7 +23,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`compare`](#compare) | Compare two rasters |
 | [`concat`](#concat) | Concatenate vector layers and datasets |
 | [`concave-hull`](#vector-geometry-commands) | Compute the concave hull of each feature |
-| [`contour`](#contour) | Trace contour lines from a raster band |
+| [`contour`](#contour) | Trace contour lines or polygons from a raster band |
 | [`convert`](#convert) | Convert a dataset to another format |
 | [`convex-hull`](#vector-geometry-commands) | Compute the convex hull of each feature |
 | [`create`](#create) | Create a vector dataset or layer |
@@ -44,11 +44,16 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`footprint`](#footprint) | Compute the exact valid-data footprint of a raster |
 | [`formats`](#formats) | List the formats terrio reads and writes |
 | [`gpkg-repack`](#geopackage-repacking) | Repack a GeoPackage in place |
+| [`gpkg-tables`](#geopackage-stored-tables) | List a GeoPackage or SQLite database's stored tables or rows |
 | [`gpkg-validate`](#geopackage-validation) | Validate a self-contained GeoPackage |
 | [`grid`](#grid) | Grid a point cloud into a raster |
 | [`gti-create`](#rastervector-indexes-and-gti-creation) | Create a virtual-raster footprint catalog (GTI) |
+| [`hsexport`](hyperspectral.md#command-line) | Export a hyperspectral cube to GeoTIFF, NetCDF or Zarr |
+| [`hsextract`](hyperspectral.md#command-line) | Extract a hyperspectral signature at a point or pixel |
+| [`hsinfo`](hyperspectral.md#command-line) | Inspect a hyperspectral scene and its wavelengths |
 | [`identify`](#identify) | Identify many datasets from their headers |
 | [`info`](#info) | Summarize a raster, vector dataset or point cloud |
+| [`interlis-import`](#interlis-import) | Import an INTERLIS 2.3 file as a GeoPackage |
 | [`is-valid`](#vector-topology) | Report the validity of each feature's geometry |
 | [`layer-algebra`](#vector-topology) | Polygon, line and point layer algebra (seven operations) |
 | [`lineref`](#lineref) | Linear referencing (like ogrlineref) |
@@ -56,10 +61,13 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`make-point`](#make-point) | Make point geometries from coordinate fields |
 | [`make-valid`](#vector-topology) | Repair invalid geometries |
 | [`mcp`](#mcp) | Serve these commands to AI agents over MCP |
+| [`mdappend`](multidim.md#incremental-native-netcdf-4-writes) | Append shared records to an unlimited NetCDF-4 dimension |
 | [`mdconvert`](#native-multidimensional-arrays) | Convert native numeric data between netCDF-4 and Zarr |
+| [`mdcreate`](multidim.md#incremental-native-netcdf-4-writes) | Declare a numeric NetCDF-4 schema without payloads |
 | [`mdinfo`](#native-multidimensional-arrays) | Inspect native scientific groups, dimensions and arrays |
 | [`mdmosaic`](#multidimensional-mosaics) | Mosaic multidimensional arrays by dimension coordinates |
 | [`mdread`](#native-multidimensional-arrays) | Read a native multidimensional hyperslab |
+| [`mdwrite`](multidim.md#incremental-native-netcdf-4-writes) | Replace an arbitrary numeric NetCDF-4 window |
 | [`mosaic`](#mosaic) | Mosaic rasters into one, or into a virtual raster |
 | [`nearblack`](#clean-collar-and-nearblack) | Set nearly black or white borders to exact values |
 | [`neighbors`](#neighbors) | Focal statistics and convolution kernels |
@@ -106,12 +114,13 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`vertices`](#geometry-operations) | Extract vertices as points |
 | [`view`](#view) | Pan and zoom a raster or vector dataset in your browser |
 | [`viewshed`](#viewshed) | Single or cumulative viewsheds and minimum visible height |
+| [`vpc`](#vpc) | Build virtual point clouds (.vpc) from point cloud tiles |
 | [`vsi`](#vsi) | Manage local, in-memory, cloud and archive files |
 | [`warp`](#warp) | Reproject and resample rasters (like gdalwarp) |
 | [`xyz`](#xyz) | Write raster pixels as XYZ text (like gdal2xyz.py) |
 | [`zonal-stats`](#zonal-stats) | Compute per-polygon statistics of raster bands |
 
-`filter`, `lineref` and `vsi` have subcommands: run `terrio filter --help` to list them.
+`filter`, `lineref`, `vpc` and `vsi` have subcommands: run `terrio filter --help` to list them.
 
 The rest of this page groups the commands by what they work on: inspecting data, moving
 datasets, rasters, vectors, multidimensional arrays and point clouds, then automation.
@@ -121,7 +130,7 @@ Install it with `curl -LsSf https://terrio.dev/install.sh | sh` (on Windows,
 `cargo install terrio-cli`; see [Installation](installation.md).
 
 Every input can be a local path, a URL, a cloud object or a zip archive member; see
-[Remote Data](remote-data.md). Outputs are local, except those of `terrio vsi`. Run `terrio <COMMAND> --help` for the full
+[Remote Data](remote-data.md). Outputs are local, except those of `terrio vsi`, [GeoTIFFs and COGs](remote-data.md#writing-geotiffs-and-cogs), [GeoParquet files](remote-data.md#writing-geoparquet-files) and [Zarr stores](remote-data.md#writing-zarr-stores). Run `terrio <COMMAND> --help` for the full
 option list.
 
 The commands that take any number of inputs (`mosaic`, `warp`, `concat` and `filter merge`) read
@@ -133,7 +142,8 @@ skips blank lines, trims whitespace around paths and ignores a byte-order mark a
 file. A list must be a regular file of at most 64 MiB. As in GDAL, every input beginning with `@`
 is read as a list: name a file whose name begins with `@` as `./@name.tif`. The [MCP tools](#mcp)
 refuse `@FILE`, since errors naming listed paths would let a client read a text file back line by
-line; MCP clients pass the inputs as arguments instead. Lists mix with paths given directly:
+line; MCP clients pass the inputs as arguments instead. They also refuse the GML `--oo XSD=`
+option, which reads a further file or URL. Lists mix with paths given directly:
 
 ```sh
 terrio mosaic @filelist.txt naip.vrt
@@ -265,6 +275,13 @@ computes band minimum, maximum, mean and standard deviation over valid pixels. R
 summarized from their header alone, and their overviews are listed. The subdatasets of netCDF,
 HDF5 and GeoPackage files are listed as `gdalinfo` lists them (`SUBDATASET_N_NAME` and
 `SUBDATASET_N_DESC`).
+
+A shapefile, local or at a URL, is summarized from the headers of its files, as `ogrinfo -so`
+summarizes it: the feature count is the number of records in the `.shx`, records marked deleted
+in the `.dbf` included, and the extent the bounds in the `.shp` header; a type with Z or M values
+reads its first 100 geometries for them (or is read whole when they would take more than
+1 MiB). With `-l` or `--oo`, and for a shapefile without an
+`.shx` or `.dbf`, the features are read: deleted records are left out of the count and the extent.
 
 A rotated raster's extent is the box around its four corners, and its text summary prints the
 geotransform in place of a pixel size. The WGS 84 extent is the box of the
@@ -569,6 +586,66 @@ an incomplete verdict; this includes the cost of character-class ranges.
 Checks are stricter than GDAL for some malformed geometry, image and metadata
 payloads. See [validation details and known differences](testing.md#geopackage-specification-validation).
 
+## GeoPackage stored tables
+
+```sh
+terrio gpkg-tables data.gpkg                                   # the tables, their kinds and columns
+terrio gpkg-tables data.gpkg --json                            # ... with each CREATE TABLE statement
+terrio gpkg-tables data.gpkg --table gpkg_contents             # the rows, as SQL literals
+terrio gpkg-tables data.gpkg --table gpkg_spatial_ref_sys --json --limit 10
+```
+
+`gpkg-tables` reads the tables of a GeoPackage, or of any SQLite database, as SQLite stores
+them, apart from its vector layers and without SQL: the catalog tables (`gpkg_contents`,
+`gpkg_geometry_columns`, `gpkg_spatial_ref_sys`...), extension tables, R-tree shadow tables and
+tables no catalog registers. Without `--table` it lists every table of the schema, in its order,
+with its kind (`rowid`, `without rowid` or `virtual`) and declared columns; views, indexes and
+triggers are not tables. With `--table` it prints the table's rows in rowid order, a row at a
+time as they are read: the rowid, then a value for each column.
+
+Values keep their SQLite storage class, as SQLite's `SELECT *` gives them and `typeof()` reports
+them: NULL, 64-bit signed integers, reals, text and blobs, not converted to vector field types.
+Text output writes them as SQL literals (`NULL`, `42`, `1.0`, `'it''s'`, `X'00FF'`, an
+infinity as `9.0e+999`), a control character, line separator or bidirectional override in text as
+`char(N)` (`'a'||char(10)||'b'`) and in a table or column name as `\u{N}`, so that each row is one
+line and database content sends no terminal escapes. JSON output writes integers as JSON integers, reals as JSON numbers
+with a fraction or an exponent (an infinity as `{"real": "inf"}`), text as strings and blobs as
+`{"blob": "<hex>"}`. The integers are exact in the text; a parser that reads JSON numbers as
+doubles, such as JavaScript's `JSON.parse`, rounds those past 2^53 (the JavaScript binding gives
+them as `BigInt`). As SQLite reads them:
+
+- The `INTEGER PRIMARY KEY` column, which SQLite stores as NULL, holds the rowid.
+- A real stored as an integer in a column of REAL affinity reads as a real (`1.0`, not `1`).
+- A stored REAL NaN reads as NULL.
+- Text is decoded from the database's encoding (UTF-8, UTF-16le or UTF-16be, from the header);
+  text that is not valid in it is an error, not replaced.
+- A row stored before `ALTER TABLE ADD COLUMN` added columns gets their declared default,
+  converted to the column's affinity. A real default of a column of TEXT affinity, which SQLite
+  formats as text in its own way, is an error.
+
+Reads are bounded, each limit checked before the work or allocation it bounds, and going past one
+is an error naming it: `--max-schema-bytes` (the schema read at open, 16 MiB),
+`--max-record-bytes` (one stored row, checked before its overflow pages are read, 64 MiB),
+`--max-row-bytes` (what a decoded row allocates, 128 MiB), `--max-rows` (10,000,000) and
+`--max-total-bytes` (the stored bytes of the rows read, 1 GiB). `--limit N` prints the first `N`
+rows and stops without an error. Rows printed before an error stay printed, and the command then
+fails; with `--json` the output is closed with an `"error"` member naming it, so it still parses.
+
+`WITHOUT ROWID` tables, virtual tables (R-tree indexes among them) and tables with generated
+columns are listed, but their rows are refused: their records are not laid out as a rowid table's.
+A local file is read as one version of it: a pending write-ahead log is refused, as terrio's other
+GeoPackage readers refuse it, and so is a rollback journal with a valid header, which the vector
+reader instead rolls back in memory (only the journal's header is read, so a leftover journal with
+no pages to roll back is refused too; open the file with SQLite to clear it), and a change to the
+file while it is read (its length, modification or status-change time) fails the read. A file
+renamed over the path is never read in its place, but replacing the file can change the opened
+one's status-change time, which then fails the read too.
+Remote files (`https://`, `s3://`, `gs://`, `az://`) are read in place by range requests, and a
+response showing another `ETag` or `Last-Modified` than the open's fails the read (a server that
+sends neither, or leaves one out, is not checked); a remote `-wal` is not looked for. `/vsimem/` files are read as they are. The MCP `gpkg-tables` tool is read-only;
+MCP clips a tool's output at 100 KB, so pass `--limit` to read a large table's rows through it as
+whole JSON.
+
 ## convert
 
 ```sh
@@ -577,6 +654,31 @@ terrio convert INPUT OUTPUT [-f FORMAT] [options]
 
 COG conversion that streams strips uses [temporary tile spools](#mosaic) beside the output;
 `TERRIO_TMPDIR` or `CPL_TMPDIR` selects another directory.
+
+A GeoTIFF or COG written in strips (by `convert`, `translate`, `warp`, `dem`, `mosaic`, `create-raster`, `neighbors`, `enhance` or `pansharpen`), and a GeoJSON, GeoJSON text sequence, CSV, GeoPackage or GeoParquet file written as a stream (by `convert` or a per-feature [vector geometry command](#vector-geometry-commands), without `--append` or `--overwrite`), over a file that is already there goes to a temporary file beside it, which takes its place once written, so that a command that fails leaves that file (and the `.aux.xml` of a raster) as it was (it needs room for both files). The new file has the permissions of the old one, not its ACLs or other extended attributes. A process killed between the replacement of the raster and that of the `.aux.xml` can leave the new raster with the old sidecar. One killed earlier leaves the hidden temporary file (`.NAME.terrio-*.tmp`), which can be deleted. A file mounted on its own (into a container, for example) cannot be replaced: the finished file is copied into it, and if that copy fails, the finished file stays beside it under its temporary name, which the error gives. An empty file, a file with other hard links, one whose owner or group the new file cannot take, and one in a folder where no file can be created are written in place, and a failure loses them. On Windows, a file with other hard links is replaced, and the other links keep the old content.
+
+A COG converted from a GeoTIFF or COG that has overviews copies them, as `gdal_translate -of COG`
+does (`OVERVIEWS=AUTO`, the default): the overviews keep the source's sizes and pixels, and the
+`OVERVIEW_RESAMPLING` it was made with, instead of being computed again with the COG's cubic
+resampling; their masks are copied too. They are copied a strip of rows at a time, like the
+image, for a local source written to another file; a conversion over the source file itself or
+from a remote source holds an unmasked raster whole as it always has and the copied overviews
+with it (about a third more for halved levels) when they fit in memory, and otherwise computes
+overviews with a warning (`FORCE_USE_EXISTING` refuses). The `OVERVIEWS` creation option takes GDAL's values: `AUTO` (copy the source's overviews
+if it has some, else compute them), `IGNORE_EXISTING` (always compute them), `FORCE_USE_EXISTING`
+(copy them, and write none for a source without) and `NONE` (write none). `OVERVIEW_COUNT=N`
+keeps the first `N` levels of the source's. The overview resampling options do not apply to
+copied overviews, as in GDAL; `OVERVIEW_RESAMPLING=AREA_MATCHED` computes its own. With
+`--srcwin`, `--overview` or `-t_srs` the source has no overviews to give, as in GDAL. A source
+whose mask has no mask of its own on its overviews (GDAL then generates the mask pyramid from the
+whole mask) is read whole to copy them, when it is a local file small enough to be held; larger
+ones, and other sources, get computed overviews with a warning (`FORCE_USE_EXISTING` refuses), as does a
+masked source converted over its own file or from a remote source (its overview masks are copied in rows, which a whole-raster write cannot do); an unmasked one converted over its own file or from a remote source copies them when they fit in memory. `translate` copies
+none of the masks of overviews: a masked source gets computed overviews without a warning, as
+before this copy existed, and an unmasked one whose overviews have masks gets computed ones with a warning
+(`FORCE_USE_EXISTING` refuses both, unless `OVERVIEW_COUNT=0` asks for none).
+A source that is not a GeoTIFF or COG gets computed overviews, silently (`FORCE_USE_EXISTING` then
+writes none, with a warning).
 
 | Option | Applies to | Meaning |
 |---|---|---|
@@ -590,15 +692,15 @@ COG conversion that streams strips uses [temporary tile spools](#mosaic) beside 
 | `--spat XMIN YMIN XMAX YMAX`, `--spat-srs` | vectors | Spatial filter |
 | `--select FIELDS`, `--limit N` | vectors | Fields to keep, number of features |
 | `--sql STATEMENT` | vectors | `SELECT ... FROM ... WHERE ... ORDER BY ... LIMIT` |
-| `--nln NAME`, `--nlt TYPE` | vectors | New layer name, geometry type (`PROMOTE_TO_MULTI`...) |
+| `--nln NAME`, `--nlt TYPE` | vectors | New layer name, geometry type (`PROMOTE_TO_MULTI`...; `NONE` drops the geometry) |
 | `--explodecollections` | vectors | One feature per part |
 | `--simplify TOL`, `--segmentize MAX_LEN` | vectors | Simplify geometries or bound segment lengths before reprojection |
 | `--s-srs`, `--a-srs` | vectors | Override or assign the CRS |
 | `--append`, `--overwrite` | vectors, rasters (`--append`) | Add to or replace layers of an existing GeoPackage or vector tile archive; add a raster to a PMTiles or MBTiles archive of image tiles |
 | `--preserve-fid` | GeoPackage vectors | Use parsed feature IDs, including reader-generated IDs, as primary keys |
-| `--oo KEY=VALUE` | vectors | Open options (`X_POSSIBLE_NAMES=...` for CSV/XLSX; `HEADERS`, `FIELD_TYPES`, `HEADER_ROWS`, `FIRST_ROW`, `RANGE` for XLSX; `ZOOM_LEVEL`, `CLIP` for tiles; `WFS_*`; `DATETIME`, `CRS`, `PAGE_SIZE`, `IGNORE_SCHEMA` and `OAPIF_*` limits for OAPIF...) |
-| `--lco KEY=VALUE` | vectors | Layer creation options (`RFC7946=YES` for GeoJSON; `GEOMETRY=AS_WKT\|AS_XY` for CSV; `GEOMETRY=AS_XY\|AS_WKT\|NONE`, `HEADER_STYLE=BOLD`, `FREEZE_HEADER=YES`, `AUTOFILTER=YES`, `COLUMN_WIDTH=AUTO\|<n>`, `DATE_FORMAT`, `DATETIME_FORMAT`, `CREATION_TIME` for XLSX...) |
-| `--co KEY=VALUE` | rasters | Creation options (GeoTIFF and COG: `ZLEVEL`, `ZSTD_LEVEL`...; PNG: `ZLEVEL`; Zarr; netCDF: `FORMAT=NC4`, `COMPRESS=DEFLATE`, `ZLEVEL`, `CHUNKING`; PMTiles and MBTiles: `TILE_FORMAT=WEBP`...) |
+| `--oo KEY=VALUE` | vectors | Open options (`X_POSSIBLE_NAMES=...` for CSV/XLSX; `HEADERS`, `FIELD_TYPES`, `HEADER_ROWS`, `FIRST_ROW`, `RANGE` for XLSX; `ZOOM_LEVEL`, `CLIP` for tiles; `WFS_*`; `SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES`, `XSD` for GML; `DATETIME`, `CRS`, `PAGE_SIZE`, `IGNORE_SCHEMA` and `OAPIF_*` limits for OAPIF...) |
+| `--lco KEY=VALUE` | vectors | Layer creation options (`RFC7946=YES` for GeoJSON; `GEOMETRY=AS_WKT\|AS_XY\|AS_EWKT` for CSV, where `AS_EWKT` is terrio's `SRID=<EPSG>;WKT`; `GEOMETRY=AS_XY\|AS_WKT\|NONE`, `HEADER_STYLE=BOLD`, `FREEZE_HEADER=YES`, `AUTOFILTER=YES`, `COLUMN_WIDTH=AUTO\|<n>`, `DATE_FORMAT`, `DATETIME_FORMAT`, `CREATION_TIME` for XLSX; `FID=NAME`, the primary key column, for GeoPackage; `SRSNAME_FORMAT=SHORT\|OGC_URN\|OGC_URL` and `COMPOUND_CURVE=COMPOSITE_CURVE\|CURVE` for GML; `COMPRESSION=NONE\|SNAPPY\|GZIP\|BROTLI\|ZSTD\|LZ4_RAW\|LZ4_HADOOP` (`ZSTD` in every build; levels outside -7 to 4 are written at the nearest of them without the `libzstd` feature), `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING=WKB\|GEOARROW\|GEOARROW_INTERLEAVED`, `SORT_BY_BBOX=YES` (Hilbert order, whole layer in memory), `GEOMETRY_NAME`, `WRITE_COVERING_BBOX=YES\|NO\|AUTO`, `COVERING_BBOX_NAME` and `USE_PARQUET_GEO_TYPES=NO\|YES\|ONLY` for GeoParquet; `SPATIAL_INDEX=NO`, `TITLE` and `DESCRIPTION` for FlatGeobuf...) |
+| `--co KEY=VALUE` | rasters | Creation options (GeoTIFF and COG: `ZLEVEL`, `ZSTD_LEVEL`...; COG: `LEVEL`; PNG: `ZLEVEL`; Zarr; netCDF: `FORMAT=NC4`, `COMPRESS=DEFLATE`, `ZLEVEL`, `CHUNKING`; PMTiles and MBTiles: `TILE_FORMAT=WEBP`...) |
 | `--minzoom N`, `--maxzoom N` | both | Zoom levels of PMTiles, MBTiles and MVT outputs |
 | `--kmz-resource PATH[=FILE]` | vectors | Pack an icon or companion file into a KMZ archive |
 | `--cityjson-version 1.1\|2.0` | vectors | CityJSON output version (default `2.0`) |
@@ -612,6 +714,11 @@ numeric IDs. Original string and negative GeoJSON IDs are not recovered by the w
 IDs must be unique. A conflicting `fid` attribute or an ID already
 present during `--append` causes an error. See the [GeoPackage write options](rust.md#writing)
 for the key rules and how readers handle absent source IDs.
+
+One `--append` or `--overwrite` of a file runs at a time: another started meanwhile fails without
+changing the file, and can be run again. A lock on a hidden file beside the output
+(`.NAME.terrio-lock`, removed at the end) tells them apart; in a folder where it cannot be created,
+runs are not kept apart, and changes made at the same time can be lost.
 
 CityJSON output defaults to 2.0. Select 1.1 with `--cityjson-version 1.1`; use
 `.city.json`/`.cityjson` or `--format CityJSON`. See [CityJSON](formats.md#cityjson)
@@ -822,7 +929,7 @@ query attached to the archive, for example
 `copy SRC DST` copies a file to `DST`, or into it when `DST` is an existing directory (or ends
 with `/`; a local destination directory named this way must already exist); a directory needs `-r` and is copied as `DST`, or into an existing `DST` as
 `DST/<name>`, as GDAL does. `--skip-errors` goes on past the files that fail, reporting them.
-Copies within S3 are server-side (`x-amz-copy-source`), uploads are single `PUT`s (up to 5 GiB),
+Copies within S3 are server-side (`x-amz-copy-source`), uploads are single `PUT`s up to 5 GiB and are sent in parts above,
 and other remote copies go through a temporary file. Local files are written to a temporary file
 renamed into place, so a failed copy leaves an existing target as it was.
 
@@ -924,7 +1031,7 @@ batches around them. Azure blobs are deleted one request each.
 Differences from GDAL (checked with 3.13.3): entries are sorted (GDAL prints local directories in the order
 the file system returns them); dates are UTC (a zip member's date is its stored DOS time, as
 GDAL prints it); HTTP index names stay percent-encoded, as GDAL keeps them. Not supported:
-`sync -j/--num-threads` (requests are sequential), multipart uploads (objects over 5 GiB), Azure
+`sync -j/--num-threads` (requests are sequential), copies within S3 of objects over 5 GiB, Azure
 shared-key authentication, writing to Google Cloud Storage's own API, empty directory
 creation on destinations that cannot represent them (local directories are supported; S3 uses marker keys), progress bars, and the virtual file
 systems `/vsigzip/`, `/vsi7z/`, `/vsirar/`, `/vsiswift/`, `/vsioss/`, `/vsiadls/`, `/vsihdfs/`
@@ -1021,11 +1128,35 @@ terrio translate INPUT OUTPUT [options]
 (`--ovr`), `--a-nodata`, `--a-srs`, `--a-ullr`, and the output format options. Type conversion
 rounds and clamps as GDAL does.
 
+The input's dataset metadata items (its default domain) are copied to outputs that can store them
+(GeoTIFF's `GDAL_METADATA` tag, a PAM `.aux.xml` sidecar, and so on), as `gdal_translate` copies
+them, whether the output is made whole or written by strips: terrio's own `TERRIO#` items and
+subdataset names are left out. As GDAL 3.13.3 does, `TIFFTAG_MINSAMPLEVALUE` and
+`TIFFTAG_MAXSAMPLEVALUE` are dropped when `--ot` (even to the input's type), `--scale` or
+`--exponent` is given; `NITF_BLOCKA_*` items when `--srcwin`, `--projwin` or `--a-ullr` changes the
+georeferencing (a resized output keeps them); `NODATA_VALUES` unless every band is kept in order;
+and the WMS driver's `CACHE_PATH` unless the input is copied as it is (no option that changes the
+values, the grid, the bands or the georeferencing, and `--overview AUTO` or `AUTO-0`). `--a-nodata`,
+`--outsize`, `--tr`, `--a-srs` and `--overview` drop no other item. With an explicit `--overview`
+level, `gdal_translate` takes the items from the overview's own dataset where the format has one
+(a GeoTIFF overview lists little more than `AREA_OR_POINT`); `translate` copies the input's.
+`gdal_translate` has no option to leave the items out (`-nomd` is `gdalwarp`'s), so neither has
+`translate`. Band descriptions and band items are copied
+as before; band `STATISTICS_*` items are dropped when the values or the grid change.
+
 A window read at its own size is copied pixel for pixel only on whole-pixel offsets, or by
 `nearest` from the pixel holding each output pixel's centre (a `--projwin` read by `nearest` starts
 on a whole pixel). At a fractional offset it is resampled there by `-r`, its kernels and areas
 reaching the pixels around it, whether the input is read whole (a format such as an Esri ASCII
 grid) or by window.
+
+Paletted `average` and `rms` resampling selects palette colors through the window reader.
+It requires the original output type, no scaling or exponent, and full coverage of the output
+grid. Partial coverage, including past-edge windows and some fractional `--tr` grids, returns
+`Unsupported` instead of averaging raw indices. Integer-palette nodata must also have a finite,
+in-range integer conversion in the source type. These limits apply to CLI/MCP and the Python/JavaScript path or byte translations
+using this reader; Rust's direct in-memory `translate` retains its documented numeric-index
+behavior.
 
 An input without a geotransform of its own (an unreferenced GeoTIFF or JPEG 2000 file) gives an
 output without one, unless `--a-ullr` assigns bounds: a GeoTIFF or COG without a tie point, a JPEG
@@ -1043,9 +1174,19 @@ GDAL's `RasterIO` chooses for the output's size (`--overview AUTO`, the default)
 `--outsize` or `--tr`, an explicit level number sets the output's resolution; `AUTO-n` keeps
 the full-resolution output size, even when reading a coarser level. `AUTO-0` is equivalent
 to `AUTO`. Rescaling (`--scale`,
-`--exponent`), `--ot` with resampling other than nearest neighbour (which GDAL resamples in the
-output type) and windows past the raster's edges read the window from the whole raster at full
-resolution (or the level read alone).
+`--exponent`) and `--ot` with resampling other than nearest neighbour (which GDAL resamples in the
+output type) read the window from the whole raster at full resolution (or the level read alone).
+A window past the raster's edges, or past the edges of the level read alone, is translated at full
+resolution (or from that level) from the part of it the window covers and the pixels around it
+that the resampling kernels reach (a few, more when downsampling), with the same pixels as from the
+whole raster. This applies to sources read by window (GeoTIFF, COG, PNG, JPEG, GeoPackage, HFA
+and a VRT of such sources, each copied or read by nearest neighbour) and to Zarr stores; other
+sources, including a VRT of warped, pansharpened or otherwise resampled sources, are still read
+whole.
+
+A COG output of a translation that changes nothing (no window, band selection, type, scaling, size,
+nodata, CRS or bounds) copies the overviews of a GeoTIFF source with no mask, as
+[`convert`](#convert) does and `gdal_translate -of COG` does with the source it is given as it is.
 
 A GeoTIFF or COG output of such a raster is read, converted and written a strip of rows at a time,
 as `gdal_translate` copies its output in chunks, so that neither the output nor the input is held
@@ -1057,7 +1198,8 @@ These are made whole before being written: outputs resized by `average`, `rms`, 
 resized from a level read alone (`--overview NONE` or a level number), of complex bands, or that
 replace one of the input's files. A VRT is read by strips when its sources are GeoTIFFs or other
 files read by window, copied or picked by nearest neighbour; other VRTs are read whole.
-A strip holds about 64 MB of values (counted as 64-bit values), and a few strips are in flight. A
+A strip holds about 64 MB of values (counted as 64-bit values; a sixteenth of a memory limit
+below 1 GiB, a cgroup's or a resource limit), and a few strips are in flight. A
 copy starting on a row of the source's tiles is read in strips of whole rows of tiles, so that each
 tile is decoded once, when a row of tiles holds at most 2 GB of values: such a strip is larger than
 64 MB on a wide tiled raster (1.2 GB for a 98304-pixel-wide RGB mosaic of 512-row tiles). Other
@@ -1071,8 +1213,12 @@ terrio warp INPUT... OUTPUT [options]
 
 `--t-srs`, `--s-srs`, `--tr`, `--te` (+ `--te-srs`), `--ts`, `--tap`, `-r` (`near`, `bilinear`,
 `cubic`, `cubicspline`, `lanczos`, `average`, `rms`, `mode`, `min`, `max`, `med`, `q1`, `q3`,
-`sum`), `--srcnodata`, `--dstnodata`, `--ot`, `--cutline` (+ `--crop-to-cutline`), `--et`,
-`--order`, `--tps`, `--rpc`, `--to` and `--wo`. Several inputs are mosaicked into one output. The default output grid
+`sum`), `--srcnodata`, `--dstnodata`, `--srcalpha`, `--nosrcalpha`, `--dstalpha`, `--ot`,
+`--cutline` (+ `--crop-to-cutline`), `--et`,
+`--order`, `--tps`, `--rpc`, `--to` and `--wo`. Several inputs are mosaicked into one output.
+Tagged source alpha bands are detected automatically (matching `gdalwarp`); `--srcalpha` forces the
+last source band as alpha, `--nosrcalpha` disables automatic source-alpha detection, and
+`--dstalpha` appends an output alpha band identifying unset or transparent pixels. The default output grid
 follows GDAL's `GDALSuggestedWarpOutput2`, whose size `-r sum` rounds up as `gdalwarp` does, so
 that the output covers the whole source (also with `--ts` or `--tr` alone, without `--te`); `--dst-transform X0 A B Y0 D E` with `--ts` sets any
 affine output grid instead, rotated ones included (GDAL's warper API, which `gdalwarp` does not
@@ -1502,6 +1648,18 @@ can be larger odd squares, matching GDAL. Their work per pixel grows with the
 number of coefficients. Explicit dataset masks, `SourceBand mask,N`
 and `ComplexSource` with `UseMaskBand` are read lazily.
 
+When a read changes the buffer size with Average, RMS, Mode, or an interpolating
+kernel, ordinary `SimpleSource` and `ComplexSource` bands can delegate the
+request to the contributing source bands. Their nodata or mask then supplies
+the sample weights, even if the VRT band declares no nodata. The VRT band
+keeps its declared metadata. A direct source read with no valid samples
+uses the source kernel's fill. `ComplexSource` can leave that output pixel to
+an earlier source or the VRT background through `<NODATA>` or `<UseMaskBand>`.
+When both dimensions are reduced across source boundaries and no contributing
+source has an overview available, GDAL composites at VRT resolution first.
+On that path, `ComplexSource` controls which source pixels are drawn and the
+VRT band's own nodata or mask controls resampling of the composite.
+
 A source reads only the pixels that meet its `SrcRect` and writes only inside its `DstRect`,
 whatever their offsets. Its window is copied one for one only at the same scale and on whole-pixel
 offsets; otherwise it is resampled by the source's method, `nearest` taking the pixel nearest each
@@ -1584,11 +1742,20 @@ sampled blocks rather than every pixel, and `--hist` stores histograms.
 
 Overview methods are nearest, average, min, max and mode. Without factors or `--levels`, automatic
 levels stop at the first overview that fits in `--min-size` pixels (256). Existing unrequested
-levels are retained. `--external` manages the supplied filename's `.ovr` sidecar,
+levels are retained, except that `--external` levels added band by band (uncompressed or several
+bands, without an alpha band) recompute the `.ovr`'s other levels with the new method, keeping their `RESAMPLING` item,
+as GDAL does. `--external` manages the supplied filename's `.ovr` sidecar,
 including when that filename is a symlink, and reads that `.ovr` under
 `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` too, where other opens do not (the `.msk`, `.aux.xml`
-and `.ovr.msk` beside the GeoTIFF still follow the option). Explicit compression applies to
-requested rebuilt levels. Updates retain destination pixels outside valid source
+and `.ovr.msk` beside the raster still follow the option). `--external --refresh` over an extent
+(`--bbox` or `--like`) keeps the `.ovr`'s pixels outside it for any local format external
+overviews are built for (VRT, PNG, JPEG, JPEG 2000, Imagine, ENVI, ...), reading that `.ovr` in
+place of a VRT's or JPEG 2000 file's own levels; it is refused for a raster with overviews of
+its own (a GeoTIFF's internal ones, an Imagine file's; under `EMPTY_DIR` an Imagine file's `.rrd`
+or `.aux` overviews are not read, so its `.ovr` is refreshed), and when the `.ovr` is not read as
+the raster's overviews (unreadable, or of other bands or another data type).
+Explicit compression applies to requested rebuilt levels. Updates retain
+destination pixels outside valid source
 coverage and refresh affected overviews unless `--no-update-overviews` is set.
 Georeferencing moves change the affine transform and CRS without resampling;
 `--t-srs` conflicts with other edits, and requires `--error-threshold` to write.
@@ -1624,6 +1791,8 @@ GDAL 3.13 (`GDALResampleChunkC32R`), the average takes each part (real and imagi
 its own: unweighted windows, no nodata or mask, computed in `CFloat32` (so `CFloat64` and
 `CInt32` parts round through `Float32`), and integer parts rounded half away from zero.
 Min, max and mode, and partial refreshes (`--bbox`), are refused for complex bands.
+A refresh over an extent (`--bbox` or `--like`), internal or external, is refused for a raster
+without a geotransform of its own, as by GDAL 3.13.3 ("Dataset has no geotransform").
 
 Raster in-place edits copy the whole TIFF, including for metadata-only changes, and
 need free disk space for that copy. Symlink targets and mode bits are preserved;
@@ -2401,7 +2570,9 @@ terrio proximity INPUT OUTPUT [--values 1,2] [--distunits PIXEL|GEO] [--maxdist 
 
 `--srcband`, `--nodata` (the value of pixels beyond `--maxdist`, 65535 by default),
 `--use-input-nodata`, `--fixed-buf-val`, `--ot` (Float32 by default). Targets are the non-zero
-pixels unless `--values` lists them.
+pixels unless `--values` lists them. `--distunits GEO` computes georeferenced Euclidean distances
+across both axes (including non-square and rotated pixels), rather than scaling by pixel width
+alone as GDAL does.
 
 ## clean-collar and nearblack
 
@@ -2624,30 +2795,79 @@ for an outside observer, occasionally leaving an out-of-range boundary pixel vis
 conformance suite checks Terrio's mask independently and compares in-radius GDAL pixels for
 that case; all other viewshed cases compare every pixel.
 
+## vpc
+
+`vpc build` indexes point cloud tiles in a [virtual point cloud](https://github.com/PDAL/wrench/blob/main/vpc-spec.md)
+(`.vpc`), as `pdal_wrench build_vpc` does: a STAC ItemCollection with each tile's footprint, point
+count, dimensions, CRS and link. PDAL (`readers.stac`) and QGIS read it. Inputs are LAS, LAZ or COPC
+files, EPT datasets, folders of LAS and LAZ files (not their subfolders) or `@FILE` lists. Only headers
+are read, but a remote LAS or LAZ file that is not COPC is downloaded whole. Every tile must have the
+same CRS. Statistics and overviews are not written, and terrio does not yet read points from a VPC.
+
+```sh
+terrio vpc build tiles/ -o tiles.vpc
+terrio vpc build a.copc.laz https://host/b.copc.laz -o two.vpc
+```
+
 ## contour
 
 ```sh
 terrio contour dem.tif contours.gpkg --interval 10
 terrio contour dem.tif contours.gpkg --levels 100,150,200 --3d
 terrio contour dem.tif contours.gpkg --interval 20 --offset 5 --levels 64.5
+terrio contour dem.tif bands.gpkg --polygons --interval 10 --amin low --amax high
+terrio contour dem.tif bands.gpkg -p --levels min,250,500,max
+terrio contour dem.tif contours.gpkg -e 10
 ```
 
 `contour` (alias `contours`) extracts line strings with `ID` and `ELEV` attributes; `--field`/`-a`
-renames `ELEV`. Supply a positive `--interval`/`-i`, fixed `--levels`, or both. Interval levels
-are `offset + k * interval`; explicit levels are sorted and deduplicated. The elevation field
-must be nonempty and different from `ID`. `--band`/`-b` selects a band from 1 (default 1).
-`--3d` puts the elevation in every vertex's Z coordinate.
+renames `ELEV`. Supply a positive `--interval`/`-i`, an exponential `--exp-base`/`-e`, fixed
+`--levels`, or fixed levels with one of the other two. Interval levels are
+`offset + k * interval`; exponential levels are `1, base, base^2, ...` for a base greater than 1
+(`--offset` does not apply). Explicit levels are sorted and deduplicated; a first `min` and a last
+`max` stand for the raster's minimum and maximum. The elevation field must be nonempty and
+different from `ID`. `--band`/`-b` selects a band from 1 (default 1). `--3d` puts the elevation in
+every vertex's Z coordinate.
 
-Interpolation follows GDAL's marching squares, including its exact-level perturbation, fixed
-saddle connectivity and nodata-boundary subdivision. Boundaries extend from pixel centres to
-pixel edges. The source CRS and full affine geotransform are retained; feature ordering and
-line direction can differ from GDAL. Declared nodata values and non-finite pixels are excluded.
-`--nodata VALUE` overrides the nodata value; `--ignore-nodata` includes declared nodata as data.
-These two options cannot be combined. Non-finite pixels are always excluded.
+`--polygons`/`-p` writes, as `gdal_contour -p`, one multipolygon per band between consecutive
+levels, in ascending order, with `ID`, `ELEV_MIN` and `ELEV_MAX` attributes; `--min-field`/`--amin`
+and `--max-field`/`--amax` rename the last two (`--field` does not apply). Interval and exponential
+levels add bands bounded by the raster's minimum and maximum. Fixed levels alone bound bands on
+both sides: values below the first or above the last level are not written, and a single fixed
+level writes nothing. A value equal to a level belongs to the band above it, so the raster's
+maximum pixels leave small holes in the top band, and a band's lower level is the upper level of
+the previous band that has a ring, as in GDAL. With `--3d` every vertex carries the band's upper
+level. Rings, their vertex order and orientation, holes and part order match GDAL 3.13.2; ring
+orientation is not normalized and rings can touch or be degenerate where GDAL's are.
 
-The raster and generated segments are held in memory. At most 100,000 levels are allowed.
-This command creates contour lines; contour polygons are not provided. Complex bands and
-geolocation arrays are unsupported. Standard vector output options apply.
+Interpolation follows GDAL's marching squares, including its exact-level perturbation, fixed saddle
+connectivity and nodata-boundary subdivision. Boundaries extend from pixel centres to pixel edges.
+The source CRS and full affine geotransform are retained. Lines are written in GDAL's order,
+direction and vertex order: each once no later row can extend it. Declared nodata values and
+non-finite pixels are excluded. `--nodata VALUE` overrides the nodata value; `--ignore-nodata`
+includes declared nodata as data. These two options cannot be combined. Non-finite pixels are
+always excluded.
+
+Levels derive from the raster's range as GDAL reads it: the band's `STATISTICS_MINIMUM` and
+`STATISTICS_MAXIMUM` metadata when both are present, otherwise its finite values other than the
+declared nodata, even with `--nodata` or `--ignore-nodata`. Nodata pixels included as data
+outside that range produce no interval levels. Conversely, a `--nodata` sentinel the file does not
+declare, such as `-9999` on a DEM without a nodata value, stays in the range: a small interval
+over that range can exceed the level limit below and fail, as `gdal_contour -snodata` does.
+Declaring the nodata value in the file, or a larger interval, avoids it.
+
+The raster is read by window a strip of rows at a time (about 8 MiB of values, or a row of its
+blocks when that is larger and at most 64 MiB), as `gdal_contour` reads scanlines, so a DEM larger
+than memory can be contoured. Levels that depend on the range (an interval, an exponential base,
+`min`/`max`, or polygons) take a first pass over the band unless `STATISTICS_*` metadata gives the
+range; on a remote raster larger than the HTTP block cache, that pass fetches the band once more,
+as GDAL does. Lines are finished as the rows are read and polygon rings are kept until the last
+row, then nested, as in GDAL; the output layer is held in memory until it is written, so memory
+grows with the output as well as the strips. An input the window reader refuses (a TIFF it cannot
+read by window, or with the GDAL backend a `GDAL:` path or a format only GDAL reads) is decoded
+whole, as `open_raster` does, so it must fit in memory, and a VRT of resampled sources is read
+whole as `translate` reads it. At most 100,000 levels are allowed.
+Complex bands and geolocation arrays are unsupported. Standard vector output options apply.
 
 ## footprint
 
@@ -2655,7 +2875,7 @@ geolocation arrays are unsupported. Standard vector output options apply.
 terrio footprint image.tif footprint.gpkg
 terrio footprint image.tif footprint.gpkg --band 1,2 --intersection
 terrio footprint image.tif footprint.gpkg --mask valid.tif
-terrio footprint image.tif footprint.shp --singlepart --attribute survey=2026 --attribute "label=North field"
+terrio footprint image.tif footprint.shp --singlepart --attribute survey=2026 --attribute "label=North block"
 ```
 
 Writes one multipolygon of all finite, non-nodata pixels, preserving holes, disconnected areas,
@@ -2802,7 +3022,7 @@ terrio zonal-stats counties.gpkg stats.gpkg --raster image.tif --band 1,2 --pref
   --stats count,min,max,mean,sum,stddev,median --all-touched
 terrio zonal-stats counties.gpkg stats.gpkg --raster dem.tif \
   --t-srs EPSG:3857 --decimal-places 2
-terrio zonal-stats fields.gpkg stats.fgb --inputs s2.csv \
+terrio zonal-stats zones.gpkg stats.fgb --inputs s2.csv \
   --stats count,mean,stddev,quantile_25,median,quantile_75,mode
 ```
 
@@ -2821,7 +3041,7 @@ a Zarr v3 store with one variable, named after the store (`ndvi.zarr` holds `ndv
 `(geometry, time, band, statistic)`:
 
 ```sh
-terrio zonal-stats fields.gpkg ndvi.zarr --inputs s2.csv --stats mean,median
+terrio zonal-stats zones.gpkg ndvi.zarr --inputs s2.csv --stats mean,median
 ```
 
 - `time` is present when the `--inputs` rows have times (then every row needs one), as CF times
@@ -3061,8 +3281,8 @@ Replaces the geometries of the first layer (or `-l`) with points read from numer
 fields (text must hold a number, surrounding spaces allowed; null numbers are 0, as in GDAL),
 keeping every field. `--z` and `--m` add Z and M. `--dst-crs` assigns a CRS without
 reprojecting; without it the points have none, as in GDAL. Unlike GDAL, Integer64 fields are
-accepted. terrio's GeoPackage writer writes XY and XYZ geometries, so M values are kept in
-memory (Rust, Python and JavaScript) but not in GeoPackages.
+accepted. GeoPackage writers, WKB exports and GeoArrow exports preserve M values; writers for
+formats without measure support drop them (and Shapefile ZIP writing refuses M coordinates).
 
 Text coordinates accept NaN and infinity as GDAL 3.13.3 does; use finite coordinates for
 valid extents and spatial indexes. GDAL can report an extent-update error for infinite
@@ -3194,6 +3414,28 @@ String predicates (comparisons, `IN` and `BETWEEN`) now ignore ASCII case to mat
 current OGRSQL; `ORDER BY` and `MIN`/`MAX` retain case-sensitive ordering.
 Output field names must be unique, ignoring case. The `convert --sql` path retains its legacy
 single-layer fallback for `FROM` and allows duplicate output field names.
+
+As GDAL's OGR SQL dialect does, a query keeps the layer's geometry without naming it
+(`ogr2ogr -sql "SELECT a FROM t"` writes the geometry too). `--nlt` converts the result's
+geometries as `ogr2ogr -sql ... -nlt` does, and `--nlt NONE` drops them. A GeoParquet file, on
+disk or remote, is read with the columns the query names only (all with `*`), plus the geometry
+column when the result holds the geometry or the query uses it. Joins, and WHERE clauses the
+reader cannot evaluate (spatial functions), read the layer whole, as other formats are read, and
+`--nlt NONE` then drops the geometry after reading it:
+
+```sh
+P=https://example.com/parcels.parquet
+# Fetches the foglio, particella and tipo column chunks of the matching row groups only.
+terrio sql "$P" out.csv --nlt NONE \
+  --query "SELECT foglio, particella, tipo FROM parcels WHERE foglio = '0001'"
+# The same with convert: --nlt NONE leaves the geometry column unread.
+terrio convert "$P" out.csv --where "foglio = '0001'" --select foglio,particella,tipo --nlt NONE
+```
+
+In a streamed conversion (see [convert](#convert)), `convert --nlt NONE` leaves the geometry
+unread unless `--spat`, `--explodecollections`, `--simplify` or `--segmentize` needs it first.
+Conversions read whole (`--sql`, or outputs written whole such as XLSX) read the geometry, then
+drop it.
 
 ## Geometry operations
 
@@ -3407,15 +3649,20 @@ and multipolygon layers keep their declared type and hulls are forced to it, whi
 several polygons into one invalid polygon in a layer declared POLYGON; other layers' type
 becomes unknown.
 
-`set-geom-type` ports OGR's `forceTo` for linear geometries: `--geometry-type TYPE` (POINT,
-LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, GEOMETRYCOLLECTION or GEOMETRY,
-with an optional Z, M, ZM or 25D suffix), or a combination of `--multi`/`--single`, `--linear`
-and `--dim XY|XYZ|XYM|XYZM` (added Z and M values are 0). Conversions that cannot be made leave
-the geometry type as it is (OGR may still apply the target's dimensions); `--skip` drops those
+`set-geom-type` ports OGR's `forceTo` for linear and circular-arc curve geometries:
+`--geometry-type TYPE` (`POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`,
+`MULTIPOLYGON`, `GEOMETRYCOLLECTION`, `CIRCULARSTRING`, `COMPOUNDCURVE`, `CURVEPOLYGON`,
+`MULTICURVE`, `MULTISURFACE`, `CURVE`, `SURFACE` or `GEOMETRY`, with an optional `Z`, `M`, `ZM`
+or `25D` suffix), or a combination of `--multi`/`--single`, `--linear`/`--curve` and
+`--dim XY|XYZ|XYM|XYZM` (added Z and M values are 0). Conversions that cannot be made leave the
+geometry type as it is (OGR may still apply the target's dimensions); `--skip` drops those
 features. `--layer-only` changes only the declared layer type, `--feature-only` only the
-geometries. terrio has no curve geometries: `--curve` and curve or surface types are refused,
-and `--linear` changes nothing. terrio's writers store no M values (they remain in Python and
-JavaScript layers), and the declared Z/M of a layer follows its geometries.
+geometries. `--linear` approximates circular arcs at GDAL's default 4° step; `--curve` promotes
+linear lines and polygons to `COMPOUNDCURVE`, `CURVEPOLYGON`, `MULTICURVE` or `MULTISURFACE`.
+Polyhedral/TIN types (`TIN`, `TRIANGLE`, `POLYHEDRALSURFACE`) are refused. GeoPackage writers,
+WKB exports and GeoArrow exports store M values (writers for formats without measure support drop
+them, and Shapefile ZIP writing refuses M coordinates), and the declared Z/M of a layer follows
+its geometries.
 
 `combine` collects each group's geometries into one feature: without `--group-by` the whole
 layer (an empty layer produces no features, as in GDAL), otherwise one feature per combination of the fields' values (repeat or comma-separate).
@@ -3470,10 +3717,24 @@ bounds, including rotated-grid bounds; lazy raster pixels are not decoded.
 Polygon holes and boundary points/lines are included. Null/empty intersections
 are omitted. Single geometry layers split multipart results and discard
 lower-dimensional contacts, as GDAL does. Multi geometry layers retain their
-declared type; unspecified/collection layers retain boundary-only intersections.
+declared type, except curve types (below); unspecified/collection layers retain
+boundary-only intersections. Curves are clipped as straight segments, so a layer
+declared with a curve type (`CircularString`, `CompoundCurve`, `CurvePolygon`,
+`MultiCurve`, `MultiSurface`) is declared with its straight counterpart
+(`LineString`, `Polygon`, `MultiLineString`, `MultiPolygon`), as `simplify` and
+`segmentize` declare it. GDAL's `-clipsrc` keeps the declared curve type.
 Attributes, schema, layer name and CRS are retained, with output IDs sequential
 from 1. Points retain Z/M; line cuts interpolate source Z/M, while constructed
-polygon topology is XY. Invalid geometries are refused; repair them first with
+polygon topology is XY.
+
+A line is also cut where it meets itself or another line of its multi-line, and
+where a vertex touches the region's edge, as GDAL's GEOS overlay cuts it. A line
+crossing itself comes out as one line per loop and tail, in the order along the
+source, and a piece that lines retrace is emitted once. A crossing takes the mean
+Z/M of its two segments; a vertex lying on another segment gives its own Z/M to
+the meeting.
+
+Invalid geometries are refused; repair them first with
 `make-valid`. Exact inclusion at a transformed boundary can differ from GDAL by
 a few floating-point units. Reprojection does not snap input points to the
 transformed boundary. If a polygon result cannot be
@@ -3885,6 +4146,140 @@ projection value. Use normally generated parts for meaningful reference position
 Grouped route failures are reported as per-route warnings; as with ogrlineref,
 creation can succeed with an empty output if every selected route fails.
 
+## INTERLIS import
+
+```sh
+terrio interlis-import transfer.xtf cadastre.gpkg --epsg 9377 --json
+```
+
+Writes an INTERLIS 2.3 transfer file (XTF) as a GeoPackage. Without `--models` it is read without
+the `.ili` model and every value is text (see [With the models](#with-the-models) below). The
+tables of the classes are those of `terrio convert` (see [INTERLIS](formats.md#interlis)); the
+references are also recorded as relations of the
+[Related Tables extension](https://docs.ogc.org/is/18-000/18-000.html), in
+`gpkgext_relations`, joining `fid`s:
+
+- A reference attribute or embedded role of a class gets the mapping table `Topic.Class__name`.
+- A class whose objects have no `TID` and two reference fields is an association, with the
+  mapping table `Topic.Association__link`.
+- A relation joins two tables, so references to several classes are split, one mapping table
+  each, named after the classes too.
+
+Not related, and counted in the report: references to objects the file does not hold (including
+a `BID` naming another basket than the object's), association objects lacking one or both of
+their references, references inside structures, and classes without `TID` with one or more than
+two reference fields in the file. Two objects with the same `TID` are an
+error. `--epsg` sets the CRS of the geometries, without reprojecting. The output is replaced only
+when the import succeeds, and a pending write-ahead log or hot journal beside it is refused;
+memory grows with the number of objects. The driver allow-list applies to the input, as in `convert`;
+it does not cover the `--models` paths, which are read as given, so a model path is as trusted as
+any other path the command is given. A model file must be a regular file of at most 16 MiB, all of them together at most 128 MiB, and
+`--models` is refused in restricted MCP tool calls. An attribute named `TID` in the file is written to
+the column `TID_1`, with or without `--models`, as `TID` is the identifier of the object; two attributes
+that both end up in `TID_1` (in one object or in two objects of a class) are an error.
+As with `convert`, an attribute named `fid`, the key
+column, is an error.
+
+GDAL names a relationship after its two tables, so of several relations between the same two
+tables it lists one; all of them are in `gpkgext_relations`. The input is a local file: `/vsizip/`
+and other virtual paths, which `convert` reads, are not.
+
+### The layout of ili2gpkg
+
+`--ili2db` (with `--models`) writes, instead of the above, the GeoPackage that `ili2gpkg
+--schemaimport --nameByTopic --createBasketCol --createFk --createFkIdx --createEnumTabs` creates for
+the model the file names: the GeoPackage tables with ili2gpkg's spatial reference systems, the tables
+of the classes, the `T_ILI2DB_*` system tables that describe the mapping and `T_KEY_OBJECT`. ili2gpkg
+opens the result: a model of one class, with no objects, was imported into it and exported. `/** */` comments before a class describe its table,
+and `!!@ ili2db.dispName` names a class or an attribute, as in ili2gpkg. The `!!@` lines before one
+element are read as one annotation, joined with `;`. With `--ili2db`, one that is not `key=value`
+pairs, such as `!!@ flag` or an unquoted value with a space, is refused, as in ili2gpkg, before the first
+token of a model, topic, class, structure, association, view, graphic, function, constraint, attribute
+(`CONTINUOUS`, `SUBDIVISION` or else its name) or `SIGN` or `REFSYSTEM` basket, before the name of a unit,
+parameter, domain or role, and before an enumeration element in the type of a domain or an attribute. It
+is not checked, although `ili2c` refuses it, before an enumeration element in the type of a model or
+class parameter or of a function argument, before the name of a line form, before a name after
+`OBJECTS OF` in a basket, or before a view attribute; nothing inside a view or a graphic is checked.
+Before other tokens (the keywords
+`DOMAIN`, `UNIT`, `PARAMETER`, `ATTRIBUTE`, `OID`, `BASKET`, `END`, the name after `CLASS`) and at the end
+of the file it is ignored, and the plain import ignores it everywhere.
+
+It is a first step: the transfer file must be empty (baskets are not recorded), and only classes with
+`TEXT`, `MTEXT`, numeric, `BOOLEAN`, `INTERLIS.XMLDate`, `INTERLIS.XMLDateTime` and `INTERLIS.XMLTime`
+attributes are written. A numeric type is `INTEGER` when its bounds are whole numbers and `DOUBLE`
+otherwise, and its unit is recorded as ili2gpkg does; a boolean also gives the table `aboolean`. Anything
+else is an error, among it objects in the file, `--epsg`, other types (enumerations and
+geometries), inheritance, associations, structures, domains, `OID AS`, imports other than
+`INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
+shorten or change. The model file must hold one model, in UTF-8 without a byte order mark,
+and no other file given may define that model differently.
+Constraints are accepted without being checked, and a `TRANSIENT` attribute has no column, as in
+ili2gpkg.
+
+The result differs from ili2gpkg's only in the dates, the program named in the `sender` setting, the
+order of the rows of the system tables and the order of the columns of their composite keys, which
+ili2gpkg does not repeat either. In the WebAssembly builds, which have no clock, the dates are the
+Unix epoch. As ili2gpkg's, the file does not pass `gpkg-validate`.
+
+### With the models
+
+`--models PATH` (repeatable; each a `.ili` file or a directory of them) types the tables with the
+INTERLIS 2.3 models. Without it the output is the same as before.
+
+- The report (`--json`) always has the keys `missing_models`, `unknown_classes`, `unknown_fields`,
+  `text_columns`, `empty_tables` and `missing_mandatory`: empty or zero without `--models`, which
+  leaves the GeoPackage as it was.
+  `unknown_fields` is a list of `{table, field}` and `text_columns` a list of `{table, column, expected,
+  written, example}`: `expected` is the type of the model (`integer`, `real`, `boolean`, `date`,
+  `date and time`, `structure` or `text`) and `written` is what the column is, `text` or `structure` (JSON).
+- Columns are `INTEGER`, `REAL`, `BOOLEAN`, `DATE`, `DATETIME` or `TEXT` as the attribute's type
+  says; structures, `BAG` and `LIST` are JSON. Enumerations stay text. `MANDATORY`, on the attribute or on its domain, is only
+  reported (`missing_mandatory`, a missing geometry included), not a `NOT NULL`.
+- A class of the models named in the file's header or by its objects, with no objects, is an empty table, with a
+  geometry column when the model gives it one (`empty_tables`). Abstract classes get none. A file whose baskets have no
+  objects (manual 3.2.5) is read with `--models`, and gives only these tables; without them it is refused.
+- A value is kept as the file writes it, except as follows (the `LINEATTR` of a line is dropped, as without `--models`).
+  An empty element is undefined (manual 2.8.1): NULL in a typed column, and the empty text in a text column, as without
+  `--models`. A number is stored as its value, not as its text: `+1` is `1`, `1.50` is `1.5`, and `1e2` is `100.0` in a real column (in an integer column an exponent does not fit, so
+  the column is text). If one value does not fit the column's type, the whole column is
+  text (JSON when a value is a structure) and the report lists it with an example (`text_columns`): integers must fit 64 bits, a real
+  must come back digit for digit from a double, a boolean is `true` or `false`, a date is a valid
+  `YYYY-MM-DD` of the years 1582 to 2999 of the manual. A text attribute that some object writes as a structure (manual
+  3.3.11.2: a text is not one) is a JSON column and is listed too, with `written` as `structure` and `expected` as `text`.
+- A date and time is written as the file has it, such as `2020-01-15T17:03:31.892`: an XTF
+  carries no time zone (`INTERLIS.XMLDateTime` has none, manual 2.8.7), so terrio neither adds a `Z` nor converts to UTC. ili2gpkg writes the time with
+  a `Z`, converted to UTC, so the same moment differs by the offset between the two tools.
+- A column that is text because of a misfit (`text_columns`) is not the type of the same column
+  in a delivery without one, so appending that delivery to an earlier typed GeoPackage with
+  `ogr2ogr -append` fails. Cast the column, or type the earlier one the same way.
+- Names are case-sensitive in INTERLIS (manual 2.2.2), so attributes that differ only in capitals are
+  two columns, each typed as the model says; GeoPackage numbers the second (`name_1`).
+- A field the model lacks is kept as the file has it, text or JSON (`unknown_fields`). A class that no model given
+  types is a table as without models (`unknown_classes`): one the models do not define, or one that two models
+  both define under the same `Topic.Class` name, which the file's table cannot tell apart.
+- A model the file names but `--models` lacks is in `missing_models`, and its classes are imported
+  untyped. `IMPORTS` are resolved among the models given; one that is imported but not given makes
+  the columns that depend on it text.
+- The models of the header are checked whole: a class with an undefined type or an attribute called
+  `fid` fails the import even when the file has no object of it, and so do two classes of one model whose
+  tables would differ only in case (`Parcel` and `parcel`), which a GeoPackage does not tell apart.
+- The syntax of a model is checked whole, constraints, units, views and graphics included, and a model that `ili2c`
+  refuses for its syntax is refused with the line. This holds for every use of `--models`, with or without `--ili2db`:
+  a model that earlier versions read although `ili2c` refuses it (a domain defined as another domain, `CONTINUOUS`
+  without `SUBDIVISION`, `NO` without `OID`, a reserved word as a name) is now an error. Its meaning is read only for what the columns need (use `ili2c` to
+  validate it). A syntax error,
+  nesting deeper than 32 or a name over 256 characters is an error naming the file and line, and so is what would
+  otherwise leave a column typed by a guess, each with its clause of the manual (2.2.5, 2.5.3, 2.5.4, 2.6.1, 2.8):
+  a property the construct does not admit (`ABSTRAKT`), `EXTENDED` together with `EXTENDS`, an extension that
+  does not say `(EXTENDED)`, a class that is `(EXTENDED)` with no class to extend, an attribute defined twice, and
+  `MANDATORY` alone with no attribute to extend (also in a domain). A type no model defines (or a domain that refers to itself)
+  is an error naming the class and attribute, as is a base class no model defines, an attribute called `fid` (the key
+  of the table) and two attributes of a class that end in one column (the same name twice, as an attribute and an
+  embedded role, or `TID` and `TID_1`; manual glossary «Domain of a name»). Names inside `ALL OF`, `VERTEX`, `WITH`, `FORMAT BASED ON`,
+  `OID`, `RESTRICTION` and `REFERENCE TO` are not looked up, and a name of the predefined model `INTERLIS` that
+  the import does not know is text. An association that extends another has its roles and attributes (2.7.1).
+  The output is not written.
+
 ## GeoPackage repacking
 
 `terrio gpkg-repack survey.gpkg --json` compacts a native GeoPackage in place. Repacking
@@ -3963,6 +4358,8 @@ bound rather than inventing Z values or an incorrect Cartesian extent. Other fil
 metadata is retained only when identical across inputs; JSON reports
 `omitted_metadata_keys`, file/row-group counts, rows and encoded output bytes. Arrow schema
 metadata is regenerated to carry the merged GeoParquet metadata.
+The levels of detail of a Cloud Optimized GeoParquet (`geo.lod`) number the row groups of their own file:
+they are neither compared nor written.
 
 The operation reads headers and footers without decoding data pages and does not validate
 page integrity. Footer buffers grow with bytes received; complete footers and their
@@ -4012,8 +4409,9 @@ one-dimensional indexing variables to plan the mosaic but fetches data only for 
 Python `mosaic_multidim(sources, dst=None, arrays=None)` and JavaScript
 `mosaicMultidim(sources, {arrays})` expose the same engine. Numeric values retain
 their native types, including Int64/UInt64 precision. Input handles may be closed
-after construction; mosaic views keep their sources alive. netCDF snapshots
-currently materialize arrays; Zarr snapshots iterate output chunks.
+after construction; mosaic views keep their sources alive. Native numeric netCDF
+snapshots and Zarr snapshots copy bounded source windows. Compound-attribute
+netCDF snapshots, explicit byte exports and WASM serialization use the buffered encoder.
 
 Selected arrays automatically retain their auxiliary coordinates, CF bounds and scalar
 CRS definitions. Auxiliary coordinates and bounds must resolve to the same array paths
@@ -4033,14 +4431,15 @@ are retained. Off-grid origins beyond that precision allowance are rejected;
 the allowance is capped at 0.001 grid cells. This can reject mathematically regular
 Float32 coordinates when large origins or wide tile separation amplify rounding
 beyond that cap (including 40 + index × 0.1 at 900-cell separation, also rejected
-by GDAL 3.13.3). Such inputs require higher-precision coordinates before mosaicking. Per-tile `actual_range` metadata on coordinates and data arrays may differ and is removed from the mosaic. Coordinate `comment`, `history`, `long_name`, `source` and `references` may differ; the first input supplies them. Other coordinate attributes, including validity limits, units and calendar, must match to preserve their interpretation. Source chunk shapes and other compatible descriptive metadata are inherited from the first input. Full-array reads and netCDF snapshots materialize the requested data; use selected reads or chunked Zarr output for large mosaics. Extended scalar CF `grid_mapping` clauses are retained; unresolved mapping references are rejected. Irregular axes are sorted with
+by GDAL 3.13.3). Such inputs require higher-precision coordinates before mosaicking. Per-tile `actual_range` metadata on coordinates and data arrays may differ and is removed from the mosaic. Coordinate `comment`, `history`, `long_name`, `source` and `references` may differ; the first input supplies them. Other coordinate attributes, including validity limits, units and calendar, must match to preserve their interpretation. Source chunk shapes and other compatible descriptive metadata are inherited from the first input. Full-array reads materialize the requested data. Native numeric netCDF snapshots and Zarr output copy bounded source windows; compound-attribute netCDF snapshots and explicit byte exports retain the buffered encoder. Extended scalar CF `grid_mapping` clauses are retained; unresolved mapping references are rejected. Irregular axes are sorted with
 equal coordinates deduplicated in either direction.
 
 Coordinate planning checks the actual in-memory element width before reading
 coordinates or allocating generated grids. Combined input coordinate storage per
 axis and each generated coordinate buffer are limited to 256 MiB. This is not a
-cap on data-array size: views remain lazy, Zarr writes iterate chunks, and netCDF
-snapshots materialize the requested data. String/compound arrays, serialized multidimensional VRT output,
+cap on data-array size: views remain lazy, and native numeric netCDF snapshots and
+Zarr writes iterate chunks. Compound-attribute netCDF snapshots, explicit byte exports
+and WASM serialization materialize arrays and encoded output. String/compound arrays, serialized multidimensional VRT output,
 creation/open options, automatic glob/list-file expansion and replacement of
 existing outputs are outside this supported subset. Output replacement is refused
 before writing. Descending axes work directly in Terrio; comparisons normalize
@@ -4126,6 +4525,18 @@ input paths to absolute paths; imported relative paths resolve against the
 saved definition unless `relative_paths_relative_to_this_file` is false.
 Nested saved pipelines are limited to 16 levels. Definitions execute supported
 Terrio operations directly and never invoke a shell or external program.
+Loading discards embedded `write` destinations and converts named `materialize`
+checkpoints to in-memory snapshots. Choose a destination with `--output`.
+This also applies when re-saving a loaded definition with `--save`: saved
+checkpoints become in-memory snapshots unless `--allow-saved-outputs` is enabled.
+`--overwrite` alone does not restore a discarded destination; provide `--output`
+or explicitly trust the loaded destinations with `--allow-saved-outputs`.
+For a definition you explicitly trust, `--allow-saved-outputs` retains its saved
+destinations, including overwrite and append options. In that mode `--output`
+replaces the terminal destination while retaining trusted checkpoints. Rust callers
+select `SavedOutputPolicy::Allow` with `Pipeline::from_gdalg_with_output_policy`
+or `Pipeline::open_with_output_policy`; ordinary `from_gdalg` and `open` discard
+saved destinations. Explicit command strings retain their requested outputs.
 
 This is a linear pipeline implementation. It does not expose every option of
 GDAL's individual steps. Raster bounding-box clips must fit inside a north-up
@@ -4172,7 +4583,7 @@ item of the [roadmap](https://github.com/opengeos/terrio/blob/main/ROADMAP.md).
 
 A saved definition used as a nested `read` input contributes its evaluated dataset;
 its checkpoint and write artifacts are discarded. Execute a definition directly
-with `--load` to request its own named checkpoints. Output preflight checks are
+with `--load --allow-saved-outputs` to request its own named checkpoints. Output preflight checks are
 completed before writing, but multi-file writes are not transactional: an
 encoding or I/O failure can leave earlier outputs in place. CLI runs without
 `write`, `--output`, or `--save` print a dataset summary without saving a file.
@@ -4182,9 +4593,9 @@ this value does not retain the source file driver's provenance.
 
 `relative_paths_relative_to_this_file` applies to input paths only. Named
 checkpoint and final output paths resolve against the caller's working directory.
-Executing a definition directly with `--load` executes its write options, including
-explicit `--overwrite`; this is an instruction to run that definition, including
-its requested output writes. Nested `read` definitions continue to discard writes.
+Executing a definition directly with `--load` discards saved destinations and their
+write options unless `--allow-saved-outputs` is enabled. The opt-in trusts saved
+writes, including explicit `--overwrite`. Nested `read` definitions continue to discard writes.
 
 Each Python/JavaScript `dataset` property access creates an independent wrapper;
 vector features are copied on each access and at write/checkpoint snapshots. Keep
@@ -4364,7 +4775,7 @@ for one command and its descendants. Required dataset arguments may be omitted;
 metadata requests open no datasets or output files. The Python package supports
 identical requests with `python -m terrio`.
 
-The payload has `schema_version: "0.1.15"`, `unstable: true`, the program/version,
+The payload has `schema_version: "0.1.20"`, `unstable: true`, the program/version,
 and a recursive `command` object. Each command records its canonical name/path,
 aliases, description, arguments and subcommands. Arguments include flags and
 aliases, positional index, type, raw default tokens, choices, required status,
@@ -4376,9 +4787,11 @@ not repeatable in clap terms, and a second occurrence is an error. For positiona
 arguments (such as `warp`'s `paths`), `repeatable: true` reflects variadic operand
 collection via clap's `append` action. terrio sets
 neither `args_override_self` nor `overrides_with`, so no option is made repeatable
-by an override. For example, `warp --tr 0.02 0.02 --tr 0.05 0.05` is accepted, but
-the command uses only the first pair (`0.02 0.02`); the catalog reports `--tr` as
-`repeatable: true` with `num_args` 2, so it does not promise that later pairs apply.
+by an override. Options that take several values in one occurrence (`--tr`, `--te`,
+`--ts`, `--srcwin`, `--projwin`, `--scale`, `--bounds` and the like) are `set` options,
+so `warp --tr 0.02 0.02 --tr 0.05 0.05` is an error rather than a silently ignored
+second pair, and the catalog reports them as `repeatable: false`. Options that take one
+value per occurrence, such as `--co KEY=VALUE` or `-b`, remain repeatable.
 Types are `string`, `integer`, `number`, `boolean`, `path` or
 `unknown`; dataset locations represented as strings are tagged as paths. Custom
 parsers whose result type is not recognized report `unknown`.

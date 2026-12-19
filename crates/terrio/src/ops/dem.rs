@@ -35,10 +35,10 @@
 
 use super::Grid;
 use super::window::avx2_rows;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
 use std::f64::consts::PI;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 const D2R: f64 = PI / 180.0;
 const R2D: f64 = 180.0 / PI;
@@ -97,6 +97,19 @@ pub enum Shading {
     MultiDirectional,
     /// Igor's shading, which darkens only the slopes facing away from the light (`-igor`).
     Igor,
+}
+
+impl Shading {
+    /// Parses `Standard`, `Combined`, `MultiDirectional` or `Igor` (case-insensitive).
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "standard" => Ok(Self::Standard),
+            "combined" => Ok(Self::Combined),
+            "multidirectional" => Ok(Self::MultiDirectional),
+            "igor" => Ok(Self::Igor),
+            _ => Err(Error::InvalidArgument(format!("invalid hillshade shading '{s}' (Standard, Combined, MultiDirectional, Igor)"))),
+        }
+    }
 }
 
 /// How colors are chosen for values between the entries of a color file.
@@ -1543,7 +1556,7 @@ fn overwrites_input(src: &crate::LazyRaster, o: &DemOptions, path: &str) -> Resu
 
 /// The rows of the strips of a DEM read a strip at a time, `row` bytes in flight per row: as many
 /// as `max_memory_mib` holds, at least one, whole rows of the input's blocks when they fit; without
-/// a budget, about 64 MiB of input values ([`super::strips::strip_rows`]).
+/// a budget, about 64 MiB of input values, less under a memory limit ([`super::strips::strip_rows`]).
 fn budget_rows(src: &crate::LazyRaster, max_memory_mib: Option<f64>, row: usize) -> usize {
     let block = src.block_size().map(|b| b.1);
     let Some(mib) = max_memory_mib else {
@@ -2070,7 +2083,7 @@ pub fn color_relief_vrt(
                 properties: Some((r.cols, r.rows, r.data_type)),
             };
             let interp = ["Red", "Green", "Blue", "Alpha"][band];
-            VrtBand { data_type: DataType::U8, nodata: None, color_interp: Some(interp.into()), sources: vec![source] }
+            VrtBand { data_type: DataType::U8, nodata: None, description: None, color_interp: Some(interp.into()), sources: vec![source] }
         })
         .collect();
     let crs = ds.crs();
@@ -2374,6 +2387,22 @@ mod tests {
     fn dem_ds(values: Vec<f64>, w: usize, h: usize, dt: DataType, nodata: Option<f64>, res: f64) -> RasterDataset {
         let grid = Grid { width: w, height: h, geo_transform: [0.0, res, 0.0, h as f64 * res, 0.0, -res] };
         build_raster(grid, vec![values], dt, nodata, &crate::crs::SpatialRef::default(), super::super::convert_value).unwrap()
+    }
+
+    #[test]
+    fn shading_parse_accepts_each_variant_case_insensitively() {
+        assert_eq!(Shading::parse("standard").unwrap(), Shading::Standard);
+        assert_eq!(Shading::parse("Combined").unwrap(), Shading::Combined);
+        assert_eq!(Shading::parse("MultiDirectional").unwrap(), Shading::MultiDirectional);
+        assert_eq!(Shading::parse("IGOR").unwrap(), Shading::Igor);
+    }
+
+    #[test]
+    fn shading_parse_rejects_unknown_name_listing_valid_names() {
+        let Err(Error::InvalidArgument(m)) = Shading::parse("bogus") else { panic!("expected InvalidArgument") };
+        for n in ["bogus", "Standard", "Combined", "MultiDirectional", "Igor"] {
+            assert!(m.contains(n), "{m}");
+        }
     }
 
     fn plane(w: usize, h: usize) -> Vec<f64> {

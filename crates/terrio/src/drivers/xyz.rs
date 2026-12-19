@@ -8,10 +8,10 @@
 use super::common;
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
+use crate::raster::RasterData;
+use crate::raster::{DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use std::path::Path;
-use wbraster::raster::RasterData;
-use wbraster::{DataType, Raster};
 
 /// The most cells a grid may have for each of its points, and the most any grid may have
 /// whatever its points: terrio's bounds, not GDAL's. GDAL 3.13.3 has no cell bound: it reads
@@ -108,7 +108,7 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
 }
 
 /// Writes an XYZ grid: integers for integer types up to 32 bits, Float32 values otherwise.
-pub(crate) fn write(r: &Raster, path: &Path) -> Result<()> {
+pub(crate) fn write(r: &Raster, path: &Path, band_metadata: &[crate::BandMetadata], color_table: &[[u8; 4]]) -> Result<()> {
     if r.bands != 1 {
         return Err(Error::Unsupported(format!("XYZ grids hold one band, not {}", r.bands)));
     }
@@ -128,7 +128,7 @@ pub(crate) fn write(r: &Raster, path: &Path) -> Result<()> {
     // Truncated first: a reader skips the lines it cannot parse, so an interrupted write over the old
     // file would open as a grid of old and new points.
     std::fs::write(path, s)?;
-    common::write_pam(path, &r.crs)
+    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, &r.metadata, band_metadata, color_table)
 }
 
 #[cfg(test)]

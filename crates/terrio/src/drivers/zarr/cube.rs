@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::ops::zonal_cube::{CubeValues, ZonalCube};
-use wbvector::{Coord, FieldType, FieldValue, Geometry, Ring};
+use crate::vector::{Coord, FieldType, FieldValue, Geometry, Ring};
 
 /// Arrays of the CF encoding, and the dimensions they use; a field of the same name is suffixed.
 const RESERVED: [&str; 14] = [
@@ -101,7 +101,7 @@ pub(crate) fn write(cube: &ZonalCube, path: &Path) -> Result<()> {
         }
     }
     attrs["zarr_conventions"] = json!(conventions);
-    write_group(path, &attrs, Version::V3, &mut serde_json::Map::new(), "")?;
+    write_group(&Destination::Local(path.into()), &attrs, Version::V3, &mut serde_json::Map::new(), "")?;
 
     let geographic = !srs.is_unknown() && srs.is_geographic();
     let axis = |axis: &str, degrees: (&str, &str), projected: &str| {
@@ -308,8 +308,8 @@ fn write_array_v3(
     attrs: Value,
 ) -> Result<()> {
     let chunks: Vec<usize> = shape.iter().map(|&s| s.max(1)).collect();
-    let array = NewArray { shape, chunks: &chunks, data_type, bytes, fill, dims: json!(dims), attrs };
-    write_array(&path.join(name), &array, Some("ZSTD"), Version::V3)?;
+    let array = NewArray { shape, chunks: &chunks, data_type, data: Samples::Le(bytes), fill, dims: json!(dims), attrs, shard: None };
+    write_array(&Destination::Local(path.join(name)), &array, &compressor(Some("ZSTD"), &[], Version::V3)?, Version::V3)?;
     Ok(())
 }
 

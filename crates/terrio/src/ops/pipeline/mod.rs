@@ -26,6 +26,15 @@ pub enum InputKind {
     /// Require vector layers.
     Vector,
 }
+/// Whether a loaded GDALG definition may request filesystem outputs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SavedOutputPolicy {
+    /// Discard writes and named checkpoint destinations, retaining in-memory materialization.
+    #[default]
+    Discard,
+    /// Retain destinations and overwrite/append options from an explicitly trusted definition.
+    Allow,
+}
 impl std::str::FromStr for InputKind {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self> {
@@ -172,13 +181,27 @@ impl From<PipelineData> for PipelineInput {
         Self { data }
     }
 }
+/// The largest remote GDALG definition retained in memory.
+const MAX_REMOTE_GDALG_BYTES: usize = 16 << 20;
+
 /// A validated reusable pipeline. Input files are not opened while parsing.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Pipeline {
     kind: InputKind,
     blocks: Vec<Block>,
     base: Option<String>,
     relative: bool,
+    asset_policy: Option<crate::stac::AssetReadPolicy>,
+}
+impl std::fmt::Debug for Pipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pipeline")
+            .field("kind", &self.kind)
+            .field("blocks", &self.blocks)
+            .field("base", &self.base)
+            .field("relative", &self.relative)
+            .finish()
+    }
 }
 impl Pipeline {
     /// Parses a command string with POSIX quoting; no shell expansion is performed.
@@ -194,7 +217,7 @@ impl Pipeline {
             return Err(invalid("NUL is not allowed in pipeline arguments"));
         }
         let (kind, blocks) = parse::parse(tokens)?;
-        Ok(Self { kind, blocks, base: None, relative: false })
+        Ok(Self { kind, blocks, base: None, relative: false, asset_policy: None })
     }
     /// The requested dataset family, including a raster/vector command prefix.
     pub fn input_kind(&self) -> InputKind {
@@ -229,8 +252,25 @@ impl Pipeline {
         spec.append = false;
         Ok(self)
     }
-    /// Parses a GDALG definition. Relative paths use `base_file` when the schema requests it.
+    /// Parses a GDALG definition as data, discarding embedded output destinations.
+    /// Relative input paths use `base_file` when the schema requests it. Use
+    /// [`Self::with_output`] to choose an output, or [`Self::from_gdalg_with_output_policy`]
+    /// with [`SavedOutputPolicy::Allow`] for explicitly trusted saved outputs.
     pub fn from_gdalg(text: &str, base_file: Option<&str>) -> Result<Self> {
+        Self::from_gdalg_with_output_policy(text, base_file, SavedOutputPolicy::Discard)
+    }
+    /// Parses a GDALG definition with an explicit policy for its saved output destinations.
+    /// Allowing saved outputs also trusts their overwrite and append options.
+    pub fn from_gdalg_with_output_policy(text: &str, base_file: Option<&str>, outputs: SavedOutputPolicy) -> Result<Self> {
+        let policy = base_file.map(crate::stac::AssetReadPolicy::for_document).transpose()?.flatten();
+        Self::from_gdalg_with_policy(text, base_file, outputs, policy)
+    }
+    fn from_gdalg_with_policy(
+        text: &str,
+        base_file: Option<&str>,
+        outputs: SavedOutputPolicy,
+        asset_policy: Option<crate::stac::AssetReadPolicy>,
+    ) -> Result<Self> {
         let doc: serde_json::Value = serde_json::from_str(text).map_err(|e| invalid(&format!("invalid GDALG JSON: {e}")))?;
         if doc.get("type").and_then(|v| v.as_str()) != Some("gdal_streamed_alg") {
             return Err(invalid("GDALG type must be gdal_streamed_alg"));
@@ -242,13 +282,32 @@ impl Pipeline {
             Some(v) => v.as_bool().ok_or_else(|| invalid("relative_paths_relative_to_this_file must be boolean"))?,
         };
         plan.base = base_file.map(str::to_string);
+        plan.asset_policy = asset_policy;
+        if outputs == SavedOutputPolicy::Discard {
+            plan.blocks.retain(|block| !matches!(block.step, Step::Write(_)));
+            for block in &mut plan.blocks {
+                if matches!(block.step, Step::Materialize(Some(_))) {
+                    block.step = Step::Materialize(None);
+                    block.argv = vec!["materialize".into()];
+                }
+            }
+        }
         Ok(plan)
     }
-    /// Loads a local, VSI or remote saved definition, without reading its input pixels.
+    /// Loads a saved definition as data, discarding its embedded output destinations.
+    /// Input pixels are not read while loading.
     pub fn open(path: &str) -> Result<Self> {
-        let bytes = crate::vsi::read(path)?;
+        Self::open_with_output_policy(path, SavedOutputPolicy::Discard)
+    }
+    /// Loads a saved definition with an explicit policy for its output destinations.
+    /// Remote definitions are capped at 16 MiB and inherit remote asset read restrictions.
+    pub fn open_with_output_policy(path: &str, outputs: SavedOutputPolicy) -> Result<Self> {
+        let _inherited = crate::stac::AssetReadPolicy::enter_nested(path)?;
+        let policy = crate::stac::AssetReadPolicy::for_document(path)?;
+        let (bytes, base) =
+            if let Some(policy) = &policy { read_remote_gdalg(path, policy)? } else { (crate::vsi::read(path)?, path.to_string()) };
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid("GDALG must be UTF-8"))?;
-        Self::from_gdalg(text, Some(path))
+        Self::from_gdalg_with_policy(text, Some(&base), outputs, policy)
     }
     /// Serializes a GDAL-readable definition, omitting a final write step.
     /// With no saved-file base, relative tokens retain current-directory semantics.
@@ -282,6 +341,7 @@ impl Pipeline {
     /// Evaluates with caller-provided inputs, keeping all outputs in memory until requested.
     /// Named materialize checkpoints are snapshots; no implicit temporary files are created.
     pub fn evaluate_with(&self, mut load: impl FnMut(&ReadRequest) -> Result<PipelineInput>) -> Result<PipelineResult> {
+        let _scope = self.asset_policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
         if let Some(Block { step: Step::Write(spec), .. }) = self.blocks.last()
             && spec.definition()
         {
@@ -335,6 +395,7 @@ impl Pipeline {
     /// Evaluates native paths and explicitly writes the final output/checkpoints.
     /// Every destination is checked before any write; input/output aliases are snapshotted.
     pub fn run(&self) -> Result<PipelineResult> {
+        let _scope = self.asset_policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
         let mut plan = self.clone();
         // Native exports resolve input paths before saving so definitions remain
         // usable when moved or opened from another working directory.
@@ -429,8 +490,17 @@ impl PipelineResult {
         let paths = self.output_names();
         for (i, a) in self.artifacts.iter().enumerate() {
             let s = a.spec();
-            if !s.overwrite && !s.append && (std::fs::symlink_metadata(&s.path).is_ok() || crate::vsi::stat(&s.path)?.is_some()) {
-                return Err(invalid(&format!("output {:?} exists; use --overwrite or --append", s.path)));
+            // A raster output may be a Zarr store; a vector dataset or a definition is one file.
+            let raster = matches!(a, Artifact::Data { data: PipelineData::Raster(_), .. });
+            let exists = || {
+                if raster {
+                    crate::vsi::output_exists(&s.path, s.format.as_deref().and_then(RasterDriver::from_name))
+                } else {
+                    crate::vsi::file_output_exists(&s.path)
+                }
+            };
+            if !s.overwrite && !s.append && exists()? {
+                return Err(invalid(&format!("output {:?} exists; use --overwrite or --append", crate::vfs::shown_local_path(&s.path))));
             }
             if !s.overwrite
                 && !s.append
@@ -448,7 +518,8 @@ impl PipelineResult {
                         raster_options(spec)?;
                     }
                     PipelineData::Vector(_) => {
-                        vector_options(spec)?;
+                        // Before any output is written: an object is not appended to or updated.
+                        crate::ops::vector_filter::check_write_mode(&spec.path, &vector_options(spec)?, write_mode(spec))?;
                     }
                 },
             }
@@ -471,24 +542,22 @@ impl PipelineResult {
                         // that share `prepare_output_mask` (such as `palette`) keep theirs.
                         r.keep_unreferenced(&mut options, &spec.path);
                         r.prepare_output_mask(&spec.path, &mut options, Window::full(r.width(), r.height()), None)?;
-                        if options.mask.is_some() && options.driver == Some(RasterDriver::Cog) {
-                            crate::write_raster_dataset(&r.read()?, &spec.path, &options)?;
-                        } else {
-                            r.write(&spec.path, &options)?;
-                        }
+                        crate::vsi::only_new_objects(!spec.overwrite, || {
+                            if options.mask.is_some() && options.driver == Some(RasterDriver::Cog) {
+                                crate::write_raster_dataset(&r.read()?, &spec.path, &options)
+                            } else {
+                                r.write(&spec.path, &options)
+                            }
+                        })?;
                     }
-                    PipelineData::Vector(layers) => crate::ops::vector_filter::write_vector_with_mode(
-                        layers,
-                        &spec.path,
-                        &vector_options(spec)?,
-                        if spec.append {
-                            WriteMode::Append
-                        } else if spec.overwrite {
-                            WriteMode::Overwrite
-                        } else {
-                            WriteMode::Create
-                        },
-                    )?,
+                    PipelineData::Vector(layers) => {
+                        let options = vector_options(spec)?;
+                        let mode = write_mode(spec);
+                        // An object that appeared since the check above is kept.
+                        crate::vsi::only_new_objects(!spec.overwrite && !spec.append, || {
+                            crate::ops::vector_filter::write_vector_with_mode(layers, &spec.path, &options, mode)
+                        })?;
+                    }
                 },
             }
         }
@@ -505,6 +574,15 @@ fn raster_options(spec: &WriteSpec) -> Result<crate::RasterWriteOptions> {
     }
     Ok(crate::RasterWriteOptions { driver, ..Default::default() })
 }
+fn write_mode(spec: &WriteSpec) -> WriteMode {
+    if spec.append {
+        WriteMode::Append
+    } else if spec.overwrite {
+        WriteMode::Overwrite
+    } else {
+        WriteMode::Create
+    }
+}
 fn vector_options(spec: &WriteSpec) -> Result<crate::VectorWriteOptions> {
     let driver =
         spec.format.as_ref().map(|s| VectorDriver::from_name(s).ok_or_else(|| invalid("unsupported vector output format"))).transpose()?;
@@ -515,11 +593,30 @@ fn vector_options(spec: &WriteSpec) -> Result<crate::VectorWriteOptions> {
     }
     Ok(crate::VectorWriteOptions { driver, ..Default::default() })
 }
+/// Reads a bounded remote GDALG definition and preserves the effective base after redirects.
+fn read_remote_gdalg(path: &str, policy: &crate::stac::AssetReadPolicy) -> Result<(Vec<u8>, String)> {
+    let _observer = policy.observe_transport();
+    #[cfg(remote)]
+    let location = crate::vfs::Location::parse(path);
+    #[cfg(remote)]
+    if let Some(remote) = location.remote() {
+        let response =
+            crate::http::get_file_response_checked(&remote, MAX_REMOTE_GDALG_BYTES as u64, crate::http::Redirects::for_reads(), None)?;
+        let base = if matches!(location, crate::vfs::Location::S3 { .. }) {
+            path.to_string()
+        } else {
+            crate::stac::azure_document_location(path, &remote, &response.url).unwrap_or(response.url)
+        };
+        return Ok((response.body, base));
+    }
+    Ok((crate::vsi::read_limited(path, MAX_REMOTE_GDALG_BYTES)?, path.to_string()))
+}
 fn load_path(request: &ReadRequest, depth: usize) -> Result<PipelineInput> {
     if depth >= 16 {
         return Err(invalid("cyclic or excessively nested saved pipelines"));
     }
     let path = &request.resolved;
+    let _scope = crate::stac::AssetReadPolicy::enter_nested(path)?;
     if path.to_ascii_lowercase().ends_with(".gdalg.json") {
         let plan = Pipeline::open(path)?;
         let mut result = plan.evaluate_with(|r| load_path(r, depth + 1))?;
@@ -549,10 +646,9 @@ fn load_path(request: &ReadRequest, depth: usize) -> Result<PipelineInput> {
     Ok(data.into())
 }
 fn apply(data: &mut PipelineData, step: &Step) -> Result<()> {
-    use crate::ops::{
-        topology,
-        vector_geom::{self, GeometryOp},
-    };
+    #[cfg(feature = "vector-ops")]
+    use crate::ops::topology;
+    use crate::ops::vector_geom::{self, GeometryOp};
     match step {
         Step::Filter(options) => {
             *data = PipelineData::Vector(crate::ops::vector_filter::translate(data.vectors()?, options)?);
@@ -588,22 +684,25 @@ fn apply(data: &mut PipelineData, step: &Step) -> Result<()> {
         },
         Step::Clip { bbox } => match data {
             PipelineData::Vector(layers) => {
-                let region = crate::ops::vector_clip::ClipRegion::bbox(*bbox, None)?;
-                *layers = layers.iter().map(|l| crate::ops::vector_clip::clip(l, &region)).collect::<Result<_>>()?;
+                #[cfg(feature = "vector-ops")]
+                {
+                    let region = crate::ops::vector_clip::ClipRegion::bbox(*bbox, None)?;
+                    *layers = layers.iter().map(|l| crate::ops::vector_clip::clip(l, &region)).collect::<Result<_>>()?;
+                }
+                #[cfg(not(feature = "vector-ops"))]
+                {
+                    let _ = (layers, bbox);
+                    return Err(Error::disabled("vector-ops"));
+                }
             }
             PipelineData::Raster(r) => {
-                let gt = r.header().geo_transform();
-                if gt[2] != 0. || gt[4] != 0. || gt[1] <= 0. || gt[5] >= 0. {
-                    return Err(invalid("raster bbox clip requires a north-up grid; reproject first"));
-                }
-                let x0 = ((bbox[0] - gt[0]) / gt[1] + 0.001).floor();
-                let y0 = ((bbox[3] - gt[3]) / gt[5] + 0.001).floor();
-                let x1 = ((bbox[2] - gt[0]) / gt[1] - 0.001).ceil();
-                let y1 = ((bbox[1] - gt[3]) / gt[5] - 0.001).ceil();
-                if x0 < 0. || y0 < 0. || x1 > r.width() as f64 || y1 > r.height() as f64 {
-                    return Err(invalid("pipeline raster clip bbox must lie within the source"));
-                }
-                let crop = Window::new(x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize);
+                let crop = crate::ops::raster_clip::bbox_window(&r.header().geo_transform(), r.width(), r.height(), *bbox).map_err(
+                    |e| match e {
+                        Error::InvalidArgument(m) if m.starts_with("raster clip bbox must lie") => invalid(&format!("pipeline {m}")),
+                        Error::InvalidArgument(m) => invalid(&m),
+                        e => e,
+                    },
+                )?;
                 let source = r.shared();
                 *r = raster::view(source, vec![], Some(crop))?;
             }
@@ -665,12 +764,22 @@ fn apply(data: &mut PipelineData, step: &Step) -> Result<()> {
             }
         }
         Step::Buffer { distance, quadrant_segments } => {
-            *data = PipelineData::Vector(
-                data.vectors()?
-                    .iter()
-                    .map(|l| topology::buffer(l, &topology::BufferOptions { distance: *distance, quadrant_segments: *quadrant_segments }))
-                    .collect::<Result<_>>()?,
-            );
+            #[cfg(feature = "vector-ops")]
+            {
+                *data = PipelineData::Vector(
+                    data.vectors()?
+                        .iter()
+                        .map(|l| {
+                            topology::buffer(l, &topology::BufferOptions { distance: *distance, quadrant_segments: *quadrant_segments })
+                        })
+                        .collect::<Result<_>>()?,
+                );
+            }
+            #[cfg(not(feature = "vector-ops"))]
+            {
+                let _ = (data.vectors()?, distance, quadrant_segments);
+                return Err(Error::disabled("vector-ops"));
+            }
         }
         Step::Simplify(tolerance) => {
             *data = PipelineData::Vector(
@@ -693,7 +802,15 @@ fn apply(data: &mut PipelineData, step: &Step) -> Result<()> {
                 PipelineData::Vector(data.vectors()?.iter().map(|l| vector_geom::apply(l, &GeometryOp::SwapXy)).collect::<Result<_>>()?);
         }
         Step::Dissolve => {
-            *data = PipelineData::Vector(data.vectors()?.iter().map(super::layer_algebra::dissolve_features).collect::<Result<_>>()?);
+            #[cfg(feature = "vector-ops")]
+            {
+                *data = PipelineData::Vector(data.vectors()?.iter().map(super::layer_algebra::dissolve_features).collect::<Result<_>>()?);
+            }
+            #[cfg(not(feature = "vector-ops"))]
+            {
+                let _ = data.vectors()?;
+                return Err(Error::disabled("vector-ops"));
+            }
         }
         Step::AsFeatures(options) => {
             let ds = data.raster()?.read()?;
@@ -728,8 +845,8 @@ fn invalid(s: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vector::Coord;
     use crate::{Feature, FieldDef, FieldType, FieldValue, Geometry};
-    use wbvector::Coord;
     fn vectors() -> PipelineData {
         let mut layer = Layer::new("places").with_epsg(3857);
         layer.schema.add_field(FieldDef::new("name", FieldType::Text));
@@ -746,6 +863,7 @@ mod tests {
     fn evaluate(plan: &str) -> PipelineResult {
         Pipeline::parse(plan).unwrap().evaluate_with(|_| Ok(vectors().into())).unwrap()
     }
+    #[cfg(feature = "vector-ops")]
     #[test]
     fn vector_chain_retains_fields_crs_and_composes_without_files() {
         let mut result =
@@ -768,6 +886,24 @@ mod tests {
         assert_eq!(data.vectors().unwrap()[0].name, "checkpoint");
         assert_eq!(result.artifacts[1].spec().layer, None);
         assert_eq!(result.data.as_ref().unwrap().vectors().unwrap()[0].name, "places");
+    }
+    #[test]
+    fn loaded_definitions_discard_saved_output_targets() {
+        let definition = serde_json::json!({
+            "type": "gdal_streamed_alg",
+            "command_line": "read alias ! materialize --output checkpoint.geojson --overwrite ! write embedded.geojson --overwrite"
+        });
+        let plan = Pipeline::from_gdalg(&definition.to_string(), None).unwrap();
+        let result = plan.evaluate_with(|_| Ok(vectors().into())).unwrap();
+        assert!(result.output_names().is_empty(), "loaded definitions must not retain embedded destinations");
+        assert_eq!(result.data.unwrap().vectors().unwrap()[0].features.len(), 3);
+        assert!(!plan.to_gdalg().unwrap().contains("checkpoint.geojson"));
+        let trusted = Pipeline::from_gdalg_with_output_policy(&definition.to_string(), None, SavedOutputPolicy::Allow).unwrap();
+        let result = trusted.evaluate_with(|_| Ok(vectors().into())).unwrap();
+        assert_eq!(result.output_names(), ["checkpoint.geojson", "embedded.geojson"]);
+        let plan = plan.with_output("requested.geojson", None, false);
+        let result = plan.evaluate_with(|_| Ok(vectors().into())).unwrap();
+        assert_eq!(result.output_names(), ["requested.geojson"]);
     }
     #[test]
     fn final_output_layer_does_not_rename_the_returned_dataset_and_survives_override() {
@@ -806,10 +942,11 @@ mod tests {
         let unquoted = Pipeline::parse(r"read C:\data\in.tif").unwrap();
         assert!(matches!(&unquoted.blocks[0].step, Step::Read { source, .. } if source == r"C:datain.tif"));
     }
+    #[cfg(feature = "vector-ops")]
     #[test]
     fn dissolve_is_per_feature_and_unions_nodes_and_merges_components() {
         use crate::Geometry;
-        use wbvector::Coord;
+        use crate::vector::Coord;
         let line = |points: &[(f64, f64)]| points.iter().map(|&(x, y)| Coord::xy(x, y)).collect();
         let mut data = vectors();
         let PipelineData::Vector(layers) = &mut data else { unreachable!() };
@@ -833,6 +970,15 @@ mod tests {
         assert!(lines.iter().all(|line| line.iter().any(|p| p.x == 2. && p.y == 2.)));
         assert!(matches!(&after.features[2].geometry,Some(Geometry::MultiPoint(points)) if points.len()==2));
     }
+    #[cfg(not(feature = "vector-ops"))]
+    #[test]
+    fn vector_ops_steps_report_disabled_feature() {
+        for plan in ["read alias ! buffer 1", "read alias ! dissolve", "read alias ! clip --bbox 0 0 10 10", "read alias ! simplify 0.5"] {
+            let err = Pipeline::parse(plan).unwrap().evaluate_with(|_| Ok(vectors().into())).err().unwrap();
+            assert!(err.to_string().contains("built without the `vector-ops` feature"), "{plan}: {err}");
+        }
+    }
+
     #[test]
     fn saved_definitions_quote_paths_and_do_not_evaluate_sources() {
         let plan = Pipeline::parse("vector read 'a $() with spaces.geojson' ! filter --where \"name = 'place-0'\" ! write plan.gdalg.json")
@@ -961,6 +1107,11 @@ mod tests {
         .run()
         .unwrap();
         assert!(output.exists());
+        let outer = Pipeline::from_tokens(&["read".into(), definition.to_string_lossy().into_owned()]).unwrap();
+        let trusted = Pipeline::from_gdalg_with_output_policy(&outer.to_gdalg().unwrap(), None, SavedOutputPolicy::Allow).unwrap();
+        let trusted_output = dir.path().join("trusted.geojson");
+        trusted.with_output(trusted_output.to_str().unwrap(), None, false).run().unwrap();
+        assert!(trusted_output.exists());
         assert_eq!(std::fs::read(protected).unwrap(), b"keep existing bytes");
     }
     #[test]
@@ -968,7 +1119,7 @@ mod tests {
         for gt in [[0., 1., 0., 0., 0., 1.], [2., -1., 0., 2., 0., -1.]] {
             let mut ds = crate::ops::raster_header(
                 crate::ops::Grid { width: 2, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] },
-                wbraster::DataType::U8,
+                crate::raster::DataType::U8,
                 1,
                 None,
                 &crate::crs::SpatialRef::default(),
@@ -981,6 +1132,26 @@ mod tests {
                 .err()
                 .unwrap();
             assert!(error.to_string().contains("north-up"));
+        }
+    }
+    #[test]
+    fn raster_clip_keeps_pipeline_wording_and_rejects_inverted_and_non_finite_bboxes() {
+        let header = crate::ops::raster_header(
+            crate::ops::Grid { width: 10, height: 10, geo_transform: [0., 1., 0., 10., 0., -1.] },
+            crate::raster::DataType::U8,
+            1,
+            None,
+            &crate::crs::SpatialRef::default(),
+        )
+        .unwrap();
+        let clip = |bbox: [f64; 4]| {
+            let mut data = PipelineData::Raster(LazyRaster::from(header.clone()));
+            apply(&mut data, &Step::Clip { bbox }).err().unwrap().to_string()
+        };
+        assert!(clip([-1., 0., 5., 5.]).contains("pipeline: pipeline raster clip bbox must lie within the source"));
+        // The parser rejects these first; `apply` is called directly to reach the core check.
+        for bbox in [[7., 2., 2., 8.], [2., 8., 7., 2.], [f64::NAN, 0., 5., 5.]] {
+            assert!(clip(bbox).contains("xmin < xmax and ymin < ymax"), "{bbox:?}");
         }
     }
     #[test]
@@ -1003,9 +1174,9 @@ mod tests {
         };
         header.geolocation = Some(metadata.clone());
         let mut longitude = header.clone();
-        longitude.raster.data = wbraster::raster::RasterData::F64((0..16).map(|i| (i % 4) as f64 + 10.).collect());
+        longitude.raster.data = crate::raster::RasterData::F64((0..16).map(|i| (i % 4) as f64 + 10.).collect());
         let mut latitude = header.clone();
-        latitude.raster.data = wbraster::raster::RasterData::F64((0..16).map(|i| 40. - (i / 4) as f64).collect());
+        latitude.raster.data = crate::raster::RasterData::F64((0..16).map(|i| 40. - (i / 4) as f64).collect());
         let original = GeolocationTransformer::new(&metadata, &longitude, &latitude, 4, 4).unwrap();
         let view = raster::view(LazyRaster::from(header), vec![], Some(Window::new(1, 2, 2, 2))).unwrap();
         let cropped = GeolocationTransformer::new(view.header().geolocation.as_ref().unwrap(), &longitude, &latitude, 2, 2).unwrap();
@@ -1019,7 +1190,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let grid = crate::ops::Grid { width: 4, height: 4, geo_transform: [0., 1., 0., 4., 0., -1.] };
         let values = (0..16).map(|v| (v * 10) as u8).collect();
-        let ds = crate::ops::build_raster_data(grid, wbraster::raster::RasterData::U8(values), 1, None, &Default::default()).unwrap();
+        let ds = crate::ops::build_raster_data(grid, crate::raster::RasterData::U8(values), 1, None, &Default::default()).unwrap();
         let (raw, masked) = (dir.path().join("raw.tif"), dir.path().join("masked.tif"));
         crate::write_raster_dataset(&ds, raw.to_str().unwrap(), &Default::default()).unwrap();
         let mut mask = vec![255; 16];
@@ -1046,15 +1217,15 @@ mod tests {
             fn overviews(&self) -> Vec<(usize, usize)> {
                 vec![(5, 5)]
             }
-            fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<wbraster::raster::RasterData> {
+            fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<crate::raster::RasterData> {
                 self.reads.lock().unwrap().push((level, window, bands.to_vec()));
-                Ok(wbraster::raster::RasterData::U64(vec![9007199254740993; window.width * window.height * bands.len()]))
+                Ok(crate::raster::RasterData::U64(vec![9007199254740993; window.width * window.height * bands.len()]))
             }
         }
         let reads = Arc::new(Mutex::new(vec![]));
         let header = crate::ops::raster_header(
             crate::ops::Grid { width: 10, height: 10, geo_transform: [0., 1., 0., 10., 0., -1.] },
-            wbraster::DataType::U64,
+            crate::raster::DataType::U64,
             2,
             None,
             &crate::crs::SpatialRef::parse("EPSG:4326").unwrap(),
@@ -1069,10 +1240,10 @@ mod tests {
         let PipelineData::Raster(mut raster) = result.data.unwrap() else { panic!("expected raster") };
         assert_eq!(raster.overviews(), vec![(3, 3)]);
         let sample = raster.read_window(Window::new(1, 1, 2, 2), &Default::default()).unwrap();
-        assert!(matches!(sample.raster.data, wbraster::raster::RasterData::U64(values) if values == vec![9007199254740993; 4]));
+        assert!(matches!(sample.raster.data, crate::raster::RasterData::U64(values) if values == vec![9007199254740993; 4]));
         assert_eq!(*reads.lock().unwrap(), vec![(0, Window::new(3, 3, 2, 2), vec![2])]);
         let overview = raster.read_window(Window::new(0, 0, 2, 2), &crate::WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
-        assert!(matches!(overview.raster.data, wbraster::raster::RasterData::U64(values) if values == vec![9007199254740993; 4]));
+        assert!(matches!(overview.raster.data, crate::raster::RasterData::U64(values) if values == vec![9007199254740993; 4]));
         assert_eq!(reads.lock().unwrap()[1], (1, Window::new(1, 1, 2, 2), vec![2]));
     }
     #[test]
@@ -1081,13 +1252,13 @@ mod tests {
         let input = dir.path().join("unreferenced.tif");
         let mut ds = crate::ops::raster_header(
             crate::ops::Grid { width: 2, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] },
-            wbraster::DataType::U8,
+            crate::raster::DataType::U8,
             1,
             None,
             &crate::crs::SpatialRef::default(),
         )
         .unwrap();
-        ds.raster.data = wbraster::raster::RasterData::U8(vec![1, 2, 3, 4]);
+        ds.raster.data = crate::raster::RasterData::U8(vec![1, 2, 3, 4]);
         ds.band_metadata = vec![crate::BandMetadata {
             description: Some("elevation".into()),
             items: vec![("quality".into(), "surveyed".into()), ("STATISTICS_MINIMUM".into(), "1".into())],
@@ -1145,13 +1316,13 @@ mod tests {
         for with_gcps in [false, true] {
             let mut ds = crate::ops::raster_header(
                 crate::ops::Grid { width: 2, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] },
-                wbraster::DataType::U8,
+                crate::raster::DataType::U8,
                 1,
                 None,
                 &crate::crs::SpatialRef::default(),
             )
             .unwrap();
-            ds.raster.data = wbraster::raster::RasterData::U8(vec![1, 2, 3, 4]);
+            ds.raster.data = crate::raster::RasterData::U8(vec![1, 2, 3, 4]);
             if with_gcps {
                 ds.gcps.push(crate::Gcp { id: "control".into(), info: String::new(), pixel: 0.5, line: 0.5, x: 10., y: 20., z: 30. });
             }
@@ -1180,14 +1351,14 @@ mod tests {
         let path = dir.path().join("values.tif");
         let mut ds = crate::ops::raster_header(
             crate::ops::Grid { width: 2, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] },
-            wbraster::DataType::U64,
+            crate::raster::DataType::U64,
             1,
             None,
             &crate::crs::SpatialRef::parse("EPSG:4326").unwrap(),
         )
         .unwrap();
         let values = vec![9007199254740993, 9007199254740995, u64::MAX - 1, 1];
-        ds.raster.data = wbraster::raster::RasterData::U64(values.clone());
+        ds.raster.data = crate::raster::RasterData::U64(values.clone());
         crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
         let tokens = vec![
             "raster".into(),
@@ -1203,8 +1374,57 @@ mod tests {
         ];
         let result = Pipeline::from_tokens(&tokens).unwrap().run().unwrap();
         let Dataset::Raster(mut output) = result.data.unwrap().into_dataset().unwrap() else { panic!("raster") };
-        assert!(matches!(&output.raster.data,wbraster::raster::RasterData::U64(v) if v==&values));
+        assert!(matches!(&output.raster.data,crate::raster::RasterData::U64(v) if v==&values));
         output = crate::open_raster(path.to_str().unwrap()).unwrap();
-        assert!(matches!(&output.raster.data,wbraster::raster::RasterData::U64(v) if v==&values));
+        assert!(matches!(&output.raster.data,crate::raster::RasterData::U64(v) if v==&values));
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn remote_gdalg_enforces_size_limit_and_isolates_local_inputs() {
+        let _stats = crate::http::stats_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let local_input = dir.path().join("local.geojson");
+        std::fs::write(
+            &local_input,
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},"properties":{}}]}"#,
+        )
+        .unwrap();
+        let doc = serde_json::json!({
+            "type": "gdal_streamed_alg",
+            "command_line": format!("gdal vector pipeline read {}", local_input.display()),
+            "relative_paths_relative_to_this_file": false
+        });
+        let body = doc.to_string().into_bytes();
+        let expected_bytes = body.len() as u64;
+        let (base, requests) = crate::http::test_server(body);
+        let url = format!("{base}/remote.gdalg.json");
+        let plan = Pipeline::open(&url).unwrap();
+        assert!(plan.run().is_err(), "remote GDALG must not read local files via run()");
+        assert!(plan.evaluate_with(PipelineInput::open).is_err(), "remote GDALG must not read local files via evaluate_with()");
+        let stats_for = |base: &str| {
+            crate::http::fetch_stats_by_host()
+                .into_iter()
+                .find(|(host, _)| Some(host.as_str()) == base.strip_prefix("http://"))
+                .map(|(_, stats)| stats)
+                .unwrap_or_default()
+        };
+        let valid_stats = stats_for(&base);
+        assert_eq!(requests.lock().unwrap().len(), 1, "running the refused plan must not refetch its definition");
+        assert_eq!((valid_stats.requests, valid_stats.bytes), (1, expected_bytes));
+        eprintln!("remote GDALG definition: 1 request, {} recorded body bytes", valid_stats.bytes);
+
+        // Remote GDALG definitions larger than 16 MiB are rejected before parsing.
+        let prefix = br#"{"type":"gdal_streamed_alg","command_line":"gdal vector pipeline read a.geojson"}"#;
+        let mut oversized = Vec::with_capacity((16 << 20) + 128);
+        oversized.extend_from_slice(prefix);
+        oversized.resize((16 << 20) + 64, b' ');
+        let (big_base, big_requests) = crate::http::test_server(oversized);
+        let big_url = format!("{big_base}/oversized.gdalg.json");
+        assert!(Pipeline::open(&big_url).is_err(), "oversized remote GDALG must be rejected");
+        assert_eq!(big_requests.lock().unwrap().len(), 1);
+        let oversized_stats = stats_for(&big_base);
+        assert_eq!(oversized_stats.bytes, 0, "the Content-Length refusal must precede body reading");
+        eprintln!("oversized remote GDALG: 1 request, {} recorded body bytes", oversized_stats.bytes);
     }
 }

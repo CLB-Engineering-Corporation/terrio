@@ -38,7 +38,8 @@ use crate::crs::SpatialRef;
 use crate::drivers::vector::datetime;
 use crate::drivers::vector::geoparquet as gp;
 use crate::drivers::vector::profile::LayerProfile;
-use crate::ops::simplify::open_ring;
+use crate::vector::open_ring;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use arrow_array::builder::{BinaryBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
@@ -50,7 +51,6 @@ use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 pub use arrow_array;
 pub use arrow_schema;
@@ -153,7 +153,7 @@ fn arrow_err(e: impl std::fmt::Display) -> Error {
 
 /// The GeoArrow native geometry types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Native {
+pub(crate) enum Native {
     Point,
     LineString,
     Polygon,
@@ -171,7 +171,12 @@ impl Native {
             GeometryType::MultiPoint => Self::MultiPoint,
             GeometryType::MultiLineString => Self::MultiLineString,
             GeometryType::MultiPolygon => Self::MultiPolygon,
-            GeometryType::GeometryCollection => return None,
+            GeometryType::GeometryCollection
+            | GeometryType::CircularString
+            | GeometryType::CompoundCurve
+            | GeometryType::CurvePolygon
+            | GeometryType::MultiCurve
+            | GeometryType::MultiSurface => return None,
         })
     }
 
@@ -187,7 +192,7 @@ impl Native {
         })
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Point => "point",
             Self::LineString => "linestring",
@@ -210,7 +215,7 @@ impl Native {
         }
     }
 
-    fn geometry_type(self) -> GeometryType {
+    pub(crate) fn geometry_type(self) -> GeometryType {
         match self {
             Self::Point => GeometryType::Point,
             Self::LineString => GeometryType::LineString,
@@ -325,23 +330,17 @@ fn column_kind(profile: &LayerProfile, i: usize, t: FieldType) -> Kind {
     }
 }
 
-/// The GeoArrow extension metadata of a layer's geometry column: its CRS as PROJJSON (or, for
-/// what cannot be converted, an authority code or the WKT). `{}` for an unknown CRS.
-fn crs_metadata(layer: &Layer) -> String {
-    let srs = SpatialRef::from_layer(layer);
+fn crs_metadata_for(srs: &SpatialRef, epsg: Option<u32>) -> serde_json::Value {
     if srs.is_unknown() {
-        return "{}".into();
+        return json!({});
     }
-    // As GDAL's Arrow streams: the EPSG definition of the code the CRS is identified as (an ESRI
-    // `.prj` included), otherwise the stored definition.
-    let epsg = crate::drivers::vector::naming_epsg(layer);
     let wkt = match epsg.and_then(|c| SpatialRef::from_epsg(c).ok()) {
         Some(s) => crate::drivers::wkt::gdal_wkt(&s),
         None => srs.to_file_wkt(),
     };
     // An ESRI CRS keeps its ESRI code, as PROJ identifies it.
     let esri = srs.esri.filter(|_| epsg.is_none());
-    let meta = match wkt.as_deref().and_then(|w| crate::drivers::vector::projjson::from_wkt1(w, epsg)) {
+    match wkt.as_deref().and_then(|w| crate::drivers::vector::projjson::from_wkt1(w, epsg)) {
         Some(mut projjson) => {
             if let Some(code) = esri {
                 projjson["id"] = json!({"authority": "ESRI", "code": code});
@@ -354,16 +353,36 @@ fn crs_metadata(layer: &Layer) -> String {
             (None, None, Some(w)) => json!({"crs": w}),
             (None, None, None) => json!({}),
         },
-    };
-    meta.to_string()
+    }
+}
+
+/// Encodes a [`SpatialRef`] as the JSON object stored in GeoArrow's `ARROW:extension:metadata`
+/// (`{"crs": ..., "crs_type": ...}`, or `{}` when unknown).
+pub fn crs_metadata_value(srs: &SpatialRef) -> serde_json::Value {
+    crs_metadata_for(srs, srs.epsg)
+}
+
+/// The GeoArrow extension metadata of a layer's geometry column: its CRS as PROJJSON (or, for
+/// what cannot be converted, an authority code or the WKT). `{}` for an unknown CRS.
+fn crs_metadata(layer: &Layer) -> String {
+    let srs = SpatialRef::from_layer(layer);
+    // As GDAL's Arrow streams: the EPSG definition of the code the CRS is identified as (an ESRI
+    // `.prj` included), otherwise the stored definition.
+    let epsg = crate::drivers::vector::naming_epsg(layer);
+    crs_metadata_for(&srs, epsg).to_string()
 }
 
 /// The native type a layer's geometries can be written as: their shared type, a mix of a type
 /// and its multi-part form counting as the multi-part form.
-fn native_type(layer: &Layer, profile: &LayerProfile) -> Result<Native> {
-    let t = match profile.features_type() {
+pub(crate) fn native_type(layer: &Layer, profile: &LayerProfile) -> Result<Native> {
+    native_type_of(layer, profile.features_type(), profile.no_geometry())
+}
+
+/// [`native_type`] for the type the geometries share (`None` for a mix) and whether there are none.
+pub(crate) fn native_type_of(layer: &Layer, shared: Option<GeometryType>, no_geometry: bool) -> Result<Native> {
+    let t = match shared {
         Some(t) => Some(t),
-        None if profile.no_geometry() => layer.geom_type,
+        None if no_geometry => layer.geom_type,
         None => {
             return Err(Error::Unsupported(format!(
                 "layer '{}' mixes geometry types, which GeoArrow's native encodings cannot hold: use WKB",
@@ -411,8 +430,8 @@ impl CoordBuf {
     /// A closed ring: its coordinates, and the first again when the ring does not end on it.
     fn push_ring(&mut self, r: &Ring) {
         r.0.iter().for_each(|c| self.push(c));
-        if let (Some(first), Some(last)) = (r.0.first(), r.0.last())
-            && (r.0.len() == 1 || first.x != last.x || first.y != last.y)
+        if let Some(first) = r.0.first()
+            && (r.0.len() == 1 || crate::vector::ring_needs_closing(&r.0))
         {
             self.push(first);
         }
@@ -470,7 +489,7 @@ impl CoordBuf {
 }
 
 /// The data type of a native geometry column.
-fn native_data_type(kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> DataType {
+pub(crate) fn native_data_type(kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> DataType {
     let mut t = CoordBuf::data_type(z, m, layout);
     for name in kind.levels().iter().rev() {
         t = DataType::List(Arc::new(Field::new(*name, t, false)));
@@ -479,16 +498,27 @@ fn native_data_type(kind: Native, z: bool, m: bool, layout: CoordinateLayout) ->
 }
 
 /// Builds a native geometry column from features.
-fn native_column(features: &[Feature], kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> Result<ArrayRef> {
+pub(crate) fn native_column(features: &[Feature], kind: Native, z: bool, m: bool, layout: CoordinateLayout) -> Result<ArrayRef> {
+    native_column_of(features.iter().map(|f| f.geometry.as_ref()), kind, z, m, layout)
+}
+
+/// Builds a native geometry column from geometries, `None` being a null.
+pub(crate) fn native_column_of<'a>(
+    geometries: impl ExactSizeIterator<Item = Option<&'a Geometry>>,
+    kind: Native,
+    z: bool,
+    m: bool,
+    layout: CoordinateLayout,
+) -> Result<ArrayRef> {
     let depth = kind.levels().len();
     let mut coords = CoordBuf::new(z, m);
     // Offsets of each list level, outermost first.
     let mut offsets: Vec<Vec<usize>> = vec![vec![0]; depth];
-    let mut valid = Vec::with_capacity(features.len());
+    let mut valid = Vec::with_capacity(geometries.len());
     let nan = Coord { x: f64::NAN, y: f64::NAN, z: None, m: None };
-    for f in features {
-        valid.push(f.geometry.is_some());
-        let Some(g) = &f.geometry else {
+    for g in geometries {
+        valid.push(g.is_some());
+        let Some(g) = g else {
             if kind == Native::Point {
                 coords.push(&nan);
             }
@@ -665,7 +695,7 @@ impl ArrowEncoder {
             None => {
                 let mut b = BinaryBuilder::new();
                 for f in chunk {
-                    b.append_option(f.geometry.as_ref().map(Geometry::to_wkb));
+                    b.append_option(f.geometry.as_ref().map(crate::vector::to_wkb));
                 }
                 Arc::new(b.finish())
             }
@@ -725,8 +755,8 @@ pub fn open_geoparquet(path: &str, options: &GeoParquetReadOptions) -> Result<Ge
     #[cfg(remote)]
     if let Some(remote) = crate::vfs::Location::parse(path).remote() {
         let _asset_scope = crate::stac::AssetReadPolicy::enter_nested(path)?;
-        // The footer, then the column chunks of each window of row groups, in parallel requests
-        // through the block cache, a window of at most half the cache at a time.
+        // The footer, then the column chunks of the row groups, in parallel requests through the
+        // block cache ahead of the windows that decode them, at most half the cache at a time.
         let (file, prefetch) = gp::open_remote_file(&remote)?;
         return GeoParquetBatches::open(file, options, Some(prefetch));
     }
@@ -796,7 +826,7 @@ fn find_geometry(schema: &Schema) -> Result<Option<GeometryColumn>> {
         let primary = geo["primary_column"].as_str().unwrap_or("geometry");
         if let Some(index) = schema.fields().iter().position(|f| f.name() == primary) {
             let col = &geo["columns"][primary];
-            let encoding = match col["encoding"].as_str().unwrap_or("WKB").to_ascii_lowercase().as_str() {
+            let encoding = match crate::drivers::vector::geoparquet::geo_encoding(col).as_str() {
                 "wkb" => Encoding::Wkb,
                 other => {
                     Encoding::Native(Native::from_name(other).ok_or_else(|| Error::Unsupported(format!("GeoParquet encoding '{other}'")))?)
@@ -971,7 +1001,7 @@ fn geometries(a: &dyn Array, encoding: Encoding) -> Result<Vec<Option<Geometry>>
         Encoding::Native(kind) => native_geometries(a, kind),
         Encoding::Wkb => Ok((0..a.len())
             .map(|i| match gp::value(a, i, FieldType::Blob) {
-                FieldValue::Blob(b) => Geometry::from_wkb(&b).ok(),
+                FieldValue::Blob(b) => crate::drivers::vector::wkb::from_wkb(&b),
                 _ => None,
             })
             .collect()),
@@ -1236,5 +1266,70 @@ mod tests {
         let l = layer_from_arrow(&plain, &[batch], "g").unwrap();
         assert_eq!(l.crs_epsg(), None);
         assert_eq!(l.features[0].geometry, Some(Geometry::point(3.0, 4.0)));
+    }
+
+    #[test]
+    fn arrow_wkb_handles_ewkb_srid_and_deep_nesting() {
+        let schema = Arc::new(Schema::new(vec![Field::new("geom", DataType::Binary, true)]));
+        // EWKB Point with SRID 4326.
+        let mut ewkb = vec![1u8];
+        ewkb.extend((0x2000_0001u32).to_le_bytes());
+        ewkb.extend(4326u32.to_le_bytes());
+        ewkb.extend(10.0f64.to_le_bytes());
+        ewkb.extend(20.0f64.to_le_bytes());
+        // Deeply nested GeometryCollection exceeding WKB depth guard.
+        let mut nested = Vec::new();
+        for _ in 0..100 {
+            nested.extend([1, 7, 0, 0, 0, 1, 0, 0, 0]);
+        }
+        nested.extend([1, 1, 0, 0, 0]);
+        nested.extend([0u8; 16]);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::BinaryArray::from(vec![Some(ewkb.as_slice()), Some(nested.as_slice())]))],
+        )
+        .unwrap();
+        let l = layer_from_arrow(&schema, &[batch], "g").unwrap();
+        assert_eq!(l.features[0].geometry, Some(Geometry::point(10.0, 20.0)));
+        assert_eq!(l.features[1].geometry, None);
+    }
+
+    #[test]
+    fn arrow_wkb_preserves_measured_and_zm_geometries() {
+        let mut layer = Layer::new("measured").with_epsg(4326);
+        let geoms = vec![
+            Geometry::Point(Coord { x: 1.0, y: 2.0, z: None, m: Some(7.0) }),
+            Geometry::Point(Coord { x: 1.0, y: 2.0, z: Some(3.0), m: Some(7.0) }),
+            Geometry::LineString(vec![Coord { x: 0.0, y: 0.0, z: None, m: Some(9.0) }, Coord { x: 1.0, y: 1.0, z: None, m: Some(8.0) }]),
+            Geometry::Polygon {
+                exterior: crate::vector::open_ring(vec![
+                    Coord { x: 0.0, y: 0.0, z: Some(5.0), m: Some(1.0) },
+                    Coord { x: 0.0, y: 1.0, z: Some(5.0), m: Some(2.0) },
+                    Coord { x: 1.0, y: 0.0, z: Some(5.0), m: Some(3.0) },
+                    Coord { x: 0.0, y: 0.0, z: Some(5.0), m: Some(1.0) },
+                ]),
+                interiors: vec![],
+            },
+            Geometry::MultiPoint(vec![Coord { x: 1.0, y: 2.0, z: None, m: Some(5.0) }, Coord { x: 2.0, y: 3.0, z: None, m: Some(6.0) }]),
+        ];
+        for g in &geoms {
+            layer.add_feature(Some(g.clone()), &[]).unwrap();
+        }
+        let table = layer_to_arrow(&layer, &ArrowWriteOptions::default()).unwrap();
+        let wkb_col = table.batches[0].column(0).as_any().downcast_ref::<arrow_array::BinaryArray>().unwrap();
+        let expected_codes = [2001u32, 3001, 2002, 3003, 2004];
+        for (i, expected_code) in expected_codes.into_iter().enumerate() {
+            let bytes = wkb_col.value(i);
+            assert_eq!(u32::from_le_bytes(bytes[1..5].try_into().unwrap()), expected_code);
+        }
+        let back = layer_from_arrow(&table.schema, &table.batches, "measured").unwrap();
+        for (i, expected) in geoms.iter().enumerate() {
+            assert_eq!(back.features[i].geometry.as_ref(), Some(expected), "feature {i}");
+        }
+        let ipc = to_ipc_stream(&layer, &ArrowWriteOptions::default()).unwrap();
+        let from_stream = from_ipc(&ipc, "measured").unwrap();
+        for (i, expected) in geoms.iter().enumerate() {
+            assert_eq!(from_stream.features[i].geometry.as_ref(), Some(expected), "ipc feature {i}");
+        }
     }
 }

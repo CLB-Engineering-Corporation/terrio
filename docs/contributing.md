@@ -141,6 +141,20 @@ wasm-pack build js --target nodejs --out-dir pkg-node --out-name terrio --no-opt
 node --test js/tests/node.test.mjs
 ```
 
+### R bindings
+
+The R package lives in `r/`; its Rust crate, `r/src/rust`, is a separate Cargo workspace.
+
+```sh
+R CMD INSTALL r
+Rscript -e 'testthat::test_local("r")'
+```
+
+The crate's `Cargo.lock` is generated from the root one by `r/tools/sync-lock.sh`, which
+`R CMD INSTALL` runs; it is not committed. `r/tools/vendor.R` builds the CRAN tarball, with
+the crate's dependencies vendored. The R workflow is not a required check: if a core change
+breaks it, mention it in the pull request and the R maintainers will follow up.
+
 ## Rust you will meet here
 
 You can get a long way with chapters 1 to 10 of [the Rust Book](https://doc.rust-lang.org/book/).
@@ -211,13 +225,13 @@ cargo +1.90 check --workspace --all-targets               # new language feature
 
 The last one needs a one-time install: `rustup toolchain install 1.90`.
 
-`cargo audit` reads `.cargo/audit.toml`, whose ignores cover their advisories in every version of
-a crate. The `audit` job in CI also audits without that file and fails on any vulnerability but
-the five it ignores in zip 8.6.0 and ruzstd 0.8.3, so a local pass can still fail there.
+`cargo audit` reads `.cargo/audit.toml` and fails on any known vulnerability in `Cargo.lock` or
+`fuzz/Cargo.lock`.
 
-Continuous integration runs the cargo commands on Linux for pull requests, skipping the real-data
-tests when only documentation changed. If you cannot run one locally, say so in the description; a
-red check on your pull request is a normal way to find out what to fix. The job's log shows the
+Continuous integration runs the cargo commands on Linux for pull requests. When a pull request
+changes only documentation, it skips them and checks only the site build, license headers and
+advisories (see the CI table in [testing](testing.md)). If you cannot run one locally, say so in
+the description; a red check on your pull request is a normal way to find out what to fix. The job's log shows the
 exact command that failed, so you can repeat it locally.
 
 Changes to the optional GDAL backend need GDAL installed (`pkg-config gdal` must find it):
@@ -228,7 +242,7 @@ TERRIO_TEST_DATA=../terrio-data cargo test -p terrio -p terrio-cli --features gd
 ```
 
 In the description, say what now behaves differently, how you checked it and any limits you know
-about.
+about. The pull request template has a section for each.
 
 ## Keep learning
 
@@ -260,8 +274,15 @@ to a Rust release less than six months old, and from 1.0 on only in a minor rele
   line of terrio's `LICENSE`, the `SPDX-License-Identifier` of the licenses that apply, and the
   source files it derives from, with the version. A file written to match another program's
   behavior without translating its code says so in a comment instead.
-  Add the project to `NOTICE` and [Acknowledgements](acknowledgements.md), and data files from
-  elsewhere to `REUSE.toml`.
+  Add the project to every applicable `NOTICE` file (the root `NOTICE` and any crate-local
+  `NOTICE`, such as `crates/terrio-crs/NOTICE`) and [Acknowledgements](acknowledgements.md), and
+  data files from elsewhere to `REUSE.toml`.
+  Use published algorithms, independently recorded executable behavior, or source whose license
+  permits the intended adaptation. Do not copy or translate GPL, LGPL or other incompatibly
+  licensed source into Terrio's MIT files. Separately licensed adaptations, such as the existing
+  MPL-2.0 Eigen file, retain their own license; adding one requires maintainer agreement on its
+  scope and distribution obligations. Check the actual source file and its antecedents, even
+  within a permissively licensed project.
 
 ## NetCDF and HDF5 dependency updates
 
@@ -325,6 +346,9 @@ its commands follow GDAL's and many of its algorithms are ports of GDAL code.
 The site is built with [Zensical](https://zensical.org):
 
 ```sh
-pip install zensical
-zensical serve
+uv venv --python 3.12
+uv pip install -r requirements_docs.txt
+.venv/bin/zensical serve
 ```
+
+On Windows, use `.venv\Scripts\zensical.exe serve` for the last command.

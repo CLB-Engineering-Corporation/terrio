@@ -244,6 +244,249 @@ def test_a_remote_vector_is_read_by_range_and_a_server_without_ranges_is_refused
     assert ranged.bytes_sent() == size
 
 
+def test_a_remote_geopackage_streams_by_range(tmp_path, serve):
+    """`open_stream` reads a GeoPackage URL's pages by range requests, the features those of
+    the local file: a bbox read fetches a small part of the file, a whole read the file once."""
+    features = [
+        {
+            "type": "Feature",
+            "properties": {"i": i, "name": f"row {i} " + "x" * 100},
+            "geometry": {"type": "Point", "coordinates": [i / 100, 0]},
+        }
+        for i in range(20000)
+    ]
+    path = tmp_path / "points.gpkg"
+    terrio.Layer.from_geojson(
+        {"type": "FeatureCollection", "features": features}, name="points", crs="EPSG:4326"
+    ).write(str(path))
+    size = path.stat().st_size
+    server = serve()
+    url = f"{server.url}/points.gpkg"
+    for bbox, rows in [((50, -1, 60, 1), 1001), (None, 20000)]:
+        server.log.clear()
+        want = terrio.open_stream(str(path), bbox=bbox).read_all().__geo_interface__["features"]
+        got = terrio.open_stream(url, bbox=bbox).read_all().__geo_interface__["features"]
+        assert len(got) == rows
+        assert got == want
+        assert all(row[1] is not None for row in server.log), server.log
+        if bbox:
+            assert server.bytes_sent() * 10 < size, (server.bytes_sent(), size)
+        else:
+            assert server.bytes_sent() < size * 1.25, (server.bytes_sent(), size)
+    # A server that ignores ranges is accepted for a file up to ten times the first request (16
+    # KiB), as the download it replaces accepted it.
+    small = tmp_path / "small.gpkg"
+    terrio.Layer.from_geojson(
+        {"type": "FeatureCollection", "features": features[:200]}, name="points", crs="EPSG:4326"
+    ).write(str(small))
+    assert 4096 * 10 < small.stat().st_size <= 16384 * 10, small.stat().st_size
+    norange = serve(ranges=False)
+    want = terrio.open_stream(str(small)).read_all().__geo_interface__["features"]
+    got = terrio.open_stream(f"{norange.url}/small.gpkg").read_all().__geo_interface__["features"]
+    assert got == want
+
+
+def test_a_remote_geopackage_tile_pyramid_is_read_by_window_and_overview(tmp_path, serve):
+    """A GeoPackage tile pyramid at a URL is read by range requests: opening it, a window and a
+    decimated read (from an overview) fetch part of the file, and the values are those of the
+    file on disk (and of GDAL's ``/vsicurl/`` read, when GDAL is installed)."""
+    size = 1024
+    noise = np.random.default_rng(7).integers(0, 256, (3, size, size), dtype="uint8")
+    source = tmp_path / "noise.tif"
+    with rio.open(
+        source,
+        "w",
+        driver="GTiff",
+        width=size,
+        height=size,
+        count=3,
+        dtype="uint8",
+        crs="EPSG:3857",
+        transform=rio.transform.from_origin(0, 10240, 10, 10),
+    ) as dst:
+        dst.write(noise)
+    path = tmp_path / "pyramid.gpkg"
+    terrio.write_raster(terrio.open_raster(str(source)), str(path), driver="GPKG")
+    file_size = path.stat().st_size
+    assert file_size > 1_000_000, file_size
+    server = serve()
+    url = f"{server.url}/pyramid.gpkg"
+    shape = (3, size // 4, size // 4)
+    with rio.open(path) as local, rio.open(url) as remote:
+        assert (remote.width, remote.height, remote.count) == (size, size, 3)
+        assert remote.overviews(1) == local.overviews(1) and remote.overviews(1)
+        assert remote.crs == local.crs and remote.transform == local.transform
+        assert server.bytes_sent() * 8 < file_size, (server.bytes_sent(), file_size)
+        # A window at full resolution across tiles, and the whole raster decimated (an overview).
+        for window, out_shape in [(Window(300, 200, 150, 90), None), (None, shape)]:
+            server.log.clear()
+            got = remote.read(window=window, out_shape=out_shape)
+            np.testing.assert_array_equal(got, local.read(window=window, out_shape=out_shape))
+            assert all(row[1] is not None for row in server.log), server.log
+            assert server.bytes_sent() * 2 < file_size, (window, server.bytes_sent(), file_size)
+        remote_window = remote.read(window=Window(300, 200, 150, 90))
+        remote_decimated = remote.read(out_shape=shape)
+    gdal = pytest.importorskip("osgeo.gdal")
+    gdal.UseExceptions()
+    reference = gdal.Open(f"/vsicurl/{url}")
+    np.testing.assert_array_equal(remote_window, reference.ReadAsArray(300, 200, 150, 90))
+    decimated = gdal.Translate("", reference, format="MEM", width=shape[2], height=shape[1])
+    np.testing.assert_array_equal(remote_decimated, decimated.ReadAsArray())
+
+
+def _qix(points):
+    """A little-endian `.qix` quadtree of points whose ids run along x (16 children a node)."""
+    import struct
+
+    def node(lo, hi):
+        xs = [p[0] for p in points[lo:hi]]
+        ys = [p[1] for p in points[lo:hi]]
+        bounds = (min(xs), min(ys), max(xs), max(ys))
+        if hi - lo <= 256:
+            ids, children = list(range(lo, hi)), []
+        else:
+            step = -(-(hi - lo) // 16)
+            ids, children = [], [node(a, min(a + step, hi)) for a in range(lo, hi, step)]
+        body = b"".join(children)
+        return (
+            struct.pack("<i4di", len(body), *bounds, len(ids))
+            + struct.pack(f"<{len(ids)}i", *ids)
+            + struct.pack("<i", len(children))
+            + body
+        )
+
+    return b"SQT\x01\x01\0\0\0" + struct.pack("<II", len(points), 3) + node(0, len(points))
+
+
+def _points_shapefile(tmp_path):
+    """Writes `points.shp` with a `.qix` (30,000 points along x) and returns its path, its bytes
+    (`.shp` and `.dbf`) and the box `(50, -1, 51, 60)`, which holds 101 of the points."""
+    points = [(i / 100, i % 50) for i in range(30000)]
+    features = [
+        {
+            "type": "Feature",
+            "properties": {"i": i, "name": f"point {i}"},
+            "geometry": {"type": "Point", "coordinates": list(p)},
+        }
+        for i, p in enumerate(points)
+    ]
+    path = tmp_path / "points.shp"
+    terrio.Layer.from_geojson(
+        {"type": "FeatureCollection", "features": features}, name="points", crs="EPSG:4326"
+    ).write(str(path))
+    size = sum(path.with_suffix(ext).stat().st_size for ext in (".shp", ".dbf"))
+    assert size > 1_500_000, size
+    (tmp_path / "points.qix").write_bytes(_qix(points))
+    return path, size, (50, -1, 51, 60)
+
+
+def test_a_remote_shapefile_bbox_read_uses_the_shx_and_qix_by_range(tmp_path, serve):
+    """`open_vector(url, bbox=...)` and `open_stream(url, bbox=...)` request the `.qix` nodes, the
+    `.shx` entries and the records and `.dbf` rows of the box, not the files; without a `.qix` the
+    shapefile is read as before. The features are those of the local file."""
+    path, size, bbox = _points_shapefile(tmp_path)
+    server = serve()
+    url = f"{server.url}/points.shp"
+    want = terrio.open_vector(str(path), bbox=bbox).layers[0].__geo_interface__["features"]
+    assert len(want) == 101
+    for read in (
+        lambda p: terrio.open_vector(p, bbox=bbox).layers[0],
+        lambda p: terrio.open_stream(p, bbox=bbox).read_all(),
+    ):
+        server.log.clear()
+        got = read(url).__geo_interface__["features"]
+        assert got == want
+        assert all(row[1] is not None for row in server.log), server.log
+        assert len(server.log) < 40, len(server.log)
+        assert server.bytes_sent() * 10 < size, (server.bytes_sent(), size)
+        terrio.clear_http_cache()
+    # `terrio.list_layers` requests the first bytes of the `.shp` only.
+    server.log.clear()
+    assert terrio.list_layers(url) == ["points"]
+    assert len(server.log) == 1 and server.bytes_sent() <= 16384, server.log
+    terrio.clear_http_cache()
+    # Without a `.qix` the files are downloaded, and the features are the same.
+    (tmp_path / "points.qix").rename(tmp_path / "points.qix.off")
+    server.log.clear()
+    assert terrio.open_vector(url, bbox=bbox).layers[0].__geo_interface__["features"] == want
+    assert server.bytes_sent() >= size
+
+
+def test_a_remote_shapefile_is_converted_with_spat_by_range(tmp_path, serve):
+    """`terrio.convert(url, dst, spat=...)` (the command line's `--spat`) reads the box of a
+    remote shapefile by range requests, and gives the features of the local file."""
+    path, size, bbox = _points_shapefile(tmp_path)
+    server = serve()
+    url = f"{server.url}/points.shp"
+    out = tmp_path / "out"
+    out.mkdir()
+    terrio.convert(str(path), str(out / "local.gpkg"), spat=bbox)
+    terrio.convert(url, str(out / "remote.gpkg"), spat=bbox)
+    assert server.bytes_sent() * 10 < size, (server.bytes_sent(), size)
+    converted = [
+        terrio.open_vector(str(out / name)).layers[0] for name in ("local.gpkg", "remote.gpkg")
+    ]
+    assert [len(layer) for layer in converted] == [101, 101]
+    assert converted[0].__geo_interface__["features"] == converted[1].__geo_interface__["features"]
+
+
+def test_a_remote_shapefile_without_a_qix_is_converted_with_spat_and_limit_as_a_local_one(
+    tmp_path, serve
+):
+    """`spat` is given to the read of every shapefile at a URL, with or without a `.qix`: the
+    files are downloaded when there is none, and `limit` keeps the same features as converting
+    the local file does."""
+    path, size, bbox = _points_shapefile(tmp_path)
+    (tmp_path / "points.qix").unlink()
+    server = serve()
+    url = f"{server.url}/points.shp"
+    out = tmp_path / "out"
+    out.mkdir()
+    for limit in (None, 7, 1000):
+        terrio.convert(str(path), str(out / "local.gpkg"), spat=bbox, limit=limit)
+        terrio.convert(url, str(out / "remote.gpkg"), spat=bbox, limit=limit)
+        local, remote = (
+            terrio.open_vector(str(out / name)).layers[0].__geo_interface__["features"]
+            for name in ("local.gpkg", "remote.gpkg")
+        )
+        assert len(local) == min(101, limit or 101)
+        assert remote == local
+        for name in ("local.gpkg", "remote.gpkg"):
+            (out / name).unlink()
+        terrio.clear_http_cache()
+    assert server.bytes_sent() >= size
+
+
+@pytest.mark.parametrize("name", ["points.geojson", "points.geojsonl", "points.csv"])
+def test_a_remote_text_file_streams_from_one_download(tmp_path, serve, name):
+    """`open_stream` and `convert` read a GeoJSON, GeoJSON text sequence or CSV URL from one
+    download, the features those of the local file."""
+    features = [
+        {
+            "type": "Feature",
+            "properties": {"i": i, "name": f"row {i}"},
+            "geometry": {"type": "Point", "coordinates": [i / 100, 1]},
+        }
+        for i in range(5000)
+    ]
+    path = tmp_path / name
+    terrio.Layer.from_geojson(
+        {"type": "FeatureCollection", "features": features}, name="points", crs="EPSG:4326"
+    ).write(str(path))
+    size = path.stat().st_size
+    server = serve()
+    url = f"{server.url}/{name}"
+    want = terrio.open_stream(str(path)).read_all().__geo_interface__["features"]
+    got = terrio.open_stream(url).read_all().__geo_interface__["features"]
+    assert len(got) == 5000
+    assert got == want
+    assert server.bytes_sent() <= size, (server.bytes_sent(), size)
+    server.log.clear()
+    terrio.convert(url, str(tmp_path / "out.gpkg"))
+    assert server.bytes_sent() <= size, (server.bytes_sent(), size)
+    assert len(terrio.open_vector(str(tmp_path / "out.gpkg")).layers[0]) == 5000
+
+
 def test_a_reopened_file_is_read_from_the_process_wide_cache(tmp_path, serve):
     """GDAL's requests for a 4 x 4 GeoTIFF opened four times after a transient error are
     ``[503, 200]``, not ``[503, 200, 200, 200, 200]``. The server ignores ``Range``,
@@ -835,3 +1078,37 @@ def test_translate_reads_a_remote_window_by_range(tmp_path, serve):
     assert out.transform == pytest.approx((505120.0, 10.0, 0.0, 4597440.0, 0.0, -10.0))
     # About 8.4 MB of noise; the window's tile is 1/64 of it, read in blocks of 16 KiB or more.
     assert server.bytes_sent() < size / 16, (server.bytes_sent(), size, server.log)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads the peak of /proc/self/status")
+def test_open_vector_of_a_geojson_url_builds_no_document_tree(serve, tmp_path):
+    """No tree of the whole document, 20 times its size, is built to see that it is not STAC."""
+    server = serve(tmp_path)
+    path = tmp_path / "points.geojson"
+    point = (
+        '{"type":"Feature","properties":{"i":%d,"name":"caf\\u00e9"},'
+        '"geometry":{"type":"Point","coordinates":[1,2]}}'
+    )
+    path.write_text(
+        '{"type":"FeatureCollection","features":['
+        + ",".join(point % i for i in range(100_000))
+        + "]}"
+    )
+    script = """
+import sys
+import terrio
+def peak():
+    with open("/proc/self/status") as status:
+        return next(int(l.split()[1]) for l in status if l.startswith("VmHWM")) << 10
+before = peak()
+assert len(terrio.open_vector(sys.argv[1])[0]) == 100_000
+times = (peak() - before) / int(sys.argv[2])
+assert times < 10, f"{times:.1f} times the document"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, f"{server.url}/points.geojson", str(path.stat().st_size)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

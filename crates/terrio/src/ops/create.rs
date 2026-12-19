@@ -24,9 +24,9 @@
 //! ```
 
 use crate::crs::SpatialRef;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, RasterDataset, RasterWriteOptions, Result};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// What [`create_raster`] creates. Without a template, `size` is required; with one, the options
 /// given override what is taken from it.
@@ -162,8 +162,14 @@ pub fn create_raster_file_from_template(
     options: &CreateOptions,
     write: &RasterWriteOptions,
 ) -> Result<()> {
-    if std::path::Path::new(path).exists() && !options.overwrite {
-        return Err(Error::InvalidArgument(format!("'{path}' exists: remove it first, or allow overwriting")));
+    let remote = crate::vsi::Node::writable_prefix(path).is_some();
+    let exists = |path: &str| if remote { crate::vsi::output_exists(path, write.driver) } else { Ok(std::path::Path::new(path).exists()) };
+    if !options.overwrite && exists(path)? {
+        let shown = crate::vfs::shown_local_path(path);
+        return Err(Error::InvalidArgument(format!("'{shown}' exists: remove it first, or allow overwriting")));
+    }
+    if options.copy_overviews && remote {
+        return Err(Error::Unsupported("copy-overviews needs a local output, to which the overviews are added".into()));
     }
     if options.copy_overviews
         && write.driver.or_else(|| crate::formats::RasterDriver::for_extension(path)) != Some(crate::formats::RasterDriver::GTiff)
@@ -178,18 +184,20 @@ pub fn create_raster_file_from_template(
     }
     let (w, h, bands) = (header.raster.cols, header.raster.rows, header.raster.bands);
     let rows = super::strips::strip_rows(w, bands, header.raster.data_type.size_bytes(), None);
-    let mut out = super::strips::StripWriter::create(&header, path, &write)?;
-    let mut y = 0;
-    while y < h {
-        let n = rows.min(h - y);
-        let mut data = RasterData::new_filled(header.raster.data_type, w * n * bands, 0.0);
-        for (b, v) in fill.iter().enumerate() {
-            fill_band(&mut data, b * w * n..(b + 1) * w * n, *v);
+    crate::vsi::only_new_objects(!options.overwrite, || {
+        let mut out = super::strips::StripWriter::create(&header, path, &write)?;
+        let mut y = 0;
+        while y < h {
+            let n = rows.min(h - y);
+            let mut data = RasterData::new_filled(header.raster.data_type, w * n * bands, 0.0);
+            for (b, v) in fill.iter().enumerate() {
+                fill_band(&mut data, b * w * n..(b + 1) * w * n, *v);
+            }
+            out.write(data, n)?;
+            y += n;
         }
-        out.write(data, n)?;
-        y += n;
-    }
-    out.finish()?;
+        out.finish()
+    })?;
     if options.copy_overviews
         && let Some(t) = template
         && !t.overviews().is_empty()
@@ -228,8 +236,8 @@ mod tests {
     #[test]
     fn templates_without_a_geotransform_keep_their_gcps_or_absence() {
         use crate::drivers::gtiff_write as gw;
-        let cfg = wbraster::RasterConfig { cols: 4, rows: 3, bands: 1, data_type: DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data(cfg, vec![1.0; 12]).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: 4, rows: 3, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data(cfg, vec![1.0; 12]).unwrap();
         let gcps: Vec<crate::Gcp> = [(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)]
             .map(|(pixel, line)| crate::Gcp { pixel, line, x: 10.0 + pixel, y: 20.0 - line, ..Default::default() })
             .to_vec();

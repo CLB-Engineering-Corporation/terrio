@@ -12,12 +12,15 @@ use terrio::ops::translate::{Scale, Size, TranslateOptions, translate_path_to_fi
 use terrio::ops::{Resampling, parse_data_type};
 
 fn flag_arity(s: &str) -> Option<usize> {
+    if let Some(arity) = super::global_flag_arity(s) {
+        return Some(arity);
+    }
     match s {
         "-b" | "--band" | "--ot" | "--projwin-srs" | "-r" | "--resampling" | "--overview" | "--ovr" | "--exponent" | "--a-nodata"
         | "--a-srs" | "-f" | "--format" | "--of" | "--compress" | "--tile-size" | "--co" => Some(1),
         "--outsize" | "--tr" => Some(2),
         "--srcwin" | "--projwin" | "--a-ullr" => Some(4),
-        "--bigtiff" | "--json-usage" | "-h" | "--help" | "-V" | "--version" => Some(0),
+        "--bigtiff" | "-h" | "--help" | "-V" | "--version" => Some(0),
         _ => None,
     }
 }
@@ -26,9 +29,7 @@ fn flag_arity(s: &str) -> Option<usize> {
 /// `<input>` and `<output>` arguments following a 0- or 2-argument `--scale` are not
 /// consumed by clap as scale numbers.
 pub fn rewrite_args(args: Vec<OsString>) -> Vec<OsString> {
-    // Leading UTF-8 command words retain their original argument indices.
-    let words: Vec<(usize, &str)> =
-        args.iter().enumerate().skip(1).filter_map(|(idx, a)| a.to_str().filter(|&s| s != "--json-usage").map(|s| (idx, s))).collect();
+    let words = super::command_words(&args);
     let sub_idx = match words.as_slice() {
         [(idx, "translate"), ..] | [(_, "raster"), (idx, "translate"), ..] => *idx,
         _ => return args,
@@ -117,19 +118,19 @@ pub struct Args {
     #[arg(long)]
     ot: Option<String>,
     /// A window in pixels.
-    #[arg(long, num_args = 4, value_names = ["XOFF", "YOFF", "XSIZE", "YSIZE"], allow_negative_numbers = true)]
+    #[arg(action = clap::ArgAction::Set, long, num_args = 4, value_names = ["XOFF", "YOFF", "XSIZE", "YSIZE"], allow_negative_numbers = true)]
     srcwin: Option<Vec<f64>>,
     /// A window in georeferenced coordinates (or `--projwin-srs`).
-    #[arg(long, num_args = 4, value_names = ["ULX", "ULY", "LRX", "LRY"], allow_negative_numbers = true)]
+    #[arg(action = clap::ArgAction::Set, long, num_args = 4, value_names = ["ULX", "ULY", "LRX", "LRY"], allow_negative_numbers = true)]
     projwin: Option<Vec<f64>>,
     /// The CRS of `--projwin`.
     #[arg(long = "projwin-srs", value_name = "CRS")]
     projwin_srs: Option<String>,
     /// The output size, in pixels or as a percentage (`50%`); 0 keeps the aspect ratio.
-    #[arg(long, num_args = 2, value_names = ["WIDTH", "HEIGHT"])]
+    #[arg(action = clap::ArgAction::Set, long, num_args = 2, value_names = ["WIDTH", "HEIGHT"])]
     outsize: Option<Vec<String>>,
     /// The output resolution.
-    #[arg(long, num_args = 2, value_names = ["XRES", "YRES"])]
+    #[arg(action = clap::ArgAction::Set, long, num_args = 2, value_names = ["XRES", "YRES"])]
     tr: Option<Vec<f64>>,
     /// Resampling when resizing: near, bilinear, cubic, cubicspline, lanczos, average, rms, mode.
     #[arg(short = 'r', long = "resampling")]
@@ -140,7 +141,7 @@ pub struct Args {
     overview: String,
     /// Rescale values: `--scale` (band min/max to the type's range), `--scale SRC_MIN SRC_MAX`, or
     /// `--scale SRC_MIN SRC_MAX DST_MIN DST_MAX`.
-    #[arg(long, num_args = 0..=4, allow_negative_numbers = true)]
+    #[arg(action = clap::ArgAction::Set, long, num_args = 0..=4, allow_negative_numbers = true)]
     scale: Option<Vec<f64>>,
     /// Apply a power function when rescaling.
     #[arg(long)]
@@ -152,7 +153,7 @@ pub struct Args {
     #[arg(long = "a-srs", value_name = "CRS")]
     a_srs: Option<String>,
     /// Assign the bounds.
-    #[arg(long = "a-ullr", num_args = 4, value_names = ["ULX", "ULY", "LRX", "LRY"], allow_negative_numbers = true)]
+    #[arg(action = clap::ArgAction::Set, long = "a-ullr", num_args = 4, value_names = ["ULX", "ULY", "LRX", "LRY"], allow_negative_numbers = true)]
     a_ullr: Option<Vec<f64>>,
     #[command(flatten)]
     out: OutputArgs,

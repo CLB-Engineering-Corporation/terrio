@@ -28,6 +28,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import uuid
 import warnings
@@ -41,8 +42,9 @@ import numpy as np
 from affine import Affine
 
 from terrio import _terrio
+from terrio._cancel import _check_cancelled
 from terrio._terrio import _redact_diagnostic_location as _redact
-from terrio.errors import ResourceLimitError, TerrioError, TerrioIOError
+from terrio.errors import CancelledError, ResourceLimitError, TerrioError, TerrioIOError
 from terrio.rio import _tiff
 from terrio.rio._resample import gdal_cast, is_nodata, raster_io
 from terrio.rio.coords import BoundingBox
@@ -236,6 +238,22 @@ def _alpha_mask(a: np.ndarray) -> np.ndarray:
     return np.where((v > 0) & (v < 257), 1, v * 255 // 65535).astype(np.uint8)
 
 
+def _mask_nodata(out: np.ndarray, values: np.ndarray, nodata: float) -> None:
+    """Sets a mask to 0 where a band's values are nodata.
+
+    By strips of about 4 MiB of values: the comparison's temporaries, a boolean per pixel or more
+    for floats, stay small however large the band.
+
+    Args:
+        out: The band's mask, `(rows, cols)` uint8, changed in place.
+        values: The band's values, `(rows, cols)`.
+        nodata: The nodata value.
+    """
+    step = max(1, (4 << 20) // max(1, values[:1].nbytes))
+    for y in range(0, values.shape[0], step):
+        out[y : y + step][is_nodata(values[y : y + step], nodata)] = 0
+
+
 def _check_buffer(count: int, height: int, width: int, itemsize: int) -> None:
     """Refuses a buffer sized from a file that the process cannot hold, before it is allocated.
 
@@ -294,7 +312,9 @@ def driver_from_extension(path: Any) -> str:
     try:
         return _EXTENSIONS[ext]
     except KeyError:
-        raise ValueError(f"Unable to detect driver. Extension {ext} is not known.") from None
+        # Named from the redacted path, so that a query hiding the extension is not repeated.
+        shown = os.path.splitext(_redact(str(path)))[1].lower()
+        raise ValueError(f"Unable to detect driver. Extension {shown} is not known.") from None
 
 
 def _to_error(err: Exception, path: str) -> RasterioIOError:
@@ -1408,6 +1428,9 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
 class DatasetReader(DatasetBase):
     """A dataset opened for reading."""
 
+    _from_memory_file: bool = False
+    _open_cwd: str | None = None
+
     def __init__(self, path: Any, driver: Any = None, **kwargs: Any) -> None:
         """Opens a dataset for reading.
 
@@ -1424,13 +1447,15 @@ class DatasetReader(DatasetBase):
         """
         super().__init__()
         self.name = os.fspath(path) if not isinstance(path, str) else path
+        with contextlib.suppress(OSError):
+            self._open_cwd = os.getcwd()
         self.mode = "r"
         self._path = _terrio_path(self.name)
         _check_driver(self._path, self.name, driver)
         raster: _terrio.Raster | _OverviewRaster
         try:
             raster = _terrio.open_raster(self._path, lazy=True)
-        except ResourceLimitError:
+        except (ResourceLimitError, CancelledError):
             raise
         except Exception as err:
             raise _to_error(err, self.name) from err
@@ -1528,13 +1553,9 @@ class DatasetReader(DatasetBase):
         self._structure = structure
         self._load_gcps_rpcs(structure)
         # terrio's geotransform for rasters without georeferencing is (0, 1, 0, height, 0, -1),
-        # which GDAL reports as the identity. A GeoTIFF says whether it has one: its own
-        # (1, 0, 0, 0, -1, height) is kept, as GDAL keeps it.
-        has_transform = getattr(raster, "has_transform", None)
-        if has_transform is False or (
-            has_transform is None
-            and self._transform == Affine(1.0, 0.0, 0.0, 0.0, -1.0, float(self.height))
-        ):
+        # which GDAL reports as the identity. `has_transform` reports whether the raster has a
+        # geotransform of its own, so a real (1, 0, 0, 0, -1, height) is kept as GDAL keeps it.
+        if not raster.has_transform:
             self._transform = Affine.identity()
             self._georeferenced = False
 
@@ -1600,12 +1621,13 @@ class DatasetReader(DatasetBase):
             RasterioIOError: If the read fails.
         """
         self._check_open()
+        _check_cancelled()
         try:
             options = {"out_dtype": out_dtype} if out_dtype is not None else {}
             return np.asarray(
                 self._raster.read(list(bands), window=window, overview=level, **options)
             )
-        except ResourceLimitError:
+        except (ResourceLimitError, CancelledError):
             raise
         except Exception as err:
             raise RasterioIOError(f"Read failed: {err}") from err
@@ -1639,7 +1661,7 @@ class DatasetReader(DatasetBase):
             _check_buffer(self.count, height, width, 16)
             try:
                 return np.asarray(self._raster.read(None, window=region, out_dtype="complex128"))
-            except ResourceLimitError:
+            except (ResourceLimitError, CancelledError):
                 raise
             except Exception as err:
                 raise RasterioIOError(f"Read failed: {err}") from err
@@ -1666,11 +1688,12 @@ class DatasetReader(DatasetBase):
             RasterioIOError: If the read fails.
         """
         self._check_open()
+        _check_cancelled()
         try:
             got = self._raster.read_sampled(
                 list(bands), cols.tolist(), rows.tolist(), overview=level
             )
-        except ResourceLimitError:
+        except (ResourceLimitError, CancelledError):
             raise
         except Exception as err:
             raise RasterioIOError(f"Read failed: {err}") from err
@@ -1736,7 +1759,7 @@ class DatasetReader(DatasetBase):
         if core is not None:
             try:
                 return np.asarray(self._raster.read_resampled(band=list(indexes), **core))
-            except ResourceLimitError:
+            except (ResourceLimitError, CancelledError):
                 raise
             except Exception as err:
                 raise RasterioIOError(f"Read failed: {err}") from err
@@ -1806,8 +1829,8 @@ class DatasetReader(DatasetBase):
         The core reads a window into a buffer of another size as GDAL's `RasterIO` does, from
         the overview it would choose, with GDAL's mask bands. Plain reads (a window of the
         buffer's size), datasets read otherwise (opened at an overview level, written in memory,
-        or through subclasses), nodata values a PAM sidecar sets, paletted and complex bands, and
-        Gaussian resampling, which the core does not read, are read by `raster_io` instead.
+        or through subclasses), nodata values a PAM sidecar sets, complex bands, and Gaussian
+        resampling are read by `raster_io`. Palette Average and RMS also use the core.
 
         Args:
             window: `(x_off, y_off, x_size, y_size)` in full-resolution pixels.
@@ -1830,7 +1853,10 @@ class DatasetReader(DatasetBase):
             or type(self)._sample_level is not DatasetReader._sample_level
             or type(self)._mask_reader is not DatasetReader._mask_reader
             or type(self)._mask_flags is not DatasetReader._mask_flags
-            or self.structure.colormap is not None
+            or (
+                self.structure.colormap is not None
+                and resampling not in (Resampling.average, Resampling.rms)
+            )
             or np.dtype(self._dtype).kind == "c"
             # The core masks the raster's own nodata value: a PAM sidecar's is not its.
             or self._nodatavals is not None
@@ -1870,7 +1896,7 @@ class DatasetReader(DatasetBase):
                         out[k] = np.asarray(m)
                 elif f & MaskFlags.nodata.value:
                     vals = self._read_level([b], w, level)[0]
-                    out[k][is_nodata(vals, self.nodatavals[b - 1])] = 0  # type: ignore[arg-type]
+                    _mask_nodata(out[k], vals, self.nodatavals[b - 1])  # type: ignore[arg-type]
             return out
 
         return read
@@ -1905,7 +1931,7 @@ class DatasetReader(DatasetBase):
                 vals = data[k] if data is not None else self._io([b], window, buf, resampling)[0]
                 nd = self.nodatavals[b - 1]
                 assert nd is not None
-                out[k][is_nodata(vals, nd)] = 0
+                _mask_nodata(out[k], vals, nd)
             elif f & MaskFlags.alpha.value and alpha is not None:
                 out[k] = _alpha_mask(self._io([alpha], window, buf, resampling)[0])
             elif f & MaskFlags.per_dataset.value and self.structure.has_mask:
@@ -1935,7 +1961,7 @@ class DatasetReader(DatasetBase):
             # A mask that fails to read raises as pixels that fail to read do (`_read_level`).
             try:
                 m = raster.read_mask(window=w, overview=level)
-            except ResourceLimitError:
+            except (ResourceLimitError, CancelledError):
                 raise
             except Exception as err:
                 raise RasterioIOError(f"Read failed: {err}") from err
@@ -1953,7 +1979,7 @@ class DatasetReader(DatasetBase):
             # The per-dataset mask is every band's mask band: band 1's, from its own overviews.
             try:
                 return np.asarray(raster.read_resampled_masks(band=1, **core))
-            except ResourceLimitError:
+            except (ResourceLimitError, CancelledError):
                 raise
             except Exception as err:
                 raise RasterioIOError(f"Read failed: {err}") from err
@@ -2056,6 +2082,7 @@ class DatasetReader(DatasetBase):
             RasterioIOError: If the read otherwise fails.
         """
         self._readable()
+        _check_cancelled()
         idx, return2d, win, win_shape = self._prepare(indexes, window, boundless)
         if return2d and out is not None and out.ndim == 2:
             out = out[np.newaxis]
@@ -2205,12 +2232,17 @@ class DatasetReader(DatasetBase):
                 elif len(set(nodatavals)) == 1 and nodatavals[0] is not None:
                     kwds["fill_value"] = nodatavals[0]
                 result = np.ma.array(arr, **kwds)
+        self._before_publish_read()
         if out is not None and not isinstance(result, np.ma.MaskedArray):
             out[...] = result
             result = out
         if return2d:
             result = result[0]
         return result
+
+    def _before_publish_read(self) -> None:
+        """Checks cancellation right before copying into `out` or returning from `read`."""
+        _check_cancelled()
 
     def _boundless(
         self,
@@ -2289,6 +2321,7 @@ class DatasetReader(DatasetBase):
             RasterioIOError: If a mask, or the pixels it is computed from, cannot be read.
         """
         self._readable()
+        _check_cancelled()
         idx, return2d, win, win_shape = self._prepare(indexes, window, boundless)
         if return2d and out is not None and out.ndim == 2:
             out = out[np.newaxis]
@@ -2411,10 +2444,11 @@ class DatasetReader(DatasetBase):
         return out
 
 
-# The function `DatasetReader` reads a window of a level with, as defined above. A `WarpedVRT`
-# reads and warps a dataset's window in Rust only when the dataset reads its windows through this
-# very function, not through a replacement on a class or on the dataset (`vrt._reads_its_raster`).
+# The functions `DatasetReader` reads a window of a level and reads bands with, as defined above.
+# `WarpedVRT` and `reproject` read and warp a dataset's window in Rust only when the dataset reads
+# through these very functions, not through a replacement on a class or on the dataset.
 _READER_READ_LEVEL = DatasetReader._read_level
+_READER_READ = DatasetReader.read
 
 
 class Statistics:
@@ -2471,15 +2505,103 @@ def _rectangles(grid: np.ndarray) -> list[tuple[int, int, int, int]]:
     return rects
 
 
+# Win32 constants for NTFS sparse spill files (`_size_sparse_file_windows`).
+# CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 49, METHOD_BUFFERED, FILE_ANY_ACCESS)
+_FSCTL_SET_SPARSE = 0x000900C4
+_FILE_BEGIN = 0
+
+
+def _size_sparse_file_windows(fd: int, size: int) -> bool:
+    """Marks a Windows file handle sparse and sets its logical size without zero-filling.
+
+    Returns True when the file was marked sparse and sized via `SetFilePointerEx` +
+    `SetEndOfFile`, or False when `FSCTL_SET_SPARSE` is rejected by the volume so the
+    caller can fall back to `os.ftruncate`.
+    """
+    if sys.platform != "win32":
+        return False
+    import msvcrt
+    from ctypes import wintypes
+
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    device_io_control = kernel32.DeviceIoControl
+    device_io_control.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    device_io_control.restype = wintypes.BOOL
+
+    returned = wintypes.DWORD(0)
+    if not device_io_control(
+        handle,
+        _FSCTL_SET_SPARSE,
+        None,
+        0,
+        None,
+        0,
+        ctypes.byref(returned),
+        None,
+    ):
+        err = ctypes.get_last_error()
+        logging.getLogger(__name__).debug(
+            "cannot mark spill file sparse (Win32 error %d); falling back to os.ftruncate",
+            err,
+        )
+        return False
+
+    set_file_pointer_ex = kernel32.SetFilePointerEx
+    set_file_pointer_ex.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+        wintypes.DWORD,
+    ]
+    set_file_pointer_ex.restype = wintypes.BOOL
+
+    set_end_of_file = kernel32.SetEndOfFile
+    set_end_of_file.argtypes = [wintypes.HANDLE]
+    set_end_of_file.restype = wintypes.BOOL
+
+    if not set_file_pointer_ex(handle, size, None, _FILE_BEGIN):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not set_end_of_file(handle):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not set_file_pointer_ex(handle, 0, None, _FILE_BEGIN):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return True
+
+
+def _size_sparse_file(fd: int, size: int) -> None:
+    """Sizes a newly created spill file without allocating disk blocks for holes.
+
+    On POSIX, `os.ftruncate` extends the file sparsely. On Windows, `os.ftruncate`
+    calls the CRT `_chsize_s`, which physically writes zero bytes across the whole
+    range (taking minutes or exhausting disk on multi-gigabyte sparse rasters);
+    marking the handle sparse with `FSCTL_SET_SPARSE` and sizing it via
+    `SetFilePointerEx` + `SetEndOfFile` creates a metadata-only sparse file.
+    """
+    if sys.platform == "win32" and _size_sparse_file_windows(fd, size):
+        return
+    os.ftruncate(fd, size)
+
+
 class _Spill:
     """An array of a writer in a temporary file mapped in memory, and the blocks written to it.
 
-    The file is created beside the output without a name (or unlinked as soon as it is created,
-    where the system cannot create it so; on Windows, opened to be deleted once closed), so that
-    it goes with the process however that ends. It is created at the array's size without being
-    written, its pages allocated as pixels are written to them. The pixels of a block (of the
-    output's blocks, per band) never written are `fill`, neither written to the file nor read
-    from it.
+    The file is created beside the output, or in the temporary directory for a remote one, without
+    a name (or unlinked as soon as it is created, where the system cannot create it so; on
+    Windows, opened to be deleted once closed), so that it goes with the process however that
+    ends. It is created at the array's size without being written, its pages allocated as pixels
+    are written to them. The pixels of a block (of the output's blocks, per band) never written
+    are `fill`, neither written to the file nor read from it.
     """
 
     def __init__(
@@ -2499,13 +2621,16 @@ class _Spill:
             fill: The value of the pixels never written.
             block: The output's block shape, `(rows, columns)`.
         """
-        self._file = tempfile.TemporaryFile(
-            dir=os.path.dirname(path) or ".",
-            prefix=os.path.basename(path) + ".terrio-",
-            suffix=".tmp",
-        )
+        directory: str | None = os.path.dirname(path) or "."
+        prefix = os.path.basename(path) + ".terrio-"
+        if _is_remote(path):
+            # Where the file sent is written too. A URL's name can hold a token.
+            config = _terrio.config_get
+            directory = config("TERRIO_TMPDIR") or config("CPL_TMPDIR") or None
+            prefix = "terrio-"
+        self._file = tempfile.TemporaryFile(dir=directory, prefix=prefix, suffix=".tmp")
         try:
-            os.ftruncate(self._file.fileno(), int(np.prod(shape)) * np.dtype(dtype).itemsize)
+            _size_sparse_file(self._file.fileno(), int(np.prod(shape)) * np.dtype(dtype).itemsize)
             self.array: np.ndarray = np.memmap(self._file, dtype=dtype, mode="r+", shape=shape)
         except BaseException:
             self._file.close()
@@ -2656,6 +2781,9 @@ class DatasetWriter(DatasetReader):
     _overview_data: list[Any] = []
     # The temporary file that holds the pixels, above the in-memory limit.
     _data_spill: _Spill | None = None
+    # Whether a Zarr store is written block by block (`_start_zarr_blocks`) rather than from pixels
+    # the dataset holds, which it then does not.
+    _zarr_blocks = False
 
     def __init__(
         self,
@@ -2701,12 +2829,15 @@ class DatasetWriter(DatasetReader):
         self._raster = None
         self._dirty = False
         self._colorinterp_set = False
+        # PHOTOMETRIC=RGB was added as GDAL's default rather than given.
+        self._default_rgb = False
         self._overview_factors: list[int] = []
         # Unset until build_overviews: COGs then resample as GDAL's COG driver does.
         self._overview_resampling: str | None = None
         self._mask: np.ndarray | None = None
         self._mask_in_sidecar = False
         self._spill: list[_Spill] = []
+        self._sparse_only_spill = False
         kwargs = {k.lower(): v for k, v in kwargs.items()}
         kwargs.pop("sharing", None)
         kwargs.pop("thread_safe", None)
@@ -2714,6 +2845,8 @@ class DatasetWriter(DatasetReader):
         rpcs = kwargs.pop("rpcs", None)
         copy_of = kwargs.pop("_copy_of", None)
         copy_mask = bool(kwargs.pop("_copy_mask", False))
+        # A Zarr store written block by block (`_start_zarr_blocks`): no pixels are held.
+        self._zarr_blocks = bool(kwargs.pop("_zarr_blocks", False))
         self._overview_data = list(kwargs.pop("_overview_data", None) or [])
         complex_sample = kwargs.pop("_complex_dtype", None)
         if mode in ("w", "w+"):
@@ -2775,6 +2908,8 @@ class DatasetWriter(DatasetReader):
                 self._copy_of = copy_of
                 self._copy_mask = copy_mask
                 self._data = np.empty((0, 0, 0), storage_dtype)
+            elif self._zarr_blocks:
+                self._data = np.empty((0, 0, 0), storage_dtype)
             else:
                 fill = self._nodata if self._nodata is not None else 0
                 with np.errstate(invalid="ignore"):
@@ -2806,13 +2941,52 @@ class DatasetWriter(DatasetReader):
         size = int(np.prod(shape)) * np.dtype(dtype).itemsize
         return self.driver in ("GTiff", "COG") and size > _in_memory_limit()
 
+    def _needs_nodata_pam(self) -> bool:
+        """Whether the whole GeoTIFF writer writes a PAM `.aux.xml` for raw Float32 nodata."""
+        return (
+            self._dtype == "float32"
+            and self._nodata is not None
+            and math.isfinite(self._nodata)
+            and float(np.float32(self._nodata)) != self._nodata
+        )
+
+    def _sparse_spill(self, shape: tuple[int, ...], dtype: Any) -> bool:
+        """Whether a sparse GeoTIFF uses `_Spill` even below the in-memory limit.
+
+        Avoids allocating and scanning hundreds of megabytes of unwritten blocks for
+        `sparse_ok=True` datasets up to `TERRIO_RIO_IN_MEMORY_LIMIT`, while keeping small
+        datasets (<= 1 MiB), symlinks/hardlinks (which in-memory writes update in place),
+        raw Float32 nodata needing a PAM override, and paths with an existing `.aux.xml` sidecar
+        on the whole-writer path.
+        """
+        if len(shape) != 3 or self.mode not in ("w", "w+") or self.driver != "GTiff":
+            return False
+        if self._options.get("SPARSE_OK", "").upper() not in ("YES", "TRUE", "ON", "1"):
+            return False
+        size = int(np.prod(shape)) * np.dtype(dtype).itemsize
+        if size <= (1 << 20):
+            return False
+        if self._needs_nodata_pam() or not self._streams_on_flush(True):
+            return False
+        if os.path.islink(self._path):
+            return False
+        try:
+            if os.lstat(self._path).st_nlink > 1:
+                return False
+        except OSError:
+            pass
+        return os.path.isdir(os.path.dirname(self._path) or ".") and not os.path.exists(
+            self._path + ".aux.xml"
+        )
+
     def _allocate(
         self, shape: tuple[int, ...], dtype: Any, fill: Any
     ) -> tuple[np.ndarray, _Spill | None]:
         """An array for pixels, in memory or mapped from a temporary file.
 
         The file, beside the output, is used when the array is larger than the in-memory limit
-        (see `_Spill`): it is not filled, its blocks never written being read as `fill`.
+        (see `_Spill`), or for larger `sparse_ok=True` GeoTIFFs: it is not filled, its blocks
+        never written being read as `fill`.
 
         Args:
             shape: The shape: `(bands, rows, columns)`, or `(rows, columns)`.
@@ -2822,10 +2996,19 @@ class DatasetWriter(DatasetReader):
         Returns:
             tuple: The array, and the `_Spill` it is mapped from (None in memory).
         """
-        if not self._streams(shape, dtype):
+        size_streams = self._streams(shape, dtype)
+        sparse_only = not size_streams and self._sparse_spill(shape, dtype)
+        if not (size_streams or sparse_only):
             return np.full(shape, fill, dtype=dtype), None
         bands, rows, cols = (1, *shape) if len(shape) == 2 else shape
-        spill = _Spill(self._path, (bands, rows, cols), dtype, fill, self.structure.block_shape)
+        try:
+            spill = _Spill(self._path, (bands, rows, cols), dtype, fill, self.structure.block_shape)
+        except OSError:
+            if not sparse_only:
+                raise
+            return np.full(shape, fill, dtype=dtype), None
+        if sparse_only:
+            self._sparse_only_spill = True
         self._spill.append(spill)
         return (spill.array if len(shape) == 3 else spill.array[0]), spill
 
@@ -2880,6 +3063,7 @@ class DatasetWriter(DatasetReader):
         self._data = np.empty((0, 0, 0), self._dtype)
         self._mask = None
         self._data_spill = None
+        self._sparse_only_spill = False
         for spill in self._spill:
             spill.close()
         self._spill = []
@@ -2944,6 +3128,7 @@ class DatasetWriter(DatasetReader):
             # GDAL's defaults: RGB for three or four Byte bands, the fourth as alpha.
             if "PHOTOMETRIC" not in out and self._dtype == "uint8" and self._count in (3, 4):
                 out["PHOTOMETRIC"] = "RGB"
+                self._default_rgb = True
                 if self._count == 4:
                     out.setdefault("ALPHA", "YES")
         elif self._out_driver.upper() == "COG":
@@ -3029,6 +3214,11 @@ class DatasetWriter(DatasetReader):
             kwargs: Unused open options.
         """
         DatasetReader.__init__(self, self.name)
+        try:
+            _canonical_writer_driver(self.driver)
+        except Exception:
+            self.close()
+            raise
         self.mode = "r+"
         # GDAL infers a COG's layout for read-only datasets only.
         if self._structure is not None:
@@ -3059,7 +3249,7 @@ class DatasetWriter(DatasetReader):
                     )
             else:
                 self._data = np.asarray(raster.read(**read_options))
-        except ResourceLimitError:
+        except (ResourceLimitError, CancelledError):
             self._release_spill()
             raise
         except Exception as err:
@@ -3090,6 +3280,7 @@ class DatasetWriter(DatasetReader):
             opts["INTERLEAVE"] = "BAND"
         if s.colorinterp[:3] == [ColorInterp.red, ColorInterp.green, ColorInterp.blue]:
             opts["PHOTOMETRIC"] = "RGB"
+            self._default_rgb = True
         if self.structure.alpha_band() is not None:
             opts["ALPHA"] = "YES"
         self._options = opts
@@ -3538,6 +3729,16 @@ class DatasetWriter(DatasetReader):
         """
         if file_backed is None:
             file_backed = isinstance(self._data, np.memmap) or self._copy_of is not None
+            # A dataset that only spilled because of the below-limit sparse rule falls back to
+            # the whole writer if an `.aux.xml` sidecar appeared before close or its nodata now
+            # needs a PAM override (such as raw Float32 nodata), preserving whole-writer semantics.
+            if (
+                file_backed
+                and self._copy_of is None
+                and self._sparse_only_spill
+                and (os.path.exists(self._path + ".aux.xml") or self._needs_nodata_pam())
+            ):
+                file_backed = False
         cog = self._out_driver == "COG"
         overview_method = str(
             self._options.get("OVERVIEW_RESAMPLING", self._options.get("RESAMPLING", ""))
@@ -3581,12 +3782,19 @@ class DatasetWriter(DatasetReader):
             ResourceLimitError: If a resource policy refuses the write.
             RasterioIOError: If the file cannot otherwise be written.
         """
+        if self._zarr_blocks:
+            # The store's pixels were written block by block: overviews, resampled from the
+            # whole array, would be lost without notice.
+            if self._overview_factors or self._overview_data:
+                raise RasterioIOError("Zarr overviews are not written block by block")
+            if self.structure.colormap or self._mask is not None:
+                raise RasterioIOError("a colormap or mask is not written block by block")
+            return
+        if self.mode == "r+" and _is_remote(self._path):
+            # An update is written beside the dataset, then renamed over it, which is local.
+            raise RasterioIOError("Write failed: a remote dataset is not updated")
         s = self.structure
-        t = self._transform
-        georef = not (t == Affine.identity() or [abs(v) for v in t[:6]] == [0, 1, 0, 0, 0, 1])
-        gt = t.to_gdal() if georef else (0.0, 1.0, 0.0, float(self.height), 0.0, -1.0)
-        crs_obj = self._crs if self._crs is not None else (self._gcp_crs if self._gcps else None)
-        crs = crs_obj.to_wkt() if crs_obj else None
+        georef, gt, crs = self._georeferencing()
         # The GeoTIFF writer writes `AREA_OR_POINT=Point` as the key RasterPixelIsPoint; other
         # formats have no raster type to write it to. The key needs a CRS (of the dataset or of its
         # GCPs): alone, it would stand for a local CRS, so without one the raster stays PixelIsArea.
@@ -3629,41 +3837,23 @@ class DatasetWriter(DatasetReader):
                     tags,
                     complex_dtype=getattr(self, "_complex_sample", None),
                 )
-            except ResourceLimitError:
+            except (ResourceLimitError, CancelledError):
                 raise
             except Exception as err:
                 raise RasterioIOError(f"Write failed: {err}") from err
         driver = self._out_driver
+        if self._default_rgb and s.colorinterp[:3] != [
+            ColorInterp.red,
+            ColorInterp.green,
+            ColorInterp.blue,
+        ]:
+            # GDAL makes three or four Byte bands RGB unless PHOTOMETRIC is given, and MINISBLACK
+            # once their first three are set otherwise (`GTiffRasterBand::SetColorInterpretation`);
+            # the writer keeps those then, where it ignores them under a PHOTOMETRIC=RGB given.
+            self._options.pop("PHOTOMETRIC", None)
         opts = dict(self._options)
         compress = opts.pop("COMPRESS", None)
-        band_md: list[dict[str, Any]] = []
-        defaults = self._new_structure_defaults()
-        # JP2 needs the whole role vector: once any role is written, omitted entries mean
-        # Undefined rather than the band-count default, so every role is sent explicitly.
-        inherited_associations = getattr(self, "_jp2_associations", [])
-        explicit_jp2_roles = (
-            self._colorinterp_set or bool(inherited_associations)
-        ) and _terrio.canonical_driver_name(driver) == "JP2"
-        for b in range(self._count):
-            md: dict[str, Any] = {}
-            if s.descriptions[b]:
-                md["description"] = s.descriptions[b]
-            if s.scales[b] != 1.0:
-                md["scale"] = float(s.scales[b])
-            if s.offsets[b] != 0.0:
-                md["offset"] = float(s.offsets[b])
-            if s.units[b]:
-                md["unit"] = s.units[b]
-            if s.band_tags[b]:
-                md["items"] = dict(s.band_tags[b])
-            ci = s.colorinterp[b]
-            if (ci != defaults[b] or explicit_jp2_roles) and not (
-                ci == ColorInterp.palette and s.colormap
-            ):
-                md["color_interp"] = _tiff.COLOR_INTERP_NAMES.get(ci, "Undefined")
-            if b < len(inherited_associations) and inherited_associations[b] is not None:
-                md["color_association"] = inherited_associations[b]
-            band_md.append(md)
+        band_md = self._band_metadata()
         colormap: list[tuple[int, int, int, int]] | None = None
         if s.colormap:
             n = 65536 if self._dtype == "uint16" else 256
@@ -3692,7 +3882,11 @@ class DatasetWriter(DatasetReader):
                 # then regenerated otherwise than a file's (`mask_levels` in gtiff_write.rs).
                 opts["@MASK_WITHOUT_DATASET"] = "YES"
         tmp = self._path + f".tmp-{uuid.uuid4().hex}"
-        target = tmp if self.mode == "r+" or streaming else self._path
+        # An object is replaced by a complete file only, as the writers send it.
+        remote = _is_remote(self._path)
+        if sidecar_mask and remote:
+            raise RasterioIOError("Write failed: a mask in a .msk file is written locally only")
+        target = tmp if self.mode == "r+" or (streaming and not remote) else self._path
         # The sidecar mask is written first beside its place, then both files are put in place
         # once the dataset is written: a failure while writing leaves the dataset and its mask as
         # they were (only between the two renames could the dataset be new and its mask old).
@@ -3710,7 +3904,9 @@ class DatasetWriter(DatasetReader):
                 for leftover in (tmp, msk_tmp):
                     if leftover and os.path.exists(leftover):
                         os.remove(leftover)
-                if not isinstance(err, Exception) or isinstance(err, ResourceLimitError):
+                if not isinstance(err, Exception) or isinstance(
+                    err, (ResourceLimitError, CancelledError)
+                ):
                     raise
                 raise RasterioIOError(f"Write failed: {err}") from err
             self._dirty = False
@@ -3733,10 +3929,110 @@ class DatasetWriter(DatasetReader):
             for leftover in (tmp, msk_tmp):
                 if leftover and os.path.exists(leftover):
                     os.remove(leftover)
-            if isinstance(err, ResourceLimitError):
+            if isinstance(err, (ResourceLimitError, CancelledError)):
                 raise
             raise RasterioIOError(f"Write failed: {err}") from err
         self._dirty = False
+
+    def _georeferencing(self) -> tuple[bool, Sequence[float], str | None]:
+        """The geotransform and CRS the file is written with.
+
+        Returns:
+            tuple: Whether the dataset is georeferenced, its GDAL geotransform (north-up pixels
+            of one unit when it is not) and its CRS as WKT.
+        """
+        t = self._transform
+        georef = not (t == Affine.identity() or [abs(v) for v in t[:6]] == [0, 1, 0, 0, 0, 1])
+        gt = t.to_gdal() if georef else (0.0, 1.0, 0.0, float(self.height), 0.0, -1.0)
+        crs_obj = self._crs if self._crs is not None else (self._gcp_crs if self._gcps else None)
+        return georef, gt, (crs_obj.to_wkt() if crs_obj else None)
+
+    def _band_metadata(self) -> list[dict[str, Any]]:
+        """The bands' metadata the writers are given: those that differ from the defaults.
+
+        Returns:
+            list: One dictionary per band.
+        """
+        s = self.structure
+        driver = self._out_driver
+        opts = self._options
+        band_md: list[dict[str, Any]] = []
+        defaults = self._new_structure_defaults()
+        # JP2 needs the whole role vector: once any role is written, omitted entries mean
+        # Undefined rather than the band-count default, so every role is sent explicitly.
+        inherited_associations = getattr(self, "_jp2_associations", [])
+        explicit_jp2_roles = (
+            self._colorinterp_set or bool(inherited_associations)
+        ) and _terrio.canonical_driver_name(driver) == "JP2"
+        # GDAL 3.13.3 ignores the interpretations set on the first three bands of a YCbCr
+        # GeoTIFF it creates: they read red, green and blue, where the writer, as GDAL's
+        # CreateCopy, keeps those other than Undefined.
+        ycbcr = (
+            _terrio.canonical_driver_name(driver) == "GTIFF"
+            and opts.get("PHOTOMETRIC", "").upper() == "YCBCR"
+        )
+        for b in range(self._count):
+            md: dict[str, Any] = {}
+            if s.descriptions[b]:
+                md["description"] = s.descriptions[b]
+            if s.scales[b] != 1.0:
+                md["scale"] = float(s.scales[b])
+            if s.offsets[b] != 0.0:
+                md["offset"] = float(s.offsets[b])
+            if s.units[b]:
+                md["unit"] = s.units[b]
+            if s.band_tags[b]:
+                md["items"] = dict(s.band_tags[b])
+            ci = s.colorinterp[b]
+            if (ci != defaults[b] or explicit_jp2_roles) and not (
+                (ci == ColorInterp.palette and s.colormap) or (ycbcr and b < 3)
+            ):
+                md["color_interp"] = _tiff.COLOR_INTERP_NAMES.get(ci, "Undefined")
+            if b < len(inherited_associations) and inherited_associations[b] is not None:
+                md["color_association"] = inherited_associations[b]
+            band_md.append(md)
+        return band_md
+
+    def _start_zarr_blocks(self) -> Any:
+        """Creates the Zarr store that `_zarr_blocks` datasets write: all of it but the pixels.
+
+        The caller then writes the pixels with the writer's `write_block`, block by block: the
+        files are those `_flush` would write from the whole array, as the same options and
+        metadata are used.
+
+        Returns:
+            terrio._terrio.ZarrWriter: The writer of the store's chunks.
+
+        Raises:
+            RasterioIOError: If the store exists or cannot be created, or a colormap or mask is set.
+        """
+        if self.structure.colormap or self._mask is not None:
+            # The whole-array write gives them to the writer; the block writer takes neither.
+            raise RasterioIOError("a colormap or mask is not written block by block")
+        georef, gt, crs = self._georeferencing()
+        opts = dict(self._options)
+        compress = opts.pop("COMPRESS", None)
+        if not georef:
+            opts["GEOREFERENCED"] = "NO"
+        band_md = self._band_metadata()
+        try:
+            return _terrio.ZarrWriter(
+                self._path,
+                self.width,
+                self.height,
+                self._count,
+                self._dtype,
+                gt,
+                crs or None,
+                self._nodata,
+                compress=compress,
+                options=opts,
+                band_metadata=band_md if any(band_md) else None,
+            )
+        except (ResourceLimitError, CancelledError):
+            raise
+        except Exception as err:
+            raise RasterioIOError(f"Write failed: {err}") from err
 
     def _put_in_place(self, target: str, msk_tmp: str | None) -> None:
         """Moves a written dataset, and its sidecar mask, to their paths.
@@ -3878,62 +4174,170 @@ class DatasetWriter(DatasetReader):
         )
         try:
             source = self._copy_of
-            # Read taller source blocks together within a 16 MiB slab budget (or one output
-            # tile row), then feed the COG writer a tile row at a time. A whole-image strip
-            # taller than a tile row is split in half or smaller. Small images can fit in one slab.
-            # A JPEG 2000, which keeps none of the tiles it decodes, is read in whole rows of its
-            # tiles instead: one row at least, when that row fits in the block cache
-            # (`_tile_rows_decoded_once`).
-            write_step = self.structure.block_shape[0] if cog and source is not None else 0
-            step = write_step
-            if step and source is not None:
-                block_rows = max(shape[0] for shape in source.block_shapes)
-                if block_rows > step:
-                    row_bytes = self.width * self.count * np.dtype(self._buffer_dtype).itemsize
-                    budget_rows = max(step, ((16 * 1024 * 1024 // row_bytes) // step) * step)
-                    wanted = math.lcm(step, *(shape[0] for shape in source.block_shapes))
-                    if block_rows >= self.height:
-                        wanted = max(step, (self.height // 2 // step) * step)
-                    step = min(wanted, budget_rows)
-                itemsize = np.dtype(self._buffer_dtype).itemsize
-                step = _tile_rows_decoded_once(source, step, itemsize)
-            slabs = (
-                ((y, min(step, self.height - y)) for y in range(0, self.height, step))
-                if step
-                else self._slabs(source)
-            )
-            for y, n in slabs:
-                if source is None:
-                    rows = np.ascontiguousarray(self._rows(y, n))
-                else:
-                    part = source._read_for_copy(window=Window(0, y, self.width, n))
-                    rows = np.ascontiguousarray(np.require(part, dtype=self._buffer_dtype))
-                m = (
-                    None
-                    if self._mask is None or sidecar_mask
-                    else np.ascontiguousarray(self._mask[y : y + n])
+            if (
+                source is None
+                and not cog
+                and self._data_spill is not None
+                and self._can_use_fill_fast_path(w)
+            ):
+                self._write_streaming_spill(w, sidecar_mask)
+            else:
+                # Read taller source blocks together within a 16 MiB slab budget (or one output
+                # tile row), then feed the COG writer a tile row at a time. A whole-image strip
+                # taller than a tile row is split in half or smaller; small images can fit in one
+                # slab. A JPEG 2000, which keeps none of the tiles it decodes, is read in whole
+                # rows of its tiles instead: one row at least, when that row fits in the block
+                # cache (`_tile_rows_decoded_once`).
+                write_step = self.structure.block_shape[0] if cog and source is not None else 0
+                step = write_step
+                if step and source is not None:
+                    block_rows = max(shape[0] for shape in source.block_shapes)
+                    if block_rows > step:
+                        row_bytes = self.width * self.count * np.dtype(self._buffer_dtype).itemsize
+                        budget_rows = max(step, ((16 * 1024 * 1024 // row_bytes) // step) * step)
+                        wanted = math.lcm(step, *(shape[0] for shape in source.block_shapes))
+                        if block_rows >= self.height:
+                            wanted = max(step, (self.height // 2 // step) * step)
+                        step = min(wanted, budget_rows)
+                    itemsize = np.dtype(self._buffer_dtype).itemsize
+                    step = _tile_rows_decoded_once(source, step, itemsize)
+                slabs = (
+                    ((y, min(step, self.height - y)) for y in range(0, self.height, step))
+                    if step
+                    else self._slabs(source)
                 )
-                if m is None and copy_mask:
-                    m = _copy_dataset_mask(source, Window(0, y, self.width, n))
-                if write_step:
-                    # A COG copy, a row of tiles at a time, with its mask's rows. Each tile row
-                    # as a view of the slab: the writer copies it (a band-strided view through a
-                    # contiguous copy it frees before writing the rows).
-                    for start in range(0, n, write_step):
-                        stop = start + write_step
-                        w.write(rows[:, start:stop, :], None if m is None else m[start:stop])
-                else:
-                    w.write(rows, m)
-                del rows
-                if source is not None:
-                    del part
+                for y, n in slabs:
+                    if source is None:
+                        rows = np.ascontiguousarray(self._rows(y, n))
+                    else:
+                        part = source._read_for_copy(window=Window(0, y, self.width, n))
+                        rows = np.ascontiguousarray(np.require(part, dtype=self._buffer_dtype))
+                    m = (
+                        None
+                        if self._mask is None or sidecar_mask
+                        else np.ascontiguousarray(self._mask[y : y + n])
+                    )
+                    if m is None and copy_mask:
+                        m = _copy_dataset_mask(source, Window(0, y, self.width, n))
+                    if write_step:
+                        # A COG copy, a row of tiles at a time, with its mask's rows. Each tile row
+                        # as a view of the slab: the writer copies it (a band-strided view through a
+                        # contiguous copy it frees before writing the rows).
+                        for start in range(0, n, write_step):
+                            stop = start + write_step
+                            w.write(rows[:, start:stop, :], None if m is None else m[start:stop])
+                    else:
+                        w.write(rows, m)
+                    del rows
+                    if source is not None:
+                        del part
         except BaseException:
-            # Closing an incomplete writer fails too ("N rows written of M"): keep the first
-            # error, which says what went wrong.
-            with contextlib.suppress(Exception):
-                w.close()
+            # Not closed, which would send an object whose rows were all written before an
+            # interruption, nor left to the garbage collector: the traceback keeps the writer.
+            w._discard()
             raise
         w.close()
+
+    def _can_use_fill_fast_path(self, writer: Any) -> bool:
+        """Whether unwritten `_data_spill` blocks match the row writer's fill value bit for bit."""
+        spill = self._data_spill
+        if spill is None or writer.block_shape != spill.block:
+            return False
+        fill = self._nodata if self._nodata is not None else 0.0
+        dt = np.dtype(self._buffer_dtype)
+        if dt.kind == "c":
+            if math.isnan(fill) or fill != 0.0 or math.copysign(1.0, fill) < 0:
+                return False
+            return spill.fill.tobytes() == np.full((), 0, dt).tobytes()
+        if dt.kind in ("i", "u"):
+            info = np.iinfo(dt)
+            if (
+                not math.isfinite(fill)
+                or fill != int(fill)
+                or not (info.min <= int(fill) <= info.max)
+            ):
+                return False
+            expected = np.full((), int(fill), dt)
+        else:
+            expected = np.full((), fill, dt)
+        return spill.fill.tobytes() == expected.tobytes()
+
+    def _write_streaming_spill(self, w: Any, sidecar_mask: bool) -> None:
+        """Streams a `_Spill`-backed GeoTIFF without materializing unwritten blocks."""
+        spill = self._data_spill
+        assert spill is not None
+        bh, bw = spill.block
+        written = spill.written
+        n_br = written.shape[1]
+        planes = w.planes
+        has_mask = self._mask is not None and not sidecar_mask
+        itemsize = np.dtype(self._buffer_dtype).itemsize
+        slab_brs = max(1, (16 << 20) // max(1, self.width * max(self._count, 1) * itemsize * bh))
+        row_any = written.any(axis=(0, 2))
+        # For pixel-interleaved outputs (`planes == 1`), a block row only needs at least one
+        # written band in every block column to take the whole-row `write` path; any unwritten
+        # bands in those columns still read as fill from `_Spill`.
+        row_covered = written.any(axis=0).all(axis=1) if planes == 1 else written.all(axis=(0, 2))
+        br = 0
+        while br < n_br:
+            if not row_any[br]:
+                end = br + 1
+                while end < n_br and not row_any[end]:
+                    end += 1
+                y0 = br * bh
+                y1 = min(end * bh, self.height)
+                if has_mask:
+                    assert self._mask is not None
+                    mask_step = max(bh, ((16 << 20) // max(1, self.width) // bh) * bh)
+                    for yy in range(y0, y1, mask_step):
+                        nn = min(mask_step, y1 - yy)
+                        w.write_fill(nn, np.ascontiguousarray(self._mask[yy : yy + nn]))
+                else:
+                    w.write_fill(y1 - y0)
+                br = end
+                continue
+            if row_covered[br]:
+                end = br + 1
+                while end < n_br and end - br < slab_brs and row_covered[end]:
+                    end += 1
+                y0 = br * bh
+                n = min(end * bh, self.height) - y0
+                rows = np.ascontiguousarray(self._rows(y0, n))
+                m = (
+                    np.ascontiguousarray(self._mask[y0 : y0 + n])
+                    if has_mask and self._mask is not None
+                    else None
+                )
+                w.write(rows, m)
+                del rows
+                br = end
+                continue
+            y0 = br * bh
+            vh = min(bh, self.height - y0)
+            m = (
+                np.ascontiguousarray(self._mask[y0 : y0 + vh])
+                if has_mask and self._mask is not None
+                else None
+            )
+            blocks: list[tuple[int, int, np.ndarray]] = []
+            if planes == 1:
+                for bc in np.flatnonzero(written[:, br, :].any(axis=0)):
+                    col = int(bc)
+                    x0 = col * bw
+                    vw = min(bw, self.width - x0)
+                    tile = np.ascontiguousarray(spill.window(slice(None), y0, x0, vh, vw))
+                    blocks.append((0, col, tile))
+            else:
+                ps, bcs = np.nonzero(written[:, br, :])
+                for p, bc in zip(ps, bcs, strict=True):
+                    plane, col = int(p), int(bc)
+                    x0 = col * bw
+                    vw = min(bw, self.width - x0)
+                    tile = np.ascontiguousarray(spill.window([plane], y0, x0, vh, vw))
+                    blocks.append((plane, col, tile))
+            w.write_block_row(blocks, m)
+            del blocks
+            br += 1
 
     def _new_structure_defaults(self) -> list[ColorInterp]:
         """The color interpretations the writer gives the bands when it is not told otherwise.
@@ -3948,11 +4352,11 @@ class DatasetWriter(DatasetReader):
         update passes one only for an RGB file. `ALPHA` makes the last band alpha. The other
         writers take neither option. A JPEG 2000 file is sRGB for three or four bands (red,
         green and blue, then undefined) and grayscale otherwise, which reads back gray for one
-        or two bands and undefined for more. A PNG is gray, gray and alpha, RGB or RGBA, and a
-        WebP RGB or RGBA. Zarr bands are undefined but a single one, gray; GRIB bands are
-        undefined; other formats' are gray, then undefined. `_flush` sends the writer each
-        band's interpretation that differs from these (a JPEG 2000 writer every band's, once
-        any is set).
+        or two bands and undefined for more. A JPEG is gray or RGB, a PNG gray, gray and alpha,
+        RGB or RGBA, and a WebP RGB or RGBA. Zarr bands are undefined but a single one, gray;
+        GRIB bands are undefined; other formats' are gray, then undefined. `_flush` sends the
+        writer each band's interpretation that differs from these (a JPEG 2000 writer every
+        band's, once any is set).
 
         Returns:
             list: One per band.
@@ -3978,6 +4382,8 @@ class DatasetWriter(DatasetReader):
                 ci = [ColorInterp.undefined] * n
         elif driver in ("PNG", "WEBP"):
             rgb, alpha = n >= 3, n in (2, 4)
+        elif driver == "JPEG":
+            rgb = n == 3
         elif driver == "GRIB" or (driver == "ZARR" and n > 1):
             ci = [ColorInterp.undefined] * n
         if rgb and n >= 3:
@@ -4078,6 +4484,7 @@ class MemPointerDataset(DatasetWriter):
         self._raster = None
         self._dirty = False
         self._colorinterp_set = False
+        self._default_rgb = False
         self._overview_factors = []
         self._overview_resampling = "nearest"
         self._mask = None
@@ -4097,6 +4504,11 @@ class MemPointerDataset(DatasetWriter):
 def _canonical_writer_driver(driver: str) -> str:
     """Resolve writable raster aliases once, before writer policy branches use the name."""
     name = _terrio.canonical_driver_name(driver)
+    if name == "VRT":
+        raise DriverCapabilityError(
+            "VRT datasets reference other files and cannot be opened for pixel writing; "
+            "use terrio.rio.shutil.copy() or terrio.mosaic() to build a VRT."
+        )
     if name == "COG":
         return "COG"
     for info in _terrio.drivers():
@@ -4107,6 +4519,11 @@ def _canonical_writer_driver(driver: str) -> str:
         ):
             return str(info["name"])
     raise DriverCapabilityError(f"Writer does not exist for driver: {driver}")
+
+
+_BUFFERED_WRITER_DRIVERS = frozenset(
+    {"COG", "PNG", "JPEG", "JP2", "AAIGRID", "WEBP", "JXL", "JPEGXL"}
+)
 
 
 def get_writer_for_driver(driver: str) -> type[DatasetWriter]:
@@ -4121,12 +4538,15 @@ def get_writer_for_driver(driver: str) -> type[DatasetWriter]:
         driver: The driver's short name.
 
     Returns:
-        type: The writer class.
+        type: `BufferedDatasetWriter` for GDAL create-copy-only buffered formats (such as PNG,
+            JPEG, COG, JP2, AAIGrid, WebP, JXL), or `DatasetWriter` otherwise.
 
     Raises:
         DriverCapabilityError: If terrio cannot write the format.
     """
-    _canonical_writer_driver(driver)
+    canonical = _canonical_writer_driver(driver)
+    if canonical.upper() in _BUFFERED_WRITER_DRIVERS:
+        return BufferedDatasetWriter
     return DatasetWriter
 
 
@@ -4140,7 +4560,10 @@ def get_writer_for_path(path: Any, driver: str | None = None) -> type[DatasetWri
     Returns:
         type: The writer class.
     """
-    return DatasetWriter
+    resolved = driver or driver_from_extension(
+        os.fspath(path) if not isinstance(path, str) else path
+    )
+    return get_writer_for_driver(resolved)
 
 
 def _remove_memory_file_dir(path: str, pid: int) -> None:
@@ -4161,14 +4584,15 @@ def _remove_memory_file_dir(path: str, pid: int) -> None:
 def _extension_from_signature(data: bytes) -> str:
     """The extension of a `MemoryFile` given bytes without a file name or an extension.
 
-    PNG, JPEG and WebP bytes named `.tif` are read by the GeoTIFF reader, which refuses them: bytes
-    starting with the signature of one of these formats are named for it, any others `.tif`.
+    Bytes starting with the signature of PNG, JPEG, WebP, JPEG 2000 or GRIB (including a GRIB
+    message after a WMO bulletin header in the first 1,024 bytes) are named for their format so
+    readers do not treat them as TIFF; any others default to `.tif`.
 
     Args:
         data: The bytes.
 
     Returns:
-        str: `.png`, `.jpg`, `.webp` or `.tif`.
+        str: `.png`, `.jpg`, `.webp`, `.jp2`, `.grib2` or `.tif`.
     """
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return ".png"
@@ -4176,6 +4600,25 @@ def _extension_from_signature(data: bytes) -> str:
         return ".jpg"
     if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
         return ".webp"
+    if data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n") or data.startswith(b"\xff\x4f\xff\x51"):
+        return ".jp2"
+    if data.startswith((b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")):
+        return ".tif"
+    if data.startswith(b"GRIB"):
+        return ".grib2"
+    head = data[:1024]
+    pos = head.find(b"GRIB")
+    while pos != -1 and pos + 8 <= len(head):
+        edition = head[pos + 7]
+        if edition == 2 and pos + 16 <= len(head):
+            msg_len = int.from_bytes(head[pos + 8 : pos + 16], "big")
+            if 16 <= msg_len <= len(data) - pos:
+                return ".grib2"
+        elif edition == 1:
+            msg_len = int.from_bytes(head[pos + 4 : pos + 7], "big")
+            if 8 <= msg_len <= len(data) - pos:
+                return ".grib2"
+        pos = head.find(b"GRIB", pos + 1)
     return ".tif"
 
 
@@ -4209,8 +4652,8 @@ class MemoryFile:
             dirname: Unused.
             filename: The file's name (its extension tells the format).
             ext: The extension when no file name is given. By default, the extension of the
-                format the bytes start with: `.png`, `.jpg` or `.webp` for PNG, JPEG or WebP
-                bytes, and `.tif` for any other bytes or none.
+                format the bytes start with: `.png`, `.jpg`, `.webp`, `.jp2` or `.grib2` for PNG,
+                JPEG, WebP, JPEG 2000 or GRIB bytes, and `.tif` for any other bytes or none.
         """
         if file_or_bytes is not None and hasattr(file_or_bytes, "read"):
             file_or_bytes = file_or_bytes.read()
@@ -4223,10 +4666,33 @@ class MemoryFile:
         data = None if file_or_bytes is None else bytes(file_or_bytes)
         if ext is None:
             ext = ".tif" if data is None else _extension_from_signature(data)
+        filename_str = os.fsdecode(filename) if filename is not None else None
         name = (
-            filename or f"{uuid.uuid4().hex}{ext if ext.startswith('.') or not ext else '.' + ext}"
+            filename_str
+            or f"{uuid.uuid4().hex}{ext if ext.startswith('.') or not ext else '.' + ext}"
         )
-        self.name = os.path.join(self._dir, name)
+        if filename_str is not None:
+            normalized = filename_str.replace("\\", "/")
+            if (
+                os.path.isabs(filename_str)
+                or os.path.isabs(normalized)
+                or os.path.splitdrive(filename_str)[0]
+                or ".." in normalized.split("/")
+            ):
+                raise ValueError(
+                    f"MemoryFile filename must stay inside the memory file directory: {filename!r}"
+                )
+        candidate = os.path.join(self._dir, name)
+        root_real = os.path.realpath(self._dir)
+        cand_real = os.path.realpath(candidate)
+        if os.path.commonpath([root_real, cand_real]) != root_real or cand_real == root_real:
+            raise ValueError(
+                f"MemoryFile filename must stay inside the memory file directory: {filename!r}"
+            )
+        parent = os.path.dirname(candidate)
+        if parent != self._dir:
+            os.makedirs(parent, exist_ok=True)
+        self.name = candidate
         self._pos = 0
         self.closed = False
         if data is not None:
@@ -4350,11 +4816,13 @@ class MemoryFile:
             raise OSError("I/O operation on closed file.")
         if self.exists() and len(self) > 0:
             return self._held_by(DatasetReader(self.name, driver=driver))
+        resolved_driver = driver or driver_from_extension(self.name)
+        writer_cls = get_writer_for_driver(resolved_driver)
         return self._held_by(
-            DatasetWriter(
+            writer_cls(
                 self.name,
                 "w+",
-                driver=driver or driver_from_extension(self.name),
+                driver=resolved_driver,
                 width=width,
                 height=height,
                 count=count,
@@ -4380,6 +4848,7 @@ class MemoryFile:
         Returns:
             DatasetReader: The dataset.
         """
+        dataset._from_memory_file = True
         dataset._env.enter_context(contextlib.nullcontext(self))
         return dataset
 
@@ -4433,11 +4902,25 @@ class ZipMemoryFile(MemoryFile):
         return self._held_by(DatasetReader(f"{self.name}!{path.lstrip('/')}"))
 
 
+# rasterio defines Cython base classes in `rasterio._io` and re-exports them from `rasterio.io`
+# for `isinstance` checks (`DatasetReaderBase` covers readers, writers and `WarpedVRT`;
+# `DatasetWriterBase` covers writers; `BufferedDatasetWriterBase` covers buffered writers;
+# `MemoryFileBase` covers `MemoryFile` and `ZipMemoryFile`). Terrio's classes already form that
+# inheritance hierarchy, so alias the base names to them.
+DatasetReaderBase = DatasetReader
+DatasetWriterBase = DatasetWriter
+BufferedDatasetWriterBase = BufferedDatasetWriter
+MemoryFileBase = MemoryFile
+
 __all__ = [
     "BufferedDatasetWriter",
+    "BufferedDatasetWriterBase",
     "DatasetReader",
+    "DatasetReaderBase",
     "DatasetWriter",
+    "DatasetWriterBase",
     "MemoryFile",
+    "MemoryFileBase",
     "Statistics",
     "ZipMemoryFile",
     "check_dtype",

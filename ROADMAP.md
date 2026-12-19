@@ -8,8 +8,9 @@ of GDAL: the long tail of formats stays reachable through an optional GDAL backe
 
 - Pure Rust by default. Every default feature builds for `wasm32-unknown-unknown`; anything that
   needs C sits behind an opt-in feature.
-- Reuse the ecosystem. Many format codecs come from whitebox_next_gen's pure-Rust
-  crates (`wbraster`, `wbvector`), with `wbprojection` as a projection fallback, plus `tiff` for GeoTIFF decoding. Where a
+- Reuse the ecosystem. Vector fallback codecs come from whitebox_next_gen's `wbvector`, with
+  `wbprojection` as a projection fallback (and the raster data model adapted from `wbraster`), plus
+  `tiff` for GeoTIFF decoding. Where a
   codec is wrong or missing, terrio supplies its own driver and reports the problem upstream.
 - One data model across formats, so a driver is a small amount of code and conversions are free.
 - Read cloud data in place: range requests, lazy tiles and chunks, no full download.
@@ -21,6 +22,53 @@ of GDAL: the long tail of formats stays reachable through an optional GDAL backe
 - Matching GDAL's C API or its option names one to one.
 - Proprietary formats that need vendor SDKs (MrSID, ECW, FileGDB raster).
 - Database drivers (PostGIS, Oracle, SQL Server) in the core crate.
+
+## R bindings
+
+Thin, pure-Rust R bindings under `r/` built with `savvy` (base R only `Imports:` and
+no external `libgdal`/`libproj`/`libgeos`/`libhdf5`/`libsqlite3` dependencies), delegating
+all geospatial algorithms to `crates/terrio` and targeting both native R and WebR/WASM.
+The package focuses on what calling the CLI cannot do: reading lazy windows and overviews
+in-process into R objects, converting between R (`matrix`, `array`, `sf`, `terra`) and
+`terrio`, running in WebR, and a small set of in-memory operations (crop, warp, zonal
+statistics, terrain); batch and file-to-file workflows belong to the CLI.
+
+- [ ] Workspace & build hygiene: depend on local `crates/terrio` without mutating tracked
+      `Cargo.lock` files during `R CMD INSTALL`, support `R CMD check`, and accurately
+      document bundled crate licenses in `DESCRIPTION` and `inst/COPYRIGHTS`.
+- [ ] Minimal initial R API (`terrio_*` S3 classes with copy-on-modify semantics and consistent
+      extent/bbox coordinate ordering): raster/vector I/O (`tr_rast`, `tr_vect`, `tr_write`,
+      `tr_info`, `tr_list_layers`, `tr_drivers`, `tr_version`, `tr_set_max_threads`,
+      `tr_max_threads`), metadata & lazy window/overview reads (`tr_ext`, `tr_res`, `tr_crs`,
+      `tr_overviews`, `tr_window`, `tr_values`, `dim`, `names`, `as.array`, `as.matrix`,
+      `as.data.frame`), and safe dead-pointer handling across `readRDS()`.
+- [ ] Core spatial operations as thin wrappers over `crates/terrio`: `tr_transform_points`,
+      `tr_warp`, `tr_crop`, `tr_dem`, and `tr_zonal_stats`.
+- [ ] Optional ecosystem bridges (`Suggests:`): S3 generics `as_terrio()`, `as_terra()`
+      (preserving in-memory CRS/name overrides), and `as_sf()`, with numerical conformance
+      tests against `terra`/`sf`/GDAL.
+
+The R interface should reflect capabilities available in `terrio` core; additional core
+features (such as GeoArrow/GeoParquet, multidimensional Zarr cubes, and remote range reads)
+can be exposed in follow-up PRs rather than re-implemented on the R side.
+
+## Hyperspectral data I/O (#1414)
+
+Pure-Rust hyperspectral data I/O behind the `hyperspectral` feature (enabled in default
+builds, CLI, Python wheels and full `terrio-js`; omitted from minimal Rust builds and
+`terrio-js/core`), providing a drop-in backend for [HyperCoast](https://github.com/opengeos/HyperCoast).
+
+- [x] General `terrio` prerequisites: string/character dataset reads in `multidim`,
+      remote HTTP/S3/GCS/Azure range-backed NetCDF-4/HDF5 reads in `multidim`, ENVI `.hdr`
+      spectral header parsing (`wavelength`, `fwhm`, `bbl`, `band names`,
+      `reflectance scale factor`), and lazy multi-group `terrio.xarray.open_multidim`.
+- [x] Lazy `SpectralCube` data model, pure-Rust EMIT GLT orthorectification and band/quality
+      mask helpers, wavelength selection, spatial cropping, point/pixel spectral extraction,
+      and GeoTIFF/COG/NetCDF-4/Zarr export.
+- [x] Sensor readers and auto-detection for EMIT, PACE OCI, NEON AOP, PRISMA L2D,
+      Planet Tanager, AVIRIS (ENVI and NetCDF-4), EnMAP, DESIS and Wyvern across Rust,
+      CLI/MCP (`hsinfo`, `hsextract`, `hsexport`), Python (`terrio.hyperspectral`) and
+      JavaScript/WebAssembly (`openHyperspectral`).
 
 ## City models (#462)
 
@@ -60,7 +108,7 @@ appearance require a separate future design.
 
 ## Completed: Practical GDAL feature parity
 
-All nine items in [#238](https://github.com/opengeos/terrio/issues/238) are complete
+The items in [#238](https://github.com/opengeos/terrio/issues/238) are complete
 as of 2026-10-24. The [gap analysis](https://terrio.dev/gdal-parity-recommendations/) records the
 supported scope and validation criteria. These additions build on the operations
 and drivers below.
@@ -71,6 +119,13 @@ and drivers below.
 - [x] Overview creation progress and cancellation in Rust/Python, and external overview
       add/refresh/delete beside read-only GeoTIFFs (#612, #618). Cancellation preserves
       the source and any existing sidecar.
+- [x] Rust warp progress callbacks and cancellation between chunks or input sources
+      ([#1397](https://github.com/opengeos/terrio/pull/1397)).
+- [x] Python and JavaScript warp progress/cancellation callbacks with callback exception
+      propagation. Python cancels before writing its destination, and the native streamed
+      writer removes partial outputs on cancellation
+      ([#1404](https://github.com/opengeos/terrio/issues/1404)).
+- [ ] CLI progress displays and MCP progress notifications require command/protocol integration.
 - [x] Overview-aware warping: explicit source overview selection, automatic selection for
       downsampling and a full-resolution override, reducing remote COG reads. Implemented in
       [#242](https://github.com/opengeos/terrio/pull/242), through Rust, CLI/MCP, Python and JavaScript.
@@ -84,8 +139,10 @@ and drivers below.
       (`Raster.read_resampled` and its masks, as methods of their own rather than a `size` on
       `Raster.read`) and JavaScript (`readResampled`, rather than options on `readBand`) in
       [#615](https://github.com/opengeos/terrio/pull/615). `terrio.rio` reads through the core
-      read but for what it does not cover: Gaussian resampling (not a core kernel), paletted and
-      complex bands, datasets opened with `overview_level` and written datasets. Boundless reads
+      read but for what it does not cover: Gaussian resampling (not a core kernel), complex
+      bands, datasets opened with `overview_level` and written datasets. Paletted Average/RMS
+      reads now use the core color-selection kernel (#1409), retaining the selected overview's
+      palette; other paletted `terrio.rio` resampling keeps its existing path. Boundless reads
       are out of #429's scope.
 - [ ] Expose the integer-window nearest-neighbour sampling selector from
       [#1224](https://github.com/opengeos/terrio/pull/1224) in CLI/MCP, Python and JavaScript.
@@ -248,6 +305,13 @@ Command-group progress:
       reports for unsupported SQL; 50 GDAL 3.13.3 validation attempts (34 compared,
       16 not compared because GDAL refuses the malformed inputs), registered as `gpkg-validate`.
 
+- [x] GeoPackage stored tables: every table of a GeoPackage or SQLite schema listed (catalog,
+      extension and unregistered tables), and the rows of rowid tables with their SQLite storage
+      classes, read a page at a time under explicit limits, through Rust, CLI/MCP, Python and
+      JavaScript. WITHOUT ROWID, virtual and generated-column tables are listed, not read. Landed in
+      [#2000](https://github.com/opengeos/terrio/pull/2000); comparisons with SQLite and SQL run
+      through GDAL 3.13.3 are registered as `gpkg-tables`.
+
 - [x] Dataset identification: bounded 16 KiB headers, ordered input batches, recursive local
       discovery and explicit companion-file reader fallback through Rust, CLI/MCP, Python and
       JavaScript. Landed in [#375](https://github.com/opengeos/terrio/pull/375);
@@ -352,6 +416,14 @@ Command-group progress:
 - [x] Contour lines with interval/fixed levels, nodata handling and optional elevations in Z;
       multi-raster zonal statistics with GDAL's centre/all-touched pixel rules and per-raster CRS
       transformations; a standalone read-only SQL command using the existing query engine.
+- [x] Contour polygons and lazy contouring
+      ([#1464](https://github.com/opengeos/terrio/issues/1464)): polygons between consecutive
+      levels and exponential levels (`gdal_contour -p`, `-amin`/`-amax`, `-e`, `-fl MIN/MAX`)
+      through Rust, CLI/MCP, Python and JavaScript, with GDAL 3.13.2's rings and attributes;
+      lines and polygons from a `LazyRaster` read in row strips, lines in GDAL's order, with
+      bounded raster memory measured on a 14448 x 14448 DEM in `docs/testing.md` (189 MiB
+      against 882 MiB for a whole read). The output layer and polygon rings are still held until
+      they are written, so memory also grows with the output.
 - [x] Planar buffers, polygon overlay/dissolve, geometry validity/repair and explicit cleanup
       tolerances through the Rust API, CLI and MCP, completing the commands from
       [#211](https://github.com/opengeos/terrio/issues/211);
@@ -372,20 +444,38 @@ Command-group progress:
       (`ogr2ogr -append`: 6.7 s).
 - [x] Zarr 2 and 3, and GeoZarr conventions. Done: GeoZarr's `spatial:`, `proj:` and `multiscales`
       conventions read (multiscales levels as overviews, read by window) and written
-      (`GEOREFERENCING_CONVENTION=SPATIAL_PROJ`, overviews laid out as GDAL lays them out), and CF grid
-      mappings written as rioxarray writes them; remote stores (HTTP(S), S3, Google Cloud Storage,
-      Azure, and GDAL's `/vsicurl/`-style names) read in place, Zarr 2 and 3 with consolidated
-      metadata, the v3 sharding codec (shard indexes, then only the inner chunks needed), float16 and
-      the `scale_offset`/`cast_value` codecs, windows fetching only the chunks they touch in parallel,
-      GeoZarr multiscales as overviews; identical to GDAL's Zarr driver and xarray on EOPF Sentinel-2
-      (v2 and sharded GeoZarr v3), NOAA HRRR on S3, CMIP6 on GCS and Daymet on Azure
+      (`GEOREFERENCING_CONVENTION=SPATIAL_PROJ`, overviews laid out as GDAL lays them out, or every
+      level in a group of its own with `MULTISCALES_LAYOUT=LEVEL_GROUPS`, and v3 shards with
+      `SHARD_SIZE`), and CF grid mappings written as rioxarray writes them; remote stores (HTTP(S),
+      S3, Google Cloud Storage, Azure, and GDAL's `/vsicurl/`-style names) read in place, Zarr 2 and
+      3 with consolidated metadata, the v3 sharding codec (shard indexes, then only the inner chunks
+      needed), float16 and the `scale_offset`/`cast_value` codecs, windows fetching only the chunks
+      they touch in parallel, GeoZarr multiscales as overviews; identical to GDAL's Zarr driver and
+      xarray on EOPF Sentinel-2 (v2 and sharded GeoZarr v3), NOAA HRRR on S3, CMIP6 on GCS and
+      Daymet on Azure
       (`scripts/compare_remote_zarr.py`); remote groups without consolidated metadata listed
-      through the object store's listing (S3 and S3-compatible, Google Cloud Storage, Azure), and
-      a group's arrays listed as GDAL's subdatasets, identical to `gdalinfo` on an OME-Zarr image
-      of EBI's S3 and on CMIP6 on GCS; arrays of more than three dimensions read with their
+      through the object store's listing (S3 and S3-compatible, Google Cloud Storage, Azure); rasters
+      written to S3 and Azure; and a group's arrays listed as GDAL's
+      subdatasets, identical to `gdalinfo` on an OME-Zarr image of EBI's S3 and on CMIP6 on GCS;
+      arrays of more than three dimensions read with their
       other dimensions as bands, as GDAL reads them, identical to GDAL on CMIP6's 4D air
-      temperature on GCS (37,620 bands, `DIM_*` metadata included).
+      temperature on GCS (37,620 bands, `DIM_*` metadata included). GeoZarr pyramids written in
+      bounded memory: a file converted with `OVERVIEW_LEVELS` and a dask array written by blocks
+      take the base level by strips and each overview from the level above, a strip at a time,
+      to the bytes of the store written whole (#1906).
 - [x] KML/KMZ, GPX, GML, TopoJSON.
+- [x] GML repeated and `maxOccurs` properties retain typed list values and OGR list
+      metadata through file, memory, streaming and schema reads
+      ([#1388](https://github.com/opengeos/terrio/pull/1388)); part of
+      [#614](https://github.com/opengeos/terrio/issues/614).
+- [x] Typed list attributes
+      ([#614](https://github.com/opengeos/terrio/issues/614)): GeoJSON, GeoJSON text
+      sequences, TopoJSON, GML, GeoParquet/Parquet list columns, OGC API Features and the GDAL
+      fallback record the OGR list type of each list field (`IntegerList`, `Integer64List`,
+      `RealList`, `StringList`, `IntegerList(Boolean)`) as GDAL types it, with values as typed
+      JSON arrays; Python (`list_types`) and JavaScript (`listTypes`) datasets expose them.
+      Parquet lists of binaries stay JSON text (GDAL: a `StringList` of the raw bytes), and
+      lists of dates and dictionaries, which GDAL leaves out, too.
 - [x] PMTiles and MBTiles archives. Done: raster tiles (PNG, JPEG, WebP) read as rasters with their
       zoom levels as overviews, and vector tiles (MVT) as layers, as GDAL's MBTiles, PMTiles and MVT
       drivers read them; PMTiles read in place over HTTP; rasters written as tile pyramids and vector
@@ -574,6 +664,15 @@ Python:
       synthetic and real files (257 checks, none differing); subdatasets (`group=`,
       `variable=`), GCPs and RPCs as rioxarray opens, stores, writes and (GCPs) reprojects them,
       identical to rioxarray on an ESA CCI soil moisture netCDF and ICEYE GCP and RPC images.
+    - [x] STAC items as a lazy time cube. Done: `terrio.xarray.open_stac` opens pystac or dict
+      items on one grid (one CRS and pixel lattice) as a `(time, y, x)` Dataset, one variable per
+      asset, footprints filtered by `geometry` before any file is opened, chunks aligned with the
+      COG tiles, `masked` and `mask_and_scale` from each item's `raster:bands`, items in other
+      CRSs reprojected onto the grid of those in `dst_crs`, the items of a day as one time
+      step (`merge_days`), bands of several pixel sizes in one cube, and a finer or coarser
+      `resolution` (a coarser one is read from the files' overviews).
+    - [ ] STAC items: a `dst_crs` no item is in (but with `like`), search URLs and signing
+      (#1844).
 - [x] terrio's raster operations on the `.terrio` accessor: `dem`, `sieve`, `proximity`,
       `fill_nodata`, `reclassify`, `viewshed` (DataArrays and Datasets, band by band),
       `polygonize`, `contour`, `footprint` and `zonal_stats` (a `terrio.Layer`), and
@@ -742,7 +841,7 @@ WebAssembly (the `terrio-js` npm package):
 - [x] NetCDF and HDF5 in pure Rust. Done: classic and netCDF-4 reading, with variables in groups
       below the root (`NETCDF:"file.nc":/group/var`) listed as `gdalinfo` lists them; classic
       (CDF-1/2/5) and netCDF-4 writing (`FORMAT=NC4`/`NC4C`, chunked, deflate and shuffle, CF
-      georeferencing, as GDAL writes them; terrio's own HDF5 writer); HDF5 rasters as GDAL's HDF5
+      georeferencing, as GDAL writes them); HDF5 rasters as GDAL's HDF5
       driver reads them (`HDF5:"file.h5"://group/dataset`, metadata, user blocks), checked on JPSS
       and Sentinel-5P products; HDF-EOS5 grids and swaths, COSMO-SkyMed and ODIM georeferencing,
       netCDF geolocation arrays and complex (compound) datasets, as GDAL 3.12 reads them;
@@ -789,6 +888,13 @@ WebAssembly (the `terrio-js` npm package):
       existing projection coverage, and publish the crate with release wiring.
       Landed in #276; [`terrio-crs` 0.1.0](https://crates.io/crates/terrio-crs/0.1.0)
       is published with the release workflow's trusted publisher configured.
+- [x] Publish the engine to npm as `terrio-crs`, for pages that need CRSs without the full
+      `terrio-js` module. The package (`js/crs`, 5.11 MB, 1.96 MB gzipped, with the catalog as
+      plain JSON for use without WebAssembly), its tests and the release workflow's `npm-crs`
+      job have landed (docs/crs.md). Done: [`terrio-crs` 0.3.2](https://www.npmjs.com/package/terrio-crs/v/0.3.2)
+      was published by hand to configure its trusted publisher, and the release workflow's
+      `npm-crs` job published [0.3.3](https://www.npmjs.com/package/terrio-crs/v/0.3.3) with
+      provenance for v0.13.1.
 - The portable table decoder also affects native Terrio, including CLI and Python:
   measured first CRS use increases from about 10.6 ms to 17.9–18.1 ms. Repeated
   calls remain about 3.4–3.7 µs. This initialization tradeoff removes the duplicate
@@ -888,9 +994,9 @@ docs/CONSOLIDATION-2026-11.md ("Upstream migration: C dependencies").
   the fallback for projections EPSG CRSs do not use. WKT 1 and the geographic and projected
   CRSs of WKT 2 are read by terrio's own reader.
 - NetCDF-4 and HDF5 are read with the pure-Rust `netcdf-reader` and `hdf5-reader` crates, and
-  netCDF-4 is written by terrio's own small HDF5 writer (superblock 2, version 2 object headers,
-  version 1 chunk B-trees, dimension scales), which the netCDF and HDF5 libraries read: no HDF5
-  write crate exists in pure Rust.
+  native incremental netCDF-4 writes use `rust-hdf5` for HDF5 encoding and chunk indexes, with
+  pure-Rust DEFLATE. Terrio owns NetCDF dimensions/scales and typed attributes. Explicit byte
+  exports, WASM and compound-attribute snapshot copies retain terrio's existing HDF5 encoder.
 - Point clouds use the `laz` crate for LASzip, and terrio's own LAS and COPC code rather than the
   `las` crate (whose header reader keeps only the first EVLR) or `wblidar` (which reads COPC points
   in hierarchy order and cannot read LASzip's unchunked compressor). Point clouds are not

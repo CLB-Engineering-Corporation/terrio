@@ -3,20 +3,76 @@
 //! strips as they come (with [`GeoTiffWriter`], on another thread), compresses those of COGs as
 //! they come (with [`CogWriter`]), and gathers those of other formats to write them at the end.
 
+use crate::drivers::gtiff_update::{Staged, persist_both, replace_failed, stage_existing, stage_replace};
 use crate::drivers::gtiff_write::{CogWriter, TiffOptions};
 use crate::formats::RasterDriver;
+use crate::raster::RasterData;
+use crate::vsi::RemoteFile;
 use crate::{Error, GeoTiffWriter, RasterDataset, RasterWriteOptions, Result};
-use wbraster::raster::RasterData;
 
 /// About this many bytes of values per strip: a few strips are in flight at once (read ahead,
 /// computed, compressed).
 const STRIP_BYTES: usize = 64 << 20;
 
 /// The rows of the strips a raster of `width` pixels and `bands` bands of `value_size` bytes is
-/// processed in: about 64 MB of values, a multiple of `block` rows (the input's blocks, read
-/// whole), at least one block.
+/// processed in: about 64 MB of values (a sixteenth of the memory the process can use when that
+/// is less, at least 1 MB), a multiple of `block` rows (the input's blocks, read whole), at least
+/// one block.
 pub(crate) fn strip_rows(width: usize, bands: usize, value_size: usize, block: Option<usize>) -> usize {
-    rows_of(STRIP_BYTES, width, bands, value_size, block)
+    rows_of(strip_bytes(crate::usable_memory()), width, bands, value_size, block)
+}
+
+/// [`strip_rows`] for a raster read from a GeoTIFF's blocks of `block_width` pixels: when a strip
+/// would hold a single block (a 32768-pixel-wide image in strips of 1024 rows), it is decoded on
+/// one thread while the others wait for it, so a strip is made of two blocks (up to twice the usual
+/// bytes) and a read decodes both at once. A process whose memory limit is under 3 GiB for 64 MiB
+/// blocks keeps [`strip_rows`] (the doubled strips in flight must fit an eighth of it;
+/// [`strips_in_turn`] reads below 1 GiB in turn), as does WebAssembly, which decodes on one thread.
+/// `block_width` is `None` for any other source and for a COG output: their strips hold about 32 MB,
+/// half of [`strip_rows`].
+pub(crate) fn strip_rows_of_blocks(
+    width: usize,
+    bands: usize,
+    value_size: usize,
+    block: Option<usize>,
+    block_width: Option<usize>,
+) -> usize {
+    strip_rows_of_blocks_within(crate::usable_memory(), width, bands, value_size, block, block_width)
+}
+
+fn strip_rows_of_blocks_within(
+    usable: Option<u64>,
+    width: usize,
+    bands: usize,
+    value_size: usize,
+    block: Option<usize>,
+    block_width: Option<usize>,
+) -> usize {
+    // Without a block width, half the usual bytes: a copy of tiles or Zarr chunks takes about the
+    // same time with half the pixels in flight.
+    let bytes = if block_width.is_some() { strip_bytes(usable) } else { strip_bytes(usable).min(STRIP_BYTES / 2) };
+    let rows = rows_of(bytes, width, bands, value_size, block);
+    let row = width.saturating_mul(bands.max(1)).saturating_mul(value_size);
+    match block.zip(block_width) {
+        // About 3 strips are in flight (read, queued, written), twice as big once doubled: they
+        // must fit an eighth of the memory a limit leaves. WebAssembly has no threads to decode with.
+        Some((h, bw))
+            if rows == h
+                && width.div_ceil(bw.max(1)) < 2
+                && h.saturating_mul(row) <= strip_bytes(usable)
+                && usable.is_none_or(|m| (6 * h as u64).saturating_mul(row as u64) <= m / 8)
+                && !cfg!(target_family = "wasm") =>
+        {
+            2 * h
+        }
+        _ => rows,
+    }
+}
+
+/// The bytes of values per strip when the process can use `usable` bytes: several strips are in
+/// flight at once, so a process under a memory limit (a cgroup's) takes smaller ones.
+fn strip_bytes(usable: Option<u64>) -> usize {
+    usable.map_or(STRIP_BYTES, |m| usize::try_from(m / 16).unwrap_or(usize::MAX).clamp(1 << 20, STRIP_BYTES))
 }
 
 /// About this many bytes of values per strip read by [`read_ahead`], which holds several.
@@ -26,6 +82,34 @@ const SMALL_STRIP_BYTES: usize = 8 << 20;
 /// row of blocks when a row of blocks is larger).
 pub(crate) fn small_strip_rows(width: usize, bands: usize, value_size: usize, block: Option<usize>) -> usize {
     rows_of(SMALL_STRIP_BYTES, width, bands, value_size, block)
+}
+
+/// The bytes a thread takes while it decodes or compresses (a decoded block, the encoder's scratch
+/// and its chunks' buffers): about 3.5 MiB measured on 512-pixel DEFLATE tiles, 4 MiB counted.
+const THREAD_BYTES: usize = 4 << 20;
+
+/// The most threads a COG write uses when the process can use `usable` bytes: those whose
+/// buffers ([`THREAD_BYTES`] each) take an eighth of it, at least 2. `None` when that is no limit
+/// on a pool of `pool` threads.
+pub(crate) fn memory_threads(usable: Option<u64>, pool: usize) -> Option<usize> {
+    let threads = usize::try_from(usable? / 8).unwrap_or(usize::MAX) / THREAD_BYTES;
+    Some(threads.max(2)).filter(|&t| t < pool)
+}
+
+/// Runs `write`, a COG write, on the threads [`memory_threads`] allows the process (all the pool's
+/// when memory is no limit).
+pub(crate) fn with_memory_threads<R>(write: impl FnOnce() -> R) -> R {
+    match memory_threads(crate::usable_memory(), crate::par::pool_threads()) {
+        Some(threads) => crate::par::with_thread_limit(threads, write),
+        None => write(),
+    }
+}
+
+/// Whether a process that can use `usable` bytes reads its strips one at a time, each handed to
+/// the writer's thread without another read ahead or queued behind it: strips are then a sixteenth
+/// of the memory it can use or less ([`strip_bytes`]), too many in flight.
+pub(crate) fn strips_in_turn(usable: Option<u64>) -> bool {
+    usable.is_some_and(|m| strip_bytes(Some(m)) < STRIP_BYTES)
 }
 
 /// At most this many bytes of values in a row of the input's blocks that strips are aligned to: a
@@ -47,10 +131,9 @@ fn rows_of(bytes: usize, width: usize, bands: usize, value_size: usize, block: O
 }
 
 /// Whether writing `output` would overwrite one of `inputs` (the same file, under any name, and on
-/// Unix a hard link to it): those inputs are read whole before the output is written. Callers
+/// Unix or Windows a hard link to it): those inputs are read whole before the output is written. Callers
 /// that would otherwise stream them refuse a memory budget or take none, so a large input is held
 /// in full.
-/// Off Unix, a hard link to an input is not detected (see `is_same_file`).
 pub(crate) fn overwrites(output: &str, inputs: &[String]) -> bool {
     let output_path = std::path::Path::new(output);
     let out = std::fs::canonicalize(output_path).or_else(|error| {
@@ -65,8 +148,9 @@ pub(crate) fn overwrites(output: &str, inputs: &[String]) -> bool {
         .any(|p| is_same_file(output_path, p) || std::fs::canonicalize(p).is_ok_and(|p| p == out || (p.is_dir() && out.starts_with(&p))))
 }
 
-/// Whether `a` and `b` are the same file: the same device and inode on Unix, which a hard link
-/// shares with its target. Elsewhere, the file identity is not read, so it is false.
+/// Whether `a` and `b` are the same file: the same device and inode on Unix, or the same volume
+/// and file index on Windows, which a hard link shares with its target. Elsewhere, the file
+/// identity is not read, so it is false.
 #[cfg(unix)]
 fn is_same_file(a: &std::path::Path, b: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -74,33 +158,79 @@ fn is_same_file(a: &std::path::Path, b: &str) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn is_same_file(a: &std::path::Path, b: &str) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn is_same_file(_: &std::path::Path, _: &str) -> bool {
     false
 }
 
+/// The overviews of a source that a COG written by [`StripWriter`] copies, as GDAL's COG driver
+/// copies a source's (`OVERVIEWS=AUTO`), instead of computing its own: their sizes, from the
+/// largest, and the `RESAMPLING` they carry, which the COG records. Their rows are given to
+/// [`StripWriter::write_level`].
+#[derive(Debug, Clone)]
+pub(crate) struct OverviewCopy {
+    pub sizes: Vec<(usize, usize)>,
+    pub resampling: Option<String>,
+    /// The file the overviews and their masks are copied from by a write of the raster read whole
+    /// (`@COPY_SRC_OVERVIEWS`), when their masks cannot be copied in rows: the source has a mask
+    /// but its overviews do not all have one, so GDAL generates the mask pyramid from the whole
+    /// mask. [`StripWriter`] does not write these.
+    pub whole_source: Option<String>,
+}
+
+impl OverviewCopy {
+    /// `options` for the COG that copies these overviews: `OVERVIEWS=AUTO`, whichever of it and
+    /// `FORCE_USE_EXISTING` was asked, since the overviews are there to copy.
+    pub fn options(&self, options: &RasterWriteOptions) -> RasterWriteOptions {
+        let mut options = options.clone();
+        options.creation_options.push(("OVERVIEWS".into(), "AUTO".into()));
+        options
+    }
+}
+
 /// An output raster written a strip of rows at a time, from the top. A GeoTIFF dropped before
-/// [`StripWriter::finish`] (an operation failing midway) is removed.
+/// [`StripWriter::finish`] (an operation failing midway) is removed, unless a file was already
+/// there: the strips then go to a temporary file beside it, renamed over it by `finish`, so that a
+/// failure leaves the old file and its `.aux.xml` as they were (see [`stage_existing`]). Those of a
+/// GeoTIFF for an object store go to a temporary file too, which `finish` sends.
 pub(crate) struct StripWriter {
     /// `None` once finished.
     inner: Option<Inner>,
     path: String,
+    /// The file the strips are written to in place of `path`, when a file is there.
+    staged: Option<Staged>,
+    /// The file the strips are written to in place of `path`, when it is in an object store.
+    remote: Option<RemoteFile>,
     rows: usize,
     bands: usize,
     width: usize,
     nodata_pam: Option<Vec<Option<f64>>>,
+    band_metadata_pam: Option<Vec<crate::BandMetadata>>,
+    band1_color_table_pam: Option<Vec<[u8; 4]>>,
     source_mask: bool,
+    /// The thread cap of a COG written under a memory limit, restored when the writer is dropped.
+    _threads: Option<crate::par::ScopedLimitGuard>,
 }
 
 enum Inner {
     /// Strips compressed and written on another thread, while the next are computed.
     #[cfg(not(target_family = "wasm"))]
-    Thread { tx: std::sync::mpsc::SyncSender<(RasterData, usize, Option<Vec<u8>>)>, handle: Option<std::thread::JoinHandle<ThreadOutput>> },
+    Thread { tx: std::sync::mpsc::SyncSender<Strip>, handle: Option<std::thread::JoinHandle<ThreadOutput>> },
     #[cfg(target_family = "wasm")]
     Tiff(Tiff),
     /// The output gathered whole, written at the end.
     Whole { ds: Box<RasterDataset>, options: Box<RasterWriteOptions>, done: usize },
 }
+
+/// Rows given to the writer thread: of the full resolution (level 0) or of a copied overview, their
+/// number and their mask.
+#[cfg(not(target_family = "wasm"))]
+type Strip = (usize, RasterData, usize, Option<Vec<u8>>);
 
 #[cfg(not(target_family = "wasm"))]
 struct ThreadOutput {
@@ -128,6 +258,42 @@ impl StripWriter {
 
     /// A source mask is supplied with each strip instead of held in `options.mask`.
     pub fn create_masked(header: &RasterDataset, path: &str, options: &RasterWriteOptions, source_mask: bool) -> Result<Self> {
+        // A COG computes its overviews and compresses its tiles on the pool while the caller computes
+        // the next strip: a strip queued behind it would only hold memory.
+        let cog = options.driver.or_else(|| RasterDriver::for_extension(path)) == Some(RasterDriver::Cog);
+        Self::create_copying(header, path, options, source_mask, None, usize::from(!cog))
+    }
+
+    /// [`StripWriter::create_masked`], for a COG that copies the overviews `copy` describes
+    /// (their rows are given to [`StripWriter::write_level`]). Refused when the output is not a COG
+    /// terrio's writer streams. `queued`: the strips given that wait for the writer's thread while
+    /// it writes one, 1 for a caller that computes its strips (it goes on to the next while the
+    /// thread compresses the last), 0 for one that only reads them (a copy), which then holds one
+    /// strip less.
+    pub fn create_copying(
+        header: &RasterDataset,
+        path: &str,
+        options: &RasterWriteOptions,
+        source_mask: bool,
+        copy: Option<&OverviewCopy>,
+        queued: usize,
+    ) -> Result<Self> {
+        Self::create_copying_with_reader_extra(header, path, options, source_mask, copy, queued, 0)
+    }
+
+    /// [`StripWriter::create_copying`], also reporting `reader_extra_elem` extra bytes per output
+    /// sample held by the caller's reader while converting or scaling the next strip.
+    pub(crate) fn create_copying_with_reader_extra(
+        header: &RasterDataset,
+        path: &str,
+        options: &RasterWriteOptions,
+        source_mask: bool,
+        copy: Option<&OverviewCopy>,
+        queued: usize,
+        reader_extra_elem: usize,
+    ) -> Result<Self> {
+        // Under a memory limit none wait for the writer's thread, as [`strips_in_turn`] reads them.
+        let queued = if strips_in_turn(crate::usable_memory()) { 0 } else { queued };
         let derived = crate::dataset::color_options(header, path, options);
         let options = derived.as_ref().unwrap_or(options);
         let mut inherited = options.inherited_from(header, options.driver.or_else(|| RasterDriver::for_extension(path)));
@@ -143,27 +309,76 @@ impl StripWriter {
         aux.push(".aux.xml");
         let pam = crate::dataset::needs_nodata_pam(header) || crate::memfs::exists(std::path::Path::new(&aux));
         let nodata_pam: Option<Vec<Option<f64>>> = pam.then(|| (1..=bands).map(|b| header.band_nodata(b)).collect());
-        if let Some(tiff) = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref())? {
+        let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
+        let band1_color_table_pam = crate::dataset::tiff_pam_band1_color_table(header, options).map(<[[u8; 4]]>::to_vec);
+        let band_metadata_pam = (pam || has_categories || band1_color_table_pam.is_some()).then(|| options.band_metadata.clone());
+        if band_metadata_pam.is_some()
+            && matches!(options.driver.or_else(|| RasterDriver::for_extension(path)), Some(RasterDriver::GTiff | RasterDriver::Cog))
+        {
+            crate::dataset::refuse_remote_sidecar(path)?;
+        }
+        let (mut tiff, staged, remote) = match Tiff::create(header, path, options, source_mask, nodata_pam.as_deref(), copy)? {
+            Some((tiff, staged, remote)) => (Some(tiff), staged, remote),
+            None => (None, None, None),
+        };
+        // The caller reads the next strip while the writer's thread makes the call for this one.
+        if let Some(Tiff::Cog(w)) = &mut tiff {
+            w.reads_ahead(reader_extra_elem);
+        }
+        if tiff.is_none() && copy.is_some() {
+            return Err(Error::Unsupported("copied overviews are written by the COG writer terrio streams".into()));
+        }
+        if let Some(tiff) = tiff {
+            // A COG compresses (and its caller reads) with a thread's buffers each: under a memory
+            // limit, on as many threads as the limit holds until the writer is finished or dropped
+            // (the file is the same, written more slowly).
+            let threads = matches!(tiff, Tiff::Cog(_))
+                .then(|| memory_threads(crate::usable_memory(), crate::par::pool_threads()))
+                .flatten()
+                .map(crate::par::ScopedLimitGuard::enter);
             let inner = {
                 #[cfg(not(target_family = "wasm"))]
                 {
                     let mut w = tiff;
-                    let (tx, rx) = std::sync::mpsc::sync_channel::<(RasterData, usize, Option<Vec<u8>>)>(1);
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<Strip>(queued);
+                    // The caller's scoped thread limit is thread-local: the writer's thread takes it too.
+                    let limit = crate::par::scoped_thread_limit();
                     let handle = std::thread::spawn(move || {
-                        let result = (|| {
-                            for (data, n, mask) in rx {
-                                w.write_rows(data, n, mask)?;
+                        let write = || {
+                            for (level, data, n, mask) in rx {
+                                w.write_rows(level, data, n, mask)?;
                             }
                             w.finish()
-                        })();
+                        };
+                        let result = match limit {
+                            Some(limit) => crate::par::with_thread_limit(limit, write),
+                            None => write(),
+                        };
                         ThreadOutput { result, warnings: crate::warnings::take() }
                     });
                     Inner::Thread { tx, handle: Some(handle) }
                 }
+                // Written as they come, on the caller's thread: nothing is queued.
                 #[cfg(target_family = "wasm")]
-                Inner::Tiff(tiff)
+                {
+                    let _ = queued;
+                    Inner::Tiff(tiff)
+                }
             };
-            return Ok(Self { inner: Some(inner), path: path.to_string(), rows, bands, width, nodata_pam, source_mask });
+            return Ok(Self {
+                inner: Some(inner),
+                path: path.to_string(),
+                staged,
+                remote,
+                rows,
+                bands,
+                width,
+                nodata_pam,
+                band_metadata_pam,
+                band1_color_table_pam,
+                source_mask,
+                _threads: threads,
+            });
         }
         let mut ds = header.clone();
         // The whole output, held until it is written: refused when the process cannot hold it.
@@ -172,11 +387,16 @@ impl StripWriter {
         Ok(Self {
             inner: Some(Inner::Whole { ds: Box::new(ds), options: Box::new(options.clone()), done: 0 }),
             path: path.to_string(),
+            staged: None,
+            remote: None,
             rows,
             bands,
             width,
             nodata_pam: None,
+            band_metadata_pam: None,
+            band1_color_table_pam: None,
             source_mask,
+            _threads: None,
         })
     }
 
@@ -189,18 +409,36 @@ impl StripWriter {
         if self.source_mask != mask.is_some() || mask.as_ref().is_some_and(|m| m.len() != self.width * rows) {
             return Err(Error::InvalidArgument("give one source mask value per pixel of the strip".into()));
         }
+        self.send(0, data, rows, mask)
+    }
+
+    /// Writes the next `rows` rows of every band of the copied overview `level` (1 for the first,
+    /// see [`OverviewCopy`]), with their mask when the source has one. The levels are written in
+    /// any order, after or between the full resolution's rows, each from its top; the file is
+    /// finished once every level is complete.
+    pub fn write_level(&mut self, level: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
+        if level == 0 || self.source_mask != mask.is_some() {
+            return Err(Error::InvalidArgument("give the rows of a copied overview and, with a source mask, their mask".into()));
+        }
+        self.send(level, data, rows, mask)
+    }
+
+    fn send(&mut self, level: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
         let Some(inner) = &mut self.inner else { return Err(Error::InvalidArgument("the raster is written".into())) };
         match inner {
             #[cfg(not(target_family = "wasm"))]
             Inner::Thread { tx, handle } => {
-                if tx.send((data, rows, mask)).is_ok() {
+                if tx.send((level, data, rows, mask)).is_ok() {
                     return Ok(());
                 }
                 // The writer stopped on an error.
                 join_writer(handle.take()).and_then(|()| Err(Error::InvalidData("the GeoTIFF writer stopped".into())))
             }
             #[cfg(target_family = "wasm")]
-            Inner::Tiff(w) => w.write_rows(data, rows, mask),
+            Inner::Tiff(w) => w.write_rows(level, data, rows, mask),
+            Inner::Whole { .. } if level > 0 => {
+                Err(Error::Unsupported("copied overviews are written by the COG writer terrio streams".into()))
+            }
             Inner::Whole { ds, done, options } => {
                 let (w, n) = (self.width, self.width * self.rows);
                 if *done + rows > self.rows || data.len() != w * rows * self.bands {
@@ -231,6 +469,7 @@ impl StripWriter {
     /// Finishes the file.
     pub fn finish(mut self) -> Result<()> {
         let Some(inner) = self.inner.take() else { return Ok(()) };
+        let in_place = self.staged.is_none() && self.remote.is_none();
         let result = match inner {
             #[cfg(not(target_family = "wasm"))]
             Inner::Thread { tx, handle } => {
@@ -247,12 +486,31 @@ impl StripWriter {
             }
         }
         .and_then(|()| {
-            if let Some(values) = &self.nodata_pam {
-                crate::drivers::common::write_band_nodata_pam(std::path::Path::new(&self.path), values)?;
+            if let Some(remote) = self.remote.take() {
+                return remote.send();
             }
-            Ok(())
+            let (nodata, metadata, table) =
+                (self.nodata_pam.as_deref(), self.band_metadata_pam.as_deref(), self.band1_color_table_pam.as_deref());
+            let pam = nodata.is_some() || metadata.is_some();
+            let Some(staged) = self.staged.take() else {
+                if pam {
+                    crate::drivers::common::write_band_pam(std::path::Path::new(&self.path), nodata, metadata, table)?;
+                }
+                return Ok(());
+            };
+            // The sidecar is merged and staged too, so that one that cannot be merged fails the
+            // write with the old file and sidecar both kept.
+            if !pam {
+                return staged.persist().map_err(|e| replace_failed(&self.path, e));
+            }
+            let mut aux = std::ffi::OsString::from(&self.path);
+            aux.push(".aux.xml");
+            let aux = std::path::Path::new(&aux);
+            let xml = crate::drivers::common::band_pam_xml(&crate::drivers::common::read_pam_bytes(aux)?, nodata, metadata, table)?;
+            let (_, new_aux) = stage_replace(aux, |f| std::io::Write::write_all(f, &xml).map_err(Error::Io))?;
+            persist_both(staged, new_aux.or_copied()).map_err(|e| replace_failed(&self.path, e))
         });
-        if result.is_err() {
+        if result.is_err() && in_place {
             remove_incomplete_output(&self.path);
         }
         result
@@ -274,7 +532,10 @@ impl Drop for StripWriter {
             #[cfg(target_family = "wasm")]
             Inner::Tiff(w) => drop(w),
         }
-        remove_incomplete_output(&self.path);
+        // A temporary file is removed with `self.staged` or `self.remote`; the file that was there stays.
+        if self.staged.is_none() && self.remote.is_none() {
+            remove_incomplete_output(&self.path);
+        }
     }
 }
 
@@ -293,6 +554,10 @@ enum Tiff {
     Cog(Box<CogWriter>),
 }
 
+/// A writer, and the temporary file it writes to in place of its output, if any: one beside the file
+/// that is there, or one to send to an object store.
+type Created = (Tiff, Option<Staged>, Option<RemoteFile>);
+
 impl Tiff {
     /// The writer of `path`, when it is a GeoTIFF or COG terrio's writer streams (without
     /// explicit overview factors, in a compression it encodes); `None` for other outputs. Invalid
@@ -304,7 +569,8 @@ impl Tiff {
         options: &RasterWriteOptions,
         source_mask: bool,
         sidecar: Option<&[Option<f64>]>,
-    ) -> Result<Option<Self>> {
+        copy: Option<&OverviewCopy>,
+    ) -> Result<Option<Created>> {
         let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
         let cog = driver == Some(RasterDriver::Cog);
         if !(cog || driver == Some(RasterDriver::GTiff))
@@ -321,21 +587,35 @@ impl Tiff {
         if cog && (opts.source_overviews.is_some() || opts.cog_area_matched.is_some()) {
             return Ok(None);
         }
-        crate::dataset::ensure_writable_location(path)?;
+        let remote = RemoteFile::create(path)?;
+        if remote.is_none() {
+            crate::dataset::ensure_writable_location(path)?;
+        }
+        let staged = stage_existing(path)?;
+        let temporary = remote.as_ref().map(RemoteFile::path).or_else(|| staged.as_ref().and_then(|s| s.path().to_str()));
+        let path = temporary.unwrap_or(path);
         if !cog {
-            return Ok(Some(Self::GeoTiff(GeoTiffWriter::create_with_sidecar(path, header, options, sidecar)?)));
+            return Ok(Some((Self::GeoTiff(GeoTiffWriter::create_with_sidecar(path, header, options, sidecar)?), staged, remote)));
         }
         // As `crate::write_raster_dataset` writes it.
         if opts.geo_transform.is_none() {
             opts.geo_transform = header.affine;
         }
         opts.complex = header.complex;
-        Ok(Some(Self::Cog(Box::new(CogWriter::create(path, &header.raster, &opts)?))))
+        opts.band_nodata = header.resolved_band_nodata();
+        if let Some(copy) = copy {
+            opts.copied_levels = copy.sizes.clone();
+            opts.copied_resampling = copy.resampling.clone();
+        }
+        Ok(Some((Self::Cog(Box::new(CogWriter::create(path, &header.raster, &opts)?)), staged, remote)))
     }
 
-    fn write_rows(&mut self, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
+    /// Rows of the full resolution (`level` 0) or of a copied overview.
+    fn write_rows(&mut self, level: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
         match self {
-            Self::GeoTiff(w) => w.write_rows(&data, rows, mask.as_deref()),
+            Self::GeoTiff(w) if level == 0 => w.write_rows(&data, rows, mask.as_deref()),
+            Self::GeoTiff(_) => Err(Error::Unsupported("a GeoTIFF has no copied overviews".into())),
+            Self::Cog(w) if level > 0 => w.write_level_rows(level, data, rows, mask),
             Self::Cog(w) => match mask {
                 Some(mask) => w.write_rows_masked(data, rows, Some(mask)),
                 None => w.write_rows(data, rows),
@@ -352,7 +632,8 @@ impl Tiff {
 }
 
 /// Runs `work` on `n` strips in order, `read` reading each: on another thread, a strip ahead of
-/// the one worked on (in turn on WebAssembly).
+/// the one worked on (in turn on WebAssembly, and when [`strips_in_turn`]: a process under a
+/// memory limit holds a strip less).
 pub(crate) fn pipelined<R: Send>(
     n: usize,
     mut read: impl FnMut(usize) -> Result<R> + Send,
@@ -366,11 +647,29 @@ pub(crate) fn pipelined<R: Send>(
         Ok(())
     }
     #[cfg(not(target_family = "wasm"))]
+    if strips_in_turn(crate::usable_memory()) {
+        for i in 0..n {
+            work(i, read(i)?)?;
+        }
+        Ok(())
+    } else {
+        pipelined_ahead(n, read, work)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn pipelined_ahead<R: Send>(
+    n: usize,
+    mut read: impl FnMut(usize) -> Result<R> + Send,
+    mut work: impl FnMut(usize, R) -> Result<()>,
+) -> Result<()> {
     std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        // A VRT opens its sources as they are read: with the caller's HTTP headers, for one.
+        let settings = crate::par::CallerSettings::capture();
         s.spawn(move || {
             for i in 0..n {
-                let r = read(i);
+                let r = settings.run(|| read(i));
                 let failed = r.is_err();
                 // The receiver is gone when work failed.
                 if tx.send(r).is_err() || failed {
@@ -402,7 +701,7 @@ pub(crate) fn read_ahead<R: Send>(
     work: impl FnMut(usize, R) -> Result<()>,
 ) -> Result<()> {
     #[cfg(not(target_family = "wasm"))]
-    let ahead = READ_AHEAD;
+    let ahead = if strips_in_turn(crate::usable_memory()) { 1 } else { READ_AHEAD };
     #[cfg(target_family = "wasm")]
     let ahead = 1;
     read_ahead_by(ahead, n, read, work)
@@ -446,11 +745,13 @@ pub(crate) fn read_ahead_by<R: Send>(
                 self.1.notify_all();
             }
         }
+        // As in [`pipelined`].
+        let settings = crate::par::CallerSettings::capture();
         std::thread::scope(|s| {
             let (tx, rx) = std::sync::mpsc::channel();
             for _ in 0..ahead.min(n) {
                 let tx = tx.clone();
-                let (state, turn, read) = (&state, &turn, &read);
+                let (state, turn, read, settings) = (&state, &turn, &read, &settings);
                 s.spawn(move || {
                     let _stop = Stop(state, turn);
                     loop {
@@ -466,7 +767,7 @@ pub(crate) fn read_ahead_by<R: Send>(
                             st.next += 1;
                             st.next - 1
                         };
-                        let r = read(i);
+                        let r = settings.run(|| read(i));
                         let failed = r.is_err();
                         // The receiver is gone when work failed.
                         if tx.send((i, r)).is_err() || failed {
@@ -502,11 +803,171 @@ mod tests {
     use super::*;
     use crate::crs::SpatialRef;
     use crate::ops::{Grid, raster_header};
-    use wbraster::DataType;
+    use crate::raster::DataType;
+
+    /// The strip readers see the caller's configuration scopes, as a read on the caller's thread
+    /// would (a VRT opening its sources as it reads them takes its HTTP headers from them).
+    #[test]
+    fn the_strip_readers_take_the_callers_configuration_scopes() {
+        const KEY: &str = "TERRIO_TEST_PIPELINED_SCOPE";
+        let seen = |ahead: bool| {
+            let mut seen = Vec::new();
+            let read = |_| Ok(crate::config::get(KEY));
+            let push = |_, v| {
+                seen.push(v);
+                Ok(())
+            };
+            if ahead { read_ahead(3, read, push) } else { pipelined(3, read, push) }.unwrap();
+            seen
+        };
+        for ahead in [false, true] {
+            let scoped = crate::config::with_options(&[(KEY, "caller")], || seen(ahead));
+            assert_eq!(scoped, vec![Some("caller".to_string()); 3], "{ahead}");
+            // Outside the scope, the readers see none.
+            assert_eq!(seen(ahead), vec![None; 3], "{ahead}");
+        }
+    }
+
+    /// Strips are about 64 MB of values, a sixteenth of the usable memory when that is less (a
+    /// process in a 512 MiB cgroup), never under 1 MB.
+    #[test]
+    fn strips_shrink_with_the_memory_the_process_can_use() {
+        assert_eq!(strip_bytes(None), STRIP_BYTES);
+        assert_eq!(strip_bytes(Some(64 << 30)), STRIP_BYTES);
+        assert_eq!(strip_bytes(Some(512 << 20)), 32 << 20);
+        assert_eq!(strip_bytes(Some(4 << 20)), 1 << 20);
+        // Still a whole row of the input's blocks: 512 rows of 64 KiB, whatever the budget.
+        assert_eq!(rows_of(strip_bytes(Some(256 << 20)), 32768, 1, 2, Some(512)), 512);
+    }
+
+    #[test]
+    fn a_strip_of_one_block_takes_two_unless_read_in_turn() {
+        let wide = |usable, bw| strip_rows_of_blocks_within(usable, 32768, 1, 2, Some(1024), Some(bw));
+        // One 64 MiB block per strip: two, decoded together.
+        assert_eq!(wide(None, 32768), 2048);
+        assert_eq!(wide(Some(64 << 30), 32768), 2048);
+        // A memory limit holds the doubled strips (about 3 of 128 MiB) in an eighth of it: 3 GiB.
+        assert_eq!(wide(Some(4 << 30), 32768), 2048);
+        assert_eq!(wide(Some(3 << 30), 32768), 2048);
+        assert_eq!(wide(Some((3 << 30) - 1), 32768), 1024);
+        assert_eq!(wide(Some(1 << 30), 32768), 1024);
+        // Tiles across the image are decoded in parallel already; blocks of 512 rows fill a strip.
+        assert_eq!(wide(None, 1024), 1024);
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, Some(512), Some(32768)), 1024);
+        // A block over 64 MiB stays alone, and strips read in turn keep their size.
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, Some(2048), Some(32768)), 2048);
+        assert_eq!(wide(Some(512 << 20), 32768), 1024);
+        assert_eq!(strip_rows_of_blocks_within(Some(512 << 20), 32768, 1, 2, Some(256), Some(32768)), 512);
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, None, Some(32768)), 1024);
+        // Tiles and Zarr chunks, many to a row, take strips of 32 MiB: one row of 512-row blocks, not two.
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, Some(512), None), 512);
+        assert_eq!(strip_rows_of_blocks_within(None, 10980, 1, 2, Some(512), None), 1024);
+        assert_eq!(strip_rows_of_blocks_within(None, 10980, 3, 4, None, None), 254);
+        // A memory limit's strips are smaller still.
+        assert_eq!(strip_rows_of_blocks_within(Some(256 << 20), 32768, 1, 2, Some(16), None), 256);
+        // A COG write, which holds more already, takes one block.
+        assert_eq!(strip_rows_of_blocks_within(None, 32768, 1, 2, Some(1024), None), 1024);
+    }
+
+    /// Strips are read in turn, with none queued behind the one compressing, when they are smaller
+    /// than the usual 64 MB for the memory the process can use: under 1 GiB.
+    #[test]
+    fn strips_are_read_in_turn_under_a_memory_limit() {
+        assert!(!strips_in_turn(None));
+        assert!(!strips_in_turn(Some(64 << 30)));
+        assert!(!strips_in_turn(Some(1 << 30)));
+        assert!(strips_in_turn(Some(512 << 20)));
+        assert!(strips_in_turn(Some(256 << 20)));
+    }
+
+    /// A COG write under a memory limit takes the threads whose buffers fit an eighth of it (8 of a
+    /// larger pool in 256 MiB, never fewer than 2), and all of a pool they would not limit.
+    #[test]
+    fn a_cog_write_takes_the_threads_the_memory_it_can_use_holds() {
+        assert_eq!(memory_threads(None, 32), None);
+        assert_eq!(memory_threads(Some(256 << 20), 32), Some(8));
+        assert_eq!(memory_threads(Some(512 << 20), 32), Some(16));
+        assert_eq!(memory_threads(Some(16 << 20), 32), Some(2));
+        assert_eq!(memory_threads(Some(1 << 30), 32), None);
+        assert_eq!(memory_threads(Some(256 << 20), 8), None);
+        assert_eq!(memory_threads(Some(64 << 30), 32), None);
+    }
+
+    /// Under a memory limit, strips are read on the calling thread in turn, none ahead of the one
+    /// worked on; without one, on another thread.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn strips_are_read_on_the_calling_thread_under_a_memory_limit() {
+        let on_reader = || {
+            let caller = std::thread::current().id();
+            let mut readers = Vec::new();
+            pipelined(
+                3,
+                |_| Ok(std::thread::current().id()),
+                |_, reader| {
+                    readers.push(reader != caller);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            readers
+        };
+        assert_eq!(on_reader(), vec![true; 3]);
+        crate::par::alone(60, move || {
+            let _limit = crate::vsi::tests::RssLimit::set(64 << 20);
+            on_reader() == vec![false; 3]
+        });
+    }
+
+    /// A COG written in strips by any operation (here, as a mosaic does) under a memory limit is
+    /// the file written without it: its writer takes the memory threads whatever the caller.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_cog_strip_writer_under_a_memory_limit_writes_the_file_written_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (4096usize, 2048usize);
+        let grid = Grid { width: cols, height: rows, geo_transform: [0.0, 10.0, 0.0, 0.0, 0.0, -10.0] };
+        let header = raster_header(grid, DataType::U16, 1, None, &SpatialRef::default()).unwrap();
+        let options = RasterWriteOptions {
+            driver: Some(RasterDriver::Cog),
+            compression: Some("DEFLATE".into()),
+            creation_options: vec![("OVERVIEWS".into(), "NONE".into())],
+            ..Default::default()
+        };
+        let (free, capped) = (dir.path().join("free.tif"), dir.path().join("capped.tif"));
+        let (free_path, capped_path) = (free.to_str().unwrap().to_string(), capped.to_str().unwrap().to_string());
+        crate::par::alone(120, move || {
+            let write = |path: &str| -> Result<()> {
+                let before = crate::par::threads();
+                let mut out = StripWriter::create(&header, path, &options)?;
+                // The caller's own work (reading, computing) is capped from here to the end.
+                let cap = memory_threads(crate::usable_memory(), crate::par::pool_threads());
+                assert_eq!(crate::par::threads(), cap.map_or(before, |t| t.min(before)));
+                for strip in 0..2 {
+                    let values = (0..cols * rows / 2).map(|i| ((i * 31 + strip * 7919 + i / cols) % 4099) as u16).collect();
+                    out.write(RasterData::U16(values), rows / 2)?;
+                }
+                out.finish()?;
+                assert_eq!(crate::par::threads(), before, "the cap is lifted once the file is written");
+                Ok(())
+            };
+            write(&free_path).unwrap();
+            let written = {
+                let _limit = crate::vsi::tests::RssLimit::set(64 << 20);
+                // The cap applies where the pool is larger than it.
+                let pool = crate::par::pool_threads();
+                assert!(pool <= 2 || memory_threads(crate::usable_memory(), pool).is_some());
+                write(&capped_path)
+            };
+            written.unwrap();
+            assert_eq!(std::fs::read(&free_path).unwrap(), std::fs::read(&capped_path).unwrap());
+            true
+        });
+    }
 
     /// An output gathered whole (a format other than GeoTIFF and COG) that the process cannot hold
     /// is refused when its writer is created, before it is allocated: 2^20 x 2^20 pixels of 2,048
-    /// bands (2 TiB). Where the usable memory is not known (no `/proc`), nothing is refused.
+    /// bands (2 TiB). Where the usable memory is not known, nothing is refused.
     #[test]
     fn an_output_gathered_whole_the_process_cannot_hold_is_refused() {
         let (cols, rows, bands) = (1usize << 20, 1usize << 20, 2048usize);
@@ -534,7 +995,7 @@ mod tests {
         assert_eq!(strip_rows(98304, 3, 8, bounded_alignment(98304, 3, 8, Some(512))), 512);
         // 4096 rows are 9.7 GB: split into strips of about 64 MB.
         assert_eq!(bounded_alignment(98304, 3, 8, Some(4096)), None);
-        assert_eq!(strip_rows(98304, 3, 8, bounded_alignment(98304, 3, 8, Some(4096))), 28);
+        assert_eq!(rows_of(STRIP_BYTES, 98304, 3, 8, bounded_alignment(98304, 3, 8, Some(4096))), 28);
         assert_eq!(bounded_alignment(1024, 1, 1, None), None);
     }
 
@@ -555,7 +1016,7 @@ mod tests {
         assert!(super::overwrites(&relative, &[std::env::current_dir().unwrap().to_string_lossy().into_owned()]));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn overwrite_guard_includes_hard_links() {
         let dir = tempfile::tempdir().unwrap();
@@ -623,8 +1084,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for dtype in [DataType::U8, DataType::U16] {
             for bands in [3, 4] {
-                let cfg = wbraster::RasterConfig { cols: 40, rows: 30, bands, data_type: dtype, ..Default::default() };
-                let raster = wbraster::Raster::from_data_native(cfg, RasterData::new_filled(dtype, 40 * 30 * bands, 17.0)).unwrap();
+                let cfg = crate::raster::RasterConfig { cols: 40, rows: 30, bands, data_type: dtype, ..Default::default() };
+                let raster = crate::raster::Raster::from_data_native(cfg, RasterData::new_filled(dtype, 40 * 30 * bands, 17.0)).unwrap();
                 let mut ds = RasterDataset::with_driver(raster, RasterDriver::GTiff, false);
                 ds.set_geo_transform([10., 2., 0., 70., 0., -2.]);
                 ds.band_metadata = ["Red", "Green", "Blue", "Alpha"][..bands]
@@ -685,8 +1146,8 @@ mod tests {
                 _ => 20,
             })
             .collect();
-        let cfg = wbraster::RasterConfig { cols: width, rows: height, bands, data_type: DataType::U8, ..Default::default() };
-        let raster = wbraster::Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: width, rows: height, bands, data_type: DataType::U8, ..Default::default() };
+        let raster = crate::raster::Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
         let mut ds = RasterDataset::with_driver(raster, RasterDriver::GTiff, false);
         ds.band_metadata = ["Red", "Green", "Blue", "Alpha"]
             .iter()
@@ -783,10 +1244,173 @@ mod tests {
         writer.write(RasterData::new_filled(DataType::U8, 4 * 6, 7.), 6).unwrap();
         writer.finish().unwrap();
         assert_eq!(crate::open_raster_lazy(path.to_str().unwrap()).unwrap().read().unwrap().raster.data.to_f64_vec(), vec![7.; 24]);
-        std::fs::write(&aux, "<PAMDataset/>").unwrap();
-        drop(StripWriter::create(&source, path.to_str().unwrap(), &Default::default()).unwrap());
-        assert!(!path.exists());
-        assert!(!aux.exists());
+    }
+
+    /// A GeoTIFF or COG of 4 x 6 pixels of `value` written to `path` with `rows` of its 6 rows
+    /// given (fewer: `finish` fails), then finished or, when `drop_it`, dropped.
+    fn write_value(path: &std::path::Path, driver: RasterDriver, value: f64, rows: usize, drop_it: bool) -> Result<()> {
+        let options = RasterWriteOptions { driver: Some(driver), ..Default::default() };
+        let mut w = StripWriter::create(&header(DataType::U8), path.to_str().unwrap(), &options)?;
+        w.write(RasterData::new_filled(DataType::U8, 4 * rows, value), rows)?;
+        if drop_it {
+            drop(w);
+            return Ok(());
+        }
+        w.finish()
+    }
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// An output that was already there, with its `.aux.xml`, as the folder `dir` holds it.
+    fn existing_output(dir: &std::path::Path, driver: RasterDriver) -> (std::path::PathBuf, Vec<u8>, Vec<u8>) {
+        let path = dir.join("out.tif");
+        std::fs::write(dir.join("out.tif.aux.xml"), "<PAMDataset><Metadata><MDI key=\"k\">v</MDI></Metadata></PAMDataset>").unwrap();
+        write_value(&path, driver, 3.0, 6, false).unwrap();
+        (path.clone(), std::fs::read(&path).unwrap(), std::fs::read(dir.join("out.tif.aux.xml")).unwrap())
+    }
+
+    /// A write that fails, or is dropped, over an output that was already there keeps the file and
+    /// its `.aux.xml` as they were, and leaves no temporary file.
+    #[test]
+    fn a_failed_write_keeps_the_output_that_was_there() {
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, tiff, aux) = existing_output(dir.path(), driver);
+            let before = names(dir.path());
+            for (rows, drop_it) in [(3, false), (3, true), (6, true)] {
+                let result = write_value(&path, driver, 7.0, rows, drop_it);
+                assert_eq!(result.is_err(), !drop_it, "{driver:?} rows {rows} drop {drop_it}");
+                assert_eq!(std::fs::read(&path).unwrap(), tiff, "{driver:?} rows {rows} drop {drop_it}");
+                assert_eq!(std::fs::read(dir.path().join("out.tif.aux.xml")).unwrap(), aux);
+                assert_eq!(names(dir.path()), before);
+            }
+        }
+    }
+
+    /// A `.aux.xml` that cannot be merged fails the write after the GeoTIFF is written: the old
+    /// pair stays, as it was.
+    #[test]
+    fn a_failed_sidecar_keeps_the_output_and_its_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, tiff, _) = existing_output(dir.path(), RasterDriver::GTiff);
+        let aux = dir.path().join("out.tif.aux.xml");
+        std::fs::write(&aux, "<PAMDataset><Metadata>").unwrap();
+        let before = names(dir.path());
+        assert!(write_value(&path, RasterDriver::GTiff, 7.0, 6, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), tiff);
+        assert_eq!(std::fs::read(&aux).unwrap(), b"<PAMDataset><Metadata>");
+        assert_eq!(names(dir.path()), before);
+    }
+
+    /// A write that succeeds over an output that was there gives the file and the sidecar a new
+    /// output of the same name would get, and keeps the permissions and a symbolic link.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_over_an_output_that_was_there_gives_the_new_file() {
+        use std::os::unix::fs::PermissionsExt;
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, _, old_aux) = existing_output(dir.path(), driver);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            std::fs::rename(&path, dir.path().join("real.tif")).unwrap();
+            std::os::unix::fs::symlink("real.tif", &path).unwrap();
+            // The same write to a new output, beside the sidecar the old one had.
+            let fresh = tempfile::tempdir().unwrap();
+            let expected = fresh.path().join("out.tif");
+            std::fs::write(fresh.path().join("out.tif.aux.xml"), old_aux).unwrap();
+            write_value(&expected, driver, 7.0, 6, false).unwrap();
+            let before = names(dir.path());
+            write_value(&path, driver, 7.0, 6, false).unwrap();
+            assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read(dir.path().join("real.tif")).unwrap(), std::fs::read(&expected).unwrap());
+            assert_eq!(
+                std::fs::read(dir.path().join("out.tif.aux.xml")).unwrap(),
+                std::fs::read(fresh.path().join("out.tif.aux.xml")).unwrap()
+            );
+            assert_eq!(std::fs::metadata(dir.path().join("real.tif")).unwrap().permissions().mode() & 0o777, 0o640);
+            assert_eq!(names(dir.path()), before);
+        }
+    }
+
+    /// A file with other names stays the same file, as a rewrite in place leaves it: a failed
+    /// write is not kept for it, and a hard link sees the new content.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_over_a_hard_linked_output_is_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _, _) = existing_output(dir.path(), RasterDriver::GTiff);
+        let link = dir.path().join("link.tif");
+        std::fs::hard_link(&path, &link).unwrap();
+        write_value(&path, RasterDriver::GTiff, 7.0, 6, false).unwrap();
+        let data = |p: &std::path::Path| crate::open_raster_lazy(p.to_str().unwrap()).unwrap().read().unwrap().raster.data.to_f64_vec();
+        assert_eq!(data(&link), vec![7.0; 24]);
+        assert_eq!(std::fs::read(&link).unwrap(), std::fs::read(&path).unwrap());
+    }
+
+    /// An empty output, such as the one `tempfile` creates, is written in place: a handle opened on
+    /// it before the write reads the new raster after it.
+    #[test]
+    fn a_handle_on_an_empty_output_reads_the_new_file() {
+        use std::io::Read;
+        for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("out.tif");
+            std::fs::write(&path, []).unwrap();
+            let mut handle = std::fs::File::open(&path).unwrap();
+            write_value(&path, driver, 7.0, 6, false).unwrap();
+            let mut held = Vec::new();
+            handle.read_to_end(&mut held).unwrap();
+            assert!(!held.is_empty(), "{driver:?}");
+            assert_eq!(held, std::fs::read(&path).unwrap(), "{driver:?}");
+        }
+    }
+
+    /// An output whose name is as long as a file name can be is protected too.
+    #[test]
+    fn a_failed_write_keeps_an_output_with_a_long_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{}.tif", "n".repeat(240)));
+        write_value(&path, RasterDriver::GTiff, 3.0, 6, false).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(write_value(&path, RasterDriver::GTiff, 7.0, 3, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(names(dir.path()).len(), 1);
+    }
+
+    /// A read-only output is refused, though its folder would let a new file take its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_output_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.tif");
+        write_value(&path, RasterDriver::GTiff, 3.0, 6, false).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return; // root writes any file
+        }
+        assert!(write_value(&path, RasterDriver::GTiff, 7.0, 6, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(names(dir.path()).len(), 1);
+    }
+
+    /// In a folder where no temporary file can be created, the output is written in place.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_in_a_folder_that_takes_no_new_file_is_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _, _) = existing_output(dir.path(), RasterDriver::GTiff);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let written = write_value(&path, RasterDriver::GTiff, 7.0, 6, false);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        written.unwrap();
+        assert_eq!(crate::open_raster_lazy(path.to_str().unwrap()).unwrap().read().unwrap().raster.data.to_f64_vec(), vec![7.0; 24]);
     }
 
     /// A COG copying a source's overviews needs the whole raster, which copies them; the row
@@ -798,8 +1422,8 @@ mod tests {
             creation_options: vec![("@COPY_SRC_OVERVIEWS".into(), "source.tif".into())],
             ..Default::default()
         };
-        assert!(Tiff::create(&header(DataType::U8), "out.tif", &options, false, None).unwrap().is_none());
-        assert!(Tiff::create(&header(DataType::U8), "out.tif", &options, true, None).unwrap().is_none());
+        assert!(Tiff::create(&header(DataType::U8), "out.tif", &options, false, None, None).unwrap().is_none());
+        assert!(Tiff::create(&header(DataType::U8), "out.tif", &options, true, None, None).unwrap().is_none());
     }
 
     /// A COG with area-matched overviews is gathered and written whole, the file that
@@ -816,7 +1440,7 @@ mod tests {
             creation_options: vec![("OVERVIEW_RESAMPLING".into(), "AREA_MATCHED".into())],
             ..Default::default()
         };
-        assert!(Tiff::create(&ds, &path("x.tif"), &cog, false, None).unwrap().is_none());
+        assert!(Tiff::create(&ds, &path("x.tif"), &cog, false, None, None).unwrap().is_none());
         assert!(crate::GeoTiffWriter::create(&path("x.tif"), &ds, &cog).is_err());
         crate::write_raster_dataset(&ds, &path("whole.tif"), &cog).unwrap();
         let mut header = ds.clone();
@@ -834,13 +1458,13 @@ mod tests {
     fn utm_raster() -> RasterDataset {
         let (w, h) = (300, 200);
         let values: Vec<f32> = (0..w * h).map(|i| if i % 41 == 0 { -9999.0 } else { (i % 1013) as f32 * 0.5 }).collect();
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: w,
             rows: h,
             bands: 1,
             nodata: -9999.0,
             data_type: DataType::F32,
-            crs: wbraster::CrsInfo::from_epsg(32613),
+            crs: crate::raster::CrsInfo::from_epsg(32613),
             metadata: vec![("SOURCE".into(), "test".into())],
             ..Default::default()
         };
@@ -923,6 +1547,23 @@ mod tests {
         let work = |i, _| if i == 5 { Err(Error::InvalidData("work".into())) } else { Ok(()) };
         assert!(read_ahead(1000, Ok, work).is_err());
         assert!(read_ahead(0, Ok, |_, _: usize| Ok(())).is_ok());
+    }
+
+    /// The threads that read ahead take the caller's scoped thread limit; without one they have none.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn strips_are_read_ahead_within_the_callers_thread_limit() {
+        let limits = || {
+            let mut seen = Vec::new();
+            let push = |_, limit| {
+                seen.push(limit);
+                Ok(())
+            };
+            read_ahead(8, |_| Ok(crate::par::scoped_thread_limit()), push).unwrap();
+            seen
+        };
+        assert_eq!(crate::par::with_thread_limit(1, limits), vec![Some(1); 8]);
+        assert_eq!(limits(), vec![None; 8]);
     }
 
     /// A panic in a read or in the work is propagated rather than leaving the readers waiting.
@@ -1032,5 +1673,382 @@ mod tests {
             assert_eq!((1..=2).map(|band| opened.band_nodata(band)).collect::<Vec<_>>(), nodata);
             assert_eq!(opened.read().unwrap().band_nodata, nodata);
         }
+    }
+
+    /// The writer's thread takes the caller's scoped thread limit: a COG streamed inside one (as
+    /// every operation streams its output) is compressed within it, and is the same file.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_streamed_cog_is_compressed_within_the_callers_thread_limit() {
+        crate::par::alone(120, || {
+            use crate::drivers::gtiff_write::{PEAK_COMPRESSIONS, POOL_JOBS};
+            use std::sync::atomic::Ordering::Relaxed;
+            crate::set_max_threads(8).unwrap();
+            let (cols, rows) = (2048, 2048);
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
+            let data = RasterData::F32((0..cols * rows).map(|i| ((i * 7919) % 10007) as f32 * 0.25).collect());
+            let ds = RasterDataset::new(crate::raster::Raster::from_data_native(config, data).unwrap(), false);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("streamed.tif");
+            let options = RasterWriteOptions { driver: Some(RasterDriver::Cog), compression: Some("DEFLATE".into()), ..Default::default() };
+            let write = || {
+                let mut writer = StripWriter::create(&ds, path.to_str().unwrap(), &options).unwrap();
+                for y in (0..rows).step_by(512) {
+                    writer.write(crate::cog::cut(&ds.raster, crate::Window::new(0, y, cols, 512), &[1]), 512).unwrap();
+                }
+                writer.finish().unwrap();
+                std::fs::read(&path).unwrap()
+            };
+            let expected = write();
+            assert!(POOL_JOBS.load(Relaxed) > 0);
+            for limit in [1, 2] {
+                POOL_JOBS.store(0, Relaxed);
+                PEAK_COMPRESSIONS.store(0, Relaxed);
+                assert!(crate::with_thread_limit(limit, write) == expected, "limit {limit}: the file differs");
+                assert_eq!(POOL_JOBS.load(Relaxed), 0, "limit {limit}");
+                assert!(PEAK_COMPRESSIONS.load(Relaxed) <= limit, "limit {limit}");
+            }
+            true
+        });
+    }
+}
+
+/// GeoTIFFs and COGs written to an object store.
+#[cfg(all(test, remote, feature = "zarr"))]
+mod remote_tests {
+    use super::*;
+    use crate::drivers::zarr::remote_tests::{raster, with_bucket};
+
+    /// Writes `ds` whole, or in strips of 20 rows.
+    fn write(ds: &RasterDataset, path: &str, options: &RasterWriteOptions, strips: bool) -> Result<()> {
+        if !strips {
+            return crate::write_raster_dataset(ds, path, options);
+        }
+        let mask = options.mask.clone();
+        let options = RasterWriteOptions { mask: None, ..options.clone() };
+        let mut out = StripWriter::create_masked(ds, path, &options, mask.is_some())?;
+        let (cols, rows, bands) = (ds.raster.cols, ds.raster.rows, ds.raster.bands);
+        let RasterData::U16(values) = &ds.raster.data else { panic!("UInt16 values") };
+        for y in (0..rows).step_by(20) {
+            let n = 20.min(rows - y);
+            let part = (0..bands).flat_map(|b| &values[(b * rows + y) * cols..(b * rows + y + n) * cols]).copied().collect();
+            out.write_masked(RasterData::U16(part), n, mask.as_ref().map(|m| m[y * cols..(y + n) * cols].to_vec()))?;
+        }
+        out.finish()
+    }
+
+    fn options(driver: RasterDriver, compress: &str) -> RasterWriteOptions {
+        RasterWriteOptions { driver: Some(driver), compression: Some(compress.into()), ..Default::default() }
+    }
+
+    /// The object holds the bytes of the local file, over the drivers, codecs, bands, masks, overviews
+    /// and ways to write, whether or not an object is there; it is sent in one request and nothing
+    /// else is, no temporary file stays, and it reads back.
+    #[test]
+    fn an_object_holds_the_bytes_of_the_local_file() {
+        with_bucket(|bucket| {
+            let (dir, tmp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            crate::config::with_options(&[("TERRIO_TMPDIR", tmp.path().to_str().unwrap())], || {
+                let local = dir.path().join("out.tif");
+                let local = local.to_str().unwrap();
+                for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+                    for (compress, bands) in [("NONE", 1), ("DEFLATE", 3), ("ZSTD", 1), ("LERC", 3)] {
+                        for (masked, overviews, strips) in [
+                            (false, false, false),
+                            (true, false, false),
+                            (false, true, false),
+                            (false, false, true),
+                            (true, false, true),
+                            (false, true, true),
+                        ] {
+                            let what = format!("{driver:?} {compress} {bands} {masked} {overviews} {strips}");
+                            let ds = raster(bands);
+                            let mut options = options(driver, compress);
+                            options.mask = masked.then(|| (0..70 * 50).map(|i| if i % 7 == 0 { 0 } else { 255 }).collect());
+                            options.overviews = if overviews { vec![2, 4] } else { Vec::new() };
+                            let _ = std::fs::remove_file(local);
+                            write(&ds, local, &options, strips).unwrap();
+                            bucket.lock().unwrap().requests.clear();
+                            write(&ds, "s3://bucket/dir/out.tif", &options, strips).unwrap();
+                            {
+                                let b = bucket.lock().unwrap();
+                                assert_eq!(b.requests, [("PUT".to_string(), "/bucket/dir/out.tif".to_string())], "{what}");
+                                assert_eq!(b.objects.len(), 1, "{what}");
+                                assert!(b.objects["/bucket/dir/out.tif"] == std::fs::read(local).unwrap(), "{what}");
+                            }
+                            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "{what}");
+                            let read = crate::open_raster("s3://bucket/dir/out.tif").unwrap();
+                            let same = matches!((&read.raster.data, &ds.raster.data), (RasterData::U16(a), RasterData::U16(b)) if a == b);
+                            assert!(same, "{what}");
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    /// A blob of Azure Blob Storage holds the bytes of the local file, whole or in strips, and a refused
+    /// upload is an error.
+    #[test]
+    fn a_blob_holds_the_bytes_of_the_local_file() {
+        with_bucket(|bucket| {
+            let endpoint = crate::config::get("AWS_S3_ENDPOINT").unwrap();
+            let azure = [("CPL_AZURE_ENDPOINT", endpoint.as_str()), ("AZURE_STORAGE_ACCOUNT", "account")];
+            crate::config::with_options(&azure, || {
+                let dir = tempfile::tempdir().unwrap();
+                let local = dir.path().join("out.tif");
+                let ds = raster(3);
+                for (driver, strips) in
+                    [(RasterDriver::GTiff, false), (RasterDriver::GTiff, true), (RasterDriver::Cog, false), (RasterDriver::Cog, true)]
+                {
+                    let options = options(driver, "DEFLATE");
+                    let _ = std::fs::remove_file(&local);
+                    write(&ds, local.to_str().unwrap(), &options, strips).unwrap();
+                    bucket.lock().unwrap().objects.clear();
+                    write(&ds, "az://container/out.tif", &options, strips).unwrap();
+                    let path = {
+                        let b = bucket.lock().unwrap();
+                        assert_eq!(b.objects.len(), 1);
+                        let (path, object) = b.objects.first_key_value().unwrap();
+                        assert!(
+                            path.ends_with("/container/out.tif") && *object == std::fs::read(&local).unwrap(),
+                            "{driver:?} {strips} {path}"
+                        );
+                        path.clone()
+                    };
+                    bucket.lock().unwrap().refused.insert(path);
+                    let error = write(&ds, "az://container/out.tif", &options, strips).unwrap_err().to_string();
+                    assert!(error.contains("403"), "{error}");
+                    bucket.lock().unwrap().refused.clear();
+                    // With an access token too, and an endpoint that has a path, as Azurite's.
+                    let nested = format!("{endpoint}/devstoreaccount1");
+                    let token = [("CPL_AZURE_ENDPOINT", nested.as_str()), ("AZURE_STORAGE_ACCESS_TOKEN", "token")];
+                    for scope in [&azure[..], &token[..]] {
+                        crate::config::with_options(scope, || {
+                            for name in ["az://container", "az://container/", "az://container/dir/"] {
+                                let error = write(&ds, name, &options, strips).unwrap_err().to_string();
+                                assert!(error.contains("does not name a file"), "{driver:?} {strips} {name}: {error}");
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    /// A created raster replaces an object only when asked to, as it does a local file, and overviews,
+    /// which are added to a file in place, are refused before anything is sent.
+    #[test]
+    fn a_created_raster_keeps_the_object_unless_overwriting() {
+        use crate::ops::create::{CreateOptions, create_raster_file};
+        with_bucket(|bucket| {
+            let path = "s3://bucket/out.tif";
+            let create = |overwrite, copy_overviews| {
+                let o = CreateOptions { size: Some((70, 50)), band_count: Some(1), overwrite, copy_overviews, ..Default::default() };
+                create_raster_file(path, None, &o, &options(RasterDriver::GTiff, "NONE"))
+            };
+            create(false, false).unwrap();
+            let old = b"old".to_vec();
+            bucket.lock().unwrap().objects.insert("/bucket/out.tif".into(), old.clone());
+            assert!(create(false, false).unwrap_err().to_string().contains("exists"));
+            assert!(create(true, true).unwrap_err().to_string().contains("overviews"));
+            assert_eq!(bucket.lock().unwrap().objects["/bucket/out.tif"], old);
+            create(true, false).unwrap();
+            assert_ne!(bucket.lock().unwrap().objects["/bucket/out.tif"], old);
+        });
+    }
+
+    /// Without an explicit overwrite, an object is kept when the credentials do not let its existence be
+    /// told (403), and when it is created after the check (404, then there), which the store refuses.
+    #[test]
+    fn an_object_that_is_not_seen_is_replaced_only_when_overwriting() {
+        use crate::ops::create::{CreateOptions, create_raster_file};
+        use crate::ops::pipeline::Pipeline;
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.tif").to_str().unwrap().to_string();
+        crate::write_raster_dataset(&raster(1), &input, &Default::default()).unwrap();
+        let path = "s3://bucket/out.tif";
+        // Written in strips, and whole, as one with overviews is.
+        let create = |overviews: &[usize], overwrite| {
+            let o = CreateOptions { size: Some((70, 50)), band_count: Some(1), overwrite, ..Default::default() };
+            let write = RasterWriteOptions { overviews: overviews.to_vec(), ..options(RasterDriver::GTiff, "NONE") };
+            create_raster_file(path, None, &o, &write)
+        };
+        let strips = |overwrite| create(&[], overwrite);
+        let whole = |overwrite| create(&[2], overwrite);
+        let pipeline = |overwrite: bool| {
+            let mut tokens = vec!["read", &input, "!", "write", path];
+            tokens.extend(overwrite.then_some("--overwrite"));
+            Pipeline::from_tokens(&tokens.into_iter().map(String::from).collect::<Vec<_>>())?.run().map(drop)
+        };
+        type Write<'a> = (&'a str, &'a dyn Fn(bool) -> Result<()>);
+        let writers: [Write; 3] = [("strips", &strips), ("whole", &whole), ("pipeline", &pipeline)];
+        for ((name, write), status) in writers.iter().flat_map(|w| ["403 Forbidden", "404 Not Found"].map(|s| (w, s))) {
+            with_bucket(|bucket| {
+                let old = b"old".to_vec();
+                {
+                    let mut b = bucket.lock().unwrap();
+                    b.objects.insert("/bucket/out.tif".into(), old.clone());
+                    (b.unreadable, b.unlisted) = (Some(status), true);
+                }
+                let error = write(false).expect_err(&format!("{name} {status}")).to_string();
+                assert!(error.contains("allow overwriting"), "{name} {status}: {error}");
+                assert_eq!(bucket.lock().unwrap().objects["/bucket/out.tif"], old, "{name} {status}");
+                write(true).unwrap();
+                assert_ne!(bucket.lock().unwrap().objects["/bucket/out.tif"], old, "{name} {status}");
+                // A new object is written without it, once it can be told that there is none.
+                bucket.lock().unwrap().objects.clear();
+                assert_eq!(write(false).is_ok(), status.starts_with("404"), "{name} {status}");
+            });
+        }
+    }
+
+    /// A large file is sent in parts, and is the local file.
+    #[test]
+    fn a_large_object_holds_the_bytes_of_the_local_file() {
+        use crate::ops::create::{CreateOptions, create_raster_file};
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("out.tif");
+        let create = |path: &str| {
+            let o = CreateOptions { size: Some((5000, 5000)), band_count: Some(1), burn: vec![7.0], ..Default::default() };
+            create_raster_file(path, None, &o, &options(RasterDriver::GTiff, "NONE")).unwrap();
+        };
+        create(local.to_str().unwrap());
+        with_bucket(|bucket| {
+            create("s3://bucket/out.tif");
+            let b = bucket.lock().unwrap();
+            assert!(b.objects["/bucket/out.tif"] == std::fs::read(&local).unwrap());
+            assert_eq!(b.requests.iter().filter(|(method, _)| method == "PUT").count(), 3);
+        });
+    }
+
+    /// The strip readers take the policy of the remote document the caller reads with its credentials: a
+    /// source it may not send them to is refused, with no request, as on the caller's thread.
+    #[test]
+    fn the_strip_readers_keep_the_callers_asset_policy() {
+        with_bucket(|bucket| {
+            let options = [
+                ("AWS_NO_SIGN_REQUEST", "NO"),
+                ("AWS_ACCESS_KEY_ID", "key"),
+                ("AWS_SECRET_ACCESS_KEY", "secret"),
+                ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO"),
+            ];
+            crate::config::with_options(&options, || {
+                let dir = tempfile::tempdir().unwrap();
+                let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+                crate::write_raster_dataset(&raster(1), &path("src.tif"), &Default::default()).unwrap();
+                bucket.lock().unwrap().objects.insert("/bucket/src.tif".into(), std::fs::read(path("src.tif")).unwrap());
+                let (w, h) = (raster(1).raster.cols, raster(1).raster.rows);
+                let rect = format!(r#"xOff="0" yOff="0" xSize="{w}" ySize="{h}""#);
+                let vrt = format!(
+                    r#"<VRTDataset rasterXSize="{w}" rasterYSize="{h}"><VRTRasterBand dataType="Byte" band="1"><SimpleSource>
+                    <SourceFilename relativeToVRT="0">/vsis3/bucket/src.tif</SourceFilename><SourceBand>1</SourceBand>
+                    <SourceProperties RasterXSize="{w}" RasterYSize="{h}" DataType="Byte" BlockXSize="{w}" BlockYSize="1"/>
+                    <SrcRect {rect}/><DstRect {rect}/></SimpleSource></VRTRasterBand></VRTDataset>"#
+                );
+                std::fs::write(path("in.vrt"), vrt).unwrap();
+                let open = || std::sync::Mutex::new(crate::open_raster_lazy(&path("in.vrt")).unwrap());
+                let read_strip = |ahead: bool, source: std::sync::Mutex<crate::LazyRaster>| {
+                    let read = |_| source.lock().unwrap().read_window(crate::Window::new(0, 0, w, 1), &Default::default());
+                    if ahead { read_ahead(1, read, |_, _| Ok(())) } else { pipelined(1, read, |_, _| Ok(())) }
+                };
+                for ahead in [false, true] {
+                    let source = open();
+                    bucket.lock().unwrap().requests.clear();
+                    let document = ("https://example.com/item.json", "https://example.com/asset.tif");
+                    let error = crate::stac::with_asset_read(document.0, document.1, || read_strip(ahead, source)).unwrap_err().to_string();
+                    assert!(error.contains("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS"), "{ahead}: {error}");
+                    assert!(bucket.lock().unwrap().requests.is_empty(), "{ahead}");
+                }
+                // With no such document, it is read.
+                read_strip(true, open()).unwrap();
+                assert!(!bucket.lock().unwrap().requests.is_empty());
+            });
+        });
+    }
+
+    /// A created Zarr store is checked by its own writer, which lists it: credentials that list and write
+    /// but do not read are enough, and a store that is there is refused before the raster is made, here one
+    /// that no memory holds. So are those of a pipeline.
+    #[test]
+    fn a_zarr_store_is_created_without_reading_objects() {
+        use crate::ops::create::{CreateOptions, create_raster_file};
+        with_bucket(|bucket| {
+            let signed = [("AWS_NO_SIGN_REQUEST", "NO"), ("AWS_ACCESS_KEY_ID", "key"), ("AWS_SECRET_ACCESS_KEY", "secret")];
+            crate::config::with_options(&signed, || {
+                bucket.lock().unwrap().unreadable = Some("403 Forbidden");
+                let create = |size| {
+                    let o = CreateOptions { size: Some(size), band_count: Some(1), ..Default::default() };
+                    create_raster_file("s3://bucket/new.zarr", None, &o, &Default::default())
+                };
+                create((70, 50)).unwrap();
+                let written = bucket.lock().unwrap().objects.clone();
+                assert!(!written.is_empty());
+                let error = create((10_000_000, 10_000_000)).unwrap_err().to_string();
+                assert!(error.contains("exists"), "{error}");
+                assert_eq!(bucket.lock().unwrap().objects, written);
+                let dir = tempfile::tempdir().unwrap();
+                let input = dir.path().join("in.tif").to_str().unwrap().to_string();
+                crate::write_raster_dataset(&raster(1), &input, &Default::default()).unwrap();
+                let pipeline = || {
+                    let tokens = ["read", &input, "!", "write", "s3://bucket/piped.zarr"].map(String::from);
+                    crate::ops::pipeline::Pipeline::from_tokens(&tokens)?.run().map(drop)
+                };
+                pipeline().unwrap();
+                assert!(pipeline().unwrap_err().to_string().contains("exists"));
+            });
+        });
+    }
+
+    /// A write that fails, or is abandoned, leaves the object that was there, and no temporary file. One
+    /// refused for its name or the sidecar it needs sends nothing. A busy store is asked again.
+    #[test]
+    fn a_failed_write_keeps_the_object() {
+        with_bucket(|bucket| {
+            let tmp = tempfile::tempdir().unwrap();
+            crate::config::with_options(&[("TERRIO_TMPDIR", tmp.path().to_str().unwrap())], || {
+                let old = b"old".to_vec();
+                for driver in [RasterDriver::GTiff, RasterDriver::Cog] {
+                    let options = options(driver, "DEFLATE");
+                    for strips in [false, true] {
+                        let what = format!("{driver:?} {strips}");
+                        let ds = raster(1);
+                        {
+                            let mut b = bucket.lock().unwrap();
+                            b.objects.insert("/bucket/out.tif".into(), old.clone());
+                            b.refused.insert("/bucket/out.tif".into());
+                        }
+                        let error = write(&ds, "s3://bucket/out.tif", &options, strips).unwrap_err().to_string();
+                        assert!(error.contains("403"), "{what}: {error}");
+                        bucket.lock().unwrap().requests.clear();
+
+                        let mut distinct = raster(2);
+                        distinct.band_nodata = vec![Some(0.0), Some(1.0)];
+                        let error = write(&distinct, "s3://bucket/out.tif", &options, strips).unwrap_err().to_string();
+                        assert!(
+                            error.starts_with("cannot write to 's3://bucket/out.tif'") && error.contains(".aux.xml"),
+                            "{what}: {error}"
+                        );
+                        for name in ["s3://bucket", "s3://bucket/", "s3://bucket/dir/"] {
+                            let error = write(&ds, name, &options, strips).unwrap_err().to_string();
+                            assert!(error.contains("does not name a file"), "{what} {name}: {error}");
+                        }
+                        let mut abandoned = StripWriter::create(&ds, "s3://bucket/out.tif", &options).unwrap();
+                        abandoned.write(RasterData::U16(vec![1; 70 * 20]), 20).unwrap();
+                        drop(abandoned);
+                        {
+                            let mut b = bucket.lock().unwrap();
+                            assert_eq!(b.requests, [], "{what}");
+                            assert_eq!(b.objects["/bucket/out.tif"], old, "{what}");
+                            b.refused.clear();
+                            b.busy.insert("/bucket/out.tif".into());
+                        }
+                        write(&ds, "s3://bucket/out.tif", &options, strips).unwrap();
+                        assert_ne!(bucket.lock().unwrap().objects["/bucket/out.tif"], old, "{what}");
+                        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "{what}");
+                    }
+                }
+            });
+        });
     }
 }

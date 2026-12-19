@@ -25,11 +25,11 @@ powershell -ExecutionPolicy ByPass -c "irm https://terrio.dev/install.ps1 | iex"
 Set `TERRIO_VERSION` to install another release, and `TERRIO_INSTALL_DIR` to install elsewhere:
 
 ```sh
-curl -LsSf https://terrio.dev/install.sh | TERRIO_VERSION=0.10.0 sh
+curl -LsSf https://terrio.dev/install.sh | TERRIO_VERSION=0.15.0 sh
 ```
 
 ```powershell
-$env:TERRIO_VERSION = "0.10.0"; irm https://terrio.dev/install.ps1 | iex
+$env:TERRIO_VERSION = "0.15.0"; irm https://terrio.dev/install.ps1 | iex
 ```
 
 The Windows installer adds the directory to your `PATH` (`TERRIO_NO_MODIFY_PATH=1` to leave it);
@@ -50,8 +50,8 @@ catch a corrupted download, but are not an independent check of the release.
 
 On Arch Linux and its derivatives, the [AUR](https://aur.archlinux.org/packages/terrio-bin) has
 `terrio-bin` (the release's binary) and `terrio` (built from source); on Fedora,
-[COPR](https://copr.fedorainfracloud.org/coprs/giswqs/terrio/) has `terrio`. Both are updated with
-each release:
+[COPR](https://copr.fedorainfracloud.org/coprs/giswqs/terrio/) has `terrio` (the release's binary).
+Both are updated with each release:
 
 ```sh
 # Arch Linux, with an AUR helper such as yay or paru
@@ -122,7 +122,7 @@ release, which does not allow cross-origin requests):
 ```python
 import micropip
 
-await micropip.install("./terrio-0.10.0-cp310-abi3-pyemscripten_2025_0_wasm32.whl")
+await micropip.install("./terrio-0.15.0-cp310-abi3-pyemscripten_2025_0_wasm32.whl")
 ```
 
 Files are read from and written to Pyodide's in-memory file system, or from bytes

@@ -1,0 +1,528 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
+//! The GeoPackage that `ili2gpkg` writes, made from the INTERLIS models.
+//!
+//! Written to match the output of `ili2gpkg` 5.3.1 with `--nameByTopic --createBasketCol
+//! --createFk --createFkIdx --createEnumTabs --schemaimport`, without translating its code. So far
+//! it writes the system tables and the tables of classes with scalar attributes (text, numbers,
+//! booleans, dates and times), empty; other classes, types and topics are errors. Constraints, and
+//! the definitions the model reader takes as not describing data, have their syntax checked, but
+//! their meaning is not.
+
+mod system;
+mod tables;
+
+use std::collections::HashSet;
+
+use self::system::{ClassTable, Column, ColumnKind, Source};
+use super::ili::{self, Catalog, Class, Origin, Topic, Type};
+use super::interlis;
+use super::interlis_gpkg::InterlisImport;
+use crate::{Error, Result};
+
+/// The names that `ili2gpkg` does not give to a column as they are, in lowercase.
+// shortcut: found by giving ili2gpkg the SQL keywords, so a word outside them may be missing; the
+// naming rules replace this list.
+const RESERVED: &str = "\
+    abort abs absolute access action ada add admin after aggregate all allocate alter always analyse analyze and any are array as \
+    asc asensitive assertion asymmetric at atomic attach audit authorization autoincrement avg before begin between bigint binary \
+    bit blob boolean both breadth by c call called cardinality cascade cascaded case cast catalog catalog_name ceil ceiling char \
+    char_length character character_length character_set_catalog character_set_name character_set_schema check class_origin clob \
+    close cluster coalesce cobol code collate collation collation_catalog collation_name collation_schema collect column \
+    column_name command_function comment commit committed completion compress concurrently condition condition_number conflict \
+    connect connection connection_name constraint constraint_catalog constraint_name constraint_schema constraints constructor \
+    continue convert corr corresponding count covar_pop covar_samp create cross cube cume_dist current current_date \
+    current_default_transform_group current_path current_role current_time current_timestamp current_transform_group_for_type \
+    current_user cursor cursor_name cycle data database date datetime_interval_code datetime_interval_precision day deallocate dec \
+    decimal declare default deferrable deferred delete dense_rank depth deref desc describe descriptor detach deterministic \
+    diagnostics disconnect distinct do domain double drop dynamic dynamic_function each element else elseif end equals escape every \
+    except exception exclude exclusive exec execute exists exit exp explain external extract fail false fetch file filter first \
+    float floor following for foreign fortran found free freeze from full function fusion general generated geometry get glob \
+    global go goto grant group grouping handler having hold host hour identified identity if ignore ilike immediate in increment \
+    index indexed indicator initial initially inner inout input insensitive insert instead int integer intersect intersection \
+    interval into is isnull isolation iterate join key language large last lateral leading leave left length less level like limit \
+    list ln local localtime localtimestamp locator lock long loop lower map match max maxextents member merge message_length \
+    message_octet_length message_text method min minus minute mod mode modifies modify module month more multiset mumps name names \
+    national natural nchar nclob new next no noaudit nocompress none normalize not nothing notnull nowait null nullable nullif \
+    nulls number numeric object octet_length of off offline offset old on online only open option or order ordinality others out \
+    outer output over overlaps overlay pad parameter partial partition pascal path pctfree percent_rank percentile_cont \
+    percentile_disc placing plan pli point position power pragma preceding precision prepare preserve primary prior privileges \
+    procedure public query raise range rank raw read reads real recursive ref references referencing regr_avgx regr_avgy regr_count \
+    regr_intercept regr_r2 regr_slope regr_sxx regr_sxy regr_syy reindex relative release rename repeat repeatable replace resignal \
+    resource restrict result return returned_length returned_octet_length returned_sqlstate returning returns revoke right role \
+    rollback rollup routine row row_count row_number rowid rownum rows savepoint scale schema schema_name scope scroll search \
+    second section select sensitive sequence serializable server_name session session_user set sets share signal similar size \
+    smallint some source space specific specifictype sql sqlexception sqlstate sqlwarning sqrt stacked start state statement static \
+    status stddev_pop stddev_samp structure subclass_origin submultiset substring successful sum symmetric synonym sysdate \
+    system_user table table_name tablesample temp temporary text than then ties time timestamp timezone_hour timezone_minute to \
+    trailing transaction translate translation treat trigger trim true type uescape uid unbounded uncommitted under union unique \
+    unknown unnamed unnest until update upper usage user using vacuum validate value values var_pop var_samp varchar variadic \
+    varying verbose view virtual when whenever where while width_bucket window with within without work write xml year zone";
+
+/// The longest topic name and table name that are not shortened, the latter in the names of keys
+/// and indexes.
+const MAX_TOPIC: usize = 17;
+const MAX_TABLE: usize = 26;
+const MAX_COLUMN: usize = 60;
+
+/// Writes the XTF file at `src` as the GeoPackage `dst` in the layout of `ili2gpkg`, replaced only
+/// on success. `models` are INTERLIS model files (`.ili`) or directories of them. The layout does
+/// not yet hold objects or geometries (`epsg`) and covers only classes with text, numeric, boolean,
+/// date and time attributes: anything else is an error.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn import_interlis_ili2db(src: &str, dst: &str, epsg: Option<u32>, models: &[String]) -> Result<InterlisImport> {
+    use crate::formats::VectorDriver;
+    use std::io::Write;
+
+    crate::formats::check_allowed(src, Some(crate::formats::Kind::Vector))?;
+    check_request(epsg, models.is_empty())?;
+    if crate::stream::same_dataset(src, dst, VectorDriver::GPKG) {
+        return Err(Error::InvalidArgument("the source and the output are the same file".into()));
+    }
+    let files = Catalog::read_files(models, ili::MAX_MODELS_BYTES)?;
+    let (streams, index) = interlis::open_indexed(src)?;
+    let (bytes, report) = schema(&files, &index.models, streams.is_empty())?;
+
+    let target = std::path::Path::new(dst);
+    let existing = std::fs::canonicalize(target).unwrap_or_else(|_| target.into());
+    if crate::drivers::sqlite_edit::has_hot_journal(&existing)? {
+        return Err(Error::Unsupported(format!("'{dst}' has a hot rollback journal; open it with SQLite to recover it first")));
+    }
+    crate::drivers::sqlite_edit::ensure_no_wal(&existing)?;
+    crate::drivers::gtiff_update::replace_file(target, |file| Ok(file.write_all(&bytes)?))?;
+    Ok(report)
+}
+
+/// [`import_interlis_ili2db`] in memory, as [`crate::import_interlis_gpkg_bytes`] takes its input.
+pub fn import_interlis_ili2db_bytes(bytes: &[u8], epsg: Option<u32>, models: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, InterlisImport)> {
+    check_request(epsg, models.is_empty())?;
+    crate::formats::check_allowed_bytes("upload.xtf", bytes, Some(crate::formats::Kind::Vector))?;
+    let (layers, index) = interlis::read_indexed(bytes)?;
+    schema(models, &index.models, layers.is_empty())
+}
+
+fn check_request(epsg: Option<u32>, no_models: bool) -> Result<()> {
+    if no_models {
+        return Err(Error::InvalidArgument("the ili2db layout needs the INTERLIS models".into()));
+    }
+    match epsg {
+        Some(_) => Err(unsupported("an EPSG code, as geometries are not written")),
+        None => Ok(()),
+    }
+}
+
+fn unsupported(what: impl std::fmt::Display) -> Error {
+    Error::Unsupported(format!("ili2db layout: not supported yet: {what}"))
+}
+
+/// The GeoPackage of the tables of the model the file names, and what was written.
+fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result<(Vec<u8>, InterlisImport)> {
+    let catalog = Catalog::from_files(files)?;
+    if !empty {
+        return Err(unsupported("the objects of a file"));
+    }
+    let [name] = header else {
+        return Err(unsupported("a file that does not name exactly one model"));
+    };
+    let found = catalog.models.iter().position(|m| &m.name == name);
+    let at = found.ok_or_else(|| Error::InvalidArgument(format!("the model '{name}' was not given")))?;
+    let model = &catalog.models[at];
+    let Origin { file, models_in_file } = model.origin;
+    // ili2gpkg refuses to compile an annotation it cannot parse, in the model it imports and not in
+    // the other files it is given; the other imports ignore it.
+    if let Some(m) = &model.malformed {
+        return Err(Error::InvalidData(format!("{}: INTERLIS model: {m}", files[file].0)));
+    }
+    if models_in_file != 1 {
+        return Err(unsupported("a model file that holds several models"));
+    }
+    let (path, bytes) = &files[file];
+    // The catalog keeps one of two copies that differ in comments, which the system tables record.
+    let defines = |other: &[u8]| ili::parse(other).is_ok_and(|models| models.iter().any(|m| &m.name == name));
+    if files.iter().any(|(_, other)| other != bytes && defines(other)) {
+        return Err(Error::InvalidData(format!("the model {name} is in two model files that differ")));
+    }
+    // `ili2gpkg` keeps the text of the file, and reads neither other encodings nor a byte order mark.
+    let Some(content) = std::str::from_utf8(bytes).ok().filter(|c| !c.starts_with('\u{feff}')) else {
+        return Err(unsupported("a model file that is not UTF-8 without a byte order mark"));
+    };
+    if model.imports.iter().any(|i| i.model != "INTERLIS") {
+        return Err(unsupported("IMPORTS"));
+    }
+    if !model.domains.is_empty() || !model.classes.is_empty() {
+        return Err(unsupported("domains, classes and structures outside a topic"));
+    }
+    let mut names: HashSet<String> = system::taken_names().collect();
+    let mut tables = Vec::new();
+    for topic in &model.topics {
+        check_topic(topic)?;
+        for class in &topic.classes {
+            let table = class_table(topic, class, &model.name, model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS"))?;
+            // SQLite keeps tables and indexes in one namespace.
+            for name in [table.name.clone(), tables::class_basket_index(&table.name)] {
+                if !names.insert(name.clone()) {
+                    return Err(Error::InvalidArgument(format!("the table or index '{name}' collides with another schema name")));
+                }
+            }
+            tables.push(table);
+        }
+    }
+    if let Some(what) = model.unmapped {
+        return Err(unsupported(what));
+    }
+    let report = InterlisImport { tables: tables.len(), empty_tables: tables.len(), ..Default::default() };
+    let file_name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+    Ok((system::database(&Source { name, file_name, content }, tables)?, report))
+}
+
+fn check_topic(topic: &Topic) -> Result<()> {
+    let what = if topic.is_view_topic {
+        "VIEW TOPIC"
+    } else if topic.is_abstract || topic.extends.is_some() {
+        "topic inheritance"
+    } else if topic.has_oid {
+        "OID AS"
+    } else if !topic.domains.is_empty() {
+        "domains"
+    } else if !topic.associations.is_empty() {
+        "associations"
+    } else {
+        return Ok(());
+    };
+    Err(unsupported(format_args!("{what} (topic {})", topic.name)))
+}
+
+fn class_table(topic: &Topic, class: &Class, model: &str, interlis_unqualified: bool) -> Result<ClassTable> {
+    let of = &class.name;
+    if class.is_structure || class.is_abstract || class.extended || class.extends.is_some() || class.has_oid {
+        return Err(unsupported(format_args!("structures, inheritance and OID AS ({of})")));
+    }
+    let table = format!("{}_{of}", topic.name).to_ascii_lowercase();
+    // `t_ili2db_` names the system tables of ili2gpkg.
+    if ["gpkg_", "gpkgext_", "sqlite_", "rtree_", "t_ili2db_"].iter().any(|p| table.starts_with(p)) {
+        return Err(unsupported(format_args!("the table name '{table}', which is reserved by GeoPackage, SQLite or ili2gpkg")));
+    }
+    if topic.name.len() > MAX_TOPIC || table.len() > MAX_TABLE || !is_plain(&table) {
+        return Err(unsupported(format_args!("the table name '{table}', which would be shortened or changed")));
+    }
+    let mut columns: Vec<Column> = Vec::new();
+    let mut seen: HashSet<String> = ["t_id".into(), "t_basket".into()].into();
+    let mut declarations = String::new();
+    for attribute in &class.attributes {
+        // `ili2gpkg` writes no column for it.
+        if attribute.transient {
+            continue;
+        }
+        let column = attribute.name.to_ascii_lowercase();
+        let taken = !seen.insert(column.clone());
+        let reserved = RESERVED.split_ascii_whitespace().any(|w| w == column);
+        if taken || reserved || column.len() > MAX_COLUMN || !is_plain(&column) {
+            return Err(unsupported(format_args!("the column name '{column}' ({of}), which would be changed")));
+        }
+        let path = format!("{of}.{}", attribute.name);
+        let (sql_type, kind) = match &attribute.ty {
+            _ if attribute.extended || attribute.only_mandatory => {
+                return Err(unsupported(format_args!("an attribute that extends another ({path})")));
+            }
+            Type::String { max, multiline } => {
+                (format!("TEXT{}", max.map(|n| format!("({n})")).unwrap_or_default()), ColumnKind::Text { multiline: *multiline })
+            }
+            // Whole bounds give an integer, as `ili2gpkg` does, however large.
+            Type::Numeric { integer, unit } => {
+                (if *integer { "INTEGER" } else { "DOUBLE" }.into(), ColumnKind::Numeric { unit: unit.clone() })
+            }
+            Type::Boolean => ("BOOLEAN".into(), ColumnKind::Boolean),
+            // Only the types of the predefined model, which `ili2gpkg` maps as the types they are.
+            Type::Named(name) => {
+                match (if interlis_unqualified && !name.contains('.') { format!("INTERLIS.{name}") } else { name.clone() }).as_str() {
+                    "INTERLIS.BOOLEAN" => ("BOOLEAN".into(), ColumnKind::Boolean),
+                    "INTERLIS.XMLDate" => ("DATE".into(), ColumnKind::Date),
+                    "INTERLIS.XMLDateTime" => ("DATETIME".into(), ColumnKind::DateTime),
+                    "INTERLIS.XMLTime" => ("TIME".into(), ColumnKind::Time),
+                    _ => return Err(unsupported(format_args!("an attribute typed by a domain or a structure ({path})"))),
+                }
+            }
+            _ => return Err(unsupported(format_args!("an attribute that is not text, a number, a boolean, a date or a time ({path})"))),
+        };
+        let null = if attribute.mandatory { "NOT NULL" } else { "NULL" };
+        declarations.push_str(&format!("\n  ,{column} {sql_type} {null}"));
+        columns.push(Column { ili: attribute.name.clone(), name: column, kind, display_name: attribute.display_name.clone() });
+    }
+    let sql = format!(
+        "CREATE TABLE {table} (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT {table}_T_basket_fkey \
+         REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED{declarations}\n)"
+    );
+    let ili = format!("{model}.{}.{of}", topic.name);
+    let (description, display_name) = (class.description.clone(), class.display_name.clone());
+    Ok(ClassTable { ili, name: table, sql, description, display_name, columns })
+}
+
+/// Whether a name can be written in a statement as it is.
+fn is_plain(name: &str) -> bool {
+    name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drivers::sqlite::{Db, Value};
+
+    const EMPTY: &str = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><M.T BID="b"/></DATASECTION></TRANSFER>"#;
+
+    fn import(topic: &str) -> Result<(Vec<u8>, InterlisImport)> {
+        let ili = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = {topic} END T; END M.");
+        import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.into_bytes())])
+    }
+
+    #[test]
+    fn ili2db_declares_the_table_of_a_text_class_as_ili2gpkg() {
+        let (bytes, report) = import("CLASS C = Nota : MANDATORY TEXT*20; Largo : TEXT; M : MTEXT*300; END C;").unwrap();
+        assert_eq!(report.tables, 1);
+        // The statements `ili2gpkg` 5.3.1 writes for this class.
+        let table = "CREATE TABLE t_c (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT \
+                     t_c_T_basket_fkey REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED\n  ,nota TEXT(20) NOT NULL\n  \
+                     ,largo TEXT NULL\n  ,m TEXT(300) NULL\n)";
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        let sql = |name: &str| schema.iter().find(|(_, n, ..)| n == name).map(|r| r.4.clone()).unwrap();
+        assert_eq!(sql("t_c"), table);
+        assert_eq!(sql("t_c_t_basket_idx"), "CREATE INDEX t_c_t_basket_idx ON t_c ( t_basket )");
+    }
+
+    #[test]
+    fn ili2db_reads_the_predefined_types_unqualified_when_the_model_imports_them_so() {
+        let write = |imports: &str, ty: &str| {
+            let ili = format!(
+                "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = {imports} TOPIC T = CLASS C = x1 : {ty}; END C; END T; END M."
+            );
+            import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.into_bytes())]).map(|(bytes, _)| bytes)
+        };
+        for (ty, sql) in [("XMLDate", "x1 DATE NULL"), ("XMLDateTime", "x1 DATETIME NULL"), ("XMLTime", "x1 TIME NULL")] {
+            let bytes = write("IMPORTS UNQUALIFIED INTERLIS;", ty).unwrap();
+            let schema = Db::new(bytes).unwrap().schema().unwrap();
+            let table = schema.iter().find(|(_, n, ..)| n == "t_c").map(|r| r.4.clone()).unwrap();
+            assert!(table.ends_with(&format!(",{sql}\n)")), "{ty}: {table}");
+        }
+        // Without the import the name is not the predefined type, and it is refused.
+        assert!(write("", "XMLDate").is_err());
+    }
+
+    #[test]
+    fn ili2db_writes_one_boolean_table_for_every_boolean() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = \
+            TOPIC T = CLASS C = x1 : BOOLEAN; x2 : BOOLEAN; END C; CLASS D = x3 : BOOLEAN; END D; END T; \
+            TOPIC U = CLASS E = x4 : INTERLIS.BOOLEAN; END E; END U; END M.";
+        let (bytes, _) = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.as_bytes().to_vec())]).unwrap();
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        assert_eq!(schema.iter().filter(|(_, n, ..)| n == "aboolean").count(), 1);
+        let of = |table: &str, row: &Vec<Value>| row[0] == Value::Text(table.into());
+        assert_eq!(rows(&bytes, "gpkg_contents").iter().filter(|r| of("aboolean", r)).count(), 1);
+        assert_eq!(rows(&bytes, "T_ILI2DB_CLASSNAME").iter().filter(|r| of("INTERLIS.BOOLEAN", r)).count(), 1);
+        assert_eq!(rows(&bytes, "T_ILI2DB_TABLE_PROP").iter().filter(|r| of("aboolean", r)).count(), 1);
+        assert_eq!(rows(&bytes, "aboolean").len(), 2);
+    }
+
+    #[test]
+    fn ili2db_declares_scalar_attributes_as_ili2gpkg() {
+        // The model and the statements are those that `ili2gpkg` 5.3.1 reads and writes.
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = UNIT Me [mt] = (INTERLIS.m); TOPIC T = \
+            CLASS C = A : 0 .. 100; B : MANDATORY -5 .. 5; D : 0.00 .. 100.50; E : 0 .. 99999999999999999999; \
+            F : 0.0 .. 5000.0 [INTERLIS.m]; G : 0.0 .. 9.0 [mt]; H : BOOLEAN; I : MANDATORY INTERLIS.BOOLEAN; \
+            J : INTERLIS.XMLDate; K : FORMAT INTERLIS.XMLDateTime \"2000-1-1T00:00:00.000\" .. \"2100-12-31T23:59:59.999\"; \
+            L : MANDATORY INTERLIS.XMLTime; END C; END T; END M.";
+        let (bytes, _) = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.as_bytes().to_vec())]).unwrap();
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        let sql = |name: &str| schema.iter().find(|(_, n, ..)| n == name).map(|r| r.4.clone()).unwrap();
+        let columns = "\n  ,a INTEGER NULL\n  ,b INTEGER NOT NULL\n  ,d DOUBLE NULL\n  ,e INTEGER NULL\n  ,f DOUBLE NULL\n  ,g DOUBLE NULL\n  \
+                       ,h BOOLEAN NULL\n  ,i BOOLEAN NOT NULL\n  ,j DATE NULL\n  ,k DATETIME NULL\n  ,l TIME NOT NULL\n)";
+        assert!(sql("t_c").ends_with(columns), "{}", sql("t_c"));
+        assert_eq!(
+            sql("aboolean"),
+            "CREATE TABLE aboolean (\n  itfCode INTEGER NOT NULL PRIMARY KEY\n  ,iliCode TEXT(1024) NOT NULL\n  ,seq INTEGER NULL\n  \
+             ,inactive BOOLEAN NOT NULL\n  ,dispName TEXT(250) NOT NULL\n  ,description TEXT NULL\n)"
+        );
+        let values = rows(&bytes, "aboolean");
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[1][1..], [Value::Text("true".into()), Value::Int(1), Value::Int(0), Value::Text("true".into()), Value::Null]);
+        let names: Vec<_> = schema.iter().map(|r| r.1.as_str()).collect();
+        let at = |n: &str| names.iter().position(|x| *x == n).unwrap();
+        assert!(at("T_ILI2DB_MODEL") < at("aboolean") && at("aboolean") < at("T_ILI2DB_CLASSNAME"), "{names:?}");
+        let tag = |t: &str| format!("ch.ehi.ili2db.{t}");
+        let props = rows(&bytes, "T_ILI2DB_COLUMN_PROP");
+        for (column, tag_name, setting) in [
+            ("a", "typeKind", "NUMERIC"),
+            ("f", "unit", "m"),
+            ("g", "unit", "mt"),
+            ("h", "typeKind", "BOOLEAN"),
+            ("j", "typeKind", "DATE"),
+            ("k", "typeKind", "DATETIME"),
+            ("l", "typeKind", "TIMEOFDAY"),
+        ] {
+            assert!(props.contains(&texts(&["t_c", "", column, &tag(tag_name), setting])), "{column} {tag_name}: {props:?}");
+        }
+        for column in ["h", "i"] {
+            assert!(props.contains(&texts(&["t_c", "t_c", column, &tag("enumDomain"), "INTERLIS.BOOLEAN"])), "{column}: {props:?}");
+        }
+        assert!(rows(&bytes, "T_ILI2DB_CLASSNAME").contains(&texts(&["INTERLIS.BOOLEAN", "aboolean"])));
+        assert!(rows(&bytes, "T_ILI2DB_TABLE_PROP").contains(&texts(&["aboolean", &tag("tableKind"), "ENUM"])));
+        assert_eq!(rows(&bytes, "gpkg_contents").len(), 13);
+        // Without a boolean there is no table of its values.
+        let (plain, _) = import("CLASS C = A : 0 .. 100; END C;").unwrap();
+        assert!(Db::new(plain).unwrap().schema().unwrap().iter().all(|r| r.1 != "aboolean"));
+    }
+
+    fn rows(bytes: &[u8], name: &str) -> Vec<Vec<Value>> {
+        Db::new(bytes.to_vec()).unwrap().table(name).unwrap().rows
+    }
+
+    fn texts(row: &[&str]) -> Vec<Value> {
+        row.iter().map(|&v| if v.is_empty() { Value::Null } else { Value::Text(v.into()) }).collect()
+    }
+
+    #[test]
+    fn ili2db_refuses_an_annotation_that_ili2gpkg_cannot_parse_and_the_plain_import_does_not() {
+        let ili = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  !!@ flag\n  CLASS C =\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n";
+        let files = [("m.ili".to_string(), ili.as_bytes().to_vec())];
+        assert!(Catalog::from_files(&files).is_ok());
+        // A malformed annotation in a model that is not the one imported is not read.
+        let clean = ili.replace("  !!@ flag\n", "");
+        let other = ili.replace("MODEL M ", "MODEL Z ").replace("END M.", "END Z.");
+        let both = [("m.ili".to_string(), clean.into_bytes()), ("z.ili".to_string(), other.into_bytes())];
+        assert!(import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &both).is_ok());
+        let err = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &files).unwrap_err().to_string();
+        assert!(err.contains("m.ili: INTERLIS model: line 5: failed to parse Metavalue") && !err.contains("flag"), "{err}");
+    }
+
+    #[test]
+    fn ili2db_an_empty_display_name_after_a_name_clears_it() {
+        let ili = "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n TOPIC T =\n  !!@ ili2db.dispName=Caja\n  !!@ ili2db.dispName=\"\"\n  CLASS C =\n   x : TEXT*5;\n  END C;\n END T;\nEND M.\n";
+        let (bytes, _) = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.into())]).unwrap();
+        let tags: Vec<_> = rows(&bytes, "T_ILI2DB_TABLE_PROP");
+        assert_eq!(tags, [texts(&["t_c", "ch.ehi.ili2db.tableKind", "CLASS"])]);
+    }
+
+    #[test]
+    fn ili2db_writes_the_system_tables_of_ili2gpkg() {
+        let ili = "INTERLIS 2.3;\r\nMODEL M (en) AT \"u\" VERSION \"1\" =\r\n TOPIC T =\r\n  /** Primera\r\n   *  segunda\r\n   */\r\n  \
+                   !!@ ili2db.dispName=\"Caja; grande\"\r\n  CLASS C =\r\n   !!@ otro=b; ili2db.dispName = Nota\r\n   Nota : MTEXT*5;\r\n   \
+                   t (TRANSIENT) : TEXT := Nota;\r\n  END C;\r\n END T;\r\nEND M.\r\n";
+        let (bytes, report) = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("dir/m.ili".into(), ili.into())]).unwrap();
+        assert_eq!((report.tables, report.empty_tables), (1, 1));
+        // `GP10` and no user version, as `ili2gpkg` leaves them.
+        assert_eq!((&bytes[60..64], &bytes[68..72]), (&[0, 0, 0, 0][..], &b"GP10"[..]));
+        let tag = |t: &str| format!("ch.ehi.ili2db.{t}");
+        assert_eq!(rows(&bytes, "T_ILI2DB_CLASSNAME"), [texts(&["M.T.C", "t_c"])]);
+        assert_eq!(rows(&bytes, "T_ILI2DB_ATTRNAME"), [texts(&["M.T.C.Nota", "nota", "t_c", ""])]);
+        assert_eq!(rows(&bytes, "T_ILI2DB_INHERITANCE"), [texts(&["M.T.C", ""])]);
+        assert_eq!(rows(&bytes, "T_ILI2DB_TRAFO"), [texts(&["M.T.C", &tag("inheritance"), "newClass"])]);
+        let columns: Vec<_> = [("textKind", "MTEXT"), ("typeKind", "MTEXT"), ("dispName", "Nota")]
+            .map(|(t, v)| texts(&["t_c", "", "nota", &tag(t), v]))
+            .to_vec();
+        assert_eq!(rows(&bytes, "T_ILI2DB_COLUMN_PROP"), columns);
+        let tables = [texts(&["t_c", &tag("tableKind"), "CLASS"]), texts(&["t_c", &tag("dispName"), "Caja; grande"])];
+        assert_eq!(rows(&bytes, "T_ILI2DB_TABLE_PROP"), tables);
+        let model = rows(&bytes, "T_ILI2DB_MODEL");
+        assert_eq!(model[0][..4], texts(&["m.ili", "2.3", "M", ili]));
+        let settings = rows(&bytes, "T_ILI2DB_SETTINGS");
+        assert_eq!(settings.len(), 19);
+        let sender = texts(&[&tag("sender"), concat!("terrio-", env!("CARGO_PKG_VERSION"))]);
+        assert!(settings.contains(&sender), "{settings:?}");
+        assert_eq!(rows(&bytes, "gpkg_contents")[0][..4], texts(&["t_c", "attributes", "t_c", "Primera\nsegunda"]));
+        assert_eq!(rows(&bytes, "gpkg_contents").len(), 12);
+        assert_eq!(rows(&bytes, "gpkg_spatial_ref_sys").len(), 9);
+        // The empty text, not NULL, in `column_name`, as `ili2gpkg` 5.3.1 writes it.
+        let extensions = rows(&bytes, "gpkg_extensions");
+        assert_eq!(extensions.len(), 2);
+        assert!(extensions.iter().all(|row| row[1] == Value::Text("".into())), "{extensions:?}");
+    }
+
+    #[test]
+    fn ili2db_refuses_model_files_it_cannot_keep() {
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = END C; END T; END M.";
+        let two = format!("{ili} MODEL N (en) AT \"u\" VERSION \"1\" = END N.");
+        let latin1: Vec<u8> = [ili.as_bytes(), b" !! a\xf1o"].concat();
+        for (bytes, why) in
+            [(two.into_bytes(), "several models"), (format!("\u{feff}{ili}").into_bytes(), "byte order mark"), (latin1, "not UTF-8")]
+        {
+            let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), bytes)]).err().unwrap();
+            assert!(e.to_string().contains(why), "{e}");
+        }
+        // These reach the system tables of `ili2gpkg`.
+        for topic in ["CLASS C = x : TEXT; END C; VIEW V PROJECTION OF C; = ALL OF C; END V;", "SIGN BASKET B ~ M.T OBJECTS OF C: a;"] {
+            let e = import(topic).err().unwrap().to_string();
+            assert!(e.contains("not supported yet"), "{topic}: {e}");
+        }
+        // The text of the file is stored, so a second copy has to be the same file.
+        let read = |second: String| {
+            let files = [("a.ili".into(), ili.into()), ("b.ili".into(), second.into_bytes())];
+            import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &files)
+        };
+        assert!(read(ili.to_string()).is_ok());
+        let e = read(ili.replace("CLASS C", "/** Other */ CLASS C")).err().unwrap();
+        assert!(e.to_string().contains("two model files"), "{e}");
+    }
+
+    #[test]
+    fn ili2db_refuses_what_it_does_not_write() {
+        for topic in [
+            "CLASS C = Name : TEXT; END C;",
+            "CLASS C = C : TEXT; END C;",
+            "CLASS C (ABSTRACT) = x : TEXT; END C;",
+            "BASKET OID AS INTERLIS.UUIDOID; CLASS C = x : TEXT; END C;",
+            "STRUCTURE S = x : TEXT; END S;",
+            "DOMAIN D = TEXT*5;",
+            "OID AS INTERLIS.UUIDOID; CLASS C = x : TEXT; END C;",
+            "CLASS AVeryLongClassNameThatIsShortened = END AVeryLongClassNameThatIsShortened;",
+        ] {
+            let e = import(topic).err().unwrap().to_string();
+            assert!(e.contains("not supported yet"), "{topic}: {e}");
+        }
+        for (attribute, why) in [
+            ("x (EXTENDED) : TEXT", "extends another"),
+            ("x : INTERLIS.GregorianYear", "domain or a structure"),
+            ("x : (a, b)", "not text, a number"),
+        ] {
+            let e = import(&format!("CLASS C = {attribute}; END C;")).err().unwrap().to_string();
+            assert!(e.contains(why), "{attribute}: {e}");
+        }
+        // `ili2gpkg` declares the same tables with or without these.
+        let layout = |bytes: Vec<u8>| {
+            let columns = ["T_ILI2DB_ATTRNAME", "T_ILI2DB_COLUMN_PROP", "T_ILI2DB_TABLE_PROP"].map(|t| rows(&bytes, t));
+            let schema = Db::new(bytes).unwrap().schema().unwrap();
+            (schema.into_iter().map(|r| (r.1, r.4)).collect::<Vec<_>>(), columns)
+        };
+        let plain = layout(import("CLASS C = x : TEXT; END C;").unwrap().0);
+        for topic in [
+            "CLASS C = NO OID; x : TEXT; END C;",
+            "CLASS C = x : TEXT; MANDATORY CONSTRAINT DEFINED(x); CONSTRAINT >= 90% DEFINED(x); END C;",
+            "CLASS C = x : TEXT; UNIQUE x; SET CONSTRAINT INTERLIS.objectCount(ALL) >= 0; END C;",
+            "CLASS C = x : TEXT; EXISTENCE CONSTRAINT x REQUIRED IN M.T.C : x; END C;",
+            "CLASS C = x : TEXT; END C; CONSTRAINTS OF C = MANDATORY CONSTRAINT DEFINED(x); END;",
+        ] {
+            assert_eq!(layout(import(topic).unwrap().0), plain, "{topic}");
+        }
+        // A `TRANSIENT` attribute has no column.
+        let (bytes, _) = import("CLASS C = x : TEXT; t (TRANSIENT) : TEXT := x; END C;").unwrap();
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        let table = schema.iter().find(|(_, n, ..)| n == "t_c").map(|r| r.4.clone()).unwrap();
+        assert!(table.ends_with("\n  ,x TEXT NULL\n)"), "{table}");
+        // Reserved GeoPackage metadata table name.
+        let reserved_gpkg =
+            b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC Gpkg = CLASS Contents = END Contents; END Gpkg; END M.";
+        let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), reserved_gpkg.to_vec())]).err().unwrap();
+        assert!(e.to_string().contains("reserved"), "{e}");
+        let system = import("CLASS ILI2DB_BASKET = END ILI2DB_BASKET;").err().unwrap().to_string();
+        assert!(system.contains("reserved"), "{system}");
+        // VIEW TOPIC is rejected rather than silently dropping views.
+        let view_topic = b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = x : TEXT; END C; END T; VIEW TOPIC Vt = VIEW V PROJECTION OF T.C; = ALL OF C; END V; END Vt; END M.";
+        let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), view_topic.to_vec())]).err().unwrap();
+        assert!(e.to_string().contains("VIEW TOPIC"), "{e}");
+        // Index name colliding with another class's table name.
+        let index_collision = import("CLASS C = END C; CLASS C_t_basket_idx = END C_t_basket_idx;").err().unwrap();
+        assert!(index_collision.to_string().contains("collides"), "{index_collision}");
+        let ili = b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = END C; END T; END M.";
+        let with_object = EMPTY.replace(r#"<M.T BID="b"/>"#, r#"<M.T BID="b"><M.T.C TID="1"/></M.T>"#);
+        let e = import_interlis_ili2db_bytes(with_object.as_bytes(), None, &[("m.ili".into(), ili.to_vec())]).err().unwrap();
+        assert!(e.to_string().contains("objects"), "{e}");
+    }
+}

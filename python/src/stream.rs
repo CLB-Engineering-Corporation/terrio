@@ -66,7 +66,31 @@ fn open_reader(
     columns: Option<&[String]>,
     batch_size: usize,
 ) -> terrio::Result<FeatureReader> {
-    let reader = pick(terrio::stream::open_layers(path, options, batch_size)?, layer)?;
+    // A local OpenStreetMap PBF file opens only the layer named, which it decodes alone, and
+    // refuses a name not among its layers before reading it. Its layer names are lowercase: a name
+    // in another case is tried in lowercase, as `pick` matches names, and a name matching neither
+    // gets the selection's error, which `pick` gives too. Other sources open every layer.
+    let osm = terrio::vfs::Location::parse(path).is_local()
+        && std::path::Path::new(path).is_file()
+        && path.to_ascii_lowercase().ends_with(".osm.pbf");
+    let readers = match layer.filter(|_| osm) {
+        Some(name) => {
+            let open = |name: &str| {
+                let only = VectorOpenOptions { layers: vec![name.to_string()], ..options.clone() };
+                terrio::stream::open_layers(path, &only, batch_size)
+            };
+            let lower = name.to_ascii_lowercase();
+            match open(name) {
+                Err(refused @ terrio::Error::InvalidArgument(_)) if lower != name => match open(&lower) {
+                    Err(terrio::Error::InvalidArgument(_)) => return Err(refused),
+                    readers => readers?,
+                },
+                readers => readers?,
+            }
+        }
+        None => terrio::stream::open_layers(path, options, batch_size)?,
+    };
+    let reader = pick(readers, layer)?;
     match columns {
         Some(columns) => reader.select_fields(columns, batch_size),
         None => Ok(reader),
@@ -90,9 +114,9 @@ fn pick(readers: Vec<FeatureReader>, layer: Option<&str>) -> terrio::Result<Feat
 /// Opens a vector layer as a stream of features.
 ///
 /// GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSON text sequences
-/// (`.geojsonl`) and CSV files are read a chunk at a time, in bounded memory (GeoJSON and CSV
-/// files are read twice: first to infer the fields, as GDAL does); other formats are read whole
-/// and handed out in chunks.
+/// (`.geojsonl`), CSV and GML files are read a chunk at a time, in bounded memory (GeoJSON, CSV
+/// and GML files are read twice: first to infer the fields, as GDAL does); other formats are
+/// read whole and handed out in chunks.
 /// A GeoParquet bbox filter is opened when features are first read, so read errors can surface
 /// from iteration or `read_all()` instead of this call. A failed open can be retried.
 ///
@@ -106,16 +130,18 @@ fn pick(readers: Vec<FeatureReader>, layer: Option<&str>) -> terrio::Result<Feat
 ///         boxes in a FlatGeobuf file (other formats are not filtered).
 ///     columns: Only these fields, by name (the geometry is always read). A struct column of a
 ///         GeoParquet file is named as a whole: its members, `name.member` in the chunks.
+///     options: Driver open options by their GDAL names, as for `open_vector` (for example
+///         `{"ENCODING": "UTF-8"}` for Shapefiles).
 ///
 /// Returns:
 ///     FeatureStream: The stream.
 ///
 /// Raises:
-///     InvalidArgumentError: If the dataset has no such layer.
+///     InvalidArgumentError: If the dataset has no such layer, or an open option is unknown or invalid.
 ///     TerrioIOError: If opening the dataset fails. Deferred GeoParquet reads can raise this
 ///         when iteration or `read_all()` first opens the filtered reader.
 #[pyfunction]
-#[pyo3(signature = (path, layer=None, *, batch_size=65536, bbox=None, columns=None))]
+#[pyo3(signature = (path, layer=None, *, batch_size=65536, bbox=None, columns=None, options=None))]
 fn open_stream(
     py: Python<'_>,
     path: &str,
@@ -123,11 +149,14 @@ fn open_stream(
     batch_size: usize,
     bbox: Option<(f64, f64, f64, f64)>,
     columns: Option<Vec<String>>,
+    options: Option<std::collections::BTreeMap<String, String>>,
 ) -> PyResult<PyFeatureStream> {
     if batch_size == 0 {
         return Err(invalid("batch_size must be positive"));
     }
-    let options = VectorOpenOptions { spatial_filter: bbox, ..Default::default() };
+    let mut open = VectorOpenOptions { spatial_filter: bbox, ..Default::default() };
+    crate::ops::set_open_options(&mut open, options)?;
+    let options = open;
     // A GeoParquet file's bbox filter reads its geometries when the reader opens: here only the
     // layer is needed, from a reader without the filter.
     let location = terrio::vfs::Location::parse(path);
@@ -135,7 +164,7 @@ fn open_stream(
         || matches!(location, terrio::vfs::Location::Url(_) | terrio::vfs::Location::S3 { .. });
     // Whole-read fallbacks, including archives, must retain their filtered features.
     let deferred = bbox.is_some() && is_geoparquet(path) && native;
-    let probe = if deferred { VectorOpenOptions::default() } else { options.clone() };
+    let probe = if deferred { VectorOpenOptions { spatial_filter: None, ..options.clone() } } else { options.clone() };
     let reader = crate::with_warnings(py, || open_reader(path, &probe, layer, columns.as_deref(), batch_size))?;
     let layer = reader.layer().clone();
     let reader = Mutex::new((!deferred).then_some(reader));
@@ -220,7 +249,8 @@ impl PyFeatureStream {
     /// tagged as GeoArrow extension types with their CRS, and the bounding-box covering column is
     /// left out. Its row groups are decoded in parallel, a window at a time; a URL is read by
     /// range requests. Other formats give the schema `Layer.to_arrow()` gives; a layer with date
-    /// fields is read twice, once to choose their Arrow types.
+    /// fields is read twice, once to choose their Arrow types (a remote FlatGeobuf file without a
+    /// bbox is downloaded once).
     ///
     /// Args:
     ///     requested_schema: A schema capsule the consumer would like. Ignored.
@@ -266,15 +296,8 @@ impl PyFeatureStream {
         let stream = py
             .detach_result(|| -> terrio::Result<ArrowStream> {
                 let profile = if terrio::arrow::ArrowEncoder::needs_profile(reader.layer(), &arrow) {
-                    let mut first = pick(terrio::stream::open_layers(&path, &options, arrow.batch_size)?, Some(&name))?;
-                    if let Some(columns) = &columns {
-                        first = first.select_fields(columns, arrow.batch_size)?;
-                    }
-                    let mut p = terrio::stream::LayerProfile::new(first.layer());
-                    while let Some(c) = first.read_chunk(arrow.batch_size)? {
-                        p.add(&c.features);
-                    }
-                    Some(p)
+                    let batch = arrow.batch_size;
+                    Some(reader.profile(batch, || open_reader(&path, &options, Some(&name), columns.as_deref(), batch))?)
                 } else {
                     None
                 };

@@ -43,6 +43,7 @@ mod ply;
 mod read;
 mod values;
 pub mod vector;
+mod vpc;
 pub mod waveform;
 mod write;
 
@@ -53,6 +54,7 @@ pub use ept_append::{EptAppender, append_points};
 pub use las::{ExtraBytes, LasHeader, Vlr, standard_value_type};
 pub use read::{DEFAULT_CHUNK_POINTS, PointChunks, PointCloudReader, open_points, open_points_bytes, open_points_sparse};
 pub use values::{Dimension, ValueType, Values};
+pub use vpc::build_vpc;
 pub use waveform::{WavePacketDescriptor, Waveform};
 pub use write::{PlyEncoding, PointFormat, PointWriteOptions, PointWriter, from_dimensions, write_points, write_points_bytes};
 
@@ -521,8 +523,9 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         if format == Some(PointFormat::Ept) {
             return append_points(dst, &[src], options);
         }
+        let shown = crate::vfs::shown_local_path(dst);
         return Err(crate::Error::InvalidArgument(format!(
-            "cannot append to '{dst}': points are appended to EPT datasets only (an ept.json or ept:// output)"
+            "cannot append to '{shown}': points are appended to EPT datasets only (an ept.json or ept:// output)"
         )));
     }
     match format {
@@ -531,8 +534,9 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         Some(_) => return convert_streaming(src, dst, options),
         None => {
             if crate::formats::VectorDriver::for_extension(dst).is_none() {
+                let shown = crate::vfs::shown_local_path(dst);
                 return Err(crate::Error::InvalidArgument(format!(
-                    "cannot tell the output format of '{dst}': use .las, .laz, .copc.laz, .ply, .e57, ept.json or a vector format"
+                    "cannot tell the output format of '{shown}': use .las, .laz, .copc.laz, .ply, .e57, ept.json or a vector format"
                 )));
             }
         }

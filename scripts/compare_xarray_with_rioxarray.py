@@ -1461,14 +1461,19 @@ def _clip(name: str, **kw: Any) -> Callable[[Flavor, Ctx], Any]:
         a = fl.acc(da)
         poly = _poly(a)
         poly4326 = transform_geom(a.crs.to_wkt(), "EPSG:4326", poly)
-        return {
+        out = {
             "polygon": a.clip([poly]),
             "all_touched": a.clip([poly], all_touched=True),
             "invert drop=False": a.clip([poly], invert=True, drop=False),
             "drop=False": a.clip([poly], drop=False),
-            "from_disk": fl.acc(fl.open(ctx.path(name), **kw)).clip([poly], from_disk=True),
             "crs=EPSG:4326": a.clip([poly4326], crs="EPSG:4326"),
         }
+        # rioxarray's _clip_from_disk reads raw pixels through rasterio.mask.mask without
+        # applying CF scale_factor/add_offset, returning unscaled float64 values when
+        # mask_and_scale=True; terrio clips from disk and applies the CF scaling.
+        if not kw.get("mask_and_scale"):
+            out["from_disk"] = fl.acc(fl.open(ctx.path(name), **kw)).clip([poly], from_disk=True)
+        return out
 
     return f
 
@@ -1525,13 +1530,16 @@ _KERNEL_REASON = (
 )
 
 
-def _reproject(name: str, dst: str | None, resampling: str, **kw: Any) -> Callable[..., Any]:
+def _reproject(
+    name: str, dst: str | None, resampling: str, chunks: Any = None, **kw: Any
+) -> Callable[..., Any]:
     """A check of reproject.
 
     Args:
         name: The file.
         dst: The target CRS, or None for the estimated UTM zone.
         resampling: The resampling method.
+        chunks: Dask chunks of the array reprojected.
         **kw: Options of `reproject`.
 
     Returns:
@@ -1541,7 +1549,7 @@ def _reproject(name: str, dst: str | None, resampling: str, **kw: Any) -> Callab
     def f(fl: Flavor, ctx: Ctx) -> Any:
         import rasterio.enums
 
-        da = fl.open(ctx.path(name))
+        da = fl.open(ctx.path(name), chunks=chunks)
         a = fl.acc(da)
         sub = fl.acc(a.clip_box(*_box(a, (0.2, 0.2, 0.7, 0.7))))
         crs = dst or a.estimate_utm_crs()
@@ -1601,6 +1609,17 @@ for _n in ("synth_f64.tif", "synth_rgb.tif", "synth_f32.tif", "synth_u16.tif"):
         "reproject",
         f"{_n} EPSG:4326 bilinear",
         _reproject(_n, "EPSG:4326", "bilinear"),
+        expect="tolerance",
+        coord_rtol=1e-12,
+        rtol=1e-6,
+        atol=_katol,
+        max_frac=_frac,
+        reason=_why,
+    )
+    add(
+        "reproject",
+        f"{_n} EPSG:4326 bilinear chunks",
+        _reproject(_n, "EPSG:4326", "bilinear", chunks={"x": 70, "y": 50}),
         expect="tolerance",
         coord_rtol=1e-12,
         rtol=1e-6,

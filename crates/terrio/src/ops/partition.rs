@@ -12,8 +12,8 @@
 //! estimated file size.
 
 use crate::formats::VectorDriver;
+use crate::vector::{FieldType, FieldValue, Geometry, Layer};
 use crate::{Error, Result};
-use wbvector::{FieldType, FieldValue, Geometry, Layer};
 
 /// The value Hive partitioning gives null values.
 pub const NULL_MARKER: &str = "__HIVE_DEFAULT_PARTITION__";
@@ -137,12 +137,18 @@ pub fn driver_extension(d: VectorDriver) -> &'static str {
 
 /// The size of a geometry's WKB encoding.
 fn wkb_size(g: &Geometry) -> u64 {
+    use crate::vector::{Curve, CurveSegment, Surface};
     let (z, m) = crate::vector::geometry_dims(g);
     let coord = 16 + 8 * (u64::from(z) + u64::from(m));
     let ring = |n: usize| 4 + n as u64 * coord;
+    let seg_size = |s: &CurveSegment| 9 + s.coords().len() as u64 * coord;
+    let curve_size = |c: &Curve| match c {
+        Curve::LineString(cs) | Curve::CircularString(cs) => 9 + cs.len() as u64 * coord,
+        Curve::CompoundCurve(segs) => 9 + segs.iter().map(seg_size).sum::<u64>(),
+    };
     match g {
         Geometry::Point(_) => 5 + coord,
-        Geometry::LineString(cs) => 9 + cs.len() as u64 * coord,
+        Geometry::LineString(cs) | Geometry::CircularString(cs) => 9 + cs.len() as u64 * coord,
         Geometry::MultiPoint(cs) => 9 + cs.len() as u64 * (5 + coord),
         Geometry::Polygon { exterior, interiors } => 9 + ring(exterior.0.len()) + interiors.iter().map(|r| ring(r.0.len())).sum::<u64>(),
         Geometry::MultiLineString(ls) => 9 + ls.iter().map(|l| 9 + l.len() as u64 * coord).sum::<u64>(),
@@ -150,12 +156,28 @@ fn wkb_size(g: &Geometry) -> u64 {
             9 + ps.iter().map(|(e, h)| 9 + ring(e.0.len()) + h.iter().map(|r| ring(r.0.len())).sum::<u64>()).sum::<u64>()
         }
         Geometry::GeometryCollection(gs) => 9 + gs.iter().map(wkb_size).sum::<u64>(),
+        Geometry::CompoundCurve(segs) => 9 + segs.iter().map(seg_size).sum::<u64>(),
+        Geometry::CurvePolygon { exterior, interiors } => 9 + curve_size(exterior) + interiors.iter().map(curve_size).sum::<u64>(),
+        Geometry::MultiCurve(cs) => 9 + cs.iter().map(curve_size).sum::<u64>(),
+        Geometry::MultiSurface(ss) => {
+            9 + ss
+                .iter()
+                .map(|s| match s {
+                    Surface::Polygon { exterior, interiors } => {
+                        9 + ring(exterior.0.len()) + interiors.iter().map(|r| ring(r.0.len())).sum::<u64>()
+                    }
+                    Surface::CurvePolygon { exterior, interiors } => {
+                        9 + curve_size(exterior) + interiors.iter().map(curve_size).sum::<u64>()
+                    }
+                })
+                .sum::<u64>()
+        }
     }
 }
 
 /// GDAL's estimate of the bytes a feature adds to a file (binary formats store numbers in their
 /// size, text formats in their decimal length).
-fn feature_size(layer: &Layer, f: &wbvector::Feature, omitted: &[bool], wide: &[bool], binary: bool) -> u64 {
+fn feature_size(layer: &Layer, f: &crate::vector::Feature, omitted: &[bool], wide: &[bool], binary: bool) -> u64 {
     let fields = layer.schema.fields();
     let mut n = 16 + 4 * fields.len() as u64;
     for (i, def) in fields.iter().enumerate() {
@@ -409,6 +431,7 @@ pub fn partition_to_dir(
     mode: PartitionWriteMode,
 ) -> Result<Vec<String>> {
     use std::path::Path;
+    crate::dataset::ensure_local_output(dir)?;
     let driver = options.driver.ok_or_else(|| Error::InvalidArgument("partitioning needs an output format".into()))?;
     driver.ensure_built()?;
     if !driver.info().write {
@@ -521,8 +544,11 @@ fn looks_partitioned(root: &std::path::Path, scheme: PartitionScheme, driver: Ve
                     return Ok(false);
                 }
             } else if kind.is_file() && (scheme == PartitionScheme::Flat || depth >= 1) {
-                let path = entry.path();
-                let accepted = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                // An append that was killed leaves the lock file of a part: accepted as that part is.
+                let part = name.strip_suffix(crate::update_lock::SUFFIX).and_then(|n| n.strip_prefix('.')).unwrap_or(&name);
+                let accepted = std::path::Path::new(part).extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
                     ext.eq_ignore_ascii_case(driver_extension(driver))
                         || (driver == VectorDriver::Shapefile
                             && ["shp", "shx", "dbf", "prj", "cpg"].iter().any(|e| ext.eq_ignore_ascii_case(e)))
@@ -542,7 +568,7 @@ fn looks_partitioned(root: &std::path::Path, scheme: PartitionScheme, driver: Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Feature, FieldDef};
+    use crate::vector::{Feature, FieldDef};
 
     fn layer() -> Layer {
         let mut l = Layer::new("my layer").with_epsg(4326);
@@ -618,11 +644,11 @@ mod tests {
     #[test]
     fn partitions_by_geometry_type() {
         let mut l = layer();
-        l.features[1].geometry = Some(Geometry::LineString(vec![wbvector::Coord::xy(0.0, 0.0), wbvector::Coord::xy(1.0, 1.0)]));
+        l.features[1].geometry = Some(Geometry::LineString(vec![crate::vector::Coord::xy(0.0, 0.0), crate::vector::Coord::xy(1.0, 1.0)]));
         let o = PartitionOptions { fields: vec!["OGR_GEOMETRY".into()], ..Default::default() };
         let parts = partition(&[l], &o, VectorDriver::GPKG).unwrap();
         assert_eq!(parts[1].path, "my%20layer/OGR_GEOMETRY=LINESTRING/part_0000000001.gpkg");
-        assert_eq!(parts[1].layer.geom_type, Some(wbvector::GeometryType::LineString));
+        assert_eq!(parts[1].layer.geom_type, Some(crate::vector::GeometryType::LineString));
     }
     #[test]
     fn dot_layer_names_stay_in_output_root() {
@@ -655,8 +681,20 @@ mod tests {
         let root = tmp.path().join("parts");
         let options = PartitionOptions { feature_limit: Some(1), ..Default::default() };
         let write = crate::VectorWriteOptions { driver: Some(VectorDriver::GPKG), ..Default::default() };
-        partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Create).unwrap();
+        let written = partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Create).unwrap();
+        // An append that was killed leaves its lock file.
+        let part = std::path::Path::new(&written[0]);
+        let lock = format!(".{}{}", part.file_name().unwrap().to_str().unwrap(), crate::update_lock::SUFFIX);
+        std::fs::write(part.with_file_name(lock), "").unwrap();
         partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Overwrite).unwrap();
+        // Another file with that ending is not one.
+        for name in ["notes.terrio-lock", ".notes.txt.terrio-lock"] {
+            let notes = part.with_file_name(name);
+            std::fs::write(&notes, "keep me").unwrap();
+            assert!(partition_to_dir(&[layer()], root.to_str().unwrap(), &options, &write, PartitionWriteMode::Overwrite).is_err());
+            assert_eq!(std::fs::read_to_string(&notes).unwrap(), "keep me");
+            std::fs::remove_file(notes).unwrap();
+        }
     }
 
     #[test]
