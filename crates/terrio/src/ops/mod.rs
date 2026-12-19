@@ -81,6 +81,7 @@ pub mod raster_tile;
 pub mod rasterio;
 pub mod rasterize;
 pub mod render;
+pub(crate) mod rle_ccl;
 pub mod rpc;
 pub mod sample;
 pub mod sieve;
