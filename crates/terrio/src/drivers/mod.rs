@@ -288,6 +288,10 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     if let Some(result) = grib::open_lazy(path) {
         return Some(result);
     }
+    #[cfg(feature = "netcdf-hdf5")]
+    if let Some(result) = netcdf::open_lazy(path) {
+        return Some(result);
+    }
     None
 }
 
