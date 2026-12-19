@@ -1845,7 +1845,12 @@ mod tests {
                     let t = target(dst_w, dst_h, dt, None, Method::Average);
                     let got = resample(&band, &t, 0..dst_h, 0..src_h, group_origin);
                     let expected = resample_scalar_reference(&band, &t, 0..dst_h, 0..src_h, group_origin);
-                    assert_f32_parity(&got, &expected, &format!("unmasked {dt:?} {src_w}x{src_h} g0={group_origin}"));
+                    let context = format!("unmasked {dt:?} {src_w}x{src_h} g0={group_origin}");
+                    if dt == DataType::F32 {
+                        assert_f32_parity(&got, &expected, &context);
+                    } else {
+                        assert_bits_eq(&got, &expected, &context);
+                    }
                 }
             }
 
