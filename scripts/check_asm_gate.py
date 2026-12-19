@@ -537,6 +537,15 @@ def build_kernel_specs() -> list[KernelGroupSpec]:
             and any(t in ("warp_row", "warp_row_with", "warp_rows_into") for t in s.tokens),
         ),
         KernelGroupSpec(
+            name="ops::warp::four",
+            crate="terrio",
+            description="Runtime-dispatched AVX2 four-tap kernels (`four::bilinear_avx2`, `four::cubic_avx2`; `avx2` enabled, `fma` not)",
+            require_nonzero=True,
+            matcher=lambda s: _is_own_crate_func(s, "terrio")
+            and _has_seq(s.tokens, "ops", "warp", "four")
+            and any(t in ("bilinear_avx2", "cubic_avx2") for t in s.tokens),
+        ),
+        KernelGroupSpec(
             name="ops::warp::Sink::value",
             crate="terrio",
             description="Warp output sink (`Sink::value`, primary inline site of `ops::warp_round`)",

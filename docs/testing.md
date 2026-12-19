@@ -819,6 +819,22 @@ analytic weights with absolute tolerance 1e-9. A fixed subpixel probe detects
 periodic transforms that alias the primary approximation anchors; exact midpoint
 checks distinguish longitude cuts from continuous coarse footprints.
 
+Stable bilinear and cubic warps skip the corner transforms and footprints of
+pixels certified to take the four-tap kernel, and sample those pixels a row at a
+time (AVX2 on x86-64 CPUs that have it, never fused multiply-adds). Certification
+uses the lines the approximate transformer interpolates corners along, so it
+cannot miss a footprint that curvature between sampled points widens (a pole or
+the antimeridian inside a span). It holds footprints to a box of 1.04 (GDAL 3.12)
+or 1.4 (GDAL 3.13) source pixels: pixels that cover more, such as those of a UTM
+zone at 54° N warped to EPSG:4326's suggested grid (1 x 1.7 source pixels), keep
+their footprints. Set `TERRIO_WARP_SCALAR=1` to take the plain
+per-pixel path. Like `TERRIO_NO_SIMD_CONVERT`, it is read from the process
+environment once, at the first warp, and kept for the life of the process;
+`terrio::config` scopes do not set it. The output is identical bit for bit, which
+`fast_bilinear_and_cubic_warps_keep_every_bit` and its neighbours in
+`ops::warp` check. `crates/terrio/examples/warp_bench.rs` times both paths and
+prints a digest of each output.
+
 ## Test data
 
 `scripts/fetch_test_data.sh DIR` downloads public data and derives copies in other formats with
