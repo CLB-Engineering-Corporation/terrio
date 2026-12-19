@@ -809,6 +809,9 @@ def suite_tiled_writes(ctx):
         suite.cases.append(Case(group, row["name"], IDENTICAL if row["status"] == "identical" else DIFFERS, row["detail"]))
     if len(rows) < 49 or (code and not any(case.status == DIFFERS for case in suite.cases)):
         suite.error = tail(err or out) or "incomplete tiled-write comparisons"
+    return suite
+
+
 def suite_cog_copy_overviews(ctx):
     """A COG written from a GeoTIFF with overviews against GDAL's COG driver, which copies them."""
     suite = Suite("cog-copy-overviews", "COG copies of source overviews", "GDAL COG driver, OVERVIEWS=AUTO",
