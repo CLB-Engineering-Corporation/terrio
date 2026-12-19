@@ -130,7 +130,7 @@ fn zone(
         return Ok(None);
     }
     let (cols, rows) = (end_col - col, end_row - row);
-    let spans = zone_spans(&geometry, (col, row), (cols, rows), all_touched, fractional);
+    let spans = zone_spans(&geometry, (col, row), (cols, rows), all_touched, fractional)?;
     if spans.is_empty() {
         return Ok(None);
     }
@@ -147,7 +147,7 @@ fn zone_spans(
     (cols, rows): (usize, usize),
     all_touched: bool,
     fractional: bool,
-) -> Vec<Span> {
+) -> Result<Vec<Span>> {
     // Spans come straight from scanlines: memory follows the zone's boundary and spans, not
     // its bounding box.
     let mut spans = Spans::default();
@@ -155,7 +155,7 @@ fn zone_spans(
         super::fractional::coverage(geometry, col, row, cols, rows, |r, c, len, v| spans.push(r, c, len, v));
     } else {
         let gt = [col as f64, 1.0, 0.0, -(row as f64), 0.0, -1.0];
-        let mut runs = super::super::rasterize::burned_runs(geometry, gt, (cols, rows), all_touched);
+        let mut runs = super::super::rasterize::burned_runs(geometry, gt, (cols, rows), all_touched)?;
         runs.sort_unstable();
         // Overlapping and adjacent runs of a row merge, as the pixels of a mask would.
         let mut end: Option<(u32, u32)> = None;
@@ -173,7 +173,7 @@ fn zone_spans(
             end = Some((r, last + 1));
         }
     }
-    spans.0
+    Ok(spans.0)
 }
 
 /// Row-major spans, built in order: runs of full coverage merged, each partial cell alone.

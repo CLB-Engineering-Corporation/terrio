@@ -38,7 +38,7 @@ fn cells(spans: &[Span]) -> std::collections::BTreeMap<(u32, u32), f64> {
 }
 
 fn assert_fractional_spans_match(g: &Geometry, at: (usize, usize), size: (usize, usize)) {
-    let fast = zone_spans(g, at, size, false, true);
+    let fast = zone_spans(g, at, size, false, true).unwrap();
     let oracle = dense_spans(g, at, size, false, true);
     let (f, o) = (cells(&fast), cells(&oracle));
     for (cell, w) in &f {
@@ -100,7 +100,7 @@ fn binary_spans_equal_the_rasterized_mask() {
         for (at, size) in WINDOWS {
             for all_touched in [false, true] {
                 assert_eq!(
-                    zone_spans(&g, at, size, all_touched, false),
+                    zone_spans(&g, at, size, all_touched, false).unwrap(),
                     dense_spans(&g, at, size, all_touched, false),
                     "all_touched {all_touched}, window {at:?} {size:?}"
                 );
@@ -180,7 +180,7 @@ fn bench_zone_spans() {
             drop(std::mem::take(&mut spans));
             let (s, t) = time(|| match parts[0] {
                 "old" => dense_spans(&g, window.0, window.1, false, fractional),
-                "new" => zone_spans(&g, window.0, window.1, false, fractional),
+                "new" => zone_spans(&g, window.0, window.1, false, fractional).unwrap(),
                 _ => Vec::new(),
             });
             (spans, secs, runs) = (s, secs.min(t), runs + 1);
@@ -198,7 +198,7 @@ fn bench_zone_spans() {
             let mut t_new = f64::INFINITY;
             let mut new = Vec::new();
             for _ in 0..3 {
-                let (s, t) = time(|| zone_spans(&g, window.0, window.1, false, fractional));
+                let (s, t) = time(|| zone_spans(&g, window.0, window.1, false, fractional).unwrap());
                 t_new = t_new.min(t);
                 new = s;
             }

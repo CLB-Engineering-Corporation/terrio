@@ -442,3 +442,72 @@ fn random_valid_polygons_match_the_oracle() {
     assert!(tested > 300, "only {tested} valid polygons");
     println!("{tested} random polygons: worst cell difference {worst:e}, worst total {worst_total:e}");
 }
+
+/// The cells `coverage` emits, as given.
+fn emitted(g: &Geometry, (col, row, cols, rows): (usize, usize, usize, usize)) -> Vec<(usize, usize, usize, f64)> {
+    let mut out = Vec::new();
+    coverage(g, col, row, cols, rows, |r, c, len, v| out.push((r, c, len, v)));
+    out
+}
+
+#[test]
+fn edges_ending_on_a_column_boundary_leave_the_next_cell_alone() {
+    // Strictly left of x = 5: cell 5 is outside, exactly, not a ulp of carried rounding.
+    let vertical = [(0.13, -0.1034), (4.87, -0.8974), (5.0, -0.8974), (5.0, -0.1034), (0.13, -0.1034)];
+    let horizontal = [(0.13, -0.0203), (2.71, -0.1542), (5.0, -0.1542), (4.31, -0.0203), (0.13, -0.0203)];
+    for points in [&vertical[..], &horizontal[..]] {
+        for p in [points.to_vec(), rev(points)] {
+            let g = Geometry::polygon(ring(&p), vec![]);
+            assert!(is_valid(&g));
+            check(&g, (0, 0, 8, 1));
+            let cells = emitted(&g, (0, 0, 8, 1));
+            assert!(cells.iter().all(|&(_, c, _, _)| c < 5), "{cells:?}");
+        }
+    }
+    // The same polygon as a hole: cells 5 to 9 are one run of exactly 1.
+    let g = Geometry::polygon(ring(&[(0., 0.), (10., 0.), (10., -1.), (0., -1.), (0., 0.)]), vec![ring(&vertical)]);
+    assert!(is_valid(&g));
+    check(&g, (0, 0, 10, 1));
+    let cells = emitted(&g, (0, 0, 10, 1));
+    assert_eq!(cells.last(), Some(&(0, 5, 5, 1.0)), "{cells:?}");
+    assert!(cells[..cells.len() - 1].iter().all(|&(_, c, len, v)| c < 5 && len == 1 && v < 1.0), "{cells:?}");
+}
+
+#[test]
+fn diagonals_through_lattice_points_leave_no_dust() {
+    for n in [49usize, 51, 97] {
+        let nf = n as f64;
+        for p in [vec![(0., 0.), (nf, -nf), (nf, 0.), (0., 0.)], rev(&[(0., 0.), (nf, -nf), (nf, 0.), (0., 0.)])] {
+            let g = Geometry::polygon(ring(&p), vec![]);
+            check(&g, (0, 0, n, n));
+            let d = dense(&g, 0, 0, n, n);
+            for r in 0..n {
+                for c in 0..n {
+                    let v = d[r * n + c];
+                    match c.cmp(&r) {
+                        std::cmp::Ordering::Less => assert_eq!(v, 0.0, "n {n}: cell {r}/{c}"),
+                        std::cmp::Ordering::Equal => assert_eq!(v, 0.5, "n {n}: cell {r}/{c}"),
+                        std::cmp::Ordering::Greater => assert_eq!(v, 1.0, "n {n}: cell {r}/{c}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_far_from_the_origin_keep_their_precision() {
+    // Dyadic coordinates, exact on either row: the shifted polygon is the same polygon.
+    let points = [(0.375, -0.25), (13.625, -3.125), (9.0625, -17.5), (1.75, -11.875), (0.375, -0.25)];
+    let near = Geometry::polygon(ring(&points), vec![]);
+    let row = 10_000_000usize;
+    let shifted: Vec<(f64, f64)> = points.iter().map(|&(x, y)| (x, y - row as f64)).collect();
+    let far = Geometry::polygon(ring(&shifted), vec![]);
+    let (a, b) = (dense(&near, 0, 0, 16, 20), dense(&far, 0, row, 16, 20));
+    for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+        assert!((a - b).abs() <= 1e-13, "cell {i}: {a} != {b}");
+    }
+    let total: f64 = b.iter().sum();
+    let area = window_area(&near, 0, 0, 16, 20);
+    assert!((total - area).abs() <= 1e-12, "{total} != {area}");
+}

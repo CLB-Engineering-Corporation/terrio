@@ -30,7 +30,8 @@ struct Edge {
 ///
 /// `geometry` is a valid (multi)polygon in pixel space, `y` being minus the row: its rings are
 /// simple, holes inside their exteriors, parts disjoint. Each cell then has, to rounding, the
-/// area of `geometry` inside it, in `0..=1`; cells no edge crosses are exactly 0 or 1.
+/// area of `geometry` inside it, in `0..=1`; cells no edge crosses (including cells an edge only
+/// runs along the side of) are exactly 0 or 1, and so are crossed cells within rounding of them.
 /// Invalid input (a bowtie, overlapping parts) is refused before this: its coverage here would
 /// be the winding-number integral, which can differ from a clip of each ring.
 pub(super) fn coverage(
@@ -73,7 +74,8 @@ pub(super) fn coverage(
     edges.sort_unstable_by_key(|e| e.first);
     let mut area = vec![0.0; cols];
     let mut cover = vec![0.0; cols + 1];
-    // The row each cell was last touched in, plus one: no reset between rows.
+    // When each cell was last touched: `2 * (y + 1)` in row `y` if an edge only runs along its
+    // left side (a step in the running sum), plus one if an edge crosses it. No reset per row.
     let mut stamp = vec![0usize; cols];
     let mut touched = Vec::new();
     let mut active: Vec<usize> = Vec::new();
@@ -90,34 +92,38 @@ pub(super) fn coverage(
             }
             continue;
         }
+        // The strip is `0 <= y <= 1` from here: cell areas keep their precision on any row.
         let bottom = -((row + y + 1) as f64);
-        let top = bottom + 1.0;
+        let (step, partial) = (2 * (y + 1), 2 * (y + 1) + 1);
         let mut carry = 0.0;
         touched.clear();
-        let mut touch = |c: usize, touched: &mut Vec<usize>| {
-            if stamp[c] != y + 1 {
-                stamp[c] = y + 1;
+        let mut touch = |c: usize, kind: usize, touched: &mut Vec<usize>| {
+            if stamp[c] < step {
                 touched.push(c);
             }
+            stamp[c] = stamp[c].max(kind);
         };
         for &i in &active {
             let Edge { a, b, sign, .. } = edges[i];
+            let (a, b) = ([a[0], a[1] - bottom], [b[0], b[1] - bottom]);
             if a[1] == b[1] {
-                // A horizontal edge inside the strip adds no area, but its cells are partial.
-                if bottom < a[1] && a[1] < top {
+                // A horizontal edge inside the strip adds no area, but the cells it runs
+                // through (not those it ends on the left side of) are partial.
+                if 0.0 < a[1] && a[1] < 1.0 && a[0] != b[0] {
                     let lo = (a[0].min(b[0]).floor() - col_f).max(0.0);
-                    let hi = (a[0].max(b[0]).floor() - col_f).min(cols_f - 1.0);
+                    let hi = (a[0].max(b[0]).ceil() - 1.0 - col_f).min(cols_f - 1.0);
                     if lo <= hi {
-                        (lo as usize..=hi as usize).for_each(|c| touch(c, &mut touched));
+                        (lo as usize..=hi as usize).for_each(|c| touch(c, partial, &mut touched));
                     }
                 }
                 continue;
             }
-            // Clipped to the strip as Sutherland–Hodgman clips, from `a` towards `b`.
+            // Clipped to the strip as Sutherland–Hodgman clips, from `a` towards `b`; the
+            // product first, so an edge through lattice points crosses them exactly.
             let clip = |p: [f64; 2]| {
-                if p[1] > top || p[1] < bottom {
-                    let v = if p[1] > top { top } else { bottom };
-                    [a[0] + (v - a[1]) / (b[1] - a[1]) * (b[0] - a[0]), v]
+                if p[1] > 1.0 || p[1] < 0.0 {
+                    let v = if p[1] > 1.0 { 1.0 } else { 0.0 };
+                    [a[0] + (v - a[1]) * (b[0] - a[0]) / (b[1] - a[1]), v]
                 } else {
                     p
                 }
@@ -135,8 +141,15 @@ pub(super) fn coverage(
                 carry -= w * (r[1] - l[1]);
                 continue;
             }
+            if l[0] == r[0] && l[0] == l[0].floor() {
+                // Along the left side of a column: a step for it and every cell after it.
+                let c = (l[0] - col_f) as usize;
+                cover[c] -= w * (r[1] - l[1]);
+                touch(c, step, &mut touched);
+                continue;
+            }
             let (y_lo, y_hi) = (l[1].min(r[1]), l[1].max(r[1]));
-            let y_at = |x: f64| (l[1] + (x - l[0]) / (r[0] - l[0]) * (r[1] - l[1])).clamp(y_lo, y_hi);
+            let y_at = |x: f64| (l[1] + (x - l[0]) * (r[1] - l[1]) / (r[0] - l[0])).clamp(y_lo, y_hi);
             let mut from = l;
             if l[0] < col_f {
                 let y = y_at(col_f);
@@ -154,7 +167,7 @@ pub(super) fn coverage(
                 let dy = to[1] - from[1];
                 area[c] += w * (((from[0] - k) + (to[0] - k)) * 0.5 - 1.0) * dy;
                 cover[c + 1] -= w * dy;
-                touch(c, &mut touched);
+                touch(c, partial, &mut touched);
                 if to[0] >= r[0] {
                     break;
                 }
@@ -163,22 +176,31 @@ pub(super) fn coverage(
             }
         }
         touched.sort_unstable();
+        // `acc` is the running sum through the cell before `pos`. Between touched cells it is
+        // constant, and no edge crosses those cells: wholly inside or outside, they round.
         let mut acc = carry;
         let mut pos = 0;
-        // No edge crosses the cells between touched ones: they are wholly inside or outside.
         let full = |from: usize, to: usize, acc: f64| (from < to && acc.round().clamp(0.0, 1.0) == 1.0).then(|| (col + from, to - from));
         for &c in &touched {
             acc += cover[pos];
             cover[pos] = 0.0;
-            if let Some((c, len)) = full(pos, c, acc) {
-                emit(row + y, c, len, 1.0);
+            if pos < c {
+                if let Some((c, len)) = full(pos, c, acc) {
+                    emit(row + y, c, len, 1.0);
+                }
+                acc += cover[c];
+                cover[c] = 0.0;
             }
-            let v = (area[c] + acc).clamp(0.0, 1.0);
-            if v != 0.0 {
-                emit(row + y, col + c, 1, v);
+            if stamp[c] == partial {
+                let v = snap(area[c] + acc);
+                if v != 0.0 {
+                    emit(row + y, col + c, 1, v);
+                }
+                area[c] = 0.0;
+                pos = c + 1;
+            } else {
+                pos = c;
             }
-            area[c] = 0.0;
-            pos = c + 1;
         }
         acc += cover[pos];
         cover[pos] = 0.0;
@@ -186,6 +208,20 @@ pub(super) fn coverage(
             emit(row + y, c, len, 1.0);
         }
         cover[cols] = 0.0;
+    }
+}
+
+/// A crossed cell's coverage in `0..=1`, rounding error near 0 or 1 dropped: sums of a few
+/// terms in `0..=1` are within a few ulps of exact, so smaller differences are noise (such as a
+/// lattice point an edge passes through, found a hair off).
+fn snap(v: f64) -> f64 {
+    const NOISE: f64 = 4.0 * f64::EPSILON;
+    if v < NOISE {
+        0.0
+    } else if v > 1.0 - NOISE {
+        1.0
+    } else {
+        v
     }
 }
 
