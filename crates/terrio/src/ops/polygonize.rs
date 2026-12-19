@@ -119,6 +119,16 @@ pub fn polygonize(ds: &RasterDataset, options: &PolygonizeOptions) -> Result<Lay
         Some(m) => Some(BandView::of(&m.raster, 0)),
         None => None,
     };
+    // Corners are numbered in `u32` (one past the last column and row) and the label grid has a
+    // border: refuse sizes whose grids cannot be addressed, before reading any pixel.
+    if cols > u32::MAX as usize - 2 || rows > u32::MAX as usize - 2 {
+        return Err(Error::ResourceLimit(format!("a {cols} x {rows} raster is too large to polygonize")));
+    }
+    let pw = cols + 2;
+    let vcols = cols + 1;
+    let (Some(label_cells), Some(corners)) = (pw.checked_mul(rows + 2), vcols.checked_mul(rows + 1)) else {
+        return Err(Error::ResourceLimit(format!("a {cols} x {rows} raster is too large to polygonize")));
+    };
     let eight = options.connectedness8;
     let size = (cols, rows);
     // Samples compare as they do as `f64`: natively, but for 64-bit integers, which `f64` rounds.
@@ -138,8 +148,7 @@ pub fn polygonize(ds: &RasterDataset, options: &PolygonizeOptions) -> Result<Lay
     // The region of each pixel, in a grid with a border of left-out pixels: pixel (row, col) is
     // at (row + 1) * pw + col + 1, and the four pixels around corner (col, row) are at
     // row * pw + col (north-west), + 1 (north-east), + pw (south-west) and + pw + 1 (south-east).
-    let pw = cols + 2;
-    let mut labels = vec![NONE; pw * (rows + 2)];
+    let mut labels = filled(label_cells, NONE)?;
     crate::par::chunks_mut(&mut labels[pw..pw * (rows + 1)], pw, |y, row| regions.fill_row(y, &mut row[1..=cols]));
     let value_of = regions.key;
     let count = value_of.len();
@@ -147,8 +156,7 @@ pub fn polygonize(ds: &RasterDataset, options: &PolygonizeOptions) -> Result<Lay
 
     // Boundary edges, oriented with their region on the left (in map coordinates, y up). Each
     // corner's edges depend on the four pixels around it alone.
-    let vcols = cols + 1;
-    let mut edges = vec![0u8; vcols * (rows + 1)];
+    let mut edges = filled(corners, 0u8)?;
     {
         let labels = &labels;
         crate::par::chunks_mut(&mut edges, vcols, |row, out| {
@@ -357,8 +365,8 @@ pub fn polygonize(ds: &RasterDataset, options: &PolygonizeOptions) -> Result<Lay
 struct Splitter {
     /// The corners of the ring met more than once, sorted.
     repeated: Vec<u64>,
-    /// The position in the stack of each repeated corner, or `u32::MAX`.
-    position: Vec<u32>,
+    /// The position in the stack of each repeated corner, or `usize::MAX`.
+    position: Vec<usize>,
     stack: Vec<(u32, u32)>,
 }
 
@@ -387,28 +395,35 @@ impl Splitter {
         }
         self.repeated.truncate(kept);
         self.position.clear();
-        self.position.resize(kept, u32::MAX);
+        self.position.resize(kept, usize::MAX);
         self.stack.clear();
         let Self { repeated, position, stack } = self;
         for &p in ring {
             if let Ok(k) = repeated.binary_search(&id(p)) {
                 let at = position[k];
-                if at != u32::MAX {
-                    let at = at as usize;
+                if at != usize::MAX {
                     for &u in &stack[at + 1..] {
                         if let Ok(j) = repeated.binary_search(&id(u)) {
-                            position[j] = u32::MAX;
+                            position[j] = usize::MAX;
                         }
                     }
                     emit(&stack[at..]);
                     stack.truncate(at);
                 }
-                position[k] = stack.len() as u32;
+                position[k] = stack.len();
             }
             stack.push(p);
         }
         emit(stack);
     }
+}
+
+/// `n` copies of `v`, or [`Error::ResourceLimit`] when they cannot be allocated.
+fn filled<T: Clone>(n: usize, v: T) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| Error::ResourceLimit(format!("cannot allocate {n} grid cells to polygonize")))?;
+    out.resize(n, v);
+    Ok(out)
 }
 
 /// Twice the signed area of a closed ring: positive when counter-clockwise.
@@ -884,6 +899,57 @@ mod tests {
                     format!("{:?}", reference::polygonize(&ds, &Default::default()).unwrap().features)
                 );
                 assert_eq!(got.len(), (v != 0.0) as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_sized_rasters() {
+        for (w, h) in [(0, 0), (0, 5), (5, 0)] {
+            let ds = raster(w, h, &[], Some(0.0));
+            for eight in [false, true] {
+                let o = PolygonizeOptions { connectedness8: eight, ..Default::default() };
+                let (got, want) = (polygonize(&ds, &o), reference::polygonize(&ds, &o));
+                match (&got, &want) {
+                    (Ok(g), Ok(r)) => {
+                        assert_eq!(format!("{:?}", g.features), format!("{:?}", r.features), "{w}x{h}");
+                        assert_eq!(g.len(), 0);
+                    }
+                    _ => assert_eq!(format!("{got:?}"), format!("{want:?}"), "{w}x{h}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signaling_nans_and_infinities() {
+        let (snan, neg_snan) = (f32::from_bits(0x7f80_0001), f32::from_bits(0xff80_0001));
+        #[rustfmt::skip]
+        let v = vec![
+            1.0, snan, snan, f32::INFINITY,
+            neg_snan, f32::NAN, 2.0, f32::INFINITY,
+            f32::NEG_INFINITY, f32::NEG_INFINITY, 2.0, 1.0,
+        ];
+        for nodata in [None, Some(f64::NAN), Some(1.0)] {
+            let cfg = RasterConfig {
+                cols: 4,
+                rows: 3,
+                x_min: 100.0,
+                y_min: 200.0,
+                cell_size: 10.0,
+                nodata: nodata.unwrap_or(-9999.0),
+                data_type: DataType::F32,
+                ..Default::default()
+            };
+            let raster = Raster::from_data_native(cfg, wbraster::raster::RasterData::F32(v.clone())).unwrap();
+            let ds = RasterDataset::new(raster, nodata.is_some());
+            for eight in [false, true] {
+                for ignore_nodata in [false, true] {
+                    let o = PolygonizeOptions { connectedness8: eight, ignore_nodata, ..Default::default() };
+                    let want = reference::polygonize(&ds, &o).unwrap();
+                    let got = polygonize(&ds, &o).unwrap();
+                    assert_eq!(format!("{:?}", got.features), format!("{:?}", want.features), "{nodata:?} eight={eight}");
+                }
             }
         }
     }

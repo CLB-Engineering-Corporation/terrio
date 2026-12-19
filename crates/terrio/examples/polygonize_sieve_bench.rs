@@ -305,7 +305,7 @@ fn measure<R>(iters: usize, mut f: impl FnMut() -> R) -> (R, Timing) {
         let r = f();
         times.push(t0.elapsed().as_secs_f64() * 1000.0);
         cpu = cpu.min((cpu_seconds() - c0) * 1000.0);
-        peak = peak.max(PEAK.load(Ordering::Relaxed) - base);
+        peak = peak.max(PEAK.load(Ordering::Relaxed).saturating_sub(base));
         last = Some(r);
     }
     times.sort_by(f64::total_cmp);

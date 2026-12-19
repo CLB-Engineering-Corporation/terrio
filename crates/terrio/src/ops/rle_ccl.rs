@@ -81,14 +81,12 @@ fn union(parent: &mut [u32], a: u32, b: u32) {
 }
 
 /// Joins the runs `below` (of a row) to the runs `above` (of the row above) that they touch and
-/// share their key with. `offset` is subtracted from run indices to index `parent`.
-#[allow(clippy::too_many_arguments)]
+/// share their key with.
 fn join_rows<K: PartialEq>(
     start: &[u32],
     end: &[u32],
     key: &[K],
     parent: &mut [u32],
-    offset: usize,
     above: std::ops::Range<usize>,
     below: std::ops::Range<usize>,
     eight: bool,
@@ -104,7 +102,7 @@ fn join_rows<K: PartialEq>(
         let mut k = j;
         while k < above.end && start[k] < e + ext {
             if key[k] == key[i] {
-                union(parent, (i - offset) as u32, (k - offset) as u32);
+                union(parent, i as u32, k as u32);
             }
             k += 1;
         }
@@ -121,13 +119,28 @@ pub(crate) fn label<K: PartialEq + Copy + Send + Sync>(
     valid: impl Fn(usize, &mut [bool]) + Sync + Send,
     key: impl Fn(usize, usize) -> K + Sync + Send,
 ) -> Result<Regions<K>> {
-    if w > u32::MAX as usize - 2 {
-        return Err(Error::InvalidArgument(format!("{w} columns are too many to label")));
-    }
     // One strip on one thread: its runs are the band's, without a copy.
     let rows_per = if crate::par::threads() == 1 { h.max(1) } else { crate::par::chunk_len(h, 8) };
+    label_in_strips(w, h, eight, rows_per, valid, key)
+}
+
+/// [`label`] with strips of `rows_per` rows (the result does not depend on it).
+fn label_in_strips<K: PartialEq + Copy + Send + Sync>(
+    w: usize,
+    h: usize,
+    eight: bool,
+    rows_per: usize,
+    valid: impl Fn(usize, &mut [bool]) + Sync + Send,
+    key: impl Fn(usize, usize) -> K + Sync + Send,
+) -> Result<Regions<K>> {
+    // Columns and rows are numbered in `u32`, with room for one past the end and a border.
+    if w > u32::MAX as usize - 2 || h > u32::MAX as usize - 2 {
+        return Err(Error::ResourceLimit(format!("a {w} x {h} band is too large to label")));
+    }
+    let too_many = |n: usize| Error::ResourceLimit(format!("{n} runs are too many to label"));
+    let rows_per = rows_per.max(1);
     let strips = h.div_ceil(rows_per);
-    let parts: Vec<Strip<K>> = crate::par::map_range(strips, |c| {
+    let parts: Vec<Result<Strip<K>>> = crate::par::map_range(strips, |c| {
         let (y0, y1) = (c * rows_per, ((c + 1) * rows_per).min(h));
         let mut s = Strip { counts: Vec::with_capacity(y1 - y0), start: Vec::new(), end: Vec::new(), key: Vec::new(), parent: Vec::new() };
         let mut ok = vec![false; w];
@@ -147,21 +160,26 @@ pub(crate) fn label<K: PartialEq + Copy + Send + Sync>(
                 while x < w && ok[x] && key(y, x) == k {
                     x += 1;
                 }
+                // Run indices are `u32`, below `NONE`.
+                if s.start.len() >= NONE as usize {
+                    return Err(too_many(s.start.len()));
+                }
                 s.parent.push(s.start.len() as u32);
                 s.start.push(x0 as u32);
                 s.end.push(x as u32);
                 s.key.push(k);
             }
             let row = first..s.start.len();
-            join_rows(&s.start, &s.end, &s.key, &mut s.parent, 0, prev, row.clone(), eight);
+            join_rows(&s.start, &s.end, &s.key, &mut s.parent, prev, row.clone(), eight);
             s.counts.push(row.len() as u32);
             prev = row;
         }
-        s
+        Ok(s)
     });
-    let total: usize = parts.iter().map(|p| p.start.len()).sum();
+    let parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
+    let total = parts.iter().try_fold(0usize, |n, p| n.checked_add(p.start.len())).unwrap_or(usize::MAX);
     if total >= NONE as usize {
-        return Err(Error::InvalidArgument(format!("{total} runs are too many to label")));
+        return Err(too_many(total));
     }
     let mut row_start = Vec::with_capacity(h + 1);
     row_start.push(0);
@@ -188,7 +206,7 @@ pub(crate) fn label<K: PartialEq + Copy + Send + Sync>(
     }
     // Join each strip's first row to the row above it, in the strip before.
     for y in (1..strips).map(|c| c * rows_per) {
-        join_rows(&start, &end, &key, &mut parent, 0, row_start[y - 1]..row_start[y], row_start[y]..row_start[y + 1], eight);
+        join_rows(&start, &end, &key, &mut parent, row_start[y - 1]..row_start[y], row_start[y]..row_start[y + 1], eight);
     }
     // Number the regions by their roots, which come first: a run's parent has a lower index and
     // is numbered already (the parent array is overwritten with the numbers as it goes).
@@ -275,6 +293,7 @@ pub(crate) mod testing {
                 1 if float => *x = f64::NAN,
                 2 if float => *x = if splitmix(state).is_multiple_of(2) { 0.0 } else { -0.0 },
                 3 if float => *x += 0.5,
+                4 if float => *x = if splitmix(state).is_multiple_of(2) { f64::INFINITY } else { f64::NEG_INFINITY },
                 _ => {}
             }
         }
@@ -297,7 +316,28 @@ pub(crate) mod testing {
             cell_size: 10.0,
             ..Default::default()
         };
-        let raster = wbraster::Raster::from_data_native(cfg, typed(dt, v)).unwrap();
+        let mut data = typed(dt, v);
+        // Signaling NaNs of both signs, which conversions through `f64` quiet.
+        match &mut data {
+            wbraster::raster::RasterData::F32(d) => {
+                for x in d.iter_mut() {
+                    match splitmix(state) % 24 {
+                        0 => *x = f32::from_bits(0x7f80_0001),
+                        1 => *x = f32::from_bits(0xff80_0001),
+                        _ => {}
+                    }
+                }
+            }
+            wbraster::raster::RasterData::F64(d) => {
+                for x in d.iter_mut() {
+                    if splitmix(state).is_multiple_of(24) {
+                        *x = f64::from_bits(0x7ff0_0000_0000_0001);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let raster = wbraster::Raster::from_data_native(cfg, data).unwrap();
         let mut ds = RasterDataset::new(raster, nodata.is_some());
         let gts = [[100.0, 10.0, 0.0, 200.0, 0.0, -10.0], [100.0, 10.0, 0.0, 200.0, 0.0, 10.0], [5.0, 2.0, 0.5, 9.0, 0.25, -3.0]];
         ds.set_geo_transform(gts[(splitmix(state) % 3) as usize]);
@@ -312,5 +352,95 @@ pub(crate) mod testing {
             RasterDataset::new(wbraster::Raster::from_data_native(cfg, typed(mdt, values)).unwrap(), false)
         });
         (ds, mask)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Labels a grid of small integers (`0` left out) in strips of `rows_per` rows.
+    fn regions(w: usize, h: usize, v: &[u8], eight: bool, rows_per: usize) -> Regions<u8> {
+        let valid = |y: usize, out: &mut [bool]| {
+            for (o, x) in out.iter_mut().zip(&v[y * w..(y + 1) * w]) {
+                *o = *x != 0;
+            }
+        };
+        label_in_strips(w, h, eight, rows_per, valid, |y, x| v[y * w + x]).unwrap()
+    }
+
+    /// The region of each pixel, row by row.
+    fn pixels(r: &Regions<u8>, w: usize, h: usize) -> Vec<u32> {
+        let mut out = vec![NONE; w * h];
+        for y in 0..h {
+            r.fill_row(y, &mut out[y * w..(y + 1) * w]);
+        }
+        out
+    }
+
+    #[test]
+    fn empty_and_single_pixel_bands() {
+        for (w, h) in [(0, 0), (0, 5), (5, 0)] {
+            for rows_per in [1, 3, 8] {
+                let r = regions(w, h, &[], false, rows_per);
+                assert_eq!((r.count(), r.start.len(), r.row_start.len()), (0, 0, h + 1));
+            }
+        }
+        let r = regions(1, 1, &[7], true, 1);
+        assert_eq!((r.count(), r.key.as_slice(), pixels(&r, 1, 1)), (1, &[7u8][..], vec![0]));
+        let r = regions(1, 1, &[0], true, 1);
+        assert_eq!((r.count(), pixels(&r, 1, 1)), (0, vec![NONE]));
+    }
+
+    #[test]
+    fn numbering_by_first_pixel_and_connectedness() {
+        #[rustfmt::skip]
+        let v = [
+            2, 0, 1, 1,
+            0, 2, 0, 1,
+            1, 0, 2, 1,
+        ];
+        let four = regions(4, 3, &v, false, 1);
+        assert_eq!(pixels(&four, 4, 3), vec![0, NONE, 1, 1, NONE, 2, NONE, 1, 3, NONE, 4, 1]);
+        assert_eq!(four.key, vec![2, 1, 2, 1, 2]);
+        let eight = regions(4, 3, &v, true, 2);
+        assert_eq!(pixels(&eight, 4, 3), vec![0, NONE, 1, 1, NONE, 0, NONE, 1, 2, NONE, 0, 1]);
+        assert_eq!(eight.key, vec![2, 1, 1]);
+    }
+
+    #[test]
+    fn strips_of_any_height_give_the_same_regions() {
+        let mut state = 0x5EA7_u64;
+        for (w, h) in [(1, 17), (9, 1), (13, 29), (40, 33)] {
+            for classes in [2u64, 3, 5] {
+                let v: Vec<u8> = (0..w * h).map(|_| (testing::splitmix(&mut state) % classes) as u8).collect();
+                for eight in [false, true] {
+                    let whole = regions(w, h, &v, eight, h);
+                    let want = (pixels(&whole, w, h), whole.key.clone(), whole.start.clone(), whole.end.clone());
+                    for rows_per in 1..=h + 1 {
+                        let r = regions(w, h, &v, eight, rows_per);
+                        assert_eq!((pixels(&r, w, h), r.key.clone(), r.start.clone(), r.end.clone()), want, "{w}x{h} strips of {rows_per}");
+                    }
+                    let r = label(
+                        w,
+                        h,
+                        eight,
+                        |y, out: &mut [bool]| out.iter_mut().zip(&v[y * w..]).for_each(|(o, x)| *o = *x != 0),
+                        |y, x| v[y * w + x],
+                    )
+                    .unwrap();
+                    assert_eq!(pixels(&r, w, h), want.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bands_too_large_are_refused_before_any_work() {
+        let never = |_: usize, _: &mut [bool]| unreachable!();
+        for (w, h) in [(u32::MAX as usize - 1, 1), (1, u32::MAX as usize - 1), (usize::MAX, usize::MAX)] {
+            let e = label_in_strips(w, h, false, 1, never, |_, _| 0u8).err().expect("refused");
+            assert!(matches!(e, Error::ResourceLimit(_)), "{e:?}");
+        }
     }
 }

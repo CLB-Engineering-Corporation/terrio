@@ -124,10 +124,22 @@ pub fn sieve(ds: &RasterDataset, o: &SieveOptions) -> Result<RasterDataset> {
         BandView::I32(v) => RasterData::I32(s.run(v, |x| x, |k| k as i64)?),
         BandView::U64(v) => RasterData::U64(s.run(v, |x| wide(x as f64), |k| k)?),
         BandView::I64(v) => RasterData::I64(s.run(v, |x| wide(x as f64), |k| k)?),
-        BandView::F32(v) => RasterData::F32(s.run(v, |x| store(x, DataType::I64) as i64, |k| k)?),
+        BandView::F32(v) => RasterData::F32(quiet(s.run(v, |x| store(x, DataType::I64) as i64, |k| k)?)),
         BandView::F64(v) => RasterData::F64(s.run(v, wide, |k| k)?),
     };
     build_raster_data(Grid::of(r), data, 1, ds.band_nodata(o.band), &ds.crs())
+}
+
+/// Quiets signaling NaNs, as the conversions of `Float32` samples through `f64` and back did (so
+/// that unmerged pixels keep the bits they had): the quiet bit is set, sign and payload kept.
+fn quiet(mut values: Vec<f32>) -> Vec<f32> {
+    let len = crate::par::chunk_len(values.len(), 1 << 16);
+    crate::par::chunks_mut(&mut values, len, |_, chunk| {
+        for x in chunk.iter_mut().filter(|x| x.is_nan()) {
+            *x = f32::from_bits(x.to_bits() | 0x0040_0000);
+        }
+    });
+    values
 }
 
 struct Sieve<'a> {
@@ -186,7 +198,7 @@ fn merges<K>(regions: &Regions<K>, w: usize, h: usize, eight: bool, threshold: u
     const UNSEEN: u32 = NONE - 1;
     const WALKING: u32 = NONE - 2;
     if n >= WALKING as usize {
-        return Err(Error::InvalidArgument(format!("{n} areas are too many to sieve")));
+        return Err(Error::ResourceLimit(format!("{n} areas are too many to sieve")));
     }
     let (start, end, region) = (&regions.start, &regions.end, &regions.region);
     // Sizes saturate as GDAL's 32-bit counts do.
@@ -559,11 +571,29 @@ mod tests {
         }
     }
 
+    /// The samples' bits.
+    fn bits(d: &RasterData) -> Vec<u64> {
+        match d {
+            RasterData::U8(v) => v.iter().map(|x| *x as u64).collect(),
+            RasterData::I8(v) => v.iter().map(|x| *x as u8 as u64).collect(),
+            RasterData::U16(v) => v.iter().map(|x| *x as u64).collect(),
+            RasterData::I16(v) => v.iter().map(|x| *x as u16 as u64).collect(),
+            RasterData::U32(v) => v.iter().map(|x| *x as u64).collect(),
+            RasterData::I32(v) => v.iter().map(|x| *x as u32 as u64).collect(),
+            RasterData::U64(v) => v.clone(),
+            RasterData::I64(v) => v.iter().map(|x| *x as u64).collect(),
+            RasterData::F32(v) => v.iter().map(|x| x.to_bits() as u64).collect(),
+            RasterData::F64(v) => v.iter().map(|x| x.to_bits()).collect(),
+        }
+    }
+
+    /// Whether two rasters are the same to the bit: type, nodata, samples and georeferencing.
     fn same(a: &RasterDataset, b: &RasterDataset) -> bool {
         a.raster.data_type == b.raster.data_type
+            && (a.raster.cols, a.raster.rows, a.raster.bands) == (b.raster.cols, b.raster.rows, b.raster.bands)
             && a.nodata().map(f64::to_bits) == b.nodata().map(f64::to_bits)
-            && format!("{:?}", a.raster.data) == format!("{:?}", b.raster.data)
-            && a.geo_transform() == b.geo_transform()
+            && bits(&a.raster.data) == bits(&b.raster.data)
+            && a.geo_transform().map(f64::to_bits) == b.geo_transform().map(f64::to_bits)
     }
 
     #[test]
@@ -593,7 +623,8 @@ mod tests {
                     let masks = [SieveMask::Default, SieveMask::None];
                     for m in masks.iter().cloned().chain(mask.as_ref().map(SieveMask::Raster)) {
                         for eight in [false, true] {
-                            let threshold = [0, 1, 2, 3, 5, 12, 400][(splitmix(&mut state) % 7) as usize];
+                            let thresholds = [0, 1, 2, 3, 5, 12, 400, i32::MAX as usize + 1, usize::MAX];
+                            let threshold = thresholds[(splitmix(&mut state) % thresholds.len() as u64) as usize];
                             let o = SieveOptions { threshold, eight_connected: eight, mask: m.clone(), ..Default::default() };
                             let want = reference::sieve(&ds, &o).unwrap();
                             let got = sieve(&ds, &o).unwrap();
@@ -607,7 +638,6 @@ mod tests {
             }
         }
         assert!(cases > 12 * 10 * 8 * 4);
-        eprintln!("sieve parity cases: {cases}");
     }
 
     #[test]
@@ -641,5 +671,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn empty_bands() {
+        for (w, h) in [(0, 0), (0, 5), (5, 0)] {
+            let src = ds(Vec::new(), w, h, Some(0.0));
+            for eight in [false, true] {
+                let o = SieveOptions { threshold: 3, eight_connected: eight, ..Default::default() };
+                let (got, want) = (sieve(&src, &o), reference::sieve(&src, &o));
+                match (&got, &want) {
+                    (Ok(g), Ok(r)) => assert!(same(g, r), "{w}x{h}"),
+                    _ => assert_eq!(format!("{got:?}"), format!("{want:?}"), "{w}x{h}"),
+                }
+            }
+        }
+    }
+
+    /// A one-band `Float32` raster.
+    fn f32_ds(values: Vec<f32>, w: usize, h: usize, nodata: Option<f64>) -> RasterDataset {
+        let cfg = wbraster::RasterConfig {
+            cols: w,
+            rows: h,
+            bands: 1,
+            data_type: DataType::F32,
+            nodata: nodata.unwrap_or(-9999.0),
+            ..Default::default()
+        };
+        let mut d = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::F32(values)).unwrap(), nodata.is_some());
+        d.set_geo_transform([0.0, 1.0, 0.0, h as f64, 0.0, -1.0]);
+        d
+    }
+
+    #[test]
+    fn signaling_nans_are_quieted_and_infinities_kept() {
+        let (snan, neg_snan) = (f32::from_bits(0x7f80_0001), f32::from_bits(0xff80_0001));
+        #[rustfmt::skip]
+        let v = vec![
+            1.0, 1.0, snan, f32::INFINITY,
+            1.0, neg_snan, 2.0, f32::NEG_INFINITY,
+            1.0, 1.0, 1.0, 3.5,
+        ];
+        for nodata in [None, Some(f64::NAN), Some(1.0)] {
+            for threshold in [0, 2, 5, usize::MAX] {
+                for mask in [SieveMask::Default, SieveMask::None] {
+                    let src = f32_ds(v.clone(), 4, 3, nodata);
+                    let o = SieveOptions { threshold, mask, ..Default::default() };
+                    let got = sieve(&src, &o).unwrap();
+                    assert!(same(&got, &reference::sieve(&src, &o).unwrap()), "{nodata:?} {threshold}");
+                    if threshold == 0 {
+                        // Nothing merges: every sample stays, signaling NaNs quieted.
+                        let RasterData::F32(out) = &got.raster.data else { panic!() };
+                        assert_eq!((out[2].to_bits(), out[5].to_bits()), (0x7fc0_0001, 0xffc0_0001));
+                        assert_eq!((out[3], out[7], out[11]), (f32::INFINITY, f32::NEG_INFINITY, 3.5));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cycles_and_deep_chains_of_small_areas() {
+        let check = |v: Vec<f64>, w: usize, threshold: usize, expect: &[f64]| {
+            let src = ds(v, w, 1, None);
+            let o = SieveOptions { threshold, ..Default::default() };
+            let got = sieve(&src, &o).unwrap();
+            assert!(same(&got, &reference::sieve(&src, &o).unwrap()));
+            assert_eq!(got.raster.band_to_vec_f64(0), expect);
+        };
+        // A <-> B: each is the other's largest neighbour, and neither is large: both stay.
+        check(vec![1.0, 2.0], 2, 5, &[1.0, 2.0]);
+        // A -> B -> C -> B: a chain into a loop, no large area: all stay.
+        let rho = vec![1.0, 2.0, 2.0, 3.0, 3.0];
+        check(rho.clone(), 5, 3, &rho);
+        // A -> B -> C with C alone large enough: A and B follow the chain into C.
+        check(vec![1.0, 2.0, 2.0, 3.0, 3.0, 3.0], 6, 3, &[3.0; 6]);
+        // 100 000 one-pixel areas, each following its left neighbour (met first among equals),
+        // down to a large area on the left: all merge into it.
+        let n = 100_000;
+        let mut v = vec![9.0; 20];
+        v.extend((0..n).map(|i| (i % 2 + 1) as f64));
+        check(v.clone(), n + 20, 2, &vec![9.0; n + 20]);
+        // The large area on the right instead: the chains end in the loop of the first two areas,
+        // and only the area next to the large one merges (a larger neighbour met later).
+        v.rotate_left(20);
+        let mut expect = v.clone();
+        expect[n - 1] = 9.0;
+        check(v, n + 20, 2, &expect);
     }
 }
