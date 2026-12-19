@@ -1809,31 +1809,11 @@ pub(crate) fn convert_band_in_place(dst: BandViewMut<'_>) {
         BandViewMut::F32(v) => {
             let chunk = crate::par::chunk_len(v.len(), 1 << 16);
             crate::par::chunks_mut(v, chunk, |_, c| {
-                #[cfg(target_arch = "x86_64")]
-                if avx2_convert_enabled() {
-                    #[target_feature(enable = "avx2")]
-                    fn quiet_f32_avx2(slice: &mut [f32]) {
-                        use std::arch::x86_64::*;
-                        let mut i = 0;
-                        while i + 4 <= slice.len() {
-                            // SAFETY: `i + 4 <= slice.len()` guarantees 4 valid `f32` elements.
-                            unsafe {
-                                let p = slice.as_mut_ptr().add(i);
-                                let v = _mm_loadu_ps(p);
-                                _mm_storeu_ps(p, _mm256_cvtpd_ps(_mm256_cvtps_pd(v)));
-                            }
-                            i += 4;
-                        }
-                        for x in &mut slice[i..] {
-                            *x = *x as f64 as f32;
-                        }
-                    }
-                    // SAFETY: `avx2_convert_enabled()` verified AVX2 support on this CPU.
-                    unsafe { quiet_f32_avx2(c) };
-                    return;
-                }
+                // Set the quiet bit directly: `-O3` folds an `f32 -> f64 -> f32` round trip away,
+                // leaving signaling NaNs that a copying conversion quiets.
                 for x in c {
-                    *x = *x as f64 as f32;
+                    let bits = x.to_bits();
+                    *x = f32::from_bits(if x.is_nan() { bits | 0x0040_0000 } else { bits });
                 }
             });
         }

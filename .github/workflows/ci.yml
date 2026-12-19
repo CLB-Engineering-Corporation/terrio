@@ -170,6 +170,14 @@ jobs:
       - run: cargo test --workspace
         env:
           TERRIO_SQLITE_REFERENCE_PYTHON: python3
+      # NaN conversion and SIMD/scalar parity tests as release builds compile them: -O3 folds and
+      # reorders float operations (NaN quieting and payloads) that debug builds keep. The modules
+      # with quick tests only: the `ops::dem` parity tests take minutes.
+      - name: Release-build NaN and SIMD parity tests
+        run: >-
+          cargo test --release -p terrio --lib --
+          ops::overview_kernel:: ops::translate:: ops::tests:: ops::window:: ops::calc::fused::
+          drivers::gdal_overview::
       # The `ndarray` feature, off by default: its module and its tests (floating-point reads as
       # arrays, against GDAL's, in `float_reads`).
       - run: cargo clippy -p terrio --features ndarray --lib --test ndarray --test float_reads -- -D warnings
