@@ -1219,12 +1219,26 @@ pub(crate) type DecodedChunk = (u32, tiff::decoder::DecodingResult, (usize, usiz
 
 /// Decodes one chunk as [`read_chunk`] does, turning a panic in a decoder (a bug that a corrupt
 /// file reaches) into an error: the file is refused, the caller and its other threads go on.
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
 fn decode_chunk<R: Read + Seek>(
     dec: &mut tiff::decoder::Decoder<R>,
     codec: Option<&crate::tiff_codecs::ChunkCodec>,
     idx: u32,
     limit: usize,
     err: &(dyn Fn(tiff::TiffError) -> crate::Error + Sync),
+) -> crate::Result<DecodedChunk> {
+    let mut scratch = crate::tiff_codecs::ChunkScratch::default();
+    decode_chunk_with_scratch(dec, codec, idx, limit, err, &mut scratch)
+}
+
+/// Like [`decode_chunk`], reusing `scratch` across chunks on the same thread.
+fn decode_chunk_with_scratch<R: Read + Seek>(
+    dec: &mut tiff::decoder::Decoder<R>,
+    codec: Option<&crate::tiff_codecs::ChunkCodec>,
+    idx: u32,
+    limit: usize,
+    err: &(dyn Fn(tiff::TiffError) -> crate::Error + Sync),
+    scratch: &mut crate::tiff_codecs::ChunkScratch,
 ) -> crate::Result<DecodedChunk> {
     guard_chunk_decode(idx as usize, || {
         let bytes = match codec {
@@ -1242,7 +1256,7 @@ fn decode_chunk<R: Read + Seek>(
         let addressable = (bytes <= isize::MAX as usize).then_some(bytes);
         crate::dataset::fallible::check_usable(addressable, || format!("decoded TIFF chunk {idx} is too large to allocate"))
             .map_err(crate::Error::ResourceLimit)?;
-        let chunk = read_chunk(dec, codec, idx, limit).map_err(err)?;
+        let chunk = read_chunk_with_scratch(dec, codec, idx, limit, scratch).map_err(err)?;
         let (w, h) = dec.chunk_data_dimensions(idx);
         Ok((idx, chunk, (w as usize, h as usize)))
     })
@@ -1294,14 +1308,15 @@ impl ChunkTables {
 /// A chunk the crate decodes is refused before its buffer is allocated when it takes more than
 /// `limit` bytes ([`crate::TiffReadLimits::chunk_bytes`]): the buffer is allocated here, so the
 /// crate's own check of its decoding limit is not reached.
-fn read_chunk<R: Read + Seek>(
+fn read_chunk_with_scratch<R: Read + Seek>(
     dec: &mut tiff::decoder::Decoder<R>,
     codec: Option<&crate::tiff_codecs::ChunkCodec>,
     idx: u32,
     limit: usize,
+    scratch: &mut crate::tiff_codecs::ChunkScratch,
 ) -> tiff::TiffResult<tiff::decoder::DecodingResult> {
     match codec {
-        Some(c) => c.read(dec, idx),
+        Some(c) => c.read_with_scratch(dec, idx, scratch),
         None => {
             // Into a buffer allocated here, fallibly, rather than by the crate, once its size is
             // known to be within the limit: a header can declare a chunk of terabytes, which a
@@ -1381,8 +1396,9 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
         let _ = (reopen, pool, ifd, max_threads);
         0
     };
+    let mut scratch = crate::tiff_codecs::ChunkScratch::default();
     for &idx in &chunks[first..] {
-        place(decode_chunk(dec, codec, idx, limit, err)?)?;
+        place(decode_chunk_with_scratch(dec, codec, idx, limit, err, &mut scratch)?)?;
     }
     Ok(())
 }
@@ -1443,10 +1459,11 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
                     return;
                 }
                 let mut failed = false;
+                let mut scratch = crate::tiff_codecs::ChunkScratch::default();
                 while !stop.load(Ordering::Relaxed) {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&idx) = chunks.get(i) else { break };
-                    let r = decode_chunk(&mut d, codec, idx, limit, err);
+                    let r = decode_chunk_with_scratch(&mut d, codec, idx, limit, err, &mut scratch);
                     failed = r.is_err();
                     if tx.send(r).is_err() || failed {
                         break;
@@ -1605,6 +1622,166 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     Ok(chunks.len())
 }
 
+fn alloc_raster_data(data_type: wbraster::DataType, len: usize) -> crate::Result<wbraster::raster::RasterData> {
+    use crate::dataset::fallible::filled;
+    use wbraster::DataType as D;
+    use wbraster::raster::RasterData as R;
+    let what = "the raster";
+    Ok(match data_type {
+        D::U8 => R::U8(filled(len, 0, what)?),
+        D::I8 => R::I8(filled(len, 0, what)?),
+        D::U16 => R::U16(filled(len, 0, what)?),
+        D::I16 => R::I16(filled(len, 0, what)?),
+        D::U32 => R::U32(filled(len, 0, what)?),
+        D::I32 => R::I32(filled(len, 0, what)?),
+        D::U64 => R::U64(filled(len, 0, what)?),
+        D::I64 => R::I64(filled(len, 0, what)?),
+        D::F32 => R::F32(filled(len, 0.0, what)?),
+        D::F64 => R::F64(filled(len, 0.0, what)?),
+    })
+}
+
+fn place_band_rows<T: Copy>(band_rows: &mut [&mut [T]], vals: &[T], x0: usize, dw: usize, dh: usize, w: usize, spp: usize) {
+    if dh == 0 || dw == 0 {
+        return;
+    }
+    let stride = vals.len() / (dh * spp);
+    if spp == 1 {
+        let dst = &mut band_rows[0];
+        for r in 0..dh {
+            let src = (r * stride).min(vals.len());
+            let n = dw.min(vals.len() - src);
+            dst[r * w + x0..r * w + x0 + n].copy_from_slice(&vals[src..src + n]);
+        }
+        return;
+    }
+    if spp == 3 {
+        let [r_dst, g_dst, b_dst] = band_rows else { unreachable!() };
+        for r in 0..dh {
+            let first = r * stride * 3;
+            let dst_off = r * w + x0;
+            let Some(src) = vals.get(first..) else { continue };
+            let pixels = dw.min(src.len() / 3);
+            let rr = &mut r_dst[dst_off..dst_off + pixels];
+            let gg = &mut g_dst[dst_off..dst_off + pixels];
+            let bb = &mut b_dst[dst_off..dst_off + pixels];
+            for (c, px) in src[..pixels * 3].as_chunks::<3>().0.iter().enumerate() {
+                rr[c] = px[0];
+                gg[c] = px[1];
+                bb[c] = px[2];
+            }
+            if pixels < dw {
+                let tail_base = pixels * 3;
+                if let Some(&v) = src.get(tail_base) {
+                    r_dst[dst_off + pixels] = v;
+                }
+                if let Some(&v) = src.get(tail_base + 1) {
+                    g_dst[dst_off + pixels] = v;
+                }
+                if let Some(&v) = src.get(tail_base + 2) {
+                    b_dst[dst_off + pixels] = v;
+                }
+            }
+        }
+        return;
+    }
+    for r in 0..dh {
+        let first = r * stride * spp;
+        let dst_off = r * w + x0;
+        for (s, band) in band_rows.iter_mut().enumerate() {
+            let src = vals.get(first + s..).unwrap_or_default().iter().step_by(spp);
+            for (o, v) in band[dst_off..dst_off + dw].iter_mut().zip(src) {
+                *o = *v;
+            }
+        }
+    }
+}
+
+/// Decodes positioned chunks in parallel on [`crate::par`]'s persistent worker pool, scattering
+/// directly into disjoint band-row output slices with zero per-call OS thread spawns, zero
+/// redundant IFD re-parses, and worker-reused [`crate::tiff_codecs::ChunkScratch`] buffers.
+#[allow(clippy::too_many_arguments)]
+fn read_positioned_parallel(
+    out: &mut wbraster::raster::RasterData,
+    file: &FileCursor,
+    codec: &crate::tiff_codecs::ChunkCodec,
+    w: usize,
+    h: usize,
+    cw: usize,
+    ch: usize,
+    across: usize,
+    down: usize,
+    per_plane: usize,
+    plane_count: usize,
+    spp: usize,
+    err: &(dyn Fn(tiff::TiffError) -> crate::Error + Sync),
+) -> crate::Result<()> {
+    use tiff::decoder::DecodingResult;
+    use wbraster::raster::RasterData;
+
+    macro_rules! run_typed {
+        ($out_vec:expr, $variant:ident) => {{
+            let band_len = w * h;
+            let row_chunk = ch * w;
+            let mut jobs = Vec::with_capacity(plane_count * down);
+            for (plane, plane_slice) in $out_vec.chunks_exact_mut(spp * band_len).enumerate() {
+                let mut band_iters: Vec<_> = plane_slice.chunks_exact_mut(band_len).map(|b| b.chunks_mut(row_chunk)).collect();
+                for ty in 0..down {
+                    let mut slices = Vec::with_capacity(spp);
+                    for it in &mut band_iters {
+                        slices.push(it.next().expect("band has `down` block-row slices"));
+                    }
+                    jobs.push((plane, ty, slices));
+                }
+            }
+            crate::par::try_for_each_owned_init(
+                jobs,
+                || (file.clone(), crate::tiff_codecs::ChunkScratch::default()),
+                |(cursor, scratch), _, (plane, ty, mut band_rows)| {
+                    let y0 = ty * ch;
+                    let dh = ch.min(h - y0);
+                    let row_base = plane * per_plane + ty * across;
+                    for tx in 0..across {
+                        let idx = row_base + tx;
+                        if codec.tables().get(idx).is_some_and(|(_, count)| count == 0) {
+                            continue;
+                        }
+                        let x0 = tx * cw;
+                        let dw = cw.min(w - x0);
+                        let samples = guard_chunk_decode(idx, || {
+                            let bytes = codec.positioned_bytes((dw, dh)).map_err(err)?;
+                            let addressable = (bytes <= isize::MAX as usize).then_some(bytes);
+                            crate::dataset::fallible::check_usable(addressable, || {
+                                format!("decoded TIFF chunk {idx} is too large to allocate")
+                            })
+                            .map_err(crate::Error::ResourceLimit)?;
+                            codec.read_positioned_into(cursor, idx, (dw, dh), scratch, true).map_err(err)
+                        })?;
+                        let DecodingResult::$variant(vals) = samples else {
+                            return Err(crate::Error::InvalidData("TIFF chunks differ in sample type".into()));
+                        };
+                        place_band_rows(&mut band_rows, vals, x0, dw, dh, w, spp);
+                    }
+                    Ok(())
+                },
+            )
+        }};
+    }
+
+    match out {
+        RasterData::U8(v) => run_typed!(v, U8),
+        RasterData::I8(v) => run_typed!(v, I8),
+        RasterData::U16(v) => run_typed!(v, U16),
+        RasterData::I16(v) => run_typed!(v, I16),
+        RasterData::U32(v) => run_typed!(v, U32),
+        RasterData::I32(v) => run_typed!(v, I32),
+        RasterData::U64(v) => run_typed!(v, U64),
+        RasterData::I64(v) => run_typed!(v, I64),
+        RasterData::F32(v) => run_typed!(v, F32),
+        RasterData::F64(v) => run_typed!(v, F64),
+    }
+}
+
 /// Reads a GeoTIFF (or BigTIFF, or COG) into memory: the full-resolution image of the first IFD.
 pub(crate) fn read_geotiff(path: &std::path::Path) -> crate::Result<crate::RasterDataset> {
     read_geotiff_with_limits(path, crate::TiffReadLimits::from_config()?)
@@ -1707,55 +1884,70 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
     let reopen = || file_decoder(file.clone(), &tags, limits, path);
     // The compressions the `tiff` crate does not decode (alone), with the same limit.
     let codec = crate::tiff_codecs::ChunkCodec::new(&mut dec, limits.chunk_bytes, codec_tables).map_err(tiff_err)?;
-    decode_chunks(
-        &mut dec,
-        Some(&reopen),
-        None,
-        0,
-        &chunks,
-        codec.as_ref(),
-        limits.chunk_bytes,
-        None,
-        &tiff_err,
-        |(idx, chunk, (dw, dh))| {
-            let idx = idx as usize;
-            let (plane, rest) = (idx / per_plane, idx % per_plane);
-            let geom = ChunkGeom { x0: (rest % across) * cw, y0: (rest / across) * ch, dw, dh, spp };
-            let map = &maps[if planar { plane } else { 0 }];
-            macro_rules! place {
-            ($($out:ident <- $res:ident),*) => {
-                match chunk {
-                    $(DecodingResult::$res(v) => {
-                        let out = match &mut data {
-                            Some(out) => out,
-                            None => data.insert(RasterData::$out(crate::dataset::fallible::filled(raster_len, Default::default(), "the raster")?)),
-                        };
-                        let RasterData::$out(out) = out else {
-                            return Err(Error::InvalidData("TIFF chunks differ in sample type".into()));
-                        };
-                        place(out, &v, &geom, window, map);
-                    })*
-                    DecodingResult::F16(v) => {
-                        let out = match &mut data {
-                            Some(out) => out,
-                            None => data.insert(RasterData::F32(crate::dataset::fallible::filled(raster_len, 0.0, "the raster")?)),
-                        };
-                        let RasterData::F32(out) = out else {
-                            return Err(Error::InvalidData("TIFF chunks differ in sample type".into()));
-                        };
-                        let mut f = Vec::new();
-                        crate::dataset::fallible::reserve(&mut f, v.len(), "a TIFF chunk")?;
-                        f.extend(v.iter().map(|x| x.to_f32()));
-                        let v = f;
-                        place(out, &v, &geom, window, map);
+    let used_parallel = if !chunks.is_empty()
+        && let Some(codec) = codec.as_ref().filter(|c| c.is_positioned() && !c.is_f16())
+        && codec.positioned_bytes((cw.min(w), ch.min(h))).is_ok()
+    {
+        let out = match &mut data {
+            Some(out) => out,
+            None => data.insert(alloc_raster_data(data_type, raster_len)?),
+        };
+        read_positioned_parallel(out, &file, codec, w, h, cw, ch, across, down, per_plane, plane_count, spp, &tiff_err)?;
+        true
+    } else {
+        false
+    };
+    if !used_parallel {
+        decode_chunks(
+            &mut dec,
+            Some(&reopen),
+            None,
+            0,
+            &chunks,
+            codec.as_ref(),
+            limits.chunk_bytes,
+            None,
+            &tiff_err,
+            |(idx, chunk, (dw, dh))| {
+                let idx = idx as usize;
+                let (plane, rest) = (idx / per_plane, idx % per_plane);
+                let geom = ChunkGeom { x0: (rest % across) * cw, y0: (rest / across) * ch, dw, dh, spp };
+                let map = &maps[if planar { plane } else { 0 }];
+                macro_rules! place {
+                ($($out:ident <- $res:ident),*) => {
+                    match chunk {
+                        $(DecodingResult::$res(v) => {
+                            let out = match &mut data {
+                                Some(out) => out,
+                                None => data.insert(RasterData::$out(crate::dataset::fallible::filled(raster_len, Default::default(), "the raster")?)),
+                            };
+                            let RasterData::$out(out) = out else {
+                                return Err(Error::InvalidData("TIFF chunks differ in sample type".into()));
+                            };
+                            place(out, &v, &geom, window, map);
+                        })*
+                        DecodingResult::F16(v) => {
+                            let out = match &mut data {
+                                Some(out) => out,
+                                None => data.insert(RasterData::F32(crate::dataset::fallible::filled(raster_len, 0.0, "the raster")?)),
+                            };
+                            let RasterData::F32(out) = out else {
+                                return Err(Error::InvalidData("TIFF chunks differ in sample type".into()));
+                            };
+                            let mut f = Vec::new();
+                            crate::dataset::fallible::reserve(&mut f, v.len(), "a TIFF chunk")?;
+                            f.extend(v.iter().map(|x| x.to_f32()));
+                            let v = f;
+                            place(out, &v, &geom, window, map);
+                        }
                     }
-                }
-            };
-        }
-            place!(U8 <- U8, U16 <- U16, U32 <- U32, U64 <- U64, I8 <- I8, I16 <- I16, I32 <- I32, I64 <- I64, F32 <- F32, F64 <- F64);
-            Ok(())
-        },
-    )?;
+                };
+            }
+                place!(U8 <- U8, U16 <- U16, U32 <- U32, U64 <- U64, I8 <- I8, I16 <- I16, I32 <- I32, I64 <- I64, F32 <- F32, F64 <- F64);
+                Ok(())
+            },
+        )?;
+    }
     let data = data.ok_or_else(|| Error::InvalidData(format!("{}: no image data", path.display())))?;
     // CMYK as GDAL reads it, as RGBA (as the lazy reader does).
     // Its bands' colour interpretations are the tags' (`GeoTags::band_properties`), which apply
@@ -2858,5 +3050,85 @@ mod tests {
         assert_eq!(spares.bytes(), 1);
         assert_eq!(take_tagged(&spares, 2, 0), Some((20, 0)));
         assert_eq!(spares.bytes(), 0);
+    }
+
+    #[test]
+    fn open_raster_positioned_parallel_matches_single_thread_and_lazy() {
+        use crate::{DataType, LazyRaster, Raster, RasterConfig, RasterDataset, RasterWriteOptions, Window, WindowOptions};
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1) Odd-dimensioned 1-band Float32 DEM (DEFLATE+Pred3 and ZSTD+Pred3) with NaN, -0.0, nodata.
+        let (w, h) = (523usize, 389usize);
+        let mut f32_vals = Vec::with_capacity(w * h);
+        for r in 0..h {
+            for c in 0..w {
+                let idx = r * w + c;
+                if idx % 97 == 0 {
+                    f32_vals.push(-9999.0);
+                } else if idx % 131 == 0 {
+                    f32_vals.push(-0.0);
+                } else if idx % 173 == 0 {
+                    f32_vals.push(f32::NAN);
+                } else {
+                    f32_vals.push(100.0 + (r as f32) * 0.25 + ((c as f32) * 0.03).sin() * 20.0);
+                }
+            }
+        }
+        let dem_cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::F32, nodata: -9999.0, ..Default::default() };
+        let dem_ds = RasterDataset::new(Raster::from_data_native(dem_cfg, crate::raster::RasterData::F32(f32_vals.clone())).unwrap(), true);
+        for comp in ["DEFLATE", "ZSTD"] {
+            let path = dir.path().join(format!("dem_{comp}.tif"));
+            let opts = RasterWriteOptions {
+                compression: Some(comp.into()),
+                tile_size: Some(256),
+                creation_options: vec![("PREDICTOR".into(), "3".into())],
+                ..Default::default()
+            };
+            crate::write_raster_dataset(&dem_ds, path.to_str().unwrap(), &opts).unwrap();
+            let par_ds = crate::open_raster(path.to_str().unwrap()).unwrap();
+            let ser_ds = crate::par::with_max_threads(Some(1), || crate::open_raster(path.to_str().unwrap())).unwrap();
+            let mut lazy = LazyRaster::open(path.to_str().unwrap()).unwrap();
+            let lazy_ds = lazy.read_window(Window::full(w, h), &WindowOptions::default()).unwrap();
+            let (crate::raster::RasterData::F32(p), crate::raster::RasterData::F32(s), crate::raster::RasterData::F32(l)) =
+                (&par_ds.raster.data, &ser_ds.raster.data, &lazy_ds.raster.data)
+            else {
+                panic!("expected F32");
+            };
+            assert_eq!(p.len(), f32_vals.len());
+            for i in 0..p.len() {
+                assert_eq!(p[i].to_bits(), f32_vals[i].to_bits(), "{comp} par vs src at {i}");
+                assert_eq!(p[i].to_bits(), s[i].to_bits(), "{comp} par vs ser at {i}");
+                assert_eq!(p[i].to_bits(), l[i].to_bits(), "{comp} par vs lazy at {i}");
+            }
+        }
+
+        // 2) 3-band chunky and planar Byte RGB (DEFLATE+Pred2 and ZSTD+Pred2) with odd dimensions.
+        let mut rgb_vals = Vec::with_capacity(3 * w * h);
+        for b in 0..3usize {
+            for r in 0..h {
+                for c in 0..w {
+                    rgb_vals.push(((r * 7 + c * 11 + b * 53) & 0xFF) as u8);
+                }
+            }
+        }
+        let rgb_cfg = RasterConfig { cols: w, rows: h, bands: 3, data_type: DataType::U8, ..Default::default() };
+        let rgb_ds = RasterDataset::new(Raster::from_data_native(rgb_cfg, crate::raster::RasterData::U8(rgb_vals.clone())).unwrap(), false);
+        for (comp, interleave) in [("DEFLATE", "PIXEL"), ("ZSTD", "BAND")] {
+            let path = dir.path().join(format!("rgb_{comp}_{interleave}.tif"));
+            let opts = RasterWriteOptions {
+                compression: Some(comp.into()),
+                tile_size: Some(256),
+                creation_options: vec![("PREDICTOR".into(), "2".into()), ("INTERLEAVE".into(), interleave.into())],
+                ..Default::default()
+            };
+            crate::write_raster_dataset(&rgb_ds, path.to_str().unwrap(), &opts).unwrap();
+            let par_ds = crate::open_raster(path.to_str().unwrap()).unwrap();
+            let ser_ds = crate::par::with_max_threads(Some(1), || crate::open_raster(path.to_str().unwrap())).unwrap();
+            let (crate::raster::RasterData::U8(p), crate::raster::RasterData::U8(s)) = (&par_ds.raster.data, &ser_ds.raster.data) else {
+                panic!("expected U8");
+            };
+            assert_eq!(p, &rgb_vals, "{comp}/{interleave} par vs src");
+            assert_eq!(p, s, "{comp}/{interleave} par vs ser");
+        }
     }
 }
