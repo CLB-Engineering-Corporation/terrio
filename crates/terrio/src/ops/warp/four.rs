@@ -162,7 +162,8 @@ fn bilinear_avx2<T: Pixel>(k: &Kernel<T>, b: usize, pending: &[Pending], out: &m
     for (j, &(_, fx, fy)) in pending.iter().enumerate() {
         let ix = floor_i(fx - 0.5);
         let iy = floor_i(fy - 0.5);
-        if !(ix >= 0 && ix + 1 < w && iy >= 0 && iy + 1 < h) {
+        // Compared so that no index overflows; a point that is not finite takes the scalar kernel.
+        if !(fx.is_finite() && fy.is_finite() && w >= 2 && h >= 2 && ix >= 0 && ix <= w - 2 && iy >= 0 && iy <= h - 2) {
             out[j] = k.bilinear(b, fx, fy);
             continue;
         }
@@ -241,7 +242,9 @@ fn cubic_avx2<T: Pixel>(k: &Kernel<T>, b: usize, pending: &[Pending], out: &mut 
         // `Kernel::cubic` truncates the row (a point above the middle of the window's first row
         // falls back to bilinear either way).
         let iy = (fy - 0.5) as i64;
-        if !(ix >= 1 && ix + 2 < w && iy >= 1 && iy + 2 < h) {
+        // Compared so that no index overflows (`as` saturates a huge row to `i64::MAX`); a point
+        // that is not finite takes the scalar kernel.
+        if !(fx.is_finite() && fy.is_finite() && w >= 4 && h >= 4 && ix >= 1 && ix <= w - 3 && iy >= 1 && iy <= h - 3) {
             out[j] = k.cubic(b, fx, fy);
             continue;
         }

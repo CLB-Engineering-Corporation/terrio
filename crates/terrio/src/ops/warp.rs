@@ -3170,7 +3170,10 @@ struct WarpContext<'a> {
 }
 
 /// Whether warps take their fast paths, which give the values the plain per-pixel code gives:
-/// set `TERRIO_WARP_SCALAR=1` to compare them, or to time the plain code.
+/// set `TERRIO_WARP_SCALAR=1` (or `true`, `yes`) to compare them, or to time the plain code. The
+/// variable is read once, at the first warp, and kept for the life of the process: like
+/// `TERRIO_NO_SIMD_CONVERT`, it is an environment variable only, which `terrio::config` scopes
+/// do not set.
 fn fast_paths() -> bool {
     #[cfg(test)]
     if let Some(forced) = FORCE_FAST.with(std::cell::Cell::get) {
@@ -4681,20 +4684,24 @@ impl WarpContext<'_> {
     /// footprint on either axis (the greatest of the corners' coordinates less the least) is a
     /// convex function of its column, whose greatest value over the span is at its first or last
     /// pixel. Both within [`Self::four_box`] (by far more than rounding moves them), every pixel
-    /// is.
+    /// is. A line with a NaN or infinite term certifies nothing.
     fn certified_four(&self, dx: usize, pixels: &std::ops::Range<usize>, top: &SpanLine, bottom: &SpanLine) -> bool {
         let limit = self.four_box();
+        let finite = |l: &SpanLine| [l.x0, l.xs0, l.ys0, l.dx, l.dy].iter().all(|v| v.is_finite());
         let fits = |p: usize| {
             let x = (dx + p) as f64;
             let corners = [top.at(x), top.at(x + 1.0), bottom.at(x), bottom.at(x + 1.0)];
+            // `min` and `max` skip NaN: a corner that is not finite fails here, before them.
+            if !corners.iter().all(|(x, y)| x.is_finite() && y.is_finite()) {
+                return false;
+            }
             let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
             for (x, y) in corners {
                 (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
             }
-            // Written so that NaN fails.
             x1 - x0 <= limit && y1 - y0 <= limit
         };
-        !pixels.is_empty() && fits(pixels.start) && fits(pixels.end - 1)
+        !pixels.is_empty() && finite(top) && finite(bottom) && fits(pixels.start) && fits(pixels.end - 1)
     }
 
     /// The kernel scales of output row `dy`'s pixels from column `dx` between corner rows `top`
@@ -6358,7 +6365,10 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let band = self.src.bands[b];
         let mask = self.src.valid[b].as_ref();
         let width = self.src.width as i64;
-        let row0 = (self.win.sy as i64 + iy - self.src.origin.1 as i64) * width + self.win.sx as i64 - self.src.origin.0 as i64;
+        // Wrapping: a row far outside the window (up to `floor_i`'s limit) leaves no tap to read.
+        let row0 = (self.win.sy as i64 + iy - self.src.origin.1 as i64)
+            .wrapping_mul(width)
+            .wrapping_add(self.win.sx as i64 - self.src.origin.0 as i64);
         let (mut acc, mut div) = (0.0, 0.0);
         for (dx, dy, m) in [(0, 0, rx * ry), (1, 0, (1.0 - rx) * ry), (0, 1, rx * (1.0 - ry)), (1, 1, (1.0 - rx) * (1.0 - ry))] {
             if dx > last_x || dy > last_y {
@@ -6388,7 +6398,8 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
     fn cubic(&self, b: usize, sx: f64, sy: f64) -> Option<f64> {
         let ix = floor_i(sx - 0.5);
         let iy = (sy - 0.5) as i64;
-        if (!self.periodic_x && (ix - 1 < 0 || ix + 2 >= self.win.sw as i64)) || iy - 1 < 0 || iy + 2 >= self.win.sh as i64 {
+        // Compared so that no index overflows: `as` saturates a huge row to `i64::MAX`.
+        if (!self.periodic_x && (ix < 1 || ix >= self.win.sw as i64 - 2)) || iy < 1 || iy >= self.win.sh as i64 - 2 {
             return self.bilinear(b, sx, sy);
         }
         let weights = |x: f64| {
@@ -7532,6 +7543,53 @@ mod tests {
         }
     }
 
+    /// `certified_four` certifies no footprint with a corner that is not finite: `f64::min` and
+    /// `f64::max` skip NaN, so a fold of them alone would box an all-NaN footprint into an empty
+    /// (negative) extent, and a footprint with one NaN corner by its other three.
+    #[test]
+    fn elision_never_certifies_a_footprint_with_a_nan_or_infinite_corner() {
+        let utm = SpatialRef::from_epsg(32633).unwrap();
+        let dst = SpatialRef::from_epsg(3857).unwrap();
+        let utm_gt = [447_090.0, 10.0, 0.0, 6_022_390.0, 0.0, -10.0];
+        let (native, _, _) = suggested_grid(1100, 260, utm_gt, &utm, &dst).unwrap();
+        for version in [KernelVersion::Gdal312, KernelVersion::Gdal313] {
+            let rw = RegionWarp::new((1100, 260), utm_gt, &utm, &dst, native, Resampling::Bilinear, 0.125, DataType::F32, vec![None], None)
+                .unwrap()
+                .with_kernel_version(version)
+                .with_grid_invariance(true);
+            let ctx = rw.context();
+            let line = |ys0: f64| SpanLine { x0: 0.0, xs0: 10.0, ys0, dx: 1.0, dy: 0.0 };
+            let (top, bottom) = (line(10.0), line(11.0));
+            let pixels = 0..512;
+            // A footprint of one source pixel is certified.
+            assert!(ctx.certified_four(0, &pixels, &top, &bottom), "{version:?}");
+            let nan = SpanLine { x0: f64::NAN, xs0: f64::NAN, ys0: f64::NAN, dx: f64::NAN, dy: f64::NAN };
+            let mut cases = vec![("all NaN", nan, nan), ("top NaN", nan, bottom), ("bottom NaN", top, nan)];
+            for (field, value) in [
+                (0, f64::NAN),
+                (1, f64::NAN),
+                (2, f64::NAN),
+                (3, f64::NAN),
+                (4, f64::NAN),
+                (1, f64::INFINITY),
+                (2, f64::NEG_INFINITY),
+                (3, f64::INFINITY),
+                (4, f64::NEG_INFINITY),
+            ] {
+                let mut b = bottom;
+                *[&mut b.x0, &mut b.xs0, &mut b.ys0, &mut b.dx, &mut b.dy][field] = value;
+                cases.push(("one term of bottom", top, b));
+                cases.push(("one term of top", b, top));
+            }
+            // Finite terms: corners far apart, and at the span's last pixel overflowing to infinity.
+            let steep = SpanLine { x0: 0.0, xs0: 10.0, ys0: 11.0, dx: f64::MAX, dy: 0.0 };
+            cases.push(("steep line", top, steep));
+            for (what, t, b) in cases {
+                assert!(!ctx.certified_four(0, &pixels, &t, &b), "{version:?} {what}: {t:?} {b:?}");
+            }
+        }
+    }
+
     /// The fast paths (footprint elision and the four-tap kernels sampled a row at a time, in
     /// AVX2 where the CPU has it) give the plain per-pixel path's values bit for bit (C1, C5, P1,
     /// P5): UTM to Web Mercator and to geographic, finer, as fine and coarser output grids (the
@@ -7650,6 +7708,13 @@ mod tests {
                 (j as u32, f(3) * (w as f64 + 2.0) - 1.0, f(17) * (h as f64 + 2.0) - 1.0)
             })
             .filter(|p| p.1 >= 0.0 && p.2 >= 0.0 && p.1 < w as f64 && p.2 < h as f64)
+            // Points no caller passes (they sample inside the window), which take the scalar
+            // kernels: huge, infinite and NaN coordinates, the rows of which `as` saturates.
+            .chain(
+                [1e300, f64::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1e300]
+                    .into_iter()
+                    .flat_map(|v| [(0, v, 5.5), (0, 5.5, v), (0, v, v)]),
+            )
             .collect();
         let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: w, sh: h, raw_w: w as f64, raw_h: h as f64 };
         let bits = |v: &[Option<f64>]| v.iter().map(|v| v.map(f64::to_bits)).collect::<Vec<_>>();

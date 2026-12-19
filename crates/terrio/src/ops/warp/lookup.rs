@@ -599,6 +599,8 @@ impl SampleWarpPlan {
             src_grid: std::sync::OnceLock::new(),
             poles: std::sync::OnceLock::new(),
             sum_scale: 1.0,
+            // The plan samples its own rows: no batched rows or skipped footprints.
+            fast: false,
         };
 
         let periodic_x = ctx.global_longitude_turn().is_some();

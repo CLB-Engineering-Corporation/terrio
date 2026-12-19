@@ -141,7 +141,9 @@ fn main() {
         // SAFETY: called at startup before any threads are spawned.
         unsafe { std::env::set_var("RAYON_NUM_THREADS", t.to_string()) };
     }
-    let mode = if std::env::var_os("TERRIO_WARP_SCALAR").is_some() { "scalar" } else { "dispatch" };
+    // The values `ops::warp` reads `TERRIO_WARP_SCALAR` as turning its fast paths off.
+    let scalar = matches!(std::env::var("TERRIO_WARP_SCALAR").ok().as_deref(), Some("1" | "true" | "TRUE" | "yes" | "YES"));
+    let mode = if scalar { "scalar" } else { "dispatch" };
     println!("warp_bench: size={size}, threads={}, iters={iters}, mode={mode}", threads.map_or("default".into(), |t| t.to_string()));
     let (src_epsg, gt, targets): (u32, [f64; 6], &[u32]) = if polar {
         // Polar stereographic north (EPSG:3413) around the pole, to geographic and Web Mercator.

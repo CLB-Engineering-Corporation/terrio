@@ -828,7 +828,9 @@ the antimeridian inside a span). It holds footprints to a box of 1.04 (GDAL 3.12
 or 1.4 (GDAL 3.13) source pixels: pixels that cover more, such as those of a UTM
 zone at 54° N warped to EPSG:4326's suggested grid (1 x 1.7 source pixels), keep
 their footprints. Set `TERRIO_WARP_SCALAR=1` to take the plain
-per-pixel path: the output is identical bit for bit, which
+per-pixel path. Like `TERRIO_NO_SIMD_CONVERT`, it is read from the process
+environment once, at the first warp, and kept for the life of the process;
+`terrio::config` scopes do not set it. The output is identical bit for bit, which
 `fast_bilinear_and_cubic_warps_keep_every_bit` and its neighbours in
 `ops::warp` check. `crates/terrio/examples/warp_bench.rs` times both paths and
 prints a digest of each output.
