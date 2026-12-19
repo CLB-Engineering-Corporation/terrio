@@ -9,8 +9,8 @@
 //! zero per-plane coordinate transformations.
 
 use super::{
-    Approx, Chunk, GenImgProj, KernelVersion, WarpContext, copy_word, floor_i, grid_invariant_configured, is_pixel_translation,
-    next_up_f32, off_nodata,
+    Approx, GenImgProj, KernelVersion, WarpContext, copy_word, floor_i, grid_invariant_configured, is_pixel_translation, next_up_f32,
+    off_nodata,
 };
 use crate::crs::{SpatialRef, TransformOptions};
 use crate::ops::{Grid, Resampling, invert_gt, warp_round};
@@ -452,6 +452,10 @@ pub struct ResampleWarpOptions {
     pub kernel_version: KernelVersion,
     /// Anchor approximate-transformer spans to the output pixel lattice so results do not depend
     /// on chunking, matching [`super::WarpOptions::grid_invariant`].
+    ///
+    /// Must be `true` for [`BilinearWarpPlan`] and [`CubicWarpPlan`]; setting `false` (including
+    /// via `TERRIO_WARP_GRID=GDAL`) returns [`Error::InvalidArgument`] because chunk-dependent
+    /// reference mode computes per-chunk source window scales.
     pub grid_invariant: bool,
     /// Treat an unrotated geographic source covering one turn of longitude as periodic, matching
     /// [`super::WarpOptions::periodic_longitude`].
@@ -476,7 +480,7 @@ enum ScaleMode {
     /// Every valid destination pixel qualifies for the fixed 2x2 bilinear / 4x4 cubic fast kernel
     /// (`xscale >= 0.95 && yscale >= 0.95` for `Gdal312`, `> 0.5` for `Gdal313`). Zero extra memory.
     AllFast,
-    /// Constant downsampling scales across the entire grid (affine or non-grid-invariant warp).
+    /// Constant downsampling scales across the entire grid (affine warp).
     Uniform(f64, f64),
     /// Per-pixel scales `(xscale, yscale)` for CRS-reprojected warps where at least one valid pixel
     /// triggers the wide-footprint separable kernel.
@@ -553,6 +557,13 @@ impl SampleWarpPlan {
         if !options.error_threshold.is_finite() || options.error_threshold < 0.0 {
             return Err(Error::InvalidArgument("error_threshold must be finite and non-negative".into()));
         }
+        if !options.grid_invariant {
+            return Err(Error::InvalidArgument(
+                "BilinearWarpPlan and CubicWarpPlan require grid_invariant: true; \
+                 grid_invariant: false (TERRIO_WARP_GRID=GDAL) computes per-chunk source window scales"
+                    .into(),
+            ));
+        }
 
         let mut t = GenImgProj::with_options(src_grid.geo_transform, src_srs, dst_srs, &options.transform_options)?;
         t.set_dst_gt(dst_grid.geo_transform);
@@ -598,15 +609,29 @@ impl SampleWarpPlan {
         let bounds = (0, 0, src_w, src_h);
         let kv = options.kernel_version;
 
-        let per_pixel_scales = options.grid_invariant && !degenerate && ctx.scales_from_corners();
+        let per_pixel_scales = !degenerate && ctx.scales_from_corners();
         let rows_per_chunk = crate::par::chunk_len(dst_h, 1);
         let chunk_elems = rows_per_chunk * dst_w;
         let num_chunks = dst_len.div_ceil(chunk_elems);
-        let mut coords = vec![(f64::NAN, f64::NAN); dst_len];
+        // Memory footprint: `coords` holds 16 B/px (`ScaleMode::AllFast` and `ScaleMode::Uniform`
+        // plans stay at 16 B/px total). When CRS reprojection triggers per-pixel downsampling
+        // scales, the finished `ScaleMode::PerPixel` plan retains 32 B/px (`coords` + `flat`),
+        // with ~48 B/px peak during wide-plan construction while per-chunk scale buffers are
+        // flattened into `flat`.
+        let mut coords = Vec::new();
+        coords.try_reserve_exact(dst_len).map_err(|_| {
+            Error::ResourceLimit(format!("destination grid ({dst_w}x{dst_h}) exceeds available memory for warp plan coordinates"))
+        })?;
+        coords.resize(dst_len, (f64::NAN, f64::NAN));
         let valid_pixels = AtomicUsize::new(0);
         type ScaleChunkSlot = std::sync::Mutex<Option<Vec<(f64, f64)>>>;
-        let chunk_scales: Vec<ScaleChunkSlot> =
-            if per_pixel_scales { (0..num_chunks).map(|_| std::sync::Mutex::new(None)).collect() } else { Vec::new() };
+        let mut chunk_scales: Vec<ScaleChunkSlot> = Vec::new();
+        if per_pixel_scales {
+            chunk_scales.try_reserve_exact(num_chunks).map_err(|_| {
+                Error::ResourceLimit(format!("destination grid ({dst_w}x{dst_h}) exceeds available memory for warp plan scale chunks"))
+            })?;
+            chunk_scales.resize_with(num_chunks, || std::sync::Mutex::new(None));
+        }
 
         crate::par::chunks_mut_coarse(&mut coords, chunk_elems, |chunk_idx, out_chunk| {
             let chunk_len_local = out_chunk.len();
@@ -670,7 +695,10 @@ impl SampleWarpPlan {
             let chunks: Vec<Option<Vec<(f64, f64)>>> =
                 chunk_scales.into_iter().map(|m| m.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)).collect();
             if chunks.iter().any(Option::is_some) {
-                let mut flat = Vec::with_capacity(dst_len);
+                let mut flat = Vec::new();
+                flat.try_reserve_exact(dst_len).map_err(|_| {
+                    Error::ResourceLimit(format!("destination grid ({dst_w}x{dst_h}) exceeds available memory for warp plan scales"))
+                })?;
                 for (ci, maybe_chunk) in chunks.into_iter().enumerate() {
                     let len = (dst_len - ci * chunk_elems).min(chunk_elems);
                     match maybe_chunk {
@@ -682,11 +710,6 @@ impl SampleWarpPlan {
             } else {
                 ScaleMode::AllFast
             }
-        } else if !options.grid_invariant {
-            let c =
-                Chunk { dx: 0, dy: 0, dw: dst_w, dh: dst_h, sx: 0, sy: 0, sw: src_w, sh: src_h, raw_w: src_w as f64, raw_h: src_h as f64 };
-            let (xs, ys) = ctx.scales(&c);
-            if is_four_scale(xs, ys, kv) { ScaleMode::AllFast } else { ScaleMode::Uniform(xs, ys) }
         } else {
             let (xs, ys) = ctx.pixel_scales_row(0, 0, 1)[0];
             if is_four_scale(xs, ys, kv) { ScaleMode::AllFast } else { ScaleMode::Uniform(xs, ys) }
@@ -1085,6 +1108,11 @@ impl ValidPred<f32> for FiniteF32Valid {
     }
 }
 
+/// Compares source pixels against a finite nodata value directly in `T`.
+///
+/// Matches [`super::warp`]'s `f64` nodata comparison for all element types up to 32-bit and `f64`.
+/// For `i64`/`u64` values with magnitude above `2^53`, this checks exact 64-bit integer equality
+/// rather than comparing after lossy `f64` conversion (matching [`NearestWarpPlan::apply`]).
 #[derive(Clone, Copy)]
 struct FiniteGenericValid<T: Copy>(T);
 impl<T: RasterElement> ValidPred<T> for FiniteGenericValid<T> {
@@ -1305,8 +1333,16 @@ fn sample_general<T: Pixel, V: ValidPred<T>>(
 ///
 /// Stores each destination pixel's exact source coordinate `(sx, sy)` (and local footprint scales
 /// only when downsampling triggers the wide-footprint kernel), matching [`super::warp`] with
-/// [`Resampling::Bilinear`] bit-for-bit (0 ULP, no FMA) across repeated planes without repeating
-/// CRS or approximate-transformer work.
+/// [`Resampling::Bilinear`] and `grid_invariant: true` bit-for-bit on non-NaN values (0 ULP, no
+/// FMA; NaN values preserve NaN class rather than exact NaN payload/sign bits) across repeated
+/// planes without repeating CRS or approximate-transformer work.
+///
+/// Requires `grid_invariant: true`; chunk-dependent `grid_invariant: false`
+/// (`TERRIO_WARP_GRID=GDAL`) mode is rejected with [`Error::InvalidArgument`].
+///
+/// Memory footprint is `16 B/px` for standard/uniform-scale plans and `32 B/px` when per-pixel
+/// downsampling scales are stored, with `~48 B/px` peak during wide-plan construction while
+/// per-chunk scale buffers are flattened.
 #[derive(Debug, Clone)]
 pub struct BilinearWarpPlan(SampleWarpPlan);
 
@@ -1318,9 +1354,10 @@ impl BilinearWarpPlan {
     /// # Errors
     ///
     /// Returns [`Error::InvalidArgument`] if either grid is empty, overflows `usize`, has a
-    /// non-finite or non-invertible geotransform, or if `error_threshold` is negative or
-    /// non-finite. Returns [`Error::Crs`] when the CRS transformation cannot be created or is
-    /// refused by policy.
+    /// non-finite or non-invertible geotransform, if `error_threshold` is negative or non-finite,
+    /// or if `grid_invariant` is `false` (including via `TERRIO_WARP_GRID=GDAL`). Returns
+    /// [`Error::ResourceLimit`] if the plan buffers cannot be allocated, and [`Error::Crs`] when
+    /// the CRS transformation cannot be created or is refused by policy.
     pub fn new(src_grid: Grid, src_srs: &SpatialRef, dst_grid: Grid, dst_srs: &SpatialRef, error_threshold: f64) -> Result<Self> {
         Self::with_options(src_grid, src_srs, dst_grid, dst_srs, &ResampleWarpOptions { error_threshold, ..Default::default() })
     }
@@ -1329,8 +1366,8 @@ impl BilinearWarpPlan {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidArgument`] or [`Error::Crs`] under the same conditions as
-    /// [`Self::new`].
+    /// Returns [`Error::InvalidArgument`], [`Error::ResourceLimit`], or [`Error::Crs`] under the
+    /// same conditions as [`Self::new`].
     pub fn with_options(
         src_grid: Grid,
         src_srs: &SpatialRef,
@@ -1371,7 +1408,8 @@ impl BilinearWarpPlan {
         self.0.valid_pixels
     }
 
-    /// Size of the precomputed coordinate and scale buffers in bytes.
+    /// Size of the precomputed coordinate and scale buffers in bytes (`16 B/px` for
+    /// standard/uniform-scale plans, `32 B/px` when per-pixel scales are stored).
     pub fn memory_bytes(&self) -> usize {
         self.0.memory_bytes()
     }
@@ -1399,6 +1437,12 @@ impl BilinearWarpPlan {
     /// Applies this bilinear plan to a single-band typed slice (`u8`, `i8`, `u16`, `i16`, `u32`,
     /// `i32`, `u64`, `i64`, `f32`, or `f64`) in parallel.
     ///
+    /// Source nodata (`src_nodata`) is compared directly in `T`, which matches [`super::warp`]'s
+    /// `f64` nodata comparison for all element types except `i64`/`u64` values with magnitude
+    /// above `2^53`, where this method performs exact 64-bit integer equality rather than lossy
+    /// `f64` comparison. Destination nodata collision avoidance operates on the `f64` resampled
+    /// value, matching [`super::warp`].
+    ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidArgument`] if `src.len() != src_width * src_height` or
@@ -1413,8 +1457,16 @@ impl BilinearWarpPlan {
 ///
 /// Stores each destination pixel's exact source coordinate `(sx, sy)` (and local footprint scales
 /// only when downsampling triggers the wide-footprint kernel), matching [`super::warp`] with
-/// [`Resampling::Cubic`] bit-for-bit (0 ULP, no FMA, including edge/nodata bilinear fallback)
-/// across repeated planes without repeating CRS or approximate-transformer work.
+/// [`Resampling::Cubic`] and `grid_invariant: true` bit-for-bit on non-NaN values (0 ULP, no FMA,
+/// including edge/nodata bilinear fallback; NaN values preserve NaN class rather than exact NaN
+/// payload/sign bits) across repeated planes without repeating CRS or approximate-transformer work.
+///
+/// Requires `grid_invariant: true`; chunk-dependent `grid_invariant: false`
+/// (`TERRIO_WARP_GRID=GDAL`) mode is rejected with [`Error::InvalidArgument`].
+///
+/// Memory footprint is `16 B/px` for standard/uniform-scale plans and `32 B/px` when per-pixel
+/// downsampling scales are stored, with `~48 B/px` peak during wide-plan construction while
+/// per-chunk scale buffers are flattened.
 #[derive(Debug, Clone)]
 pub struct CubicWarpPlan(SampleWarpPlan);
 
@@ -1426,9 +1478,10 @@ impl CubicWarpPlan {
     /// # Errors
     ///
     /// Returns [`Error::InvalidArgument`] if either grid is empty, overflows `usize`, has a
-    /// non-finite or non-invertible geotransform, or if `error_threshold` is negative or
-    /// non-finite. Returns [`Error::Crs`] when the CRS transformation cannot be created or is
-    /// refused by policy.
+    /// non-finite or non-invertible geotransform, if `error_threshold` is negative or non-finite,
+    /// or if `grid_invariant` is `false` (including via `TERRIO_WARP_GRID=GDAL`). Returns
+    /// [`Error::ResourceLimit`] if the plan buffers cannot be allocated, and [`Error::Crs`] when
+    /// the CRS transformation cannot be created or is refused by policy.
     pub fn new(src_grid: Grid, src_srs: &SpatialRef, dst_grid: Grid, dst_srs: &SpatialRef, error_threshold: f64) -> Result<Self> {
         Self::with_options(src_grid, src_srs, dst_grid, dst_srs, &ResampleWarpOptions { error_threshold, ..Default::default() })
     }
@@ -1437,8 +1490,8 @@ impl CubicWarpPlan {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidArgument`] or [`Error::Crs`] under the same conditions as
-    /// [`Self::new`].
+    /// Returns [`Error::InvalidArgument`], [`Error::ResourceLimit`], or [`Error::Crs`] under the
+    /// same conditions as [`Self::new`].
     pub fn with_options(
         src_grid: Grid,
         src_srs: &SpatialRef,
@@ -1479,7 +1532,8 @@ impl CubicWarpPlan {
         self.0.valid_pixels
     }
 
-    /// Size of the precomputed coordinate and scale buffers in bytes.
+    /// Size of the precomputed coordinate and scale buffers in bytes (`16 B/px` for
+    /// standard/uniform-scale plans, `32 B/px` when per-pixel scales are stored).
     pub fn memory_bytes(&self) -> usize {
         self.0.memory_bytes()
     }
@@ -1506,6 +1560,12 @@ impl CubicWarpPlan {
 
     /// Applies this cubic plan to a single-band typed slice (`u8`, `i8`, `u16`, `i16`, `u32`,
     /// `i32`, `u64`, `i64`, `f32`, or `f64`) in parallel.
+    ///
+    /// Source nodata (`src_nodata`) is compared directly in `T`, which matches [`super::warp`]'s
+    /// `f64` nodata comparison for all element types except `i64`/`u64` values with magnitude
+    /// above `2^53`, where this method performs exact 64-bit integer equality rather than lossy
+    /// `f64` comparison. Destination nodata collision avoidance operates on the `f64` resampled
+    /// value, matching [`super::warp`].
     ///
     /// # Errors
     ///
@@ -2240,5 +2300,60 @@ mod warp_lookup {
         assert_eq!(dst, vec![7.0f32; 40 * 20]);
         assert!(matches!(c_plan.apply_f32(&src, None, None, &mut dst[..10]), Err(Error::InvalidArgument(_))));
         assert_eq!(dst, vec![7.0f32; 40 * 20]);
+    }
+
+    #[test]
+    fn bilinear_and_cubic_reject_non_grid_invariant() {
+        // Cropped destination extent under GDAL 3.12 (and GDAL 3.13) with grid_invariant: false
+        // must be rejected explicitly rather than computing wrong whole-source scales.
+        let src_srs = SpatialRef::from_epsg(2277).unwrap();
+        let dst_srs = SpatialRef::from_epsg(3857).unwrap();
+        let src_gt = [3_110_000.0, 10.0, 0.0, 10_070_000.0, 0.0, -10.0];
+        let src_grid = Grid { width: 128, height: 128, geo_transform: src_gt };
+        let (sug_gt, sug_w, sug_h) = suggested_grid(128, 128, src_gt, &src_srs, &dst_srs).unwrap();
+        // Crop to the inner quarter of the suggested destination grid.
+        let cropped_dst = Grid {
+            width: (sug_w / 2).max(1),
+            height: (sug_h / 2).max(1),
+            geo_transform: [
+                sug_gt[0] + sug_gt[1] * (sug_w as f64 * 0.25),
+                sug_gt[1],
+                0.0,
+                sug_gt[3] + sug_gt[5] * (sug_h as f64 * 0.25),
+                0.0,
+                sug_gt[5],
+            ],
+        };
+
+        for kv in [KernelVersion::Gdal312, KernelVersion::Gdal313] {
+            let opts = ResampleWarpOptions { grid_invariant: false, kernel_version: kv, ..Default::default() };
+            let b_err = BilinearWarpPlan::with_options(src_grid, &src_srs, cropped_dst, &dst_srs, &opts).unwrap_err();
+            assert!(
+                matches!(&b_err, Error::InvalidArgument(msg) if msg.contains("grid_invariant")),
+                "expected InvalidArgument mentioning grid_invariant for bilinear {kv:?}, got {b_err:?}"
+            );
+            let c_err = CubicWarpPlan::with_options(src_grid, &src_srs, cropped_dst, &dst_srs, &opts).unwrap_err();
+            assert!(
+                matches!(&c_err, Error::InvalidArgument(msg) if msg.contains("grid_invariant")),
+                "expected InvalidArgument mentioning grid_invariant for cubic {kv:?}, got {c_err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bilinear_and_cubic_reject_huge_destination_allocation() {
+        // Choose dimensions whose pixel count fits in `usize` (2^61 on 64-bit, 2^29 on 32-bit)
+        // while `dst_len * size_of::<(f64, f64)>()` exceeds `isize::MAX`, verifying fallible
+        // `try_reserve_exact` returns `Err(Error::ResourceLimit(_))` instead of panicking.
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let src_grid = Grid { width: 4, height: 4, geo_transform: [0.0, 1.0, 0.0, 4.0, 0.0, -1.0] };
+        let huge_w = 1usize << (usize::BITS / 2 - 2);
+        let huge_h = 1usize << (usize::BITS / 2 - 1);
+        let huge_dst = Grid { width: huge_w, height: huge_h, geo_transform: [0.0, 1.0, 0.0, 4.0, 0.0, -1.0] };
+
+        let b_err = BilinearWarpPlan::new(src_grid, &srs, huge_dst, &srs, 0.125).unwrap_err();
+        assert!(matches!(b_err, Error::ResourceLimit(_)), "expected ResourceLimit for bilinear huge dst, got {b_err:?}");
+        let c_err = CubicWarpPlan::new(src_grid, &srs, huge_dst, &srs, 0.125).unwrap_err();
+        assert!(matches!(c_err, Error::ResourceLimit(_)), "expected ResourceLimit for cubic huge dst, got {c_err:?}");
     }
 }
