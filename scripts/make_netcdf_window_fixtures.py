@@ -8,7 +8,8 @@ Needs numpy and netCDF4. Every variable is chunked and compressed with the shuff
 filters. `north_up` and `south_up` are `(time, y, x)` cubes (float32 and int16, whose latitudes run
 north to south and south to north, `south_up` with `_FillValue` and `valid_range`), `fill_chunks`
 writes only some of its chunks (the others read as the fill value), `cube4d` is `(time, level, y,
-x)`, and `unsigned` holds `_Unsigned` bytes. With `--bench PATH`, writes the 50-timestep cube the
+x)`, and `unsigned` holds `_Unsigned` bytes, and `classic_cdf1`, `classic_cdf2` and `classic_cdf5` are
+unchunked classic files. With `--bench PATH`, writes the 50-timestep cube the
 window read is benchmarked on: `(time=50, y=1024, x=1024)` float32 of smooth fields, chunked `(1, 128, 128)`.
 """
 
@@ -21,8 +22,8 @@ import numpy as np
 OUT = pathlib.Path(__file__).resolve().parent.parent / "crates/terrio/tests/data/netcdf_window"
 
 
-def dataset(path, ny, nx, lat_descending):
-    ds = netCDF4.Dataset(path, "w", format="NETCDF4")
+def dataset(path, ny, nx, lat_descending, fmt="NETCDF4"):
+    ds = netCDF4.Dataset(path, "w", format=fmt)
     ds.createDimension("y", ny)
     ds.createDimension("x", nx)
     lat = ds.createVariable("lat", "f8", ("y",))
@@ -90,6 +91,13 @@ def main():
     ds = netCDF4.Dataset(OUT / "unsigned.nc", "a")
     ds["v"].setncattr("_Unsigned", "true")
     ds.close()
+    # Classic files (CDF-1, CDF-2, CDF-5): unchunked, read by window all the same.
+    for name, fmt in [("classic_cdf1", "NETCDF3_CLASSIC"), ("classic_cdf2", "NETCDF3_64BIT_OFFSET"), ("classic_cdf5", "NETCDF3_64BIT_DATA")]:
+        ds = dataset(OUT / f"{name}.nc", 30, 36, True, fmt)
+        ds.createDimension("t", 3)
+        v = ds.createVariable("v", "i2", ("t", "y", "x"), fill_value=-32768)
+        v[:] = pattern((3, 30, 36), "i2", 11)
+        ds.close()
 
 
 if __name__ == "__main__":

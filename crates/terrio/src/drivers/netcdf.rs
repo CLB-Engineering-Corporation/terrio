@@ -589,6 +589,15 @@ fn read_file_with(
                     .is_some_and(|d| d.fill_value().is_none_or(|fv| !fv.defined)))
     };
     let default_fill = fill_attribute.is_none() && !unsigned && complex.is_none() && !no_fill();
+    // The chunk shape of a netCDF-4 variable read by window, from the HDF5 handle opened (at most
+    // once) for the `_NoFill` check and the variable order.
+    let chunk = (lazy && nd >= 2 && !matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5))
+        .then(|| {
+            let c = h5.get()?.dataset(&format!("/{}", var_ref.read_path())).ok()?.chunks()?;
+            let (rows, cols) = (*c.get(c.len().checked_sub(2)?)?, *c.last()?);
+            Some((usize::try_from(cols).ok().filter(|&n| n > 0)?, usize::try_from(rows).ok().filter(|&n| n > 0)?))
+        })
+        .flatten();
     drop(h5);
     let lazy_type = if lazy && complex.is_none() && !interleaved && nd >= 2 { window_data_type(var.dtype(), unsigned) } else { None };
     let lazy = lazy_type.is_some();
@@ -830,7 +839,7 @@ fn read_file_with(
         rows,
         leading: dims[..nd - 2].iter().map(|d| d.size).collect(),
         south_up,
-        chunk_rows: None,
+        chunk,
         valid_range,
     });
     Ok((out, plan))
@@ -868,8 +877,8 @@ struct Plan {
     leading: Vec<u64>,
     /// Whether the file stores its rows bottom-up (the raster is turned north-up).
     south_up: bool,
-    /// The rows of one chunk of a chunked netCDF-4 variable.
-    chunk_rows: Option<usize>,
+    /// The `(columns, rows)` of one chunk of a chunked netCDF-4 variable.
+    chunk: Option<(usize, usize)>,
     /// The `valid_range` as `(lo, hi, nodata)`: values outside it are nodata.
     valid_range: Option<(f64, f64, f64)>,
 }
@@ -879,6 +888,8 @@ struct Plan {
 struct Source {
     file: NcFile,
     plan: Plan,
+    /// The file read, as named.
+    inputs: Vec<String>,
 }
 
 impl Source {
@@ -917,11 +928,14 @@ impl Source {
     /// tasks, strips being runs of whole chunk rows (so that no chunk is decoded twice), run in
     /// parallel on terrio's pool: several bands at once, or one band by its chunks.
     fn bands<T: netcdf_reader::NcReadable + Copy + Send>(&self, window: crate::Window, bands: &[usize]) -> Result<Vec<Vec<T>>> {
+        if bands.is_empty() {
+            return Ok(Vec::new());
+        }
         let p = &self.plan;
         // File rows run bottom-up when `south_up`: the window's rows, mirrored.
         let first = if p.south_up { p.rows - window.y - window.height } else { window.y };
         let end = first + window.height;
-        let chunk_rows = p.chunk_rows.unwrap_or(0).max(1);
+        let chunk_rows = p.chunk.map_or(1, |(_, rows)| rows).max(1);
         let chunk_run = end.div_ceil(chunk_rows) - first / chunk_rows;
         let strips = chunk_run.min((crate::par::threads() * 4).div_ceil(bands.len()).max(1));
         // The file rows `[start, stop)` of each strip: runs of whole chunk rows, the first and last
@@ -961,6 +975,15 @@ impl crate::cog::WindowSource for Source {
 
     fn reads_by_window(&self) -> bool {
         true
+    }
+
+    /// A chunk, as `(width, height)`; none for an unchunked or classic variable.
+    fn block_size(&self) -> Option<(usize, usize)> {
+        self.plan.chunk
+    }
+
+    fn input_paths(&self) -> Result<Vec<String>> {
+        Ok(self.inputs.clone())
     }
 
     fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
@@ -1028,6 +1051,10 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     if !netcdf {
         return None;
     }
+    // Found by its content or named by a subdataset: read only if the netCDF driver is allowed.
+    if let Err(e) = super::check_recognised(RasterDriver::NetCDF, path) {
+        return Some(Err(e));
+    }
     Some(open_local_lazy(&file, variable.as_deref()))
 }
 
@@ -1038,18 +1065,7 @@ fn open_local_lazy(file: &str, variable: Option<&str>) -> Result<crate::LazyRast
     let (mut header, plan) = read_file_with(&f, p, &|| super::hdf5::open_file(p).ok(), variable, true)?;
     super::nodata::apply_pam(resolved.as_str(), &mut header);
     Ok(match plan {
-        Some(mut plan) => {
-            // The chunk rows of a netCDF-4 variable, from its HDF5 layout.
-            if !matches!(f.format(), NcFormat::Classic | NcFormat::Offset64 | NcFormat::Cdf5) {
-                plan.chunk_rows = super::hdf5::open_file(p)
-                    .ok()
-                    .and_then(|h| h.dataset(&format!("/{}", plan.name)).ok()?.chunks())
-                    .and_then(|c| c.len().checked_sub(2).and_then(|i| c.get(i).copied()))
-                    .map(|r| r as usize)
-                    .filter(|&r| r > 0);
-            }
-            crate::LazyRaster::from_source(header, Box::new(Source { file: f, plan }))
-        }
+        Some(plan) => crate::LazyRaster::from_source(header, Box::new(Source { file: f, plan, inputs: vec![file.to_string()] })),
         None => crate::LazyRaster::from(header),
     })
 }
