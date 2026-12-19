@@ -88,6 +88,7 @@ Terrio files derived from GDAL source files (each file's header names them):
   crates/terrio/src/ops/calc/mod.rs
   crates/terrio/src/ops/compare.rs
   crates/terrio/src/ops/contour.rs
+  crates/terrio/src/ops/contour/reference.rs
   crates/terrio/src/ops/dem.rs
   crates/terrio/src/ops/edit.rs
   crates/terrio/src/ops/enhance.rs
