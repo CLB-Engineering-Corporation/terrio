@@ -52,7 +52,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use wbraster::DataType;
 use wbraster::raster::RasterData;
 
+mod four;
 mod lookup;
+
 pub mod window;
 
 pub use lookup::{BilinearWarpPlan, CubicWarpPlan, NearestWarpOptions, NearestWarpPlan, ResampleWarpOptions};
@@ -684,6 +686,54 @@ impl Approx<'_> {
         self.base.transform(inv, &mut x[range.clone()], &mut y[range.clone()], &mut ok[range])
     }
 
+    /// How [`Approx::internal`] treats a row of `n` points from `x0` to `xn` (its middle `xmid`)
+    /// on row `row`, whose ends and middle transform to `(xs, ys)`: split in two
+    /// ([`Line::Split`]), transformed exactly ([`Line::Exact`], the aliasing probe failed), or
+    /// interpolated linearly ([`Line::Linear`]) from `xs[0]`, `ys[0]` with slopes `dx`, `dy` per
+    /// unit of `x`. The one decision, shared by `internal` and [`Approx::span_line`].
+    fn line(&self, inv: bool, (x0, xmid, xn): (f64, f64, f64), row: f64, n: usize, (xs, ys): ([f64; 3], [f64; 3])) -> Line {
+        let dx = (xs[2] - xs[0]) / (xn - x0);
+        let dy = (ys[2] - ys[0]) / (xn - x0);
+        let error = ((xs[0] + dx * (xmid - x0)) - xs[1]).abs() + ((ys[0] + dy * (xmid - x0)) - ys[1]).abs();
+        if error > self.max_error {
+            return Line::Split;
+        }
+        if self.check_aliasing && self.base.pointwise(inv) {
+            let step = (xn - x0) / (n - 1) as f64 / 2.0;
+            let probe = self.base.point(inv, x0 + step, row);
+            let faithful =
+                probe.is_some_and(|(px, py)| (px - (xs[0] + dx * step)).abs() + (py - (ys[0] + dy * step)).abs() <= self.max_error);
+            if !faithful {
+                return Line::Exact;
+            }
+        }
+        Line::Linear { dx, dy }
+    }
+
+    /// The straight line [`Approx::transform_part`] interpolates a whole row of `n` points from
+    /// `x0` (one apart, on row `row`) along, when it interpolates them all along one: point
+    /// `x0 + d` then lands at `(xs0 + dx * d, ys0 + dy * d)`, as `transform_part` computes it.
+    /// `None` when it splits the row, transforms it exactly, or a point fails: the row's values
+    /// are then only known by transforming it.
+    fn span_line(&self, inv: bool, x0: f64, row: f64, n: usize) -> Option<SpanLine> {
+        let mid = (n - 1) / 2;
+        let (xmid, xn) = (x0 + mid as f64, x0 + (n - 1) as f64);
+        // `transform_part`'s conditions for transforming the row exactly.
+        if n <= 5 || x0 == xn || x0 == xmid || self.max_error == 0.0 {
+            return None;
+        }
+        let mut xs = [x0, xmid, xn];
+        let mut ys = [row; 3];
+        let mut oks = [false; 3];
+        if !self.base.transform(inv, &mut xs, &mut ys, &mut oks) || !oks.iter().all(|b| *b) {
+            return None;
+        }
+        match self.line(inv, (x0, xmid, xn), row, n, (xs, ys)) {
+            Line::Linear { dx, dy } => Some(SpanLine { x0, xs0: xs[0], ys0: ys[0], dx, dy }),
+            Line::Split | Line::Exact => None,
+        }
+    }
+
     fn internal(
         &self,
         inv: bool,
@@ -695,10 +745,8 @@ impl Approx<'_> {
     ) -> bool {
         let n = x.len();
         let mid = (n - 1) / 2;
-        let dx = (xs[2] - xs[0]) / (x[n - 1] - x[0]);
-        let dy = (ys[2] - ys[0]) / (x[n - 1] - x[0]);
-        let error = ((xs[0] + dx * (x[mid] - x[0])) - xs[1]).abs() + ((ys[0] + dy * (x[mid] - x[0])) - ys[1]).abs();
-        if error > self.max_error {
+        let line = self.line(inv, (x[0], x[mid], x[n - 1]), y[0], n, (xs, ys));
+        if line == Line::Split {
             // The ends and the middle, transformed already, where they are needed.
             let anchors = |x: &mut [f64], y: &mut [f64], ok: &mut [bool], at: &[(usize, usize)]| {
                 for &(i, k) in at {
@@ -760,15 +808,9 @@ impl Approx<'_> {
             }
             return true;
         }
-        if self.check_aliasing && self.base.pointwise(inv) {
-            let step = (x[n - 1] - x[0]) / (n - 1) as f64 / 2.0;
-            let probe = self.base.point(inv, x[0] + step, y[0]);
-            let faithful =
-                probe.is_some_and(|(px, py)| (px - (xs[0] + dx * step)).abs() + (py - (ys[0] + dy * step)).abs() <= self.max_error);
-            if !faithful {
-                return self.exact(inv, x, y, ok, 0..n, &need);
-            }
-        }
+        let Line::Linear { dx, dy } = line else {
+            return self.exact(inv, x, y, ok, 0..n, &need);
+        };
         for i in need.rev() {
             let d = x[i] - x[0];
             x[i] = xs[0] + dx * d;
@@ -776,6 +818,37 @@ impl Approx<'_> {
             ok[i] = true;
         }
         true
+    }
+}
+
+/// [`Approx::line`]'s decision for a row of points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Line {
+    /// The middle point is too far from the line between the ends: the row is split in two.
+    Split,
+    /// The line passes the middle but not the aliasing probe: the row is transformed exactly.
+    Exact,
+    /// The row is interpolated along the line, with these slopes per unit of `x`.
+    Linear { dx: f64, dy: f64 },
+}
+
+/// A row of points that [`Approx::transform_part`] interpolates along one line (see
+/// [`Approx::span_line`]): point `x` lands at `(xs0 + dx * (x - x0), ys0 + dy * (x - x0))`.
+#[derive(Debug, Clone, Copy)]
+struct SpanLine {
+    x0: f64,
+    xs0: f64,
+    ys0: f64,
+    dx: f64,
+    dy: f64,
+}
+
+impl SpanLine {
+    /// Where point `x` of the row lands.
+    #[inline]
+    fn at(&self, x: f64) -> (f64, f64) {
+        let d = x - self.x0;
+        (self.xs0 + self.dx * d, self.ys0 + self.dy * d)
     }
 }
 
@@ -1704,6 +1777,7 @@ impl<'a> Plan<'a> {
             src_grid: std::sync::OnceLock::new(),
             poles: std::sync::OnceLock::new(),
             sum_scale: s.sum_scale,
+            fast: fast_paths(),
         };
         ctx.guessed = !ctx.resident
             && ctx.grid_invariant
@@ -3089,7 +3163,31 @@ struct WarpContext<'a> {
     /// The full-resolution pixels each source pixel stands for, which a `sum` counts it for: more
     /// than 1 when the source is an overview.
     sum_scale: f64,
+    /// Whether stable bilinear and cubic warps skip the footprints of pixels surely sampled by
+    /// their four-tap kernels ([`Self::certified_four`]) and sample those pixels a row at a time
+    /// ([`four`]): the same values ([`fast_paths`]).
+    fast: bool,
 }
+
+/// Whether warps take their fast paths, which give the values the plain per-pixel code gives:
+/// set `TERRIO_WARP_SCALAR=1` to compare them, or to time the plain code.
+fn fast_paths() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FORCE_FAST.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| !matches!(std::env::var("TERRIO_WARP_SCALAR").ok().as_deref(), Some("1" | "true" | "TRUE" | "yes" | "YES")))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`fast_paths`] for the warps a test starts on its thread (read when their context is made).
+    static FORCE_FAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The columns of a span of [`WarpContext::transform_row`]'s fixed lattice.
+const ROW_SPAN: i64 = 512;
 
 /// A source's pixels, or a window of them: `width` columns from the source's pixel `origin`.
 struct SrcData<'a, T> {
@@ -3130,6 +3228,11 @@ fn warp_source<T: crate::pixel::Pixel>(ctx: &WarpContext, chunks: &[Chunk], data
 /// [`warp_source`], each chunk's part of the output (its rows, `bands` bands) warped by `warp`.
 fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, warp: impl Fn(&Chunk, &Sink, Vec<RowOut>)) {
     let (w, n) = (t.width, t.n);
+    // The values a chunk ends with are values of the output type: its initial value (rounded to
+    // the type), the output's own values, and the values `Sink::value` and `Sink::avoid_all`
+    // store. Storing them is a cast, but for 64-bit integers, whose odd values from 2^52
+    // `warp_round` moves on (as GDAL does), which is kept as it was.
+    let reround = matches!(t.out_type, DataType::I64 | DataType::U64);
     let mut staged: Vec<Vec<f64>> = vec![Vec::new(); bands];
     for c in chunks {
         let rows = c.dy..c.dy + c.dh;
@@ -3161,8 +3264,16 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             crate::pixel::with_data!(&mut *t.out, v => {
                 let dst = &mut v[b * n + rows.start * w..b * n + rows.end * w];
                 crate::par::chunks_mut(dst, w, |r, o| {
-                    for (o, x) in o[c.dx..c.dx + c.dw].iter_mut().zip(&part[r * c.dw..(r + 1) * c.dw]) {
-                        *o = warp_round(*x, t.out_type) as _;
+                    let (o, part) = (&mut o[c.dx..c.dx + c.dw], &part[r * c.dw..(r + 1) * c.dw]);
+                    if reround {
+                        for (o, x) in o.iter_mut().zip(part) {
+                            *o = warp_round(*x, t.out_type) as _;
+                        }
+                    } else {
+                        // Already a value of the output type: the cast is exact.
+                        for (o, x) in o.iter_mut().zip(part) {
+                            *o = *x as _;
+                        }
                     }
                 });
             });
@@ -4360,12 +4471,8 @@ impl WarpContext<'_> {
             self.t.transform(true, x, y, ok);
             return;
         }
-        const SPAN: i64 = 512;
-        let gt = self.t.dst_gt;
-        let det = gt[1] * gt[5] - gt[2] * gt[4];
-        let offset = (gt[5] * gt[0] - gt[2] * gt[3]) / det;
-        let offset = if (offset - offset.round()).abs() < 1e-7 { offset.round() } else { offset.floor() };
-        let offset = floor_i(offset);
+        const SPAN: i64 = ROW_SPAN;
+        let offset = self.span_offset();
         let begin = floor_i(x[0]);
         let end = begin + x.len() as i64;
         let phase = x[0] - begin as f64;
@@ -4390,6 +4497,16 @@ impl WarpContext<'_> {
             ok[target].copy_from_slice(&valid[need]);
             start += SPAN;
         }
+    }
+
+    /// The world-grid offset of [`Self::transform_row`]'s lattice: its spans start at the columns
+    /// `k * ROW_SPAN - offset`.
+    fn span_offset(&self) -> i64 {
+        let gt = self.t.dst_gt;
+        let det = gt[1] * gt[5] - gt[2] * gt[4];
+        let offset = (gt[5] * gt[0] - gt[2] * gt[3]) / det;
+        let offset = if (offset - offset.round()).abs() < 1e-7 { offset.round() } else { offset.floor() };
+        floor_i(offset)
     }
 
     /// Apply GDAL 3.12.1 axis-range or GDAL 3.13.3 transformed-square scale arithmetic
@@ -4463,18 +4580,153 @@ impl WarpContext<'_> {
     /// [`Self::corner_row`]s.
     fn scales_between(&self, dx: usize, dy: usize, width: usize, top: &CornerRow, bottom: &CornerRow) -> Vec<(f64, f64)> {
         let turn = self.longitude_turn();
-        (0..width)
-            .map(|i| {
-                if !(top.ok[i] && top.ok[i + 1] && bottom.ok[i] && bottom.ok[i + 1]) {
-                    return (1.0, 1.0);
+        (0..width).map(|i| self.scales_at(turn, dx, dy, i, top, bottom)).collect()
+    }
+
+    /// The kernel scales of pixel `i` of [`Self::scales_between`]'s row (`turn` is
+    /// [`Self::longitude_turn`]).
+    #[inline]
+    fn scales_at(&self, turn: Option<f64>, dx: usize, dy: usize, i: usize, top: &CornerRow, bottom: &CornerRow) -> (f64, f64) {
+        if !(top.ok[i] && top.ok[i + 1] && bottom.ok[i] && bottom.ok[i + 1]) {
+            return (1.0, 1.0);
+        }
+        self.footprint_scales(
+            turn,
+            [(top.x[i], top.y[i]), (top.x[i + 1], top.y[i + 1]), (bottom.x[i], bottom.y[i]), (bottom.x[i + 1], bottom.y[i + 1])],
+            Some(((dx + i) as f64 + 0.5, dy as f64 + 0.5)),
+        )
+    }
+
+    /// Whether [`Self::warp_chunk`] may skip the footprints of the pixels it certifies
+    /// ([`Self::certified_four`]): a fast stable bilinear or cubic warp whose pixel scales come
+    /// from corners transformed by the approximate transformer, pointwise.
+    fn elides_footprints(&self) -> bool {
+        self.fast
+            && self.grid_invariant
+            && matches!(self.resampling, Resampling::Bilinear | Resampling::Cubic)
+            && self.scales_from_corners()
+            && self.approx.max_error > 0.0
+            && self.t.pointwise(true)
+            // A footprint `footprint_scales` would unwrap across the longitude cut is not boxed.
+            && self.longitude_turn().is_none_or(|turn| turn / 2.0 > 2.0 * self.four_box())
+    }
+
+    /// The side of a box of source pixels any footprint inside of which takes the four-tap
+    /// kernel, with a margin: GDAL 3.12's axis-range scales are at least 0.95 up to a width of
+    /// 1/0.95 (and 1 up to 1.05, which rounds to 1); GDAL 3.13's transformed-square scales are
+    /// above 0.5 while the square's edges and diagonals are shorter than 2 (a box of side `s`
+    /// holds none longer than `s * sqrt(2)`: their products stay below 16 for `s` < `sqrt(2)`).
+    fn four_box(&self) -> f64 {
+        match self.kernel_version {
+            KernelVersion::Gdal312 => 1.04,
+            KernelVersion::Gdal313 => 1.4,
+        }
+    }
+
+    /// The spans of [`Self::transform_row`]'s lattice that hold corners `dx..=dx + width` of a
+    /// row: `(start, corners, pixels)`, the span's first column, the corners (from `dx`) it
+    /// transforms, and the pixels (from `dx`) whose two corners its line holds (both up to its
+    /// last column, `start + ROW_SPAN`, which the next span transforms as its first).
+    fn row_spans(&self, dx: usize, width: usize) -> Vec<RowSpan> {
+        let offset = self.span_offset();
+        let (first, end) = (dx as i64, (dx + width) as i64);
+        let mut start = (offset + first).div_euclid(ROW_SPAN) * ROW_SPAN - offset;
+        let mut spans = Vec::new();
+        while start <= end {
+            let rel = |c: i64| (c.clamp(first, end + 1) - first) as usize;
+            spans.push(RowSpan { start, corners: rel(start)..rel(start + ROW_SPAN), pixels: rel(start)..rel(start + ROW_SPAN).min(width) });
+            start += ROW_SPAN;
+        }
+        spans
+    }
+
+    /// The lines [`Self::transform_row`] interpolates corner row `y` along, span by span.
+    fn corner_lines(&self, spans: &[RowSpan], y: usize) -> CornerLines {
+        let lines = spans.iter().map(|s| self.approx.span_line(true, s.start as f64, y as f64, ROW_SPAN as usize + 1)).collect();
+        CornerLines { y, lines, row: None }
+    }
+
+    /// Corner row `lines.y` from column `dx` (`width + 1` corners), as [`Self::corner_row`] gives
+    /// it: a span's corners from its line, as `transform_row` interpolates them, or transformed.
+    fn materialize<'r>(&self, dx: usize, width: usize, spans: &[RowSpan], lines: &'r mut CornerLines) -> &'r CornerRow {
+        let y = lines.y;
+        lines.row.get_or_insert_with(|| {
+            let mut row = CornerRow { x: vec![0.0; width + 1], y: vec![y as f64; width + 1], ok: vec![true; width + 1] };
+            for (span, line) in spans.iter().zip(&lines.lines) {
+                let at = span.corners.clone();
+                if at.is_empty() {
+                    continue;
                 }
-                self.footprint_scales(
-                    turn,
-                    [(top.x[i], top.y[i]), (top.x[i + 1], top.y[i + 1]), (bottom.x[i], bottom.y[i]), (bottom.x[i + 1], bottom.y[i + 1])],
-                    Some(((dx + i) as f64 + 0.5, dy as f64 + 0.5)),
-                )
-            })
-            .collect()
+                match line {
+                    Some(line) => {
+                        for i in at {
+                            (row.x[i], row.y[i]) = line.at((dx + i) as f64);
+                        }
+                    }
+                    None => {
+                        let part = self.corner_row(dx + at.start, y, at.len() - 1);
+                        row.x[at.clone()].copy_from_slice(&part.x);
+                        row.y[at.clone()].copy_from_slice(&part.y);
+                        row.ok[at].copy_from_slice(&part.ok);
+                    }
+                }
+            }
+            row
+        })
+    }
+
+    /// Whether every pixel of `pixels` (from `dx`) on the row between corner rows of lines `top`
+    /// and `bottom` surely takes the four-tap kernel, without its footprint: each of its corners
+    /// moves along a straight line as the pixel moves along the span, so the extent of its
+    /// footprint on either axis (the greatest of the corners' coordinates less the least) is a
+    /// convex function of its column, whose greatest value over the span is at its first or last
+    /// pixel. Both within [`Self::four_box`] (by far more than rounding moves them), every pixel
+    /// is.
+    fn certified_four(&self, dx: usize, pixels: &std::ops::Range<usize>, top: &SpanLine, bottom: &SpanLine) -> bool {
+        let limit = self.four_box();
+        let fits = |p: usize| {
+            let x = (dx + p) as f64;
+            let corners = [top.at(x), top.at(x + 1.0), bottom.at(x), bottom.at(x + 1.0)];
+            let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+            for (x, y) in corners {
+                (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+            }
+            // Written so that NaN fails.
+            x1 - x0 <= limit && y1 - y0 <= limit
+        };
+        !pixels.is_empty() && fits(pixels.start) && fits(pixels.end - 1)
+    }
+
+    /// The kernel scales of output row `dy`'s pixels from column `dx` between corner rows `top`
+    /// and `bottom`, as [`Self::scales_between`] gives them, except `(1, 1)` for the pixels whose
+    /// four-tap kernel [`Self::certified_four`] certifies: the same kernel, which reads no
+    /// scale. The corner rows are only transformed for the other pixels.
+    fn elided_scales(
+        &self,
+        dx: usize,
+        dy: usize,
+        width: usize,
+        spans: &[RowSpan],
+        top: &mut CornerLines,
+        bottom: &mut CornerLines,
+    ) -> Vec<(f64, f64)> {
+        let mut scales = vec![(1.0, 1.0); width];
+        let turn = self.longitude_turn();
+        for (k, span) in spans.iter().enumerate() {
+            let certified = match (&top.lines[k], &bottom.lines[k]) {
+                (Some(t), Some(b)) => self.certified_four(dx, &span.pixels, t, b),
+                _ => false,
+            };
+            if certified || span.pixels.is_empty() {
+                continue;
+            }
+            let t = self.materialize(dx, width, spans, top);
+            let b = self.materialize(dx, width, spans, bottom);
+            for i in span.pixels.clone() {
+                scales[i] = self.scales_at(turn, dx, dy, i, t, b);
+            }
+        }
+        scales
     }
 
     /// Warps a chunk, its output rows in parallel.
@@ -4511,7 +4763,20 @@ impl WarpContext<'_> {
             let group = crate::par::chunk_len(c.dh, 1);
             let mut rows = rows.into_iter();
             let groups: Vec<Vec<RowOut>> = (0..c.dh.div_ceil(group)).map(|_| rows.by_ref().take(group).collect()).collect();
+            let elide = self.elides_footprints();
             crate::par::for_each_owned(groups, |g, outs| {
+                if elide {
+                    let spans = self.row_spans(c.dx, c.dw);
+                    let mut top = self.corner_lines(&spans, c.dy + g * group);
+                    for (j, mut out) in outs.into_iter().enumerate() {
+                        let row = g * group + j;
+                        let mut bottom = self.corner_lines(&spans, c.dy + row + 1);
+                        let scales = self.elided_scales(c.dx, c.dy + row, c.dw, &spans, &mut top, &mut bottom);
+                        self.warp_row(c, &k, sink, row, Some(scales), &mut out);
+                        top = bottom;
+                    }
+                    return;
+                }
                 let mut top = self.corner_row(c.dx, c.dy + g * group, c.dw);
                 for (j, mut out) in outs.into_iter().enumerate() {
                     let row = g * group + j;
@@ -4542,27 +4807,60 @@ impl WarpContext<'_> {
         // Source dimensions, rather than a cropped window's dimensions, choose the degenerate case.
         let degenerate = if self.grid_invariant { self.src_w == 1 || self.src_h == 1 } else { c.sw == 1 || c.sh == 1 };
         if self.resampling == Resampling::Nearest || degenerate {
-            self.warp_row_with(c, k, sink, row, None, out, true, |k, b, ix, iy, _, _| k.valid(b, ix, iy).then(|| k.value(b, ix, iy)));
-        } else {
-            self.warp_row_with(c, k, sink, row, scales, out, false, |k, b, _, _, fx, fy| {
-                let four = match self.kernel_version {
-                    KernelVersion::Gdal312 => k.xscale >= 0.95 && k.yscale >= 0.95,
-                    KernelVersion::Gdal313 => k.xscale > 0.5 && k.yscale > 0.5,
-                };
-                if four && self.resampling == Resampling::Bilinear {
-                    k.bilinear(b, fx, fy)
-                } else if four && self.resampling == Resampling::Cubic {
-                    k.cubic(b, fx, fy)
-                } else {
-                    k.general(b, fx, fy)
+            self.warp_row_with(c, k, sink, row, None, out, true, None, |k, b, ix, iy, _, _| k.valid(b, ix, iy).then(|| k.value(b, ix, iy)));
+            return;
+        }
+        // The four-tap pixels of a fast bilinear or cubic warp are deferred, then sampled together
+        // (`four::values`): the same values, in fewer steps.
+        let batch = self.fast && four::available() && matches!(self.resampling, Resampling::Bilinear | Resampling::Cubic);
+        let mut pending = Vec::new();
+        self.warp_row_with(c, k, sink, row, scales, out, false, batch.then_some(&mut pending), |k, b, _, _, fx, fy| {
+            if self.four_tap(k.xscale, k.yscale) && self.resampling == Resampling::Bilinear {
+                k.bilinear(b, fx, fy)
+            } else if self.four_tap(k.xscale, k.yscale) && self.resampling == Resampling::Cubic {
+                k.cubic(b, fx, fy)
+            } else {
+                k.general(b, fx, fy)
+            }
+        });
+        if pending.is_empty() {
+            return;
+        }
+        let cubic = self.resampling == Resampling::Cubic;
+        let mut values = Vec::with_capacity(pending.len());
+        // Which pixels a band has a value for, for `Sink::avoid_all` (as `warp_row_with`).
+        let mut found = if sink.avoid_all_nodata { vec![false; pending.len()] } else { Vec::new() };
+        for (b, o) in out.iter_mut().enumerate() {
+            four::values(k, b, cubic, &pending, &mut values);
+            for (j, (&(i, _, _), v)) in pending.iter().zip(&values).enumerate() {
+                if let Some(v) = *v {
+                    o[i as usize] = sink.value(v, b);
+                    if let Some(found) = found.get_mut(j) {
+                        *found = true;
+                    }
                 }
-            });
+            }
+        }
+        for (&(i, _, _), _) in pending.iter().zip(&found).filter(|(_, found)| **found) {
+            sink.avoid_all(out, i as usize);
+        }
+    }
+
+    /// Whether bilinear and cubic resampling take their four-tap kernels at kernel scales
+    /// `(sx, sy)` (else [`Kernel::general`]).
+    #[inline]
+    fn four_tap(&self, sx: f64, sy: f64) -> bool {
+        match self.kernel_version {
+            KernelVersion::Gdal312 => sx >= 0.95 && sy >= 0.95,
+            KernelVersion::Gdal313 => sx > 0.5 && sy > 0.5,
         }
     }
 
     /// [`Self::warp_row`] with `sample`, the value of band `b` at source pixel `(ix, iy)` and
     /// point `(fx, fy)` of the window, a source value itself when `nearest` (nearest resampling, or
-    /// a source window one pixel wide or high, where every method takes the source pixel).
+    /// a source window one pixel wide or high, where every method takes the source pixel). With
+    /// `defer`, a pixel whose kernel scales take the four-tap kernel ([`Self::four_tap`]) is not
+    /// sampled but pushed there, with its point, for the caller to sample and store.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn warp_row_with<T: crate::pixel::Pixel>(
@@ -4574,6 +4872,7 @@ impl WarpContext<'_> {
         scales: Option<Vec<(f64, f64)>>,
         out: &mut [&mut [f64]],
         nearest: bool,
+        mut defer: Option<&mut Vec<four::Pending>>,
         sample: impl Fn(&Kernel<T>, usize, usize, usize, f64, f64) -> Option<f64>,
     ) {
         // Include stored masks/cutlines as well as nodata, but skip the all-band
@@ -4631,6 +4930,13 @@ impl WarpContext<'_> {
                     continue;
                 }
                 let (fx, fy) = (xs[i] - sxo, ys[i] - syo);
+                if let Some(pending) = defer.as_deref_mut() {
+                    let (sx, sy) = scales.as_ref().map_or((k.xscale, k.yscale), |s| s[i]);
+                    if self.four_tap(sx, sy) {
+                        pending.push((i as u32, fx, fy));
+                        continue;
+                    }
+                }
                 let mut local;
                 let k = if let Some(scales) = &scales {
                     local = Kernel::new(k.src, *c, scales[i].0, scales[i].1, self.resampling);
@@ -5559,6 +5865,22 @@ struct CornerRow {
     x: Vec<f64>,
     y: Vec<f64>,
     ok: Vec<bool>,
+}
+
+/// A span of [`WarpContext::transform_row`]'s lattice over a row of pixels (see
+/// [`WarpContext::row_spans`]).
+struct RowSpan {
+    start: i64,
+    corners: std::ops::Range<usize>,
+    pixels: std::ops::Range<usize>,
+}
+
+/// A row of corners as lines, span by span (see [`WarpContext::corner_lines`]), and the corners
+/// themselves once needed ([`WarpContext::materialize`]).
+struct CornerLines {
+    y: usize,
+    lines: Vec<Option<SpanLine>>,
+    row: Option<CornerRow>,
 }
 
 /// The points of a batch of corners ([`SUM_CORNER_BATCH`] columns and the next batch's first).
@@ -6805,6 +7127,7 @@ impl RegionWarp {
             src_grid: std::sync::OnceLock::new(),
             poles: std::sync::OnceLock::new(),
             sum_scale: self.sum_scale,
+            fast: fast_paths(),
         }
     }
 
@@ -7072,6 +7395,288 @@ mod tests {
         let (a, b) = (all.raster.data.to_f64_vec(), windowed.raster.data.to_f64_vec());
         assert!(b.iter().filter(|v| **v != 0.0).count() > 1000);
         assert!(a.iter().zip(&b).all(|(x, y)| y == x || *y == 0.0));
+    }
+
+    /// The bits of every value of `data`, to compare two warps exactly.
+    fn value_bits(data: &RasterData) -> Vec<u64> {
+        match data {
+            RasterData::F32(v) => v.iter().map(|x| x.to_bits() as u64).collect(),
+            RasterData::F64(v) => v.iter().map(|x| x.to_bits()).collect(),
+            other => other.to_f64_vec().iter().map(|x| x.to_bits()).collect(),
+        }
+    }
+
+    /// `warp` with its fast paths off, then on (see [`fast_paths`]).
+    fn warp_plain_and_fast(src: &RasterDataset, o: &WarpOptions) -> (RasterDataset, RasterDataset) {
+        let run = |fast| {
+            FORCE_FAST.with(|f| f.set(Some(fast)));
+            let out = warp(&[src], o);
+            FORCE_FAST.with(|f| f.set(None));
+            out.unwrap()
+        };
+        (run(false), run(true))
+    }
+
+    /// Checks [`WarpContext::elided_scales`] against the per-pixel scales on every row of a
+    /// `width` x `height` region: the same kernel for every pixel, the same scales bit for bit
+    /// for every pixel it does not certify, from corner rows that are `corner_row`'s bit for
+    /// bit. Returns the pixels certified and the rows warped without transforming their corners.
+    fn check_elision(ctx: &WarpContext, width: usize, height: usize, what: &str) -> (usize, usize) {
+        let four = |s: (f64, f64)| ctx.four_tap(s.0, s.1);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let spans = ctx.row_spans(0, width);
+        let (mut certified, mut elided_rows) = (0, 0);
+        let mut top = ctx.corner_lines(&spans, 0);
+        for row in 0..height {
+            let mut bottom = ctx.corner_lines(&spans, row + 1);
+            for (k, span) in spans.iter().enumerate() {
+                if let (Some(t), Some(b)) = (&top.lines[k], &bottom.lines[k])
+                    && ctx.certified_four(0, &span.pixels, t, b)
+                {
+                    certified += span.pixels.len();
+                }
+            }
+            let elided = ctx.elided_scales(0, row, width, &spans, &mut top, &mut bottom);
+            let full = ctx.pixel_scales_row(0, row, width);
+            for (i, (e, f)) in elided.iter().zip(&full).enumerate() {
+                assert_eq!(four(*e), four(*f), "{what}: pixel ({i}, {row}): {e:?} {f:?}");
+                if *e != (1.0, 1.0) || !four(*f) {
+                    assert_eq!((e.0.to_bits(), e.1.to_bits()), (f.0.to_bits(), f.1.to_bits()), "{what}: pixel ({i}, {row})");
+                }
+            }
+            match &top.row {
+                Some(corners) => {
+                    let exact = ctx.corner_row(0, row, width);
+                    assert_eq!(corners.ok, exact.ok, "{what}: corners {row}");
+                    assert_eq!((bits(&corners.x), bits(&corners.y)), (bits(&exact.x), bits(&exact.y)), "{what}: corners {row}");
+                }
+                None => elided_rows += 1,
+            }
+            top = bottom;
+        }
+        (certified, elided_rows)
+    }
+
+    /// The falsifier of footprint elision (C4/C5): a pixel whose footprint is far from the
+    /// four-tap kernel's can lie between pixels whose footprints take it. A 1° geographic grid
+    /// warped into 1 km polar stereographic pixels centred on the north pole (1100 x 600, the
+    /// pole in the middle of pixel (556, 300), 255 columns into a span of `transform_row`'s
+    /// lattice, whose spans start at multiples of 512 of the world grid, here moved by a false
+    /// easting): on the row through the pole, the first and last pixels of the pole's span lie
+    /// 255 km from it and take bilinear's four taps, while the pixel on the pole spans every
+    /// longitude, which GDAL 3.12's kernels downsample. A check of a span's end (or corner) pixels
+    /// alone would skip that footprint and sample it with the wrong kernel. `certified_four`
+    /// certifies only what the per-pixel scales give the four-tap kernel, on every row (across
+    /// the pole, and across the antimeridian, which a ray from the pole crosses). A UTM zone at
+    /// 54° N warped to Web Mercator's suggested grid has most of its pixels certified; warped to
+    /// geographic, none: each pixel there covers 1 x 1.7 source pixels, which GDAL 3.12 samples
+    /// with its general (downsampling) kernel, and 3.13 with four taps, but outside the box
+    /// `certified_four` holds footprints to.
+    #[test]
+    fn elision_never_certifies_a_footprint_the_four_tap_kernel_does_not_take() {
+        let geographic = SpatialRef::from_epsg(4326).unwrap();
+        let polar =
+            SpatialRef::parse("+proj=stere +lat_0=90 +lat_ts=70 +lon_0=-45 +x_0=256000 +y_0=0 +datum=WGS84 +units=m +no_defs").unwrap();
+        let utm = SpatialRef::from_epsg(32633).unwrap();
+        let utm_gt = [447_090.0, 10.0, 0.0, 6_022_390.0, 0.0, -10.0];
+        for version in [KernelVersion::Gdal312, KernelVersion::Gdal313] {
+            let (src_gt, dst_gt) = ([-180.0, 1.0, 0.0, 90.0, 0.0, -1.0], [-300_500.0, 1000.0, 0.0, 300_500.0, 0.0, -1000.0]);
+            let rw = RegionWarp::new(
+                (360, 180),
+                src_gt,
+                &geographic,
+                &polar,
+                dst_gt,
+                Resampling::Bilinear,
+                0.125,
+                DataType::F32,
+                vec![None],
+                None,
+            )
+            .unwrap()
+            .with_kernel_version(version)
+            .with_grid_invariance(true);
+            let mut ctx = rw.context();
+            ctx.fast = true;
+            assert!(ctx.elides_footprints());
+            let spans = ctx.row_spans(0, 1100);
+            let pole = spans.iter().find(|s| s.pixels.contains(&556)).unwrap();
+            assert_eq!(pole.pixels, 301..813);
+            let full = ctx.pixel_scales_row(0, 300, 1100);
+            let four = |s: (f64, f64)| ctx.four_tap(s.0, s.1);
+            let (first, last) = (pole.pixels.start, pole.pixels.end - 1);
+            assert!(four(full[first]) && four(full[last]), "{version:?}: {:?}", (full[first], full[last]));
+            // 3.12 scales each axis by the range of the footprint's corners, which on the pole
+            // spans every longitude; 3.13's square scales measure the footprint's sides, which
+            // stay 1 km (well under a source pixel), so it samples the pole with four taps too.
+            assert_eq!(four(full[556]), version == KernelVersion::Gdal313, "{version:?}: {:?}", full[556]);
+            check_elision(&ctx, 1100, 600, &format!("polar {version:?}"));
+
+            for (epsg, resampling) in [3857, 4326].into_iter().flat_map(|e| [Resampling::Bilinear, Resampling::Cubic].map(|r| (e, r))) {
+                let dst = SpatialRef::from_epsg(epsg).unwrap();
+                let (native, w, h) = suggested_grid(1100, 260, utm_gt, &utm, &dst).unwrap();
+                let rw = RegionWarp::new((1100, 260), utm_gt, &utm, &dst, native, resampling, 0.125, DataType::F32, vec![None], None)
+                    .unwrap()
+                    .with_kernel_version(version)
+                    .with_grid_invariance(true);
+                let mut ctx = rw.context();
+                ctx.fast = true;
+                let what = format!("UTM to {epsg} {version:?} {resampling:?}");
+                let (certified, elided_rows) = check_elision(&ctx, w, h, &what);
+                if epsg == 4326 {
+                    assert_eq!((certified, elided_rows), (0, 0), "{what}");
+                } else {
+                    assert!(certified > w * h / 2 && elided_rows > h / 2, "{what}: {certified} pixels, {elided_rows} rows");
+                }
+            }
+        }
+    }
+
+    /// The fast paths (footprint elision and the four-tap kernels sampled a row at a time, in
+    /// AVX2 where the CPU has it) give the plain per-pixel path's values bit for bit (C1, C5, P1,
+    /// P5): UTM to Web Mercator and to geographic, finer, as fine and coarser output grids (the
+    /// last on the general kernel), both kernel versions, Float32 and Byte sources with nodata
+    /// holes (masked taps at their edges), NaN, signalling NaN, -0.0 and step edges whose cubic
+    /// overshoot a Byte output clamps, on one thread and on many.
+    #[test]
+    fn fast_bilinear_and_cubic_warps_keep_every_bit() {
+        let snan = f32::from_bits(0x7f80_0001);
+        let value = |c: usize, r: usize| -> f64 {
+            match (c * 7 + r * 13) % 211 {
+                0 => -9999.0,
+                1 => f64::NAN,
+                2 => snan as f64,
+                3 => -0.0,
+                _ if (c / 40 + r / 40).is_multiple_of(2) => 250.0,
+                _ => ((c * 31 + r * 17) % 97) as f64 * 0.37,
+            }
+        };
+        let gt = [447_090.0, 10.0, 0.0, 6_022_390.0, 0.0, -10.0];
+        let mut f32_src = raster(1100, 260, gt, 32633, value);
+        // `raster` stores values through f64: put the signalling NaNs' bits back.
+        if let RasterData::F32(v) = &mut f32_src.raster.data {
+            for (i, x) in v.iter_mut().enumerate() {
+                if (i % 1100 * 7 + i / 1100 * 13) % 211 == 2 {
+                    *x = snan;
+                }
+            }
+        }
+        f32_src.has_nodata = true;
+        let mut u8_src = typed_raster(DataType::U8, 1100, 260, gt, 32633, |c, r| {
+            let v = value(c, r);
+            if v == -9999.0 {
+                0.0
+            } else if v.is_nan() {
+                7.0
+            } else {
+                v.clamp(0.0, 255.0).round()
+            }
+        });
+        u8_src.raster.nodata = 0.0;
+        u8_src.has_nodata = true;
+        let mut checked = 0;
+        for (src, out_type) in [(&f32_src, None), (&u8_src, None), (&f32_src, Some(DataType::U8))] {
+            for epsg in [3857, 4326] {
+                let dst = SpatialRef::from_epsg(epsg).unwrap();
+                let native = suggested_grid(1100, 260, gt, &SpatialRef::from_epsg(32633).unwrap(), &dst).unwrap().0;
+                for zoom in [0.5, 1.0, 3.0] {
+                    for (version, resampling) in [KernelVersion::Gdal312, KernelVersion::Gdal313]
+                        .into_iter()
+                        .flat_map(|v| [Resampling::Bilinear, Resampling::Cubic].map(|r| (v, r)))
+                    {
+                        let o = WarpOptions {
+                            dst_srs: Some(dst.clone()),
+                            resolution: Some((native[1] * zoom, -native[5] * zoom)),
+                            resampling,
+                            kernel_version: version,
+                            output_type: out_type,
+                            ..Default::default()
+                        };
+                        let (plain, fast) = warp_plain_and_fast(src, &o);
+                        let what = format!("{:?} to {epsg} x{zoom} {version:?} {resampling:?} {out_type:?}", src.raster.data_type);
+                        assert_eq!(value_bits(&plain.raster.data), value_bits(&fast.raster.data), "{what}");
+                        assert_eq!(plain.geo_transform(), fast.geo_transform(), "{what}");
+                        if zoom == 1.0 && resampling == Resampling::Cubic {
+                            FORCE_FAST.with(|f| f.set(Some(true)));
+                            let serial = crate::par::with_max_threads(Some(1), || warp(&[src], &o)).unwrap();
+                            FORCE_FAST.with(|f| f.set(None));
+                            assert_eq!(value_bits(&serial.raster.data), value_bits(&fast.raster.data), "{what}, one thread");
+                        }
+                        checked += plain.raster.data.len();
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000_000, "{checked}");
+    }
+
+    /// Near the pole (C5): the fast paths keep every bit of a polar stereographic source warped
+    /// to geographic and back, where footprints change fastest and lines of corners bend.
+    #[test]
+    fn fast_warps_keep_every_bit_near_the_pole() {
+        let polar_gt = [-1_200_000.0, 4000.0, 0.0, 1_200_000.0, 0.0, -4000.0];
+        let polar = raster(600, 600, polar_gt, 3413, |c, r| ((c * 3 + r * 5) % 251) as f64 - 0.5);
+        let geographic = raster(720, 80, [-180.0, 0.5, 0.0, 90.0, 0.0, -0.5], 4326, |c, r| (c % 37 + r) as f64 * 0.75);
+        for (src, epsg) in [(&polar, 4326), (&geographic, 3413)] {
+            for resampling in [Resampling::Bilinear, Resampling::Cubic] {
+                for version in [KernelVersion::Gdal312, KernelVersion::Gdal313] {
+                    let o = WarpOptions {
+                        dst_srs: Some(SpatialRef::from_epsg(epsg).unwrap()),
+                        resampling,
+                        kernel_version: version,
+                        ..Default::default()
+                    };
+                    let (plain, fast) = warp_plain_and_fast(src, &o);
+                    assert_eq!(value_bits(&plain.raster.data), value_bits(&fast.raster.data), "to {epsg} {resampling:?} {version:?}");
+                }
+            }
+        }
+    }
+
+    /// The batched four-tap kernels give `Kernel::bilinear`'s and `Kernel::cubic`'s values bit
+    /// for bit at every point, inside the window, at its edges and across invalid taps, for NaN,
+    /// signalling NaN, -0.0, infinite and huge values.
+    #[test]
+    fn four_tap_kernels_match_the_scalar_kernels() {
+        let (w, h) = (23usize, 17usize);
+        let specials = [f32::NAN, f32::from_bits(0x7f80_0001), f32::from_bits(0xffc0_1234), -0.0, 0.0, f32::INFINITY, -f32::MAX, 1e-40];
+        let data: Vec<f32> =
+            (0..w * h).map(|i| if i % 11 == 3 { specials[i / 11 % specials.len()] } else { (i as f32 * 0.731).sin() * 300.0 }).collect();
+        let bytes: Vec<u8> = (0..w * h).map(|i| (i * 37 % 256) as u8).collect();
+        let mask: Vec<bool> = (0..w * h).map(|i| i % 13 != 5).collect();
+        let points: Vec<four::Pending> = (0..4000)
+            .map(|j| {
+                let f = |k: u32| ((j as u32).wrapping_mul(2_654_435_761).rotate_left(k) % 100_000) as f64 / 100_000.0;
+                (j as u32, f(3) * (w as f64 + 2.0) - 1.0, f(17) * (h as f64 + 2.0) - 1.0)
+            })
+            .filter(|p| p.1 >= 0.0 && p.2 >= 0.0 && p.1 < w as f64 && p.2 < h as f64)
+            .collect();
+        let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: w, sh: h, raw_w: w as f64, raw_h: h as f64 };
+        let bits = |v: &[Option<f64>]| v.iter().map(|v| v.map(f64::to_bits)).collect::<Vec<_>>();
+        for valid in [vec![None], vec![Some(mask.clone())]] {
+            for periodic in [false, true] {
+                let bands: [&[f32]; 1] = [&data];
+                let src = SrcData { bands: &bands, valid: &valid, width: w, origin: (0, 0) };
+                let mut k = Kernel::new(&src, win, 1.0, 1.0, Resampling::Bilinear);
+                k.periodic_x = periodic;
+                let mut got = Vec::new();
+                for cubic in [false, true] {
+                    four::values(&k, 0, cubic, &points, &mut got);
+                    let want: Vec<Option<f64>> =
+                        points.iter().map(|p| if cubic { k.cubic(0, p.1, p.2) } else { k.bilinear(0, p.1, p.2) }).collect();
+                    assert_eq!(bits(&got), bits(&want), "cubic {cubic}, periodic {periodic}");
+                }
+                let bands: [&[u8]; 1] = [&bytes];
+                let src = SrcData { bands: &bands, valid: &valid, width: w, origin: (0, 0) };
+                let k = Kernel::new(&src, win, 1.0, 1.0, Resampling::Cubic);
+                for cubic in [false, true] {
+                    four::values(&k, 0, cubic, &points, &mut got);
+                    let want: Vec<Option<f64>> =
+                        points.iter().map(|p| if cubic { k.cubic(0, p.1, p.2) } else { k.bilinear(0, p.1, p.2) }).collect();
+                    assert_eq!(bits(&got), bits(&want), "Byte, cubic {cubic}");
+                }
+            }
+        }
     }
 
     /// Reference: GDAL 3.13.

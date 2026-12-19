@@ -176,6 +176,8 @@ impl NearestWarpPlan {
             src_grid: std::sync::OnceLock::new(),
             poles: std::sync::OnceLock::new(),
             sum_scale: 1.0,
+            // Nearest: no kernel footprints to skip.
+            fast: false,
         };
 
         let use_u32 = (src_len as u64) < u64::from(UNMAPPED_U32);
