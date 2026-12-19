@@ -55,7 +55,7 @@ use wbraster::raster::RasterData;
 mod lookup;
 pub mod window;
 
-pub use lookup::{NearestWarpOptions, NearestWarpPlan};
+pub use lookup::{BilinearWarpPlan, CubicWarpPlan, NearestWarpOptions, NearestWarpPlan, ResampleWarpOptions};
 
 /// Nodata handling for an input or the output.
 #[derive(Debug, Clone, Default, PartialEq)]
