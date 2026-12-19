@@ -427,6 +427,81 @@ pub(crate) fn burn_geometries<'a>(
     bufs.pop().unwrap_or_default()
 }
 
+/// The pixels [`rasterize`] would burn for `geometry` alone, with any value, on a north-up
+/// `geo_transform` grid of `cols` by `rows` pixels: as horizontal runs `(row, first, last)`,
+/// unordered and possibly overlapping. Without the dense mask a burn writes, a geometry costs
+/// memory for its runs only. Grids wider or taller than `i32::MAX` pixels are refused.
+pub(crate) fn burned_runs(
+    geometry: &Geometry,
+    geo_transform: [f64; 6],
+    (cols, rows): (usize, usize),
+    all_touched: bool,
+) -> Result<Vec<(u32, u32, u32)>> {
+    // Scanlines address pixels as i32.
+    if cols > i32::MAX as usize || rows > i32::MAX as usize {
+        return Err(Error::InvalidArgument("the output grid dimensions exceed i32::MAX".into()));
+    }
+    let [g0, g1, _, g3, _, g5] = geo_transform;
+    let inv = [-g0 / g1, 1.0 / g1, -g3 / g5, 1.0 / g5];
+    let mut shapes = Vec::new();
+    prepare_shape(geometry, MergeAlg::Replace, &inv, 0, &mut shapes);
+    let (nx, ny) = (cols as i32, rows as i32);
+    // Bands of rows burn in parallel, as `draw_shapes` burns them.
+    let band_rows = rows.div_ceil(crate::par::threads()).max(1);
+    let bands = crate::par::map_range_coarse(rows.div_ceil(band_rows), |i| {
+        let row0 = i * band_rows;
+        let nrows = band_rows.min(rows - row0);
+        let mut sink = RunSink { row0, rows: nrows, cols, runs: Vec::new() };
+        for (_, s) in shapes.iter().filter(|(_, s)| s.touches(row0, nrows)) {
+            let p = &s.parts;
+            match s.geom_type {
+                GeometryType::Point | GeometryType::MultiPoint => image_point(&mut sink, nx, ny, p),
+                GeometryType::LineString | GeometryType::MultiLineString if all_touched => {
+                    image_line_all_touched(&mut sink, nx, ny, p, false, false)
+                }
+                GeometryType::LineString | GeometryType::MultiLineString => image_line(&mut sink, nx, ny, p),
+                _ => {
+                    if all_touched {
+                        image_line_all_touched(&mut sink, nx, ny, p, false, true);
+                    }
+                    filled_polygon(&mut sink, nx, ny, p, false);
+                }
+            }
+        }
+        sink.runs
+    });
+    Ok(bands.concat())
+}
+
+/// Records what a replace-mode [`Burner`] of one band would write, as runs of pixels.
+struct RunSink {
+    row0: usize,
+    rows: usize,
+    cols: usize,
+    runs: Vec<(u32, u32, u32)>,
+}
+
+impl ScanlineSink for RunSink {
+    fn row0(&self) -> usize {
+        self.row0
+    }
+
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn point(&mut self, y: i32, x: i32) {
+        self.scanline(y, x, x);
+    }
+
+    fn scanline(&mut self, y: i32, x_start: i32, x_end: i32) {
+        let (x_start, x_end) = (x_start.max(0), x_end.min(self.cols as i32 - 1));
+        if x_start <= x_end && usize::try_from(y).is_ok_and(|y| y >= self.row0 && y < self.row0 + self.rows) {
+            self.runs.push((y as u32, x_start as u32, x_end as u32));
+        }
+    }
+}
+
 /// Inverse affine geotransform for world-to-pixel coordinate conversion.
 #[derive(Clone, Copy)]
 enum InvGeoTransform {
@@ -1191,7 +1266,7 @@ fn draw_shape<T: Pixel>(b: &mut Burner<T>, s: &Shape, nx: i32, ny: i32, all_touc
 }
 
 /// GDAL's `GDALdllImagePoint`.
-fn image_point<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts) {
+fn image_point(b: &mut impl ScanlineSink, nx: i32, ny: i32, p: &Parts) {
     for (&x, &y) in p.x.iter().zip(&p.y) {
         if 0.0 <= x && x < nx as f64 && 0.0 <= y && y < ny as f64 {
             b.point(y as i32, x as i32);
@@ -1208,7 +1283,7 @@ fn in_int_range(v: f64) -> bool {
 }
 
 /// GDAL's `GDALdllImageLine`: Bresenham, not burning the end of a segment unless it is the last.
-fn image_line<T: Pixel>(b: &mut Burner<T>, nx: i32, ny: i32, p: &Parts) {
+fn image_line(b: &mut impl ScanlineSink, nx: i32, ny: i32, p: &Parts) {
     let (nx64, ny64) = (i64::from(nx), i64::from(ny));
     let mut n = 0;
     for &size in &p.sizes {
@@ -2438,5 +2513,68 @@ mod tests {
         let l = layer(vec![Geometry::point(1.0, 1.0)]);
         let o = RasterizeOptions { burn_values: vec![1.0], grid: Some(g), ..Default::default() };
         assert!(matches!(rasterize(&[l], &o), Err(Error::InvalidArgument(_))));
+    }
+
+    /// `burned_runs` against the dense mask `rasterize` burns, for every kind of geometry, both
+    /// burn modes, on one thread and many.
+    #[test]
+    fn burned_runs_equal_the_rasterized_mask() {
+        let (cols, rows) = (29usize, 37usize);
+        // Pixel-space zones as `zonal` places them, and a grid of half-unit cells.
+        for gt in [[3.0, 1.0, 0.0, -2.0, 0.0, -1.0], [100.0, 0.5, 0.0, 50.0, 0.0, -0.5]] {
+            let c = |x: f64, y: f64| Coord::xy(gt[0] + x * gt[1], gt[3] + y * gt[5]);
+            let ring = |pts: &[(f64, f64)]| pts.iter().map(|&(x, y)| c(x, y)).collect::<Vec<_>>();
+            let square = ring(&[(2.5, 3.5), (12.25, 3.5), (12.25, 14.0), (2.5, 14.0), (2.5, 3.5)]);
+            let hole = ring(&[(5.0, 6.0), (9.0, 6.0), (7.0, 11.0), (5.0, 6.0)]);
+            let triangle = ring(&[(15.3, 20.1), (28.7, 22.9), (17.2, 35.6), (15.3, 20.1)]);
+            let line = vec![c(-4.0, -3.0), c(10.6, 12.2), c(33.0, 40.0)];
+            let geometries = [
+                Geometry::Point(c(4.5, 7.5)),
+                Geometry::Point(c(-1.0, 7.5)),
+                Geometry::MultiPoint(vec![c(0.0, 0.0), c(28.9, 36.9), c(29.0, 37.0), c(14.2, 18.8)]),
+                Geometry::LineString(line.clone()),
+                Geometry::MultiLineString(vec![line.clone(), vec![c(1.5, 30.5), c(26.5, 30.5)], vec![c(20.0, 1.0), c(20.0, 36.0)]]),
+                Geometry::polygon(square.clone(), vec![hole.clone()]),
+                Geometry::multi_polygon(vec![(square.clone(), vec![hole.clone()]), (triangle.clone(), vec![])]),
+                Geometry::GeometryCollection(vec![
+                    Geometry::Point(c(25.5, 2.5)),
+                    Geometry::LineString(line.clone()),
+                    Geometry::polygon(triangle.clone(), vec![]),
+                ]),
+                // Out of the grid, partly and wholly, and empty.
+                Geometry::polygon(ring(&[(-50.0, -40.0), (60.0, -30.0), (55.0, 80.0), (-45.0, 70.0), (-50.0, -40.0)]), vec![]),
+                Geometry::polygon(ring(&[(-20.0, 3.0), (-2.0, 3.0), (-2.0, 9.0), (-20.0, 3.0)]), vec![]),
+                Geometry::LineString(vec![c(40.0, 1.0), c(45.0, 30.0)]),
+                Geometry::polygon(vec![], vec![]),
+                Geometry::GeometryCollection(vec![]),
+            ];
+            for g in &geometries {
+                for all_touched in [false, true] {
+                    let options = RasterizeOptions {
+                        burn_values: vec![1.0],
+                        data_type: Some(DataType::U8),
+                        all_touched,
+                        grid: Some(Grid { cols, rows, geo_transform: gt, crs: SpatialRef::default() }),
+                        ..Default::default()
+                    };
+                    let mask = rasterize(&[layer(vec![g.clone()])], &options).unwrap();
+                    let RasterData::U8(expected) = mask.raster.data else { unreachable!() };
+                    let mut runs = burned_runs(g, gt, (cols, rows), all_touched).unwrap();
+                    let mut dense = vec![0u8; cols * rows];
+                    for &(r, first, last) in &runs {
+                        assert!(first <= last && (last as usize) < cols && (r as usize) < rows, "run {r}/{first}..={last}");
+                        dense[r as usize * cols + first as usize..=r as usize * cols + last as usize].fill(1);
+                    }
+                    assert_eq!(dense, expected, "{:?} (all_touched {all_touched})", g.geom_type());
+                    let mut one = crate::par::with_max_threads(Some(1), || burned_runs(g, gt, (cols, rows), all_touched)).unwrap();
+                    runs.sort_unstable();
+                    one.sort_unstable();
+                    assert_eq!(runs, one, "{:?}: one thread and many differ", g.geom_type());
+                }
+            }
+        }
+        let g = Geometry::point(1.0, 1.0);
+        assert!(burned_runs(&g, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], (i32::MAX as usize + 1, 1), false).is_err());
+        assert!(burned_runs(&g, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], (1, i32::MAX as usize + 1), false).is_err());
     }
 }
