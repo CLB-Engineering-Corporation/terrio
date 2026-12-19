@@ -50,8 +50,10 @@ their earlier state, so the contract still holds.
 
 ## Behaviour choices that affect consumers
 
-- **Zstandard is zrip only** (PR #55, 2026-12-09), as upstream: levels above 4 are written at zrip
-  level 4 unless a `libzstd*` feature is enabled. fast-map writes LZW and fim-commander's Rust code
+- **Zstandard is zrip only** (PR #55, 2026-12-09), as upstream, but levels above 4 (GDAL's default
+  9 among them) are written at zrip level 3, not upstream's 4 (commit `430f7c39`: zrip's level 4 is
+  1.8-3.5x slower and larger on continuous rasters), unless a `libzstd*` feature is enabled; an
+  explicit level 1 to 4 is honored. fast-map writes LZW and fim-commander's Rust code
   writes DEFLATE, so neither is affected. ras2cng's level-9 terrain COGs would be ~2-4% larger (and
   categorical rasters up to 2x larger) if its wheels were ever built from this fork; build those
   wheels with `libzstd-geotiff` if size matters.

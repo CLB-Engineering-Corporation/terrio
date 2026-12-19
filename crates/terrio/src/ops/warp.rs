@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod lookup;
 pub mod window;
 
-pub use lookup::{NearestWarpOptions, NearestWarpPlan};
+pub use lookup::{BilinearWarpPlan, CubicWarpPlan, NearestWarpOptions, NearestWarpPlan, ResampleWarpOptions};
 
 /// Source or destination alpha band selection for [`WarpOptions`].
 ///
@@ -8524,7 +8524,10 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let band = self.src.bands[b];
         let mask = self.src.valid[b].as_ref();
         let width = self.src.width as i64;
-        let row0 = (self.win.sy as i64 + iy - self.src.origin.1 as i64) * width + self.win.sx as i64 - self.src.origin.0 as i64;
+        // Wrapping: a row far outside the window (up to `floor_i`'s limit) leaves no tap to read.
+        let row0 = (self.win.sy as i64 + iy - self.src.origin.1 as i64)
+            .wrapping_mul(width)
+            .wrapping_add(self.win.sx as i64 - self.src.origin.0 as i64);
         let (mut acc, mut div) = (0.0, 0.0);
         for (dx, dy, m) in [(0, 0, rx * ry), (1, 0, (1.0 - rx) * ry), (0, 1, rx * (1.0 - ry)), (1, 1, (1.0 - rx) * (1.0 - ry))] {
             if dx > last_x || dy > last_y {
@@ -8554,7 +8557,8 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
     fn cubic(&self, b: usize, sx: f64, sy: f64) -> Option<f64> {
         let ix = floor_i(sx - 0.5);
         let iy = (sy - 0.5) as i64;
-        if (!self.periodic_x && (ix - 1 < 0 || ix + 2 >= self.win.sw as i64)) || iy - 1 < 0 || iy + 2 >= self.win.sh as i64 {
+        // Compared so that no index overflows: `as` saturates a huge row to `i64::MAX`.
+        if (!self.periodic_x && (ix < 1 || ix >= self.win.sw as i64 - 2)) || iy < 1 || iy >= self.win.sh as i64 - 2 {
             return self.bilinear(b, sx, sy);
         }
         let weights = |x: f64| {
@@ -8766,7 +8770,10 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             last_y = 0;
         }
         let width = self.src.width as i64;
-        let row0 = (self.win.sy as i64 + iy - self.src.origin.1 as i64) * width + self.win.sx as i64 - self.src.origin.0 as i64;
+        // Wrapping: a row far outside the window (up to `floor_i`'s limit) leaves no tap to read.
+        let row0 = (self.win.sy as i64 + iy - self.src.origin.1 as i64)
+            .wrapping_mul(width)
+            .wrapping_add(self.win.sx as i64 - self.src.origin.0 as i64);
         let direct = sink.direct_out::<O>();
         let mut taps = [(0usize, 0.0f64); 4];
         let mut ntaps = 0usize;
@@ -8804,7 +8811,8 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
     fn cubic_unmasked<O: WarpOut>(&self, sx: f64, sy: f64, sink: &Sink, bands: &mut [&mut [O]], out_i: usize) -> bool {
         let ix = floor_i(sx - 0.5);
         let iy = (sy - 0.5) as i64;
-        if (!self.periodic_x && (ix - 1 < 0 || ix + 2 >= self.win.sw as i64)) || iy - 1 < 0 || iy + 2 >= self.win.sh as i64 {
+        // Compared so that no index overflows: `as` saturates a huge row to `i64::MAX`.
+        if (!self.periodic_x && (ix < 1 || ix >= self.win.sw as i64 - 2)) || iy < 1 || iy >= self.win.sh as i64 - 2 {
             return self.bilinear_unmasked(sx, sy, sink, bands, out_i);
         }
         let weights = |x: f64| {
@@ -9151,7 +9159,10 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let mask = self.src.valid[b].as_ref();
         let density = self.src.density;
         let width = self.src.width as i64;
-        let row0 = (self.win.sy as i64 + iy - self.src.origin.1 as i64) * width + self.win.sx as i64 - self.src.origin.0 as i64;
+        // Wrapping: a row far outside the window (up to `floor_i`'s limit) leaves no tap to read.
+        let row0 = (self.win.sy as i64 + iy - self.src.origin.1 as i64)
+            .wrapping_mul(width)
+            .wrapping_add(self.win.sx as i64 - self.src.origin.0 as i64);
         let (mut acc, mut d_acc, mut div) = (0.0, 0.0, 0.0);
         for (dx, dy, m) in [(0, 0, rx * ry), (1, 0, (1.0 - rx) * ry), (0, 1, rx * (1.0 - ry)), (1, 1, (1.0 - rx) * (1.0 - ry))] {
             if dx > last_x || dy > last_y {
@@ -9185,7 +9196,8 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
     fn cubic_with_density(&self, b: usize, sx: f64, sy: f64) -> Option<(f64, f64)> {
         let ix = floor_i(sx - 0.5);
         let iy = (sy - 0.5) as i64;
-        if (!self.periodic_x && (ix - 1 < 0 || ix + 2 >= self.win.sw as i64)) || iy - 1 < 0 || iy + 2 >= self.win.sh as i64 {
+        // Compared so that no index overflows: `as` saturates a huge row to `i64::MAX`.
+        if (!self.periodic_x && (ix < 1 || ix >= self.win.sw as i64 - 2)) || iy < 1 || iy >= self.win.sh as i64 - 2 {
             return self.bilinear_with_density(b, sx, sy);
         }
         let weights = |x: f64| {
@@ -16934,6 +16946,153 @@ mod tests {
             assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
             assert!(seen.lock().unwrap().iter().any(|fraction| *fraction >= stop));
             assert!(!output.exists(), "late cancellation must remove the partial output");
+        }
+    }
+    /// The bits of every value of `data`, to compare two warps exactly.
+    fn value_bits(data: &RasterData) -> Vec<u64> {
+        match data {
+            RasterData::F32(v) => v.iter().map(|x| x.to_bits() as u64).collect(),
+            RasterData::F64(v) => v.iter().map(|x| x.to_bits()).collect(),
+            other => other.to_f64_vec().iter().map(|x| x.to_bits()).collect(),
+        }
+    }
+
+    /// `warp` on its plain paths (every pixel through `warp_row_with`'s general loop, and the
+    /// masked kernels kept for windows without invalid pixels), then on its fast ones.
+    fn warp_plain_and_fast(src: &RasterDataset, o: &WarpOptions) -> (RasterDataset, RasterDataset) {
+        let _rows = GENERAL_ROWS_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _planes = KEEP_PLANES_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                GENERAL_ROWS.store(false, Ordering::Relaxed);
+            }
+        }
+        let plain = {
+            let _clear = Clear;
+            GENERAL_ROWS.store(true, Ordering::Relaxed);
+            keeping_planes(|| warp(&[src], o)).unwrap()
+        };
+        (plain, warp(&[src], o).unwrap())
+    }
+
+    /// The fast paths (rows sharing one kernel, unmasked kernels, the lean loop) give the plain
+    /// path's values bit for bit (the CLB fork's footprint-elision parity cases, kept on
+    /// upstream's fast paths): UTM to Web Mercator and to geographic, finer, as fine and coarser
+    /// output grids (the last on the general kernel), both kernel versions, Float32 and Byte
+    /// sources with nodata holes (masked taps at their edges), NaN, signalling NaN, -0.0 and step
+    /// edges whose cubic overshoot a Byte output clamps, on one thread and on many.
+    #[test]
+    fn fast_bilinear_and_cubic_warps_keep_every_bit() {
+        let snan = f32::from_bits(0x7f80_0001);
+        let value = |c: usize, r: usize| -> f64 {
+            match (c * 7 + r * 13) % 211 {
+                0 => -9999.0,
+                1 => f64::NAN,
+                2 => snan as f64,
+                3 => -0.0,
+                _ if (c / 40 + r / 40).is_multiple_of(2) => 250.0,
+                _ => ((c * 31 + r * 17) % 97) as f64 * 0.37,
+            }
+        };
+        let gt = [447_090.0, 10.0, 0.0, 6_022_390.0, 0.0, -10.0];
+        let mut f32_src = raster(1100, 260, gt, 32633, value);
+        // `raster` stores values through f64: put the signalling NaNs' bits back.
+        if let RasterData::F32(v) = &mut f32_src.raster.data {
+            for (i, x) in v.iter_mut().enumerate() {
+                if (i % 1100 * 7 + i / 1100 * 13) % 211 == 2 {
+                    *x = snan;
+                }
+            }
+        }
+        f32_src.has_nodata = true;
+        let mut u8_src = typed_raster(DataType::U8, 1100, 260, gt, 32633, |c, r| {
+            let v = value(c, r);
+            if v == -9999.0 {
+                0.0
+            } else if v.is_nan() {
+                7.0
+            } else {
+                v.clamp(0.0, 255.0).round()
+            }
+        });
+        u8_src.raster.nodata = 0.0;
+        u8_src.has_nodata = true;
+        let mut checked = 0;
+        for (src, out_type) in [(&f32_src, None), (&u8_src, None), (&f32_src, Some(DataType::U8))] {
+            for epsg in [3857, 4326] {
+                let dst = SpatialRef::from_epsg(epsg).unwrap();
+                let native = suggested_grid(1100, 260, gt, &SpatialRef::from_epsg(32633).unwrap(), &dst).unwrap().0;
+                for zoom in [0.5, 1.0, 3.0] {
+                    for (version, resampling) in [KernelVersion::Gdal312, KernelVersion::Gdal313]
+                        .into_iter()
+                        .flat_map(|v| [Resampling::Bilinear, Resampling::Cubic].map(|r| (v, r)))
+                    {
+                        let o = WarpOptions {
+                            dst_srs: Some(dst.clone()),
+                            resolution: Some((native[1] * zoom, -native[5] * zoom)),
+                            resampling,
+                            kernel_version: version,
+                            output_type: out_type,
+                            grid_invariant: true,
+                            ..Default::default()
+                        };
+                        let (plain, fast) = warp_plain_and_fast(src, &o);
+                        let what = format!("{:?} to {epsg} x{zoom} {version:?} {resampling:?} {out_type:?}", src.raster.data_type);
+                        assert_eq!(value_bits(&plain.raster.data), value_bits(&fast.raster.data), "{what}");
+                        assert_eq!(plain.geo_transform(), fast.geo_transform(), "{what}");
+                        if zoom == 1.0 && resampling == Resampling::Cubic {
+                            let serial = crate::par::with_max_threads(Some(1), || warp(&[src], &o)).unwrap();
+                            assert_eq!(value_bits(&serial.raster.data), value_bits(&fast.raster.data), "{what}, one thread");
+                        }
+                        checked += plain.raster.data.len();
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000_000, "{checked}");
+    }
+
+    /// Near the pole: the fast paths keep every bit of a polar stereographic source warped to
+    /// geographic and back, where footprints change fastest and lines of corners bend.
+    #[test]
+    fn fast_warps_keep_every_bit_near_the_pole() {
+        let polar_gt = [-1_200_000.0, 4000.0, 0.0, 1_200_000.0, 0.0, -4000.0];
+        let polar = raster(600, 600, polar_gt, 3413, |c, r| ((c * 3 + r * 5) % 251) as f64 - 0.5);
+        let geographic = raster(720, 80, [-180.0, 0.5, 0.0, 90.0, 0.0, -0.5], 4326, |c, r| (c % 37 + r) as f64 * 0.75);
+        for (src, epsg) in [(&polar, 4326), (&geographic, 3413)] {
+            for resampling in [Resampling::Bilinear, Resampling::Cubic] {
+                for version in [KernelVersion::Gdal312, KernelVersion::Gdal313] {
+                    let o = WarpOptions {
+                        dst_srs: Some(SpatialRef::from_epsg(epsg).unwrap()),
+                        resampling,
+                        kernel_version: version,
+                        grid_invariant: true,
+                        ..Default::default()
+                    };
+                    let (plain, fast) = warp_plain_and_fast(src, &o);
+                    assert_eq!(value_bits(&plain.raster.data), value_bits(&fast.raster.data), "to {epsg} {resampling:?} {version:?}");
+                }
+            }
+        }
+    }
+
+    /// A sample point far outside the window (as `floor_i` saturates a huge or infinite
+    /// coordinate) reads no tap and overflows no index: the bilinear and cubic kernels find no
+    /// value there rather than panicking on the overflow (debug) or reading another row (release).
+    #[test]
+    fn far_sample_points_overflow_no_index() {
+        let values: Vec<f32> = (0..23 * 17).map(|i| i as f32).collect();
+        let bands = [values.as_slice()];
+        let valid = vec![None];
+        let src = SrcData { bands: &bands, valid: &valid, density: None, alpha_valid: None, shared_valid: None, width: 23, origin: (0, 0) };
+        let c = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: 23, sh: 17, raw_w: 23.0, raw_h: 17.0 };
+        let k = Kernel::new(&src, c, 1.0, 1.0, Resampling::Cubic);
+        for v in [1e300, f64::MAX, f64::INFINITY, f64::NEG_INFINITY, -1e300, 1e19, -1e19] {
+            for (x, y) in [(v, 5.5), (5.5, v), (v, v)] {
+                assert_eq!(k.bilinear(0, x, y), None, "bilinear at ({x}, {y})");
+                assert_eq!(k.cubic(0, x, y), None, "cubic at ({x}, {y})");
+            }
         }
     }
 }

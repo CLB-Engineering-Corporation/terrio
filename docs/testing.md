@@ -1074,6 +1074,15 @@ analytic weights with absolute tolerance 1e-9. A fixed subpixel probe detects
 periodic transforms that alias the primary approximation anchors; exact midpoint
 checks distinguish longitude cuts from continuous coarse footprints.
 
+Stable bilinear and cubic warps share one kernel across rows whose pixels all take
+the four-tap kernel (without computing their footprints when GDAL 3.13's short
+edges guarantee it), and sample windows without invalid pixels with unmasked
+kernels. The output is identical bit for bit to the per-pixel, masked path, which
+`fast_bilinear_and_cubic_warps_keep_every_bit` and its neighbours in `ops::warp`
+check (UTM and polar cases, NaN, signalling NaN, -0.0, Byte clamping, one thread
+and many). `crates/terrio/examples/warp_bench.rs` times these warps and prints a
+digest of each output.
+
 ## Test data
 
 `scripts/fetch_test_data.sh DIR` downloads public data and derives copies in other formats with

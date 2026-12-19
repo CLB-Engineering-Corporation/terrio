@@ -92,6 +92,7 @@ pub mod raster_tile;
 pub mod rasterio;
 pub mod rasterize;
 pub mod render;
+pub(crate) mod rle_ccl;
 pub mod rpc;
 pub mod sample;
 pub mod sieve;
@@ -1152,6 +1153,14 @@ pub(crate) fn warp_round_slice_f64_to_typed_avx2(src: &[f64], dst: BandViewMut<'
     }
 }
 
+/// Sets a NaN's quiet bit, as an `f32 -> f64 -> f32` conversion does when it is not optimized
+/// away: `-O3` folds that round trip, leaving signaling NaNs as they were.
+#[inline]
+fn quiet_f32(x: f32) -> f32 {
+    let bits = x.to_bits();
+    f32::from_bits(if x.is_nan() { bits | 0x0040_0000 } else { bits })
+}
+
 /// Applies one scalar sample's rescaling + conversion, substituting `fill` when `skip_nodata` matches.
 #[inline]
 fn scale_and_convert_one(v: f64, dt: DataType, scale: SliceScale, skip_nodata: Option<f64>, fill: f64) -> f64 {
@@ -1213,7 +1222,11 @@ pub(crate) fn scale_and_convert_slice_scalar(
             BandViewMut::I32(d) => run!(d, DataType::I32, i32),
             BandViewMut::U64(d) => run!(d, DataType::U64, u64),
             BandViewMut::I64(d) => run!(d, DataType::I64, i64),
-            BandViewMut::F32(d) => run!(d, DataType::F32, f32),
+            BandViewMut::F32(d) => {
+                for (o, &x) in d.iter_mut().zip(src) {
+                    *o = quiet_f32(scale_and_convert_one(x.to_f64(), DataType::F32, scale, skip_nodata, fill) as f32);
+                }
+            }
             BandViewMut::F64(d) => run!(d, DataType::F64, f64),
         }
     }
@@ -1501,7 +1514,7 @@ fn avx2_scale_convert_f32_specialized<const HAS_SCALE: bool, const F32_WORK: boo
                 i += 4;
             }
             for (o, &x) in d[i..n].iter_mut().zip(&src[i..n]) {
-                *o = scale_and_convert_one(x as f64, DataType::F32, scale, skip_nodata, fill) as f32;
+                *o = quiet_f32(scale_and_convert_one(x as f64, DataType::F32, scale, skip_nodata, fill) as f32);
             }
         }
         BandViewMut::F64(d) => {
@@ -1880,31 +1893,8 @@ pub(crate) fn convert_band_in_place(dst: BandViewMut<'_>) {
         BandViewMut::F32(v) => {
             let chunk = crate::par::chunk_len(v.len(), 1 << 16);
             crate::par::chunks_mut(v, chunk, |_, c| {
-                #[cfg(target_arch = "x86_64")]
-                if avx2_convert_enabled() {
-                    #[target_feature(enable = "avx2")]
-                    fn quiet_f32_avx2(slice: &mut [f32]) {
-                        use std::arch::x86_64::*;
-                        let mut i = 0;
-                        while i + 4 <= slice.len() {
-                            // SAFETY: `i + 4 <= slice.len()` guarantees 4 valid `f32` elements.
-                            unsafe {
-                                let p = slice.as_mut_ptr().add(i);
-                                let v = _mm_loadu_ps(p);
-                                _mm_storeu_ps(p, _mm256_cvtpd_ps(_mm256_cvtps_pd(v)));
-                            }
-                            i += 4;
-                        }
-                        for x in &mut slice[i..] {
-                            *x = *x as f64 as f32;
-                        }
-                    }
-                    // SAFETY: `avx2_convert_enabled()` verified AVX2 support on this CPU.
-                    unsafe { quiet_f32_avx2(c) };
-                    return;
-                }
                 for x in c {
-                    *x = *x as f64 as f32;
+                    *x = quiet_f32(*x);
                 }
             });
         }

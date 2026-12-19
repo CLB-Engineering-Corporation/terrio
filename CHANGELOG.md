@@ -5,6 +5,13 @@
 Changes of the CLB fork (CLB-Engineering-Corporation/terrio) on top of upstream 0.15.0 and the
 commits after it up to de44da66 (synced 2026-12-19). Upstream's own entries are below, unchanged.
 
+- Faster `polygonize` and `sieve` (CLB fork, 2026-12-19), with the same output bit for bit:
+  regions are labelled over runs of equal pixels in parallel strips, read in the band's own type
+  (no `f64` copies), and the sieve compares neighbours run by run in GDAL's scan order and
+  resolves chains of small areas without a set per area. On a 4096 x 4096 flood mask,
+  `polygonize` is about 2.3x to 2.9x faster and `sieve` 10x to 23x, with peak working memory
+  down from about 17 to 7 bytes per pixel (`polygonize`) and 30 to 1.2 (`sieve`).
+  `examples/polygonize_sieve_bench.rs` measures them.
 - Zstandard is upstream's `zrip` alone again (CLB fork, 2026-12-08): the `zstd-rust` feature and
   its git dependency (gpt-cmdr/zstd-rs) are removed from terrio, terrio-cli and the Python
   package. Without a `libzstd-*` feature, `ZSTD_LEVEL` (or `LEVEL`) above 4 writes `zrip`'s level 4,

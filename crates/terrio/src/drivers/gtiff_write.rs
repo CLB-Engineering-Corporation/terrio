@@ -76,7 +76,9 @@ pub(crate) struct CodecParams {
     /// Deflate and LERC_DEFLATE: the level (`ZLEVEL`, 1 to 9, default 6).
     pub deflate_level: crate::deflate_compress::Level,
     /// ZSTD and LERC_ZSTD: the level (`ZSTD_LEVEL`, 1 to 22, default 9). Without the
-    /// `libzstd-geotiff` feature, `zrip` writes levels above 4 at level 4.
+    /// `libzstd-geotiff` feature, `zrip` writes levels above 4 (the default 9 among them) at level 3
+    /// (a CLB fork decision, commit `430f7c39`: `zrip`'s level 4 is slower and larger on
+    /// continuous rasters than its level 3).
     pub zstd_level: i32,
 }
 
@@ -10528,7 +10530,8 @@ mod tests {
     /// `ZLEVEL` (1 to 9) sets the Deflate level of DEFLATE and LERC_DEFLATE chunks, in GeoTIFFs and
     /// COGs, written whole or streamed, 6 when it is not given, and `ZSTD_LEVEL` (1 to 22) the
     /// level of ZSTD and LERC_ZSTD chunks (9 when omitted). The pure encoder honors levels
-    /// through 4 and clamps higher values to 4; `libzstd` honors the full range.
+    /// through 4 and writes higher values at 3 (the CLB fork's mapping, commit `430f7c39`);
+    /// `libzstd` honors the full range.
     /// Every level reads back to the raster. Both are checked whatever the
     /// compression, as the qualities are: a level out of range is refused.
     #[test]
@@ -10635,7 +10638,10 @@ following conditions:
         let (one, four) = (encoded("1"), encoded("4"));
         if !libzstd {
             assert_ne!(one, four, "ZSTD_LEVEL must reach the pure encoder");
-            assert_eq!(four, encoded("22"), "the pure encoder clamps higher levels to 4");
+            // CLB fork decision (commit `430f7c39`, `zstandard::pure::pure_level`): `zrip` writes
+            // levels above its maximum of 4 (the default 9 among them) at level 3, not 4, as its
+            // level 4 is 1.8-3.5x slower and larger on continuous rasters. Upstream clamps them to 4.
+            assert_eq!(encoded("3"), encoded("22"), "the pure encoder writes levels above 4 at level 3");
         }
         for bytes in [&one, &four] {
             assert_eq!(read_back(bytes), text_raster.data.to_f64_vec());

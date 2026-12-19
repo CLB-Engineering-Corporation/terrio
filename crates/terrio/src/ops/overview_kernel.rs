@@ -669,7 +669,9 @@ fn scalar_u8_u16_masked(
 
 /// Runtime-dispatched x86-64 AVX2 / AVX-512F 2x2 AVERAGE reduction kernels.
 ///
-/// Every path preserves 0 ULP bitwise equality with [`Average::row_scalar`]:
+/// Every path preserves 0 ULP bitwise equality with [`Average::row_scalar`] on all non-NaN outputs
+/// (`-0.0` and infinities included). `f32` NaN outputs are NaN in both, but their sign and payload
+/// bits are unspecified:
 /// - Unmasked `f32` (`in_group`) uses exact IEEE-754 mul/add in GDAL's order
 ///   `((0.25f32 * a + 0.25f32 * c) + (0.25f32 * b + 0.25f32 * d))` without FMA contraction.
 /// - Masked 2x2 paths use exact `(+0.0 + (a_m + b_m)) + (c_m + d_m)` in `f64`, then exact
@@ -1740,15 +1742,38 @@ mod tests {
     }
 
     fn assert_bits_eq(actual: &[f64], expected: &[f64], context: &str) {
+        assert_samples(actual, expected, context, |a, b| a.to_bits() == b.to_bits());
+    }
+
+    /// The `f32` kernels' parity with their scalar reference: see [`same_f32_sample`].
+    fn assert_f32_parity(actual: &[f64], expected: &[f64], context: &str) {
+        assert_samples(actual, expected, context, same_f32_sample);
+    }
+
+    /// Bit equality, except that two NaNs match whatever their sign and payload. Rust leaves the
+    /// NaN bits of float arithmetic unspecified, and `-O3` may commute the scalar reference's
+    /// operands, so NaN results have NaN-class parity only (as in `fuzz/simd_overview_diff`).
+    fn same_f32_sample(a: f64, b: f64) -> bool {
+        a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+    }
+
+    fn assert_samples(actual: &[f64], expected: &[f64], context: &str, same: fn(f64, f64) -> bool) {
         assert_eq!(actual.len(), expected.len(), "{context}: length mismatch");
         for (i, (&a, &b)) in actual.iter().zip(expected.iter()).enumerate() {
-            assert_eq!(
-                a.to_bits(),
-                b.to_bits(),
+            assert!(
+                same(a, b),
                 "{context}: bit mismatch at index {i}: actual={a:?} ({:#018x}) != expected={b:?} ({:#018x})",
                 a.to_bits(),
                 b.to_bits()
             );
+        }
+    }
+
+    #[test]
+    fn f32_parity_is_bit_exact_outside_nan() {
+        assert!(same_f32_sample(f64::NAN, f64::from_bits(0xfff8_0000_1234_0000)));
+        for (a, b) in [(0.0, -0.0), (f64::INFINITY, f64::NEG_INFINITY), (1.0, 1.0f64.next_up()), (f64::NAN, 0.0), (0.0, f64::NAN)] {
+            assert!(!same_f32_sample(a, b), "{a:?} {b:?}");
         }
     }
 
@@ -1820,7 +1845,12 @@ mod tests {
                     let t = target(dst_w, dst_h, dt, None, Method::Average);
                     let got = resample(&band, &t, 0..dst_h, 0..src_h, group_origin);
                     let expected = resample_scalar_reference(&band, &t, 0..dst_h, 0..src_h, group_origin);
-                    assert_bits_eq(&got, &expected, &format!("unmasked {dt:?} {src_w}x{src_h} g0={group_origin}"));
+                    let context = format!("unmasked {dt:?} {src_w}x{src_h} g0={group_origin}");
+                    if dt == DataType::F32 {
+                        assert_f32_parity(&got, &expected, &context);
+                    } else {
+                        assert_bits_eq(&got, &expected, &context);
+                    }
                 }
             }
 
@@ -1840,7 +1870,7 @@ mod tests {
                 let t = target(dst_w, dst_h, DataType::F32, nd, Method::Average);
                 let got = resample(&band, &t, 0..dst_h, 0..src_h, 0);
                 let expected = resample_scalar_reference(&band, &t, 0..dst_h, 0..src_h, 0);
-                assert_bits_eq(&got, &expected, &format!("masked f32 {src_w}x{src_h} nd={nd:?}"));
+                assert_f32_parity(&got, &expected, &format!("masked f32 {src_w}x{src_h} nd={nd:?}"));
             }
         }
     }
@@ -1904,7 +1934,8 @@ mod tests {
         let t = target(dst_w, 1, DataType::F32, Some(-9999.0), Method::Average);
         let got = resample(&band, &t, 0..1, 0..2, 0);
         let expected = resample_scalar_reference(&band, &t, 0..1, 0..2, 0);
-        assert_bits_eq(&got, &expected, "f32 nodata collision and signed-zero edges");
+        assert_f32_parity(&got, &expected, "f32 nodata collision and signed-zero edges");
+        assert!(got[10].is_nan(), "a valid NaN propagates");
         // Verify collision columns really got replaced by next_up(-9999.0f32)
         let rep = (-9999.0f32).next_up() as f64;
         assert_eq!(got[0].to_bits(), rep.to_bits());
@@ -1990,20 +2021,20 @@ mod tests {
             if std::arch::is_x86_feature_detected!("avx2") {
                 let mut got_u = vec![0.0; grouped];
                 unsafe { simd::avx2_avg2x2_f32_unmasked(&r0[..grouped * 2], &r1[..grouped * 2], &mut got_u) };
-                assert_bits_eq(&got_u, &exp_u[..grouped], &format!("direct avx2 f32 unmasked w={dst_w}"));
+                assert_f32_parity(&got_u, &exp_u[..grouped], &format!("direct avx2 f32 unmasked w={dst_w}"));
 
                 let mut got_m = vec![0.0; dst_w];
                 unsafe { simd::avx2_avg2x2_masked::<false>(&r0, &r1, &v0, &v1, true, nd, rep, &mut got_m) };
-                assert_bits_eq(&got_m, &exp_m, &format!("direct avx2 f32 masked w={dst_w}"));
+                assert_f32_parity(&got_m, &exp_m, &format!("direct avx2 f32 masked w={dst_w}"));
             }
             if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx2") {
                 let mut got_u = vec![0.0; grouped];
                 unsafe { simd::avx512f_avg2x2_f32_unmasked(&r0[..grouped * 2], &r1[..grouped * 2], &mut got_u) };
-                assert_bits_eq(&got_u, &exp_u[..grouped], &format!("direct avx512f f32 unmasked w={dst_w}"));
+                assert_f32_parity(&got_u, &exp_u[..grouped], &format!("direct avx512f f32 unmasked w={dst_w}"));
 
                 let mut got_m = vec![0.0; dst_w];
                 unsafe { simd::avx512f_avg2x2_masked::<false>(&r0, &r1, &v0, &v1, true, nd, rep, &mut got_m) };
-                assert_bits_eq(&got_m, &exp_m, &format!("direct avx512f f32 masked w={dst_w}"));
+                assert_f32_parity(&got_m, &exp_m, &format!("direct avx512f f32 masked w={dst_w}"));
             }
         }
     }

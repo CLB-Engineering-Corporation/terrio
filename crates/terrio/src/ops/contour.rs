@@ -21,11 +21,18 @@
 //   alg/marching_squares/point.h are byte-identical in GDAL 3.13.3, which the tests and
 //   conformance comparisons also run against.
 
-//! Contour lines and polygons from a raster band, read a row at a time. The marching-squares
-//! interpolation, nodata subdivision, line and ring assembly and polygon level setup follow
-//! GDAL's `alg/marching_squares` and `GDALContourGenerateEx` (MIT, Copyright 2018 Oslandia and
-//! the GDAL authors; see `NOTICE`).
+//! Contour lines and polygons from a raster band, read a block of rows at a time. The
+//! marching-squares interpolation, nodata subdivision, line and ring assembly and polygon level
+//! setup follow GDAL's `alg/marching_squares` and `GDALContourGenerateEx` (MIT, Copyright 2018
+//! Oslandia and the GDAL authors; see `NOTICE`).
+//!
+//! Each sample is classified once by the number of levels below it, and squares whose corners
+//! share a class (no level passes between them) are skipped. The squares of a block's rows are
+//! traced in bands of rows on the shared pool, and their segments are then fed to GDAL's
+//! segment merger in the order of a single scan, row by row: the output is that of the serial
+//! tracer, bit for bit, for any number of threads.
 
+use crate::pixel::Pixel;
 use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, RasterDataset, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -132,10 +139,16 @@ pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
     let r = &ds.raster;
     let n = r.cols * r.rows;
     let samples = (options.band - 1) * n..options.band * n;
-    let rows = |each: &mut dyn FnMut(super::BandView) -> Result<()>| {
-        for y in 0..r.rows {
+    // Blocks of about a million samples: the segments of a block's rows are held until they are
+    // merged in order.
+    let block = ((1 << 20) / r.cols.max(1)).max(1);
+    let rows = |each: &mut dyn FnMut(super::BandView, usize) -> Result<()>| {
+        let mut y = 0;
+        while y < r.rows {
+            let count = block.min(r.rows - y);
             let start = samples.start + y * r.cols;
-            each(super::BandView::of_samples(&r.data, start..start + r.cols))?;
+            each(super::BandView::of_samples(&r.data, start..start + count * r.cols), count)?;
+            y += count;
         }
         Ok(())
     };
@@ -204,7 +217,7 @@ const CONTOUR_BLOCK_ROW_BYTES: usize = 64 << 20;
 fn contour_in_strips(src: &mut crate::LazyRaster, header: &RasterDataset, options: &ContourOptions, strip: usize) -> Result<Layer> {
     let (w, h, strip) = (src.width(), src.height(), strip.max(1));
     let read = crate::WindowOptions { bands: vec![options.band], ..Default::default() };
-    let rows = |each: &mut dyn FnMut(super::BandView) -> Result<()>| {
+    let rows = |each: &mut dyn FnMut(super::BandView, usize) -> Result<()>| {
         let src = &mut *src;
         super::strips::pipelined(
             h.div_ceil(strip),
@@ -214,10 +227,7 @@ fn contour_in_strips(src: &mut crate::LazyRaster, header: &RasterDataset, option
             },
             |_, strip| {
                 let r = &strip.raster;
-                for y in 0..r.rows {
-                    each(super::BandView::of_samples(&r.data, y * w..(y + 1) * w))?;
-                }
-                Ok(())
+                each(super::BandView::of_samples(&r.data, 0..r.rows * w), r.rows)
             },
         )
     };
@@ -225,11 +235,12 @@ fn contour_in_strips(src: &mut crate::LazyRaster, header: &RasterDataset, option
 }
 
 /// The contours of band `options.band` of `ds`, whose pixels (absent from a header) are read by
-/// `rows`: each call passes the band's rows to its callback in order, from the first.
+/// `rows`: each call passes the band's rows to its callback in order, from the first, in blocks
+/// of whole rows (the samples of a block and its number of rows).
 fn generate(
     ds: &RasterDataset,
     options: &ContourOptions,
-    mut rows: impl FnMut(&mut dyn FnMut(super::BandView) -> Result<()>) -> Result<()>,
+    mut rows: impl FnMut(&mut dyn FnMut(super::BandView, usize) -> Result<()>) -> Result<()>,
 ) -> Result<Layer> {
     let reserved = |name: &str| name.trim().is_empty() || name.eq_ignore_ascii_case("ID");
     if options.polygons {
@@ -361,10 +372,13 @@ fn generate(
         if options.with_z { Coord::xyz(x, y, z) } else { Coord::xy(x, y) }
     };
     let valid = |v: f64| v.is_finite() && nodata.is_none_or(|nd| v != nd);
+    // The spacing of the levels, when an interval generates them: it only speeds up classifying
+    // samples (see `Levels::class`), which a spacing the levels do not have leaves exact.
+    let spacing = options.interval;
     if options.polygons {
-        let mut generator = Generator::new(r.cols, &levels, Polygonizer::new(levels.clone(), top));
-        rows(&mut |row| {
-            generator.feed(Some(row), valid);
+        let mut generator = Generator::new(r.cols, &levels, spacing, Polygonizer::new(levels.clone(), top));
+        rows(&mut |block, count| {
+            generator.feed_block(block, count, &valid);
             Ok(())
         })?;
         generator.feed(None, valid);
@@ -385,7 +399,7 @@ fn generate(
             });
         }
     } else {
-        let mut generator = Generator::new(r.cols, &levels, LineMerger::new(levels.len()));
+        let mut generator = Generator::new(r.cols, &levels, spacing, LineMerger::new(levels.len()));
         let mut write = |lines: &mut Vec<(usize, VecDeque<Position>)>| {
             for (slot, line) in lines.drain(..) {
                 let level = levels[slot];
@@ -398,8 +412,8 @@ fn generate(
                 });
             }
         };
-        rows(&mut |row| {
-            generator.feed(Some(row), valid);
+        rows(&mut |block, count| {
+            generator.feed_block(block, count, &valid);
             write(&mut generator.sink.done);
             Ok(())
         })?;
@@ -417,7 +431,7 @@ fn value_range(
     ds: &RasterDataset,
     band: usize,
     stored: impl Fn(f64) -> f64,
-    rows: &mut impl FnMut(&mut dyn FnMut(super::BandView) -> Result<()>) -> Result<()>,
+    rows: &mut impl FnMut(&mut dyn FnMut(super::BandView, usize) -> Result<()>) -> Result<()>,
 ) -> Result<Option<(f64, f64)>> {
     let items = ds.band_metadata.get(band - 1).map(|m| m.items.as_slice()).unwrap_or_default();
     let statistic =
@@ -427,7 +441,7 @@ fn value_range(
     }
     let nodata = ds.band_nodata(band).map(stored);
     let (mut minimum, mut maximum) = (f64::INFINITY, f64::NEG_INFINITY);
-    rows(&mut |row| {
+    rows(&mut |row, _| {
         for i in 0..row.len() {
             let v = row.get(i);
             if v.is_finite() && nodata.is_none_or(|nd| v != nd) {
@@ -537,6 +551,8 @@ trait Sink {
 /// GDAL's `ContourGenerator`: squares between consecutive rows, the band's rows fed in order.
 struct Generator<'a, S> {
     levels: &'a [f64],
+    /// The levels, to classify samples by.
+    classes: Levels,
     /// The previous and current rows, invalid values as NaN, with a NaN column on either side.
     previous: Vec<f64>,
     current: Vec<f64>,
@@ -545,8 +561,62 @@ struct Generator<'a, S> {
 }
 
 impl<'a, S: Sink> Generator<'a, S> {
-    fn new(cols: usize, levels: &'a [f64], sink: S) -> Self {
-        Self { levels, previous: vec![f64::NAN; cols + 2], current: vec![f64::NAN; cols + 2], row: 0, sink }
+    /// `spacing` is the spacing of `levels`, if they have one (see [`Levels::new`]).
+    fn new(cols: usize, levels: &'a [f64], spacing: Option<f64>, sink: S) -> Self {
+        let classes = Levels::new(levels, spacing);
+        Self { levels, classes, previous: vec![f64::NAN; cols + 2], current: vec![f64::NAN; cols + 2], row: 0, sink }
+    }
+
+    /// Processes the squares between the previous row and each of the `count` rows of `block`, as
+    /// [`Self::feed`] for each row in turn: the squares are traced in bands of rows in parallel,
+    /// and their segments passed to the sink in the order `feed` passes them.
+    fn feed_block(&mut self, block: super::BandView, count: usize, valid: &(impl Fn(f64) -> bool + Sync)) {
+        let cols = self.current.len() - 2;
+        if count == 0 {
+            return;
+        }
+        #[cfg(test)]
+        if SERIAL.with(std::cell::Cell::get) {
+            for y in 0..count {
+                self.feed(Some(block.slice(y * cols..(y + 1) * cols)), valid);
+            }
+            return;
+        }
+        let (levels, classes, previous, first) = (self.levels, &self.classes, &self.previous, self.row);
+        let chunk = band_rows(cols, count, levels.len());
+        let bands = crate::par::map_range_coarse(count.div_ceil(chunk), |band| {
+            let (start, end) = (band * chunk, ((band + 1) * chunk).min(count));
+            let (mut above, mut below) = (Row::new(cols), Row::new(cols));
+            match start.checked_sub(1) {
+                Some(y) => above.load(block.slice(y * cols..(y + 1) * cols), valid, classes),
+                None => above.take(previous, classes),
+            }
+            let mut recorder = Recorder::<S>::new();
+            for y in start..end {
+                below.load(block.slice(y * cols..(y + 1) * cols), valid, classes);
+                trace_row(first + y, &above, &below, levels, &mut recorder);
+                recorder.rows.push(recorder.segments.len());
+                std::mem::swap(&mut above, &mut below);
+            }
+            recorder
+        });
+        for recorder in bands {
+            let mut start = 0;
+            for &end in &recorder.rows {
+                for &(slot, a, b) in &recorder.segments[start..end] {
+                    self.sink.segment(slot as usize, a, b);
+                }
+                self.sink.end_of_row();
+                start = end;
+            }
+        }
+        // The last row, as `feed` keeps it for the next squares.
+        let last = block.slice((count - 1) * cols..count * cols);
+        for (c, out) in self.previous[1..=cols].iter_mut().enumerate() {
+            let v = last.get(c);
+            *out = if valid(v) { v } else { f64::NAN };
+        }
+        self.row += count;
     }
 
     /// Processes the squares between the previous row and `row`, or the row of NaN below the
@@ -576,6 +646,183 @@ impl<'a, S: Sink> Generator<'a, S> {
         std::mem::swap(&mut self.previous, &mut self.current);
         self.row += 1;
         self.sink.end_of_row();
+    }
+}
+
+// In tests, traces every row as `Generator::feed` does, square by square without classes: the
+// serial reference of the differential tests.
+#[cfg(test)]
+thread_local! {
+    static SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The class of a missing sample (see [`Levels::class`]).
+const MISSING: u32 = u32::MAX;
+
+/// Sorted, distinct contour levels between an infinite sentinel at each end, to classify samples.
+struct Levels {
+    padded: Vec<f64>,
+    /// The inverse of the spacing, when the levels are evenly spaced.
+    scale: Option<f64>,
+}
+
+impl Levels {
+    /// `spacing` is the spacing of `levels`, if they have one. It only speeds up
+    /// [`Levels::class`]: a spacing the levels do not have gives the same classes, slower.
+    fn new(levels: &[f64], spacing: Option<f64>) -> Self {
+        let mut padded = Vec::with_capacity(levels.len() + 2);
+        padded.push(f64::NEG_INFINITY);
+        padded.extend_from_slice(levels);
+        padded.push(f64::INFINITY);
+        Self { padded, scale: spacing.map(|v| 1.0 / v) }
+    }
+
+    fn len(&self) -> usize {
+        self.padded.len() - 2
+    }
+
+    /// A likely class of `v`, at most the number of levels.
+    #[inline]
+    fn guess(&self, v: f64, hint: u32) -> u32 {
+        let guess = match self.scale {
+            Some(scale) if self.len() > 0 => ((v - self.padded[1]) * scale + 1.0) as u32,
+            _ => hint,
+        };
+        guess.min(self.len() as u32)
+    }
+
+    /// The number of levels below `v` after GDAL's perturbation, so that level `i` is below `v`
+    /// exactly when `i < class(v)`, or [`MISSING`] for NaN. `hint` is a likely class, used when the
+    /// levels are not evenly spaced.
+    ///
+    /// Being below `v` is monotonic over sorted levels, so one class alone has a level below `v`
+    /// before it and a level not below `v` after it. A guess is accepted only if it passes that
+    /// test, and the rounding of the division therefore never changes the result.
+    #[inline]
+    fn class(&self, v: f64, hint: u32) -> u32 {
+        if v.is_nan() {
+            return MISSING;
+        }
+        let n = self.len() as u32;
+        let guess = self.guess(v, hint);
+        let below = |class: u32| is_below(self.padded[class as usize], v);
+        match (below(guess), below(guess + 1)) {
+            (true, false) => return guess,
+            (true, true) if guess < n && !below(guess + 2) => return guess + 1,
+            (false, _) if guess > 0 && below(guess - 1) => return guess - 1,
+            _ => {}
+        }
+        self.padded[1..=n as usize].partition_point(|&l| is_below(l, v)) as u32
+    }
+}
+
+/// Whether `level` is below `value` as the marching squares compare them.
+#[inline]
+fn is_below(level: f64, value: f64) -> bool {
+    level < fudge(value, level)
+}
+
+/// A row of samples (invalid ones as NaN) and their classes, with a missing sample before the
+/// first and after the last.
+struct Row {
+    values: Vec<f64>,
+    classes: Vec<u32>,
+}
+
+impl Row {
+    fn new(cols: usize) -> Self {
+        Self { values: vec![f64::NAN; cols + 2], classes: vec![MISSING; cols + 2] }
+    }
+
+    /// Reads and classifies a row of the band.
+    fn load(&mut self, row: super::BandView, valid: &impl Fn(f64) -> bool, levels: &Levels) {
+        fn read<T: Pixel>(src: &[T], valid: &impl Fn(f64) -> bool, out: &mut [f64]) {
+            for (o, &v) in out.iter_mut().zip(src) {
+                let v = v.to_f64();
+                *o = if valid(v) { v } else { f64::NAN };
+            }
+        }
+        let cols = self.values.len() - 2;
+        let out = &mut self.values[1..=cols];
+        use super::BandView as B;
+        match row {
+            B::U8(v) => read(v, valid, out),
+            B::I8(v) => read(v, valid, out),
+            B::U16(v) => read(v, valid, out),
+            B::I16(v) => read(v, valid, out),
+            B::U32(v) => read(v, valid, out),
+            B::I32(v) => read(v, valid, out),
+            B::U64(v) => read(v, valid, out),
+            B::I64(v) => read(v, valid, out),
+            B::F32(v) => read(v, valid, out),
+            B::F64(v) => read(v, valid, out),
+        }
+        self.classify(levels);
+    }
+
+    /// Takes a row already read (as [`Generator::previous`]) and classifies it.
+    fn take(&mut self, values: &[f64], levels: &Levels) {
+        self.values.copy_from_slice(values);
+        self.classify(levels);
+    }
+
+    fn classify(&mut self, levels: &Levels) {
+        let mut hint = 0;
+        for (class, &v) in self.classes.iter_mut().zip(&self.values) {
+            *class = levels.class(v, hint);
+            if *class != MISSING {
+                hint = *class;
+            }
+        }
+    }
+}
+
+/// The rows of a block traced by each task: a few tasks per thread, of at least about 16 Ki
+/// squares, but fewer rows when there are so many levels that a task's segments would be many.
+fn band_rows(cols: usize, rows: usize, levels: usize) -> usize {
+    crate::par::chunk_len(rows, ((1 << 14) / (cols + 1)).max(1)).min(((1 << 22) / levels.max(1)).max(1))
+}
+
+/// Traces the squares between rows `above` and `below` (row `row` of the band and the one before
+/// it), as [`Generator::feed`] does, skipping the squares whose corners share a class: no level
+/// passes between them, so they have no segment.
+fn trace_row<S: Sink>(row: usize, above: &Row, below: &Row, levels: &[f64], sink: &mut S) {
+    let y = row as f64 - 0.5;
+    let values = above.values.windows(2).zip(below.values.windows(2));
+    let classes = above.classes.windows(2).zip(below.classes.windows(2));
+    for (i, ((va, vb), (ca, cb))) in values.zip(classes).enumerate() {
+        if ca[0] == ca[1] && ca[0] == cb[0] && ca[0] == cb[1] {
+            continue;
+        }
+        let x = i as f64 - 0.5;
+        let square = [
+            Point { x, y, v: va[0] },
+            Point { x: x + 1.0, y, v: va[1] },
+            Point { x, y: y + 1.0, v: vb[0] },
+            Point { x: x + 1.0, y: y + 1.0, v: vb[1] },
+        ];
+        process_square(square, 0, false, levels, sink);
+    }
+}
+
+/// The segments of a band of rows, recorded to be passed to the sink `S` in order: `rows` holds
+/// the end of each row's segments.
+struct Recorder<S> {
+    segments: Vec<(u32, Position, Position)>,
+    rows: Vec<usize>,
+    sink: std::marker::PhantomData<fn() -> S>,
+}
+
+impl<S> Recorder<S> {
+    fn new() -> Self {
+        Self { segments: Vec::new(), rows: Vec::new(), sink: std::marker::PhantomData }
+    }
+}
+
+impl<S: Sink> Sink for Recorder<S> {
+    const POLYGONIZE: bool = S::POLYGONIZE;
+    fn segment(&mut self, slot: usize, start: Position, end: Position) {
+        self.segments.push((slot as u32, start, end));
     }
 }
 
@@ -1087,6 +1334,9 @@ impl Sink for Polygonizer {
         }
     }
 }
+
+#[cfg(test)]
+mod differential;
 
 #[cfg(test)]
 mod tests {

@@ -153,6 +153,6 @@ origin = "added"
 reason = "The CLB fork's AVX2 overview resampling kernels (unmasked and masked 2x2 averages for u8/u16/f32 and the cubic convolution's vertical pass): target_feature functions and their calls after avx2_enabled() verified AVX2 support, with unaligned loads and stores bounded by slice lengths; present in the fork before the 2026-12-19 upstream sync"
 
 [files."crates/terrio/src/ops/mod.rs"]
-count = 49
+count = 47
 origin = "added"
-reason = "The CLB fork's AVX2 per-data-type value conversion and clamping kernels (f64/f32 slices converted in place to an output type's range): target_feature functions and their calls after avx2_convert_enabled() verified AVX2 support, and 4-lane unaligned loads and stores guarded by i + 4 <= len; present in the fork before the 2026-12-19 upstream sync"
+reason = "The CLB fork's AVX2 per-data-type value conversion and clamping kernels (f64/f32 slices converted in place to an output type's range): target_feature functions and their calls after avx2_convert_enabled() verified AVX2 support, and 4-lane unaligned loads and stores guarded by i + 4 <= len; present in the fork before the 2026-12-19 upstream sync (fork PR #78 replaced the in-place f32 NaN-quieting AVX2 loop with a scalar quiet bit)"

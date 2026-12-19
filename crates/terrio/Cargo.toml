@@ -459,6 +459,11 @@ path = "tests/hdf_readers.rs"
 required-features = ["netcdf-hdf5"]
 
 [[test]]
+name = "netcdf_window"
+path = "tests/netcdf_window.rs"
+required-features = ["netcdf-hdf5"]
+
+[[test]]
 name = "hecras_corpus"
 path = "tests/hecras_corpus.rs"
 

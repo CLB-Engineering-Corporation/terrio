@@ -976,8 +976,10 @@ mod content_allow_list_tests {
         assert_eq!(allowing("HDF5", || crate::open_raster(&n).map(|d| d.driver.name()).map_err(|e| e.to_string())), Ok("HDF5"));
         // A netCDF-4 file (HDF5) under one of netCDF's extensions that no raster driver names.
         let nc3 = at("x.nc3", &netcdf4);
-        let [whole, _, public, _] = allowing("HDF5", || opens(&nc3));
-        assert_refused(&[whole, public], "netCDF", "netCDF-4 named x.nc3");
+        // `drivers::open_lazy` leaves netCDF to `open_lazy_netcdf_hdf5` (upstream's windowed netCDF
+        // reads, which the CLB fork's PR #76 duplicated): the whole and public opens are refused.
+        let [whole, _, public, lazy] = allowing("HDF5", || opens(&nc3));
+        assert_refused(&[whole, public, lazy], "netCDF", "netCDF-4 named x.nc3");
         let opened = allowing("HDF5,netCDF", || crate::open_raster(&nc3).map(|d| d.driver.name()).map_err(|e| e.to_string()));
         assert_eq!(opened, Ok("netCDF"));
     }

@@ -2523,9 +2523,75 @@ fn place_band_rows<T: Copy>(band_rows: &mut [&mut [T]], vals: &[T], x0: usize, d
     }
 }
 
+// Decode workers that reads on this thread reserved (see `with_positioned_workers`) and run on
+// `crate::par`'s pool: the pool does not count them against the work it runs for them.
+#[cfg(not(target_family = "wasm"))]
+thread_local! {
+    static OWN_DECODE_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The decode workers this thread's reads reserved and run on `crate::par`'s pool.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn own_decode_workers() -> usize {
+    OWN_DECODE_WORKERS.with(std::cell::Cell::get)
+}
+
+/// Runs `decode`, a positioned decode of `chunks` chunks on [`crate::par`]'s pool, within the
+/// decode-worker budget that all reads share ([`DECODE_WORKERS`]), as [`decode_in_threads`] sizes
+/// its threads: the workers are reserved there for the read (one reader of
+/// [`ACTIVE_DECODE_READERS`]), and `decode` runs with at most that many threads, given the count.
+/// A read the budget leaves no workers decodes on the calling thread (`decode` is given 0).
+#[cfg(not(target_family = "wasm"))]
+fn with_positioned_workers<R>(chunks: usize, uses_cpu_pool: bool, decode: impl FnOnce(usize) -> R) -> R {
+    use std::sync::atomic::Ordering;
+    #[cfg(threads)]
+    let _active_reader = (chunks >= 2).then(ActiveDecodeReader::enter);
+    let reserve = || {
+        let (want, minimum, worker_limit) = resolve_decode_budget(
+            chunks,
+            uses_cpu_pool,
+            crate::par::scoped_thread_limit(),
+            crate::par::explicit_thread_limit,
+            crate::par::pool_threads,
+        )?;
+        let active_readers = ACTIVE_DECODE_READERS.load(Ordering::Relaxed).max(1);
+        let want = fair_decode_want(want, worker_limit, minimum, active_readers, crate::par::explicit_thread_limit().is_some())?;
+        if DECODE_WORKERS.load(Ordering::Relaxed) + minimum > worker_limit {
+            return None;
+        }
+        let running = crate::par::count_scoped_workers()?;
+        let reserved = DecodeWorkers::reserve_from(&DECODE_WORKERS, chunks.min(want), worker_limit, minimum)?;
+        Some((running, reserved))
+    };
+    let Some((_running, reserved)) = reserve() else {
+        return crate::par::with_thread_limit(1, || decode(0));
+    };
+    let workers = reserved.count;
+    struct Own(usize);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            OWN_DECODE_WORKERS.with(|c| c.set(c.get().saturating_sub(self.0)));
+        }
+    }
+    OWN_DECODE_WORKERS.with(|c| c.set(c.get() + workers));
+    let _own = Own(workers);
+    crate::par::with_thread_limit(workers.max(1), || decode(workers))
+}
+
+/// Counts a positioned decode worker in tests ([`LiveWorker`]), for as long as it is held.
+#[cfg(test)]
+fn positioned_worker(counted: bool) -> Option<LiveWorker> {
+    counted.then(LiveWorker::enter)
+}
+
+#[cfg(not(test))]
+fn positioned_worker(_: bool) {}
+
 /// Decodes positioned chunks in parallel on [`crate::par`]'s persistent worker pool, scattering
 /// directly into disjoint band-row output slices with zero per-call OS thread spawns, zero
-/// redundant IFD re-parses, and worker-reused [`crate::tiff_codecs::ChunkScratch`] buffers.
+/// redundant IFD re-parses, and worker-reused [`crate::tiff_codecs::ChunkScratch`] buffers. The
+/// workers are reserved from, and bounded by, the decode-worker budget all reads share
+/// ([`with_positioned_workers`]).
 #[allow(clippy::too_many_arguments)]
 fn read_positioned_parallel(
     out: &mut crate::raster::RasterData,
@@ -2560,37 +2626,44 @@ fn read_positioned_parallel(
                     jobs.push((plane, ty, slices));
                 }
             }
-            crate::par::try_for_each_owned_init(
-                jobs,
-                || (file.clone(), crate::tiff_codecs::ChunkScratch::default()),
-                |(cursor, scratch), _, (plane, ty, mut band_rows)| {
-                    let y0 = ty * ch;
-                    let dh = ch.min(h - y0);
-                    let row_base = plane * per_plane + ty * across;
-                    for tx in 0..across {
-                        let idx = row_base + tx;
-                        if codec.tables().get(idx).is_some_and(|(_, count)| count == 0) {
-                            continue;
+            let decode = |workers: usize| {
+                crate::par::try_for_each_owned_init(
+                    jobs,
+                    || (file.clone(), crate::tiff_codecs::ChunkScratch::default(), positioned_worker(workers > 0)),
+                    |(cursor, scratch, _worker), _, (plane, ty, mut band_rows)| {
+                        let y0 = ty * ch;
+                        let dh = ch.min(h - y0);
+                        let row_base = plane * per_plane + ty * across;
+                        for tx in 0..across {
+                            let idx = row_base + tx;
+                            if codec.tables().get(idx).is_some_and(|(_, count)| count == 0) {
+                                continue;
+                            }
+                            let x0 = tx * cw;
+                            let dw = cw.min(w - x0);
+                            let samples = guard_chunk_decode(idx, || {
+                                let bytes = codec.positioned_bytes((dw, dh)).map_err(err)?;
+                                let addressable = (bytes <= isize::MAX as usize).then_some(bytes);
+                                crate::dataset::fallible::check_usable(addressable, || {
+                                    format!("decoded TIFF chunk {idx} is too large to allocate")
+                                })
+                                .map_err(crate::Error::ResourceLimit)?;
+                                codec.read_positioned_into(cursor, idx, (dw, dh), scratch, true).map_err(err)
+                            })?;
+                            let DecodingResult::$variant(vals) = samples else {
+                                return Err(crate::Error::InvalidData("TIFF chunks differ in sample type".into()));
+                            };
+                            place_band_rows(&mut band_rows, vals, x0, dw, dh, w, spp);
                         }
-                        let x0 = tx * cw;
-                        let dw = cw.min(w - x0);
-                        let samples = guard_chunk_decode(idx, || {
-                            let bytes = codec.positioned_bytes((dw, dh)).map_err(err)?;
-                            let addressable = (bytes <= isize::MAX as usize).then_some(bytes);
-                            crate::dataset::fallible::check_usable(addressable, || {
-                                format!("decoded TIFF chunk {idx} is too large to allocate")
-                            })
-                            .map_err(crate::Error::ResourceLimit)?;
-                            codec.read_positioned_into(cursor, idx, (dw, dh), scratch, true).map_err(err)
-                        })?;
-                        let DecodingResult::$variant(vals) = samples else {
-                            return Err(crate::Error::InvalidData("TIFF chunks differ in sample type".into()));
-                        };
-                        place_band_rows(&mut band_rows, vals, x0, dw, dh, w, spp);
-                    }
-                    Ok(())
-                },
-            )
+                        Ok(())
+                    },
+                )
+            };
+            #[cfg(not(target_family = "wasm"))]
+            let result = with_positioned_workers(plane_count * per_plane, codec.uses_cpu_pool(), decode);
+            #[cfg(target_family = "wasm")]
+            let result = decode(0);
+            result
         }};
     }
 

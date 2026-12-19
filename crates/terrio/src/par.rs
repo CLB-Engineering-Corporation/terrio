@@ -757,6 +757,13 @@ impl Drop for OutsideCallerGuard {
     }
 }
 
+/// GeoTIFF decode workers reserved by reads other than this thread's own (a read that reserves
+/// workers and runs them on this pool does not count them against itself).
+#[cfg(all(threads, not(target_family = "wasm")))]
+fn decode_workers_elsewhere() -> usize {
+    crate::geotiff::active_decode_workers().saturating_sub(crate::geotiff::own_decode_workers())
+}
+
 /// Number of *other* outside caller threads currently inside [`Pool::run`], excluding the calling
 /// thread whether it is entering an outermost call or a nested `par` call from serial work.
 #[cfg(all(threads, not(target_family = "wasm")))]
@@ -806,7 +813,7 @@ impl Pool {
     fn contended(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
         {
-            let busy = other_outside_callers().saturating_add(crate::geotiff::active_decode_workers());
+            let busy = other_outside_callers().saturating_add(decode_workers_elsewhere());
             busy.saturating_add(1) >= self.0.current_num_threads() || OUTSIDE_ON_POOL.load(std::sync::atomic::Ordering::Relaxed)
         }
         #[cfg(target_family = "wasm")]
@@ -843,7 +850,7 @@ impl Pool {
                 // When other outside callers and active GeoTIFF decode workers already occupy
                 // every slot of the pool, keep this call on the calling thread instead of waking
                 // Rayon workers into an oversubscribed machine.
-                let busy = other_outside_callers().saturating_add(crate::geotiff::active_decode_workers());
+                let busy = other_outside_callers().saturating_add(decode_workers_elsewhere());
                 if busy >= self.0.current_num_threads() {
                     return Enter::Serial;
                 }
@@ -910,7 +917,7 @@ fn pool_for(coarse: bool, pieces: usize, split: usize) -> Option<(Pool, Option<T
         }
         let mut cap = scoped.filter(|&limit| limit < pool_n).map(|limit| TaskCap { limit, propagate_scoped: true });
         if pool.current_thread_index().is_none() {
-            let busy = other_outside_callers().saturating_add(crate::geotiff::active_decode_workers());
+            let busy = other_outside_callers().saturating_add(decode_workers_elsewhere());
             if busy > 0 {
                 let avail = pool_n.saturating_sub(busy);
                 if avail <= 1 {
