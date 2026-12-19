@@ -1791,6 +1791,8 @@ mod tests {
         let mut f32s = ds(3, 2);
         let RasterData::F32(v) = &mut f32s.raster.data else { panic!("not float32") };
         (v[1], v[2], v[3]) = (f32::from_bits(0x7f80_0001), f32::from_bits(0xffc0_1234), -1.0);
+        // Past the last group of four: a SIMD kernel's scalar tail.
+        (v[4], v[5]) = (f32::from_bits(0xff80_0001), f32::from_bits(0x7f80_0001));
         let mut u64s = ds(3, 2);
         u64s.raster.data_type = DataType::U64;
         u64s.raster.data = RasterData::U64((1..12).map(|i| (1u64 << 53) + i).chain([u64::MAX]).collect());
@@ -1820,6 +1822,9 @@ mod tests {
                 let kept = i < 2 || (i == 2 && d.raster.data_type == DataType::F32);
                 assert_eq!(at(&in_place.raster.data) == pixels, kept, "{o:?}");
                 assert_eq!(bits(&in_place.raster.data), bits(&copy.raster.data), "{:?} {o:?}", d.raster.data_type);
+                if i == 0 && d.raster.data_type == DataType::F32 {
+                    assert_eq!(bits(&copy.raster.data)[4..6], [0xffc0_0001, 0x7fc0_0001]);
+                }
                 assert_eq!(in_place.band_nodata, copy.band_nodata);
                 assert_eq!(in_place.geo_transform(), copy.geo_transform());
             }
@@ -2582,6 +2587,48 @@ mod tests {
         }
         let RasterData::U16(got_win) = &out_win.raster.data else { panic!("expected U16") };
         assert_eq!(got_win, &expected_win);
+    }
+
+    /// Every `f32 -> f32` kernel quiets signaling NaNs of either sign, in its groups of four and in
+    /// its tail, at any optimization level, with or without nodata to skip.
+    #[test]
+    fn float32_copies_quiet_signaling_nans() {
+        let (snan, neg_snan) = (f32::from_bits(0x7f80_0001), f32::from_bits(0xff80_0001));
+        let src = [snan, neg_snan, -0.0, -9999.0, neg_snan, snan, 1.5];
+        let want = [0x7fc0_0001, 0xffc0_0001, 0x8000_0000, (-9999.0f32).to_bits(), 0xffc0_0001, 0x7fc0_0001, 1.5f32.to_bits()];
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for len in [5, src.len()] {
+            let src = std::hint::black_box(&src[..len]);
+            for skip_nodata in [None, Some(-9999.0)] {
+                let mut out = vec![0.0f32; len];
+                super::super::scale_and_convert_slice_scalar(
+                    super::super::BandView::F32(src),
+                    super::super::BandViewMut::F32(&mut out),
+                    super::super::SliceScale::None,
+                    skip_nodata,
+                    -9999.0,
+                );
+                assert_eq!(bits(&out), want[..len], "scalar len={len} skip={skip_nodata:?}");
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    out.fill(0.0);
+                    // SAFETY: AVX2 checked above.
+                    unsafe {
+                        super::super::scale_and_convert_slice_avx2(
+                            super::super::BandView::F32(src),
+                            super::super::BandViewMut::F32(&mut out),
+                            super::super::SliceScale::None,
+                            skip_nodata,
+                            -9999.0,
+                        );
+                    }
+                    assert_eq!(bits(&out), want[..len], "avx2 len={len} skip={skip_nodata:?}");
+                }
+            }
+            let mut owned = src.to_vec();
+            super::super::convert_band_in_place(super::super::BandViewMut::F32(&mut owned));
+            assert_eq!(bits(&owned), want[..len], "in place len={len}");
+        }
     }
 
     #[test]
