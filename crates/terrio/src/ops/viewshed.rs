@@ -16,7 +16,7 @@
 //!
 //! The recurrence is adapted from GDAL's `alg/viewshed/viewshed_executor.cpp` (MIT, see NOTICE).
 use super::{Grid, build_raster};
-use crate::raster::DataType;
+use crate::raster::{DataType, RasterData};
 use crate::{Error, RasterDataset, Result};
 
 /// Information written by a viewshed.
@@ -95,7 +95,10 @@ impl Default for ViewshedOptions {
 /// pixels have `out_of_range`. ACCUM ignores observer coordinates and places observers at
 /// pixel (0, 0) and every `observer_spacing` pixels along both axes. Output covers the
 /// complete input, with visibility sums scaled by floor((255 / maximum sum) * sum),
-/// as in GDAL 3.13.3. Work is O(observers × pixels), with sequential, bounded-memory execution.
+/// as in GDAL 3.13.3. Work is O(observers × pixels), shared out among
+/// threads: each takes 4 bytes per pixel besides the elevations, and fewer run on rasters where
+/// that would exceed 1 GiB, but at least four, up to the configured thread count. The result does
+/// not depend on the number of threads.
 /// Outside observers follow GDAL: the nearest raster edge starts unobstructed. If observer X
 /// is outside, observer height is absolute; if only Y is outside, elevation is sampled on the
 /// nearest row at observer X. Distances use the snapped observer pixel. Curvature uses the CRS
@@ -105,15 +108,12 @@ pub fn viewshed(ds: &RasterDataset, o: &ViewshedOptions) -> Result<RasterDataset
     if o.mode == ViewshedMode::Cumulative {
         return cumulative(ds, o);
     }
-    let mut elevations = Vec::new();
-    let mut output = Vec::new();
-    let grid = execute(ds, o, &mut elevations, &mut output)?;
-    drop(elevations);
+    let (grid, output) = single(ds, o)?;
     build_raster(grid, vec![output], if o.mode == ViewshedMode::Normal { DataType::U8 } else { DataType::F64 }, None, &ds.crs(), |v, _| v)
 }
 
-/// Runs one observer into reusable elevation and visibility buffers.
-fn execute(ds: &RasterDataset, o: &ViewshedOptions, z: &mut Vec<f64>, out: &mut Vec<f64>) -> Result<Grid> {
+/// Checks the dataset and the options every observer shares, and returns the geotransform.
+fn validate(ds: &RasterDataset, o: &ViewshedOptions) -> Result<[f64; 6]> {
     let invalid = |s: &str| Error::InvalidArgument(s.into());
     if ds.complex || o.band == 0 || o.band > ds.raster.bands {
         return Err(invalid("viewshed requires a real source band"));
@@ -133,13 +133,52 @@ fn execute(ds: &RasterDataset, o: &ViewshedOptions, z: &mut Vec<f64>, out: &mut 
     {
         return Err(invalid("viewshed options must be finite; maximum distance must be nonnegative"));
     }
-    let (w, h) = (ds.raster.cols, ds.raster.rows);
-    let (px, py) = ((o.observer_x - gt[0]) / gt[1], (o.observer_y - gt[3]) / gt[5]);
-    if !px.is_finite() || !py.is_finite() || px.abs() > i32::MAX as f64 || py.abs() > i32::MAX as f64 {
-        return Err(invalid("viewshed observer pixel coordinates are out of range"));
+    Ok(gt)
+}
+
+/// The pixel column or row of an observer coordinate, from the origin and pixel size of its axis.
+fn observer_pixel(coordinate: f64, origin: f64, size: f64) -> Result<isize> {
+    let p = (coordinate - origin) / size;
+    if !p.is_finite() || p.abs() > i32::MAX as f64 {
+        return Err(Error::InvalidArgument("viewshed observer pixel coordinates are out of range".into()));
     }
     // GDAL truncates toward zero, including coordinates just outside the top/left edge.
-    let (ox, oy) = (px as isize, py as isize);
+    Ok(p as isize)
+}
+
+/// A vector of `n` copies of `value`, or a resource error when it cannot be allocated.
+fn filled<T: Clone>(n: usize, value: T) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| Error::ResourceLimit(format!("cannot allocate {n} viewshed pixels")))?;
+    v.resize(n, value);
+    Ok(v)
+}
+
+/// Reads the elevations of columns `xs` and rows `ys` of a band, rejecting nonfinite ones.
+fn elevations(ds: &RasterDataset, band: usize, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>) -> Result<Vec<f64>> {
+    let src = super::BandView::of(&ds.raster, band - 1);
+    let n = xs.len() * ys.len();
+    let mut z = Vec::new();
+    z.try_reserve_exact(n).map_err(|_| Error::ResourceLimit(format!("cannot allocate {n} viewshed elevations")))?;
+    for y in ys {
+        for x in xs.clone() {
+            let v = src.get(y * ds.raster.cols + x);
+            if !v.is_finite() {
+                return Err(Error::InvalidArgument(
+                    "viewshed input contains nonfinite elevations in the processed window; fill or crop them first".into(),
+                ));
+            }
+            z.push(v);
+        }
+    }
+    Ok(z)
+}
+
+/// Runs one observer over the window its maximum distance selects.
+fn single(ds: &RasterDataset, o: &ViewshedOptions) -> Result<(Grid, Vec<f64>)> {
+    let gt = validate(ds, o)?;
+    let (w, h) = (ds.raster.cols, ds.raster.rows);
+    let (ox, oy) = (observer_pixel(o.observer_x, gt[0], gt[1])?, observer_pixel(o.observer_y, gt[3], gt[5])?);
     let (mut x0, mut y0, mut x1, mut y1) = (0, 0, w, h);
     if o.max_distance > 0.0 {
         let (rx, ry) = (o.max_distance / gt[1], o.max_distance / -gt[5]);
@@ -149,98 +188,175 @@ fn execute(ds: &RasterDataset, o: &ViewshedOptions, z: &mut Vec<f64>, out: &mut 
         y1 = ((oy as f64 + ry - 1e-8).ceil() + 1.0).min(h as f64) as usize;
     }
     if x1 <= x0 || y1 <= y0 {
-        return Err(invalid("viewshed maximum distance does not intersect the DEM"));
+        return Err(Error::InvalidArgument("viewshed maximum distance does not intersect the DEM".into()));
     }
     let (nw, nh) = (x1 - x0, y1 - y0);
-    let src = super::BandView::of(&ds.raster, o.band - 1);
-    z.clear();
-    z.reserve(nw * nh);
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let v = src.get(y * w + x);
-            if !v.is_finite() {
-                return Err(invalid("viewshed input contains nonfinite elevations in the processed window; fill or crop them first"));
-            }
-            z.push(v);
-        }
-    }
-    let (ox, oy) = (ox - x0 as isize, oy - y0 as isize);
-    let (start_x, start_y) = (ox.clamp(0, nw as isize - 1) as usize, oy.clamp(0, nh as isize - 1) as usize);
-    let inside_x = ox >= 0 && ox < nw as isize;
-    let inside_y = oy >= 0 && oy < nh as isize;
-    // GDAL samples the nearest row when Y is outside but X is inside; when X is
-    // outside, the observer height is absolute and intervening space is unobstructed.
-    let observer = o.observer_height + if inside_x { z[start_y * nw + start_x] } else { 0.0 };
-    // A zero coefficient needs no ellipsoid lookup. Cumulative mode always takes
-    // this path, avoiding repeated WKT construction/parsing for every observer.
+    let z = elevations(ds, o.band, x0..x1, y0..y1)?;
+    // A zero coefficient needs no ellipsoid lookup.
     let a = if o.curvature_coefficient == Some(0.0) {
         6_378_137.0
     } else {
-        crs.to_wkt().as_deref().and_then(crate::crs::semi_major_axis).unwrap_or(6_378_137.0)
+        ds.crs().to_wkt().as_deref().and_then(crate::crs::semi_major_axis).unwrap_or(6_378_137.0)
     };
     let coeff = o.curvature_coefficient.unwrap_or(if (a / 6_378_137.0 - 1.0).abs() > 0.05 { 1.0 } else { 0.85714 });
-    out.clear();
-    out.resize(nw * nh, 0.0);
-    for y in 0..nh {
-        for x in 0..nw {
-            let p = y * nw + x;
-            out[p] = if o.mode == ViewshedMode::Dem { z[p] } else { 0.0 };
-            let r2 = ((x as f64 - ox as f64) * gt[1]).powi(2) + ((y as f64 - oy as f64) * gt[5]).powi(2);
-            if o.max_distance == 0.0 || r2 <= o.max_distance * o.max_distance {
-                z[p] -= (coeff / (2.0 * a)) * r2 + observer;
-            }
-        }
-    }
-    // Sweep the observer row first, then each half of the raster, always away from the observer.
-    let rows = std::iter::once(start_y).chain((0..start_y).rev()).chain(start_y + 1..nh);
-    for y in rows {
-        let j = (y as isize).abs_diff(oy);
-        let prev_y = if y as isize > oy { y.saturating_sub(1) } else { (y + 1).min(nh - 1) };
-        let cols = std::iter::once(start_x).chain((0..start_x).rev()).chain(start_x + 1..nw);
-        for x in cols {
-            let i = (x as isize).abs_diff(ox);
-            let p = y * nw + x;
-            let r2 = ((x as f64 - ox as f64) * gt[1]).powi(2) + ((y as f64 - oy as f64) * gt[5]).powi(2);
-            if o.max_distance > 0.0 && r2 > o.max_distance * o.max_distance {
-                out[p] = o.out_of_range as f64;
-                continue;
-            }
-            let current = z[p];
-            let boundary = (y == start_y && !inside_y) || (x == start_x && !inside_x);
-            let horizon = if boundary || i.max(j) <= 1 {
-                current
-            } else if j == 0 {
-                z[y * nw + if x as isize > ox { x - 1 } else { x + 1 }] * i as f64 / (i - 1) as f64
-            } else if i == 0 {
-                z[prev_y * nw + x] * j as f64 / (j - 1) as f64
-            } else {
-                let prev_x = if x as isize > ox { x - 1 } else { x + 1 };
-                let diagonal = z[prev_y * nw + prev_x];
-                if i == j {
-                    diagonal * i as f64 / (i - 1) as f64
-                } else if i > j {
-                    (diagonal * j as f64 + z[y * nw + prev_x] * (i - j) as f64) / (i - 1) as f64
+    let surface = Surface {
+        z: &z,
+        width: nw,
+        height: nh,
+        cell: (gt[1], gt[5]),
+        observer_height: o.observer_height,
+        max_distance: o.max_distance,
+        curvature: coeff / (2.0 * a),
+    };
+    let mut out = filled(nw * nh, 0.0)?;
+    let mut rows = Rows::new(nw)?;
+    surface.sweep((ox - x0 as isize, oy - y0 as isize), &mut rows, |p, sight| {
+        out[p] = match (sight, o.mode) {
+            (None, _) => o.out_of_range as f64,
+            (Some(s), ViewshedMode::Dem) => z[p] + (s.horizon - s.surface).max(0.0),
+            (Some(s), ViewshedMode::Ground) => 0.0 + (s.horizon - s.surface).max(0.0),
+            (Some(s), ViewshedMode::Normal | ViewshedMode::Cumulative) => {
+                if s.visible(o.target_height) {
+                    255.0
                 } else {
-                    (diagonal * i as f64 + z[prev_y * nw + x] * (j - i) as f64) / (j - 1) as f64
+                    0.0
                 }
-            };
-            if o.mode == ViewshedMode::Normal {
-                out[p] = if !(boundary || (y as isize == oy && i <= 1)) && current + o.target_height < horizon { 0.0 } else { 255.0 };
-            } else {
-                out[p] += (horizon - current).max(0.0);
             }
-            z[p] = current.max(horizon);
-        }
-    }
+        };
+    });
     let mut output_gt = gt;
     output_gt[0] += x0 as f64 * gt[1];
     output_gt[3] += y0 as f64 * gt[5];
-    Ok(Grid { width: nw, height: nh, geo_transform: output_gt })
+    Ok((Grid { width: nw, height: nh, geo_transform: output_gt }, out))
+}
+
+/// The read-only DEM window and parameters observers share, on one thread or several.
+struct Surface<'a> {
+    z: &'a [f64],
+    width: usize,
+    height: usize,
+    /// Pixel width and (negative) height.
+    cell: (f64, f64),
+    observer_height: f64,
+    /// Zero is unlimited.
+    max_distance: f64,
+    /// Elevation drop per squared distance.
+    curvature: f64,
+}
+
+/// Heights at a pixel in range, relative to the observer.
+struct Sight {
+    surface: f64,
+    horizon: f64,
+    /// At a pixel that nothing can hide.
+    unobstructed: bool,
+}
+
+impl Sight {
+    fn visible(&self, target_height: f64) -> bool {
+        // Not `>=`: overflow of extreme elevations can make a NaN, which hides nothing.
+        let hidden = self.surface + target_height < self.horizon;
+        self.unobstructed || !hidden
+    }
+}
+
+/// The rows of horizon heights a sweep keeps: its recurrence reads only the previous and current
+/// rows, and the observer row again when it turns to the second half of the raster.
+struct Rows {
+    observer: Vec<f64>,
+    previous: Vec<f64>,
+    current: Vec<f64>,
+}
+
+impl Rows {
+    fn new(width: usize) -> Result<Self> {
+        Ok(Self { observer: filled(width, 0.0)?, previous: filled(width, 0.0)?, current: filled(width, 0.0)? })
+    }
+}
+
+impl Surface<'_> {
+    /// Calls `emit` once per pixel with what the observer at pixel (`ox`, `oy`) of the window
+    /// (possibly outside it) sees there, or with `None` beyond the maximum distance.
+    #[inline]
+    fn sweep(&self, (ox, oy): (isize, isize), rows: &mut Rows, mut emit: impl FnMut(usize, Option<Sight>)) {
+        let (nw, nh) = (self.width, self.height);
+        let (start_x, start_y) = (ox.clamp(0, nw as isize - 1) as usize, oy.clamp(0, nh as isize - 1) as usize);
+        let inside_x = ox >= 0 && ox < nw as isize;
+        let inside_y = oy >= 0 && oy < nh as isize;
+        // GDAL samples the nearest row when Y is outside but X is inside; when X is
+        // outside, the observer height is absolute and intervening space is unobstructed.
+        let observer = self.observer_height + if inside_x { self.z[start_y * nw + start_x] } else { 0.0 };
+        let limit = self.max_distance * self.max_distance;
+        // Sweep the observer row first, then each half of the raster, always away from the observer.
+        for y in std::iter::once(start_y).chain((0..start_y).rev()).chain(start_y + 1..nh) {
+            if y == start_y + 1 {
+                std::mem::swap(&mut rows.previous, &mut rows.observer);
+            } else {
+                std::mem::swap(&mut rows.previous, &mut rows.current);
+            }
+            let previous = &rows.previous[..nw];
+            let current = &mut rows.current[..nw];
+            let j = (y as isize).abs_diff(oy);
+            let dy2 = ((y as f64 - oy as f64) * self.cell.1).powi(2);
+            let r2 = |x: usize| ((x as f64 - ox as f64) * self.cell.0).powi(2) + dy2;
+            let out_of_range = |x: usize| self.max_distance > 0.0 && r2(x) > limit;
+            for (x, (c, &z)) in current.iter_mut().zip(&self.z[y * nw..(y + 1) * nw]).enumerate() {
+                // Beyond the maximum distance the recurrence reads unadjusted elevations, as in GDAL.
+                *c = if out_of_range(x) { z } else { z - (self.curvature * r2(x) + observer) };
+            }
+            for x in std::iter::once(start_x).chain((0..start_x).rev()).chain(start_x + 1..nw) {
+                let p = y * nw + x;
+                if out_of_range(x) {
+                    emit(p, None);
+                    continue;
+                }
+                let i = (x as isize).abs_diff(ox);
+                let surface = current[x];
+                let boundary = (y == start_y && !inside_y) || (x == start_x && !inside_x);
+                let horizon = if boundary || i.max(j) <= 1 {
+                    surface
+                } else if i == 0 {
+                    previous[x] * j as f64 / (j - 1) as f64
+                } else {
+                    let prev_x = if x as isize > ox { x - 1 } else { x + 1 };
+                    if j == 0 {
+                        current[prev_x] * i as f64 / (i - 1) as f64
+                    } else if i == j {
+                        previous[prev_x] * i as f64 / (i - 1) as f64
+                    } else if i > j {
+                        (previous[prev_x] * j as f64 + current[prev_x] * (i - j) as f64) / (i - 1) as f64
+                    } else {
+                        (previous[prev_x] * i as f64 + previous[x] * (j - i) as f64) / (j - 1) as f64
+                    }
+                };
+                emit(p, Some(Sight { surface, horizon, unobstructed: boundary || (j == 0 && i <= 1) }));
+                current[x] = surface.max(horizon);
+            }
+            if y == start_y {
+                rows.observer.copy_from_slice(&rows.current);
+            }
+        }
+    }
+}
+
+/// Memory the per-thread visibility counts of [`cumulative`] may take together before threads
+/// are left out.
+const COUNTS_BUDGET: usize = 1 << 30;
+
+/// How many workers count visibility, each with 4 bytes per pixel of its own. Four always may, up
+/// to `threads`: with the shared elevations they take 24 bytes per pixel.
+fn cumulative_workers(pixels: usize, observers: usize, threads: usize) -> usize {
+    let affordable = (COUNTS_BUDGET / pixels.saturating_mul(4).max(1)).max(4);
+    threads.min(observers).min(affordable).max(1)
 }
 
 /// GDAL 3.13.3 cumulative observer grid and Byte normalization. Reuses the normal
 /// recurrence on the full DEM; counters are checked before allocating or running.
+///
+/// Observers are shared out among threads that each count in integers, so that the sums do not
+/// depend on which thread ran which observer.
 fn cumulative(ds: &RasterDataset, o: &ViewshedOptions) -> Result<RasterDataset> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     if o.observer_spacing == 0 {
         return Err(Error::InvalidArgument("cumulative observer spacing must be positive".into()));
     }
@@ -249,39 +365,67 @@ fn cumulative(ds: &RasterDataset, o: &ViewshedOptions) -> Result<RasterDataset> 
     }
     let (w, h) = (ds.raster.cols, ds.raster.rows);
     let observers = w.div_ceil(o.observer_spacing).checked_mul(h.div_ceil(o.observer_spacing));
-    if observers.is_none_or(|n| n > u32::MAX as usize) {
+    let Some(observers) = observers.filter(|&n| n <= u32::MAX as usize) else {
         return Err(Error::InvalidArgument("cumulative visibility exceeds UInt32 counter capacity".into()));
-    }
+    };
     if o.curvature_coefficient.is_some_and(|v| !v.is_finite()) {
         return Err(Error::InvalidArgument("viewshed options must be finite".into()));
     }
-    let gt = ds.geo_transform();
-    let mut sums = vec![0u32; w * h];
+    // Observer coordinates are ignored, so they need not be finite.
+    let gt = validate(ds, &ViewshedOptions { observer_x: 0.0, observer_y: 0.0, ..o.clone() })?;
+    // Through coordinates and back, as GDAL places its observers.
+    let pixels = |n: usize, origin: f64, size: f64| -> Result<Vec<isize>> {
+        (0..n).step_by(o.observer_spacing).map(|i| observer_pixel(origin + (i as f64 + 0.5) * size, origin, size)).collect()
+    };
+    let (xs, ys) = (pixels(w, gt[0], gt[1])?, pixels(h, gt[3], gt[5])?);
+    let z = elevations(ds, o.band, 0..w, 0..h)?;
     // GDAL's cumulative executors write to MEM datasets without a CRS, so their
     // calcHeightAdjFactor() returns zero even when a coefficient was supplied.
-    let mut single = ViewshedOptions { mode: ViewshedMode::Normal, out_of_range: 0, curvature_coefficient: Some(0.0), ..o.clone() };
-    let mut elevations = Vec::new();
-    let mut visible = Vec::new();
-    for x in (0..w).step_by(o.observer_spacing) {
-        for y in (0..h).step_by(o.observer_spacing) {
-            single.observer_x = gt[0] + (x as f64 + 0.5) * gt[1];
-            single.observer_y = gt[3] + (y as f64 + 0.5) * gt[5];
-            execute(ds, &single, &mut elevations, &mut visible)?;
-            for (sum, value) in sums.iter_mut().zip(&visible) {
-                *sum += u32::from(*value != 0.0);
-            }
+    let surface =
+        Surface { z: &z, width: w, height: h, cell: (gt[1], gt[5]), observer_height: o.observer_height, max_distance: 0.0, curvature: 0.0 };
+    let next = AtomicUsize::new(0);
+    let counts = crate::par::map_range_coarse(cumulative_workers(w * h, observers, crate::par::threads()), |_| {
+        // Nothing is left for a worker that starts late, or after another when they run in turn.
+        if next.load(Relaxed) >= observers {
+            return Ok(None);
         }
-    }
+        // Allocated before an observer is claimed: the others do the work of a worker that fails.
+        let (mut sums, mut rows) = (filled(w * h, 0u32)?, Rows::new(w)?);
+        loop {
+            let n = next.fetch_add(1, Relaxed);
+            if n >= observers {
+                return Ok(Some(sums));
+            }
+            surface.sweep((xs[n / ys.len()], ys[n % ys.len()]), &mut rows, |p, sight| {
+                sums[p] += u32::from(sight.is_some_and(|s| s.visible(o.target_height)));
+            });
+        }
+    });
+    drop(z);
+    let sums = merge_counts(counts)?;
     let max = sums.iter().copied().max().unwrap_or(0);
     let factor = if max == 0 { 0.0 } else { 255.0 / f64::from(max) };
-    build_raster(
-        Grid::of(&ds.raster),
-        vec![sums.into_iter().map(|n| (factor * f64::from(n)).floor()).collect()],
-        DataType::U8,
-        None,
-        &ds.crs(),
-        |v, _| v,
-    )
+    let bytes = sums.into_iter().map(|n| (factor * f64::from(n)).floor() as u8).collect();
+    super::build_raster_data(Grid::of(&ds.raster), RasterData::U8(bytes), 1, None, &ds.crs())
+}
+
+/// Adds up the workers' counts. A worker that got its memory ran until no observer was left, so
+/// one is enough for a complete result; a failure matters only when all failed.
+fn merge_counts(counts: Vec<Result<Option<Vec<u32>>>>) -> Result<Vec<u32>> {
+    let (mut sums, mut failure) = (None::<Vec<u32>>, None);
+    for part in counts {
+        match (part, &mut sums) {
+            (Ok(Some(part)), Some(sums)) => sums.iter_mut().zip(part).for_each(|(sum, n)| *sum += n),
+            (Ok(Some(part)), None) => sums = Some(part),
+            (Ok(None), _) => {}
+            (Err(e), _) => failure = Some(e),
+        }
+    }
+    match (sums, failure) {
+        (Some(sums), _) => Ok(sums),
+        (None, Some(e)) => Err(e),
+        (None, None) => Ok(Vec::new()),
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +463,63 @@ mod tests {
                 viewshed(&src, &ViewshedOptions { mode: ViewshedMode::Cumulative, observer_spacing: 1, ..Default::default() }).unwrap();
             assert!(super::super::band_f64(&out.raster, 0).iter().all(|v| *v == expected));
         }
+    }
+    /// Sums of separate NORMAL viewsheds, for any number of threads.
+    #[test]
+    fn cumulative_matches_separate_observers_on_any_thread_count() {
+        for (w, h, spacing) in [(23, 17, 1), (40, 9, 3), (9, 40, 4), (31, 1, 2), (1, 31, 2), (12, 12, 50), (1, 1, 1)] {
+            let z = (0..w * h).map(|p| ((p * 7919 + p / w * 104_729) % 97) as f64 / 3.0).collect();
+            let src = dem(z, w, h, None);
+            for (observer_height, target_height) in [(2.0, 0.0), (20.0, 5.0), (-30.0, -90.0)] {
+                let one = ViewshedOptions { observer_height, target_height, curvature_coefficient: Some(0.0), ..Default::default() };
+                let mut sums = vec![0.0; w * h];
+                for (x, y) in (0..w).step_by(spacing).flat_map(|x| (0..h).step_by(spacing).map(move |y| (x, y))) {
+                    let (observer_x, observer_y) = ((x as f64 + 0.5) * 10.0, ((h - y) as f64 - 0.5) * 10.0);
+                    let out = viewshed(&src, &ViewshedOptions { observer_x, observer_y, ..one.clone() }).unwrap();
+                    for (sum, v) in sums.iter_mut().zip(super::super::band_f64(&out.raster, 0)) {
+                        *sum += v / 255.0;
+                    }
+                }
+                let max = sums.iter().copied().fold(0.0, f64::max);
+                let expected: Vec<f64> = sums.iter().map(|n| (255.0 / max * n).floor()).collect();
+                let o = ViewshedOptions {
+                    mode: ViewshedMode::Cumulative,
+                    observer_spacing: spacing,
+                    // Ignored in this mode.
+                    curvature_coefficient: Some(1.0),
+                    observer_x: f64::NAN,
+                    ..one
+                };
+                for threads in [1, 2, 4, 8] {
+                    let out = crate::par::with_max_threads(Some(threads), || viewshed(&src, &o)).unwrap();
+                    assert_eq!(super::super::band_f64(&out.raster, 0), expected, "{w}x{h} spacing {spacing}, {threads} threads");
+                }
+            }
+        }
+    }
+    #[test]
+    fn cumulative_rejects_nonfinite_elevations() {
+        let mut src = dem(vec![0.0; 30], 6, 5, None);
+        src.raster.set(0, 4, 5, f64::NAN).unwrap();
+        let o = ViewshedOptions { mode: ViewshedMode::Cumulative, ..Default::default() };
+        assert!(matches!(viewshed(&src, &o), Err(Error::InvalidArgument(_))));
+    }
+    #[test]
+    fn cumulative_memory_bounds() {
+        assert_eq!(cumulative_workers(1 << 20, 10_000, 8), 8);
+        assert_eq!(cumulative_workers(1 << 20, 3, 8), 3);
+        assert_eq!(cumulative_workers(1 << 25, 10_000, 64), 8);
+        assert_eq!(cumulative_workers(usize::MAX, 10_000, 64), 4);
+        // The floor of four never exceeds the configured threads.
+        for threads in 1..=3 {
+            assert_eq!(cumulative_workers(usize::MAX, 10_000, threads), threads);
+        }
+        assert_eq!(cumulative_workers(0, 0, 8), 1);
+        assert!(matches!(filled(usize::MAX, 0u32), Err(Error::ResourceLimit(_))));
+        // A worker without memory leaves its observers to the others.
+        let failed = || Err(Error::ResourceLimit(String::new()));
+        assert_eq!(merge_counts(vec![failed(), Ok(Some(vec![1, 2])), Ok(None), Ok(Some(vec![3, 4]))]).unwrap(), [4, 6]);
+        assert!(matches!(merge_counts(vec![failed(), failed()]), Err(Error::ResourceLimit(_))));
     }
     #[test]
     fn ridge_heights_targets_and_radius() {
