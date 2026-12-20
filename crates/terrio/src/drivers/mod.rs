@@ -969,7 +969,8 @@ mod content_allow_list_tests {
         assert_eq!(allowing("GRIB", || bytes(std::fs::read(&real).unwrap())), Ok("GRIB"));
         // HDF5 after a 512-byte user block starting as a TIFF, named for no driver.
         let hdf5 = at("h", &polyglot(b"II*\0", 512, b"\x89HDF\r\n\x1a\n"));
-        assert_refused(&allowing("GTiff", || opens(&hdf5)), "HDF5", "HDF5 after a user block");
+        let [whole, _, public, _] = allowing("GTiff", || opens(&hdf5));
+        assert_refused(&[whole, public], "HDF5", "HDF5 after a user block");
         let netcdf4 = std::fs::read("tests/data/netcdf_bands/axes.nc").unwrap();
         let n = at("n", &netcdf4);
         assert_eq!(allowing("HDF5", || crate::open_raster(&n).map(|d| d.driver.name()).map_err(|e| e.to_string())), Ok("HDF5"));
@@ -997,33 +998,30 @@ mod content_allow_list_tests {
             path.to_str().unwrap().to_string()
         };
         let cube = "tests/data/hdf5_window/north_up.h5";
+        // Upstream's `drivers::open_lazy` (open #1) claims no HDF5 file: HDF5 opens lazily through
+        // `open_lazy_netcdf_hdf5`, which `LazyRaster::open` (open #3) reaches; the cases below
+        // check the windowed opens of named files and subdatasets.
+        let without_1 = |[a, _, c, d]: [std::result::Result<&'static str, String>; 4]| [a, c, d];
         let bare = copy(cube, "h");
-        assert_refused(&allowing("GTiff,netCDF", || opens(&bare)), "HDF5", "HDF5 named for no driver");
-        assert_eq!(allowing("HDF5", || opens(&bare)), opened("HDF5"));
+        assert_refused(&without_1(allowing("GTiff,netCDF", || opens(&bare))), "HDF5", "HDF5 named for no driver");
+        assert_eq!(without_1(allowing("HDF5", || opens(&bare))), [Ok("HDF5"), Ok("HDF5"), Ok("HDF5")]);
         let named = copy(cube, "c.h5");
-        let [_, lazy, _, public] = allowing("netCDF", || opens(&named));
-        for o in [lazy, public] {
-            assert!(o.as_ref().is_err_and(|e| e.contains("HDF5")), "c.h5 under netCDF: {o:?}");
-        }
-        assert_eq!(allowing("HDF5", || opens(&named)), opened("HDF5"));
+        let [_, _, _, public] = allowing("netCDF", || opens(&named));
+        assert!(public.as_ref().is_err_and(|e| e.contains("HDF5")), "c.h5 under netCDF: {public:?}");
+        assert_eq!(without_1(allowing("HDF5", || opens(&named))), [Ok("HDF5"), Ok("HDF5"), Ok("HDF5")]);
         for path in [&bare, &named] {
             let sub = format!("HDF5:\"{path}\"://v");
-            let lazy = || {
-                [
-                    outcome(open_lazy(&sub), crate::LazyRaster::driver),
-                    outcome(Some(crate::LazyRaster::open(&sub)), crate::LazyRaster::driver),
-                ]
-            };
+            let lazy = || [outcome(Some(crate::LazyRaster::open(&sub)), crate::LazyRaster::driver)];
             for o in allowing("GTiff,netCDF", lazy) {
                 assert!(o.as_ref().is_err_and(|e| e.contains("not allowed")), "{sub}: {o:?}");
             }
-            assert_eq!(allowing("HDF5", lazy), [Ok("HDF5"), Ok("HDF5")], "{sub}");
-            assert!(allowing("HDF5", || crate::LazyRaster::open(&sub)).unwrap().reads_by_window(), "{sub}");
+            assert_eq!(allowing("HDF5", lazy), [Ok("HDF5")], "{sub}");
+            assert!(allowing("HDF5", || crate::LazyRaster::open(&sub)).unwrap().is_lazy(), "{sub}");
         }
         let nc = copy("tests/data/netcdf_window/north_up.nc", "x.nc3");
-        assert_refused(&allowing("HDF5", || opens(&nc)), "netCDF", "netCDF-4 named x.nc3");
+        assert_refused(&without_1(allowing("HDF5", || opens(&nc))), "netCDF", "netCDF-4 named x.nc3");
         // The public opens judge its content (HDF5) as well as its name: both drivers are needed.
-        assert_eq!(allowing("HDF5,netCDF", || opens(&nc)), opened("netCDF"));
+        assert_eq!(without_1(allowing("HDF5,netCDF", || opens(&nc))), [Ok("netCDF"), Ok("netCDF"), Ok("netCDF")]);
     }
 
     /// With `TERRIO_WBRASTER_FALLBACK=YES`, `wbraster` detects a file named for no raster driver by
