@@ -82,6 +82,8 @@ fn check(path: &str, file_listed: &str, chunk: Option<(usize, usize)>) {
         let options = WindowOptions { bands: vec![band], overview: None };
         assert!(lazy.read_window(Window::new(0, 0, 1, 1), &options).is_err(), "{path}: band {band}");
     }
+    // HDF5 datasets have no overviews.
+    assert!(lazy.read_window(Window::new(0, 0, 1, 1), &WindowOptions { bands: vec![1], overview: Some(0) }).is_err(), "{path}: overview");
     // The file it reads is listed.
     assert_eq!(lazy.file_list().unwrap(), vec![file_listed.to_string()], "{path}: file list");
     // The whole read keeps the dataset's metadata.
@@ -138,6 +140,32 @@ fn unchunked_and_grouped_datasets() {
 fn a_file_behind_a_user_block() {
     let path = file("userblock.h5");
     check(&path, &path, Some((8, 8)));
+}
+
+/// A `.aux.xml` sidecar fills in what the file does not hold (CRS, geotransform, nodata), read by
+/// window as whole.
+#[test]
+fn a_pam_sidecar_applies_to_windowed_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.h5");
+    std::fs::copy(file("contiguous.h5"), &path).unwrap();
+    let aux = r#"<PAMDataset>
+  <SRS>EPSG:4326</SRS>
+  <GeoTransform>10, 0.5, 0, 50, 0, -0.5</GeoTransform>
+  <PAMRasterBand band="1"><NoDataValue>7</NoDataValue></PAMRasterBand>
+</PAMDataset>
+"#;
+    std::fs::write(dir.path().join("p.h5.aux.xml"), aux).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    for name in [path.clone(), format!("HDF5:\"{path}\"://a")] {
+        check(&name, &path, None);
+        let lazy = LazyRaster::open(&name).unwrap();
+        assert_eq!(lazy.nodata(), Some(7.0), "{name}");
+        assert_eq!(lazy.geo_transform(), [10.0, 0.5, 0.0, 50.0, 0.0, -0.5], "{name}");
+        let whole = open_raster(&name).unwrap();
+        assert_eq!(lazy.crs().authority(), whole.crs().authority(), "{name}");
+        assert_eq!(whole.crs().authority(), Some(("EPSG", 4326)), "{name}");
+    }
 }
 
 /// 16-bit floats are not read by window: the dataset is read whole, with the same values.

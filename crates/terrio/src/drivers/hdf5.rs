@@ -93,17 +93,11 @@ fn signature_offset(path: &Path) -> Option<u64> {
     None
 }
 
-/// Opens an HDF5 file. Addresses in a file with a user block (JPSS products have one) are relative
-/// to the superblock, which `hdf5-reader` does not account for: such files are read from there.
+/// Opens an HDF5 file, read by range. A file with a user block (JPSS products have one) is read
+/// past it: `hdf5-reader` (0.13) finds the superblock at 0, 512, 1024, 2048... and addresses the
+/// file from there, so the file is never read whole.
 pub(crate) fn open_file(path: &Path) -> Result<Hdf5File> {
-    match signature_offset(path) {
-        Some(offset) if offset > 0 => {
-            let mut bytes = std::fs::read(path)?;
-            bytes.drain(..offset as usize);
-            Hdf5File::from_vec(bytes).map_err(|e| err(path, e))
-        }
-        _ => Hdf5File::open(path).map_err(|e| err(path, e)),
-    }
+    Hdf5File::open(path).map_err(|e| err(path, e))
 }
 
 /// A numeric HDF5 type, as GDAL maps the native type of a dataset.
@@ -718,9 +712,13 @@ fn read_dataset(
     // parts.
     let raster_bands = crate::declared::component_band_count(bands, t.complex.is_some())?;
     crate::declared::check(cols, rows, raster_bands, t.data_type, t.complex.is_some())?;
-    let standard = x == nd - 1 && y == nd.checked_sub(2) && (other.is_none() || other == Some(0));
-    // Read by window: GDAL's layout, two dimensions or more, a plain numeric type.
-    let lazy = lazy && standard && nd >= 2 && t.complex.is_none() && !t.half;
+    // GDAL's layout: the bands, when the first dimension, are contiguous only when every dimension
+    // between them and the rows has one element (a field of more dimensions is gathered).
+    let bands_first = |o: usize| o == 0 && shape.get(1..nd.saturating_sub(2)).is_some_and(|between| between.iter().all(|&d| d == 1));
+    let standard = x == nd - 1 && y == nd.checked_sub(2) && other.is_none_or(bands_first);
+    // Read by window: GDAL's layout, two dimensions or more, none of them empty, a plain numeric
+    // type. A dataset with an empty dimension is read (and refused) as a whole.
+    let lazy = lazy && standard && nd >= 2 && !shape.contains(&0) && t.complex.is_none() && !t.half;
     let data = if lazy {
         // Read by window: no whole pixel buffer is allocated.
         None
@@ -1002,8 +1000,7 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
 fn open_local_lazy(file: &str, dataset: Option<&str>) -> Result<crate::LazyRaster> {
     let resolved = crate::vfs::resolve(file)?;
     let p = Path::new(resolved.as_str());
-    // `hdf5-reader` reads past a user block itself: the file is read by range, never whole.
-    let f = Hdf5File::open(p).map_err(|e| err(p, e))?;
+    let f = open_file(p)?;
     let (mut header, plan) = read_file_with(&f, p, file, dataset, true)?;
     super::nodata::apply_pam(resolved.as_str(), &mut header);
     Ok(match plan {
