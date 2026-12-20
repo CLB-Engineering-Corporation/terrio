@@ -2542,7 +2542,11 @@ slope, aspect) or `--alg Riley|Wilson` (TRI); for hillshade `-z`/`--z-factor`, `
 DEM in metres), `--xscale`/`--yscale`, `--az`, `--alt`, `--combined`, `--multidirectional`,
 `--igor`; `-p`/`--percent` (slope in percent); `--trigonometric`, `--zero-for-flat` (aspect); `--alpha`,
 `--exact-color-entry`, `--nearest-color-entry` (color relief). Without `-s`, geographic DEMs are
-scaled from the ellipsoid at their centre latitude, as `gdaldem` does since GDAL 3.11. Color files
+scaled from the ellipsoid at their centre latitude, as `gdaldem` does since GDAL 3.11, and a warning
+notes when such a DEM spans more than a degree of latitude. `--geodesic-scale` (not a `gdaldem` option)
+scales each row from the ellipsoid's radii of curvature at its own latitude instead, for hillshade,
+slope, aspect and shaded relief (aspect then also takes the gradient in metres); it needs a geographic
+CRS and excludes `-s`/`--xscale`/`--yscale`. Color files
 are GDAL's: `value R G B [A]` or `value colorname [A]`, where the value may be `nv` (the nodata
 value) or a percentage of the band's range; GMT `.cpt` files work too.
 

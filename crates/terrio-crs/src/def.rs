@@ -1579,6 +1579,12 @@ impl Def {
     }
 
     /// Whether this is a rotated-pole grid (`+proj=ob_tran`).
+    /// Whether latitudes are planetocentric on an ellipsoid (`+geoc` with a flattening), which differ
+    /// from geodetic latitudes.
+    pub fn is_planetocentric_ellipsoid(&self) -> bool {
+        self.ocentric && self.ell.es != 0.0
+    }
+
     pub fn is_rotated_pole(&self) -> bool {
         self.rot.is_some()
     }

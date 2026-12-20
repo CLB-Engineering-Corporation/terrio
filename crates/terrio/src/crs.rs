@@ -49,7 +49,7 @@ use crate::Error;
 use crate::Result;
 use serde::Serialize;
 
-pub(crate) use terrio_crs::{epsg_wkt, identify_epsg, is_esri_code, semi_major_axis, wkt_proj};
+pub(crate) use terrio_crs::{epsg_wkt, horizontal_ellipsoid, identify_epsg, is_esri_code, semi_major_axis, wkt_proj};
 
 /// Starts loading the EPSG table in the background, on terrio's pool (see [`initialize`]), for
 /// work that will need it once it has read its input.
@@ -385,6 +385,10 @@ impl SpatialRef {
     /// vertical CRS), a geographic 3D or a geocentric CRS.
     pub fn has_height(&self) -> bool {
         self.as_core().has_height()
+    }
+    /// Whether a geographic CRS's latitudes are planetocentric on an ellipsoid, not geodetic.
+    pub(crate) fn is_planetocentric_ellipsoid(&self) -> bool {
+        self.as_core().is_planetocentric_ellipsoid()
     }
     /// Whether this is a rotated-pole grid (PROJ's `+proj=ob_tran`, CF's
     /// `rotated_latitude_longitude`): its coordinates are in degrees but are not longitudes and
