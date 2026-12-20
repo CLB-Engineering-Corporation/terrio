@@ -1802,7 +1802,10 @@ impl LazyRaster {
                 }
                 cut(r, window, &bands)
             }
-            Inner::Source(_, s) => s.read(options.overview.map_or(0, |i| i + 1), window, &bands)?,
+            // A source's parallel work (bands, chunks) runs on at most `max_threads` threads.
+            Inner::Source(_, s) => {
+                crate::par::with_max_threads(max_threads, || s.read(options.overview.map_or(0, |i| i + 1), window, &bands))?
+            }
         };
         let (x, y) = (window.x as f64, window.y as f64);
         let geo_transform = [gt[0] + x * gt[1] + y * gt[2], gt[1], gt[2], gt[3] + x * gt[4] + y * gt[5], gt[4], gt[5]];
@@ -3956,6 +3959,32 @@ pub(crate) fn sample_type<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<(DataT
 
 #[cfg(test)]
 mod tests {
+    /// `read_window_with_threads` bounds the threads a window source reads with.
+    #[test]
+    fn window_sources_read_with_the_threads_they_are_given() {
+        use std::sync::{Arc, Mutex};
+        struct Threads(Arc<Mutex<Vec<usize>>>);
+        impl super::WindowSource for Threads {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                Vec::new()
+            }
+            fn read(&mut self, _: usize, window: super::Window, bands: &[usize]) -> crate::Result<wbraster::raster::RasterData> {
+                self.0.lock().unwrap().push(crate::par::threads());
+                Ok(wbraster::raster::RasterData::F64(vec![1.0; window.width * window.height * bands.len()]))
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let grid = crate::ops::Grid { width: 4, height: 4, geo_transform: [0., 1., 0., 4., 0., -1.] };
+        let header = crate::ops::raster_header(grid, wbraster::DataType::F64, 2, None, &Default::default()).unwrap();
+        let mut lazy = super::LazyRaster::from_source(header, Box::new(Threads(seen.clone())));
+        let window = super::Window::new(0, 0, 2, 2);
+        let options = super::WindowOptions { bands: vec![1, 2], overview: None };
+        lazy.read_window_with_threads(window, &options, 1).unwrap();
+        lazy.read_window(window, &options).unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen, vec![1, crate::par::threads()]);
+    }
+
     /// A transient metadata read must remain retryable, rather than become cached absence.
     #[test]
     fn overview_metadata_read_error_can_be_retried() {
