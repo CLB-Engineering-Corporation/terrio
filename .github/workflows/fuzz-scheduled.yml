@@ -124,7 +124,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: miri-terrio
-      - name: Run Miri on par:: (skipping POSIX fork() tests)
+      - name: "Run Miri on par:: (skipping POSIX fork() tests)"
         env:
           # Miri cannot emulate POSIX fork() or pthread_atfork() process duplication; tests that
           # isolate via par::alone()/in_child() (calling libc::fork()) are skipped under Miri.
