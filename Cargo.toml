@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "python", "js", "js/fetch", "js/zarr", "js/cog", "js/geoparquet"]
+members = ["crates/*", "python", "js", "js/fetch", "js/zarr", "js/cog", "js/geoparquet", "js/crs-bindings", "js/crs"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.15.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.90"
@@ -17,29 +17,24 @@ memmap2 = "0.9"
 # Every driver, without remote inputs: the members that link them say so (`remote`, a default
 # feature of terrio, terrio-cli and the Python package), so `--no-default-features` builds them
 # without C. The zstd C library is opt-in (`libzstd-*`, `parquet-zstd`).
-terrio = { path = "crates/terrio", version = "0.10.0", default-features = false, features = ["drivers"] }
-terrio-crs = { path = "crates/terrio-crs", version = "0.3.0", default-features = false }
+terrio = { path = "crates/terrio", version = "0.15.0", default-features = false, features = ["drivers"] }
+terrio-crs = { path = "crates/terrio-crs", version = "0.5.0", default-features = false }
 # For the Python package (not published to crates.io), so without a version to keep in step.
 terrio-cli = { path = "crates/terrio-cli", default-features = false }
 
-# Format drivers, coordinate reference systems
-wbraster = "0.2.1"
-# Without its optional readers (KMZ, with its zip 0.6; GeoParquet; OSM PBF): terrio's own drivers
-# read those formats.
-wbvector = "0.1.6"
+# Coordinate reference systems
 wbprojection = "0.3.3"
 # Karney's geodesics, for the ellipsoidal gnomonic projection (pure Rust).
 geographiclib-rs = { version = "0.2.7", default-features = false }
 # Planar topology, buffering, validity and polygon repair, without native libraries.
-geo = { version = "0.33.1", default-features = false, features = ["spade"] }
-# Candidate lookup for polygon overlays, pure Rust. geo 0.33 still uses rstar 0.12, so a build has
-# both.
+geo = { version = "0.34.0", default-features = false, features = ["spade"] }
+# Candidate lookup for polygon overlays, pure Rust. geo 0.34 uses the same rstar 0.14.
 rstar = "0.14.0"
 # Delaunay and constrained triangulations for hulls and linear gridding; the version geo uses.
 spade = "2.15.1"
 
 # Native CAD codecs, sequential on every target (including WebAssembly).
-acadrust = { version = "=0.6.8", default-features = false }
+acadrust = { version = "=0.6.9", default-features = false }
 
 flatgeobuf = { version = "6", default-features = false }
 # The version flatgeobuf's generated code is built with.
@@ -47,30 +42,37 @@ flatbuffers = "=24.12.23"
 # GeoParquet reading and writing (drivers/vector/geoparquet.rs and the `geoparquet` module of
 # Arrow layers). Without its Zstandard (the zstd C library) by default: terrio reads Zstandard
 # pages itself (drivers/vector/geoparquet_zstd.rs); terrio's opt-in `parquet-zstd` feature
-# enables it for ZSTD GeoParquet writing. The Arrow major matches ras-commander-fast-hdf's, so its
-# record batches pass to `terrio::geoparquet` without conversion.
-parquet = { version = "59", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "base64", "simdutf8"] }
-arrow-array = "59"
-arrow-schema = "59"
+# enables it for ZSTD GeoParquet writing. ras-commander-fast-hdf's `arrow` feature accepts Arrow
+# 58-60, so its record batches pass to `terrio::geoparquet` without conversion.
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "base64", "simdutf8"] }
+arrow-array = "60"
+arrow-schema = "60"
 # Arrow IPC streams of vector layers; already built for parquet.
-arrow-ipc = { version = "59", default-features = false }
-arrow-buffer = "59"
+arrow-ipc = { version = "60", default-features = false }
+arrow-buffer = "60"
 # Reordering the rows of GeoParquet layers (Hilbert order); already built for parquet.
-arrow-select = "59"
+arrow-select = "60"
 bytes = "1"
 quick-xml = "0.42"
+# Finds markup in the features of a GML stream (drivers/vector/gml_stream.rs); quick-xml's own.
+memchr = "2"
 # Multi-byte DBF code pages (CP932, CP936, CP949, CP950) of shapefiles, with the differences of
 # GDAL's iconv recoding applied on top (drivers/vector/shapefile_cjk.rs).
 encoding_rs = "0.8.35"
 # Its Zstandard (zstd 0.13, a C library) is enabled by terrio-crs's `libzstd` feature only, for
-# terrio-crs built on its own: terrio decodes GeoTIFF Zstandard itself (zstd 0.14 or `zrip`).
-tiff = { version = "0.11", features = ["webp"] }
+# terrio-crs built on its own: terrio decodes GeoTIFF Zstandard itself (zstd 0.14 or `zrip`). Its
+# WebP (image-webp) is enabled by terrio's `webp` feature.
+tiff = "0.11"
 half = "2"
+# Typed buffers viewed as their bytes (Zarr windows decoded in place); already a dependency of `wide`.
+bytemuck = { version = "1", default-features = false, features = ["extern_crate_alloc"] }
 flate2 = "1"
 fdeflate = "0.3"
 weezl = "0.2"
 png = "0.18"
-lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-decode", "checked-decode"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-encode", "safe-decode", "checked-decode"] }
+# numcodecs' pcodec codec in Zarr v3.
+pco = { version = "1.1", default-features = false }
 zrip = { version = "0.8.25", default-features = false, features = ["std", "simd"] }
 # 0.10 reads HDF5 files written in the earliest format with version 1/2 compound datatypes
 # (every HEC-RAS geometry and plan file, among others) and old fill value messages
@@ -80,6 +82,8 @@ zrip = { version = "0.8.25", default-features = false, features = ["std", "simd"
 # on an engine release. Its HDF5 types do not cross Terrio's engine API boundary.
 netcdf-reader = { version = "0.13.0", default-features = false, features = ["netcdf4"] }
 hdf5-reader = { version = "0.13.0", default-features = false }
+# Native incremental NetCDF-4 encoding, with pure-Rust DEFLATE only.
+rust-hdf5 = { version = "=0.8.4", default-features = false, features = ["deflate", "threadsafe"] }
 # HEC-RAS geometry and plan HDF files (the `hecras` feature): the read-only engine behind
 # ras-commander. It owns every HEC-RAS rule, layer name and field name (its Arrow layer catalog);
 # terrio's driver only translates its values. 0.3.0 was the first release with the Arrow layer API;
@@ -89,11 +93,11 @@ hdf5-reader = { version = "0.13.0", default-features = false }
 ras-commander-fast-hdf = { version = "0.5.1", default-features = false, features = ["hdf", "mesh", "results"] }
 # The portable decoder: the same pixels on every platform, closer to libjpeg's than its SIMD paths.
 jpeg-decoder = { version = "0.3", default-features = false, features = ["platform_independent"] }
-# GeoPackage JPEG tiles; the version wbraster already uses.
+# Test fixture generator for progressive and CMYK/YCCK JPEG decoder tests (dev-dependency only).
 jpeg-encoder = "0.7"
 # WebP tiles of PMTiles and MBTiles archives; the version tiff already uses.
 image-webp = "0.2"
-# Pure-Rust WebP encoder for GeoTIFF/COG (wbgeotiff still uses 0.2).
+# Pure-Rust WebP encoder for GeoTIFF/COG.
 webp-rust = "0.5.0"
 openjp2 = { version = "0.6", default-features = false, features = ["std"] }
 # GeoTIFF compressions GDAL writes and the tiff crate does not read: LERC, JPEG XL and LZMA (XZ).
@@ -101,13 +105,12 @@ openjp2 = { version = "0.6", default-features = false, features = ["std"] }
 lerc-reader = { version = "0.5.2", default-features = false }
 lerc-core = "0.5.2"
 lerc-writer = "0.5.2"
-# Lossless JPEG XL encoding of GeoTIFF chunks (without threads, for WebAssembly).
-zune-jpegxl = { version = "0.5", default-features = false, features = ["std"] }
+# Options and types of the lossless JPEG XL encoder of GeoTIFF chunks (`drivers::jxl_encoder`).
 zune-core = "0.5"
 jxl-oxide = { version = "0.12", default-features = false }
 # AVIF tiles: a pure-Rust port of dav1d, without its assembly so that it builds for WebAssembly.
 rusty_av1d = { version = "1.2", default-features = false, features = ["bitdepth_8"] }
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
 zstd = "0.14"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -115,11 +118,13 @@ serde_json = "1"
 shlex = "2.0.1"
 tempfile = "3"
 # Instruction-count benchmarks (crates/terrio/benches); `gungraun-runner` must be the same version.
-gungraun = "=0.20.0"
+gungraun = "=0.20.1"
 same-file = "1.0.6"
 tar = { version = "0.4", default-features = false }
 # POSIX file locks for in-place SQLite updates (Unix).
 libc = "0.2"
+# Already in the tree, through `tempfile`.
+rustix = { version = "1", features = ["fs"] }
 # Deflate through flate2 and zlib-rs only: `deflate` adds zopfli, which zip uses only for
 # compression levels above 9, and terrio never sets a level.
 zip = { version = "9.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
@@ -136,9 +141,9 @@ hmac = "0.13"
 sha2 = "0.11"
 clap = { version = "4", features = ["derive"] }
 # Win32 file APIs (file identity, reparse points, file locks), where Unix builds use `libc`.
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 # Adler-32 for the zlib streams of `deflate_compress`.
-zlib-rs = "0.6"
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 # GRIB2's CCSDS packing (template 5.42).
 rust-aec = "0.1.1"
 # Session secrets of the command line; the wasm64 module's custom backend.
@@ -198,7 +203,6 @@ simd-adler32 = { opt-level = 3 }
 crc32fast = { opt-level = 3 }
 jpeg-decoder = { opt-level = 3 }
 zune-jpeg = { opt-level = 3 }
-zune-jpegxl = { opt-level = 3 }
 jxl-vardct = { opt-level = 3 }
 jxl-modular = { opt-level = 3 }
 jxl-render = { opt-level = 3 }
@@ -218,6 +222,7 @@ laz = { opt-level = 3 }
 rusty_av1d = { opt-level = 3 }
 image-webp = { opt-level = 3 }
 lz4_flex = { opt-level = 3 }
+pco = { opt-level = 3 }
 
 # The Python wheels (release-build.yml, `maturin build --profile wheel`): without symbols, with one
 # codegen unit and whole-program LTO. The extension module installs 33% smaller on Linux x86_64

@@ -9,8 +9,8 @@
 //! GDAL's overviews (`crate::drivers::gdal_overview`), over floating-point windows.
 
 use crate::drivers::gdal_overview::{self, Method, ResampledRead};
+use crate::raster::RasterData;
 use crate::{Error, Result};
-use wbraster::raster::RasterData;
 
 /// A resampled read: the level read, its windows and the buffer.
 #[derive(Debug, Clone)]
@@ -75,6 +75,22 @@ impl ResampledWindow {
         masks: Vec<Option<Vec<u8>>>,
         nodata: Option<f64>,
     ) -> Result<RasterData> {
+        self.resample_with_cancel(src, region, bands, masks, nodata, None)
+    }
+
+    /// As [`ResampledWindow::resample`], stopping when `cancel` fires.
+    pub fn resample_with_cancel(
+        &self,
+        src: &RasterData,
+        region: (usize, usize, usize, usize),
+        bands: usize,
+        masks: Vec<Option<Vec<u8>>>,
+        nodata: Option<f64>,
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let r = self.read()?;
         let n = region.2 * region.3;
         if src.len() != bands * n || masks.iter().flatten().any(|m| m.len() != n) {
@@ -83,6 +99,9 @@ impl ResampledWindow {
         let mut masks = masks;
         masks.resize(bands, None);
         for (b, m) in masks.iter_mut().enumerate() {
+            if let Some(c) = cancel {
+                c.check()?;
+            }
             if m.is_none()
                 && let Some(nd) = nodata
             {
@@ -90,6 +109,6 @@ impl ResampledWindow {
                 *m = gdal_overview::nodata_mask(&band, nd);
             }
         }
-        Ok(r.read(src, region, bands, &masks, nodata))
+        r.read_rows_cancellable(src, region, bands, &masks, gdal_overview::BandResampling { nodata, palette: &[] }, 0..self.buf.1, cancel)
     }
 }

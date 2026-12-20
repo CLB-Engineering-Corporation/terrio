@@ -30,7 +30,7 @@ reason = "GetLogicalDrives, a Windows call with no arguments, lists the drives f
 [files."crates/terrio/src/dataset.rs"]
 count = 4
 origin = "added"
-reason = "Read-only OS queries for physical memory and process limits on Windows and macOS, using initialized output buffers with the required sizes"
+reason = "Read-only OS queries for usable_memory: GlobalMemoryStatusEx and QueryInformationJobObject on Windows, sysctlbyname(hw.memsize) and getrlimit on macOS, into initialized buffers of the sizes they require"
 
 [files."crates/terrio/src/drivers/jp2.rs"]
 count = 37
@@ -53,9 +53,9 @@ origin = "existing"
 reason = "memmap2 map of a private unlinked temporary file, and MADV_DONTNEED on its clean pages"
 
 [files."crates/terrio/src/gdal_backend.rs"]
-count = 20
+count = 22
 origin = "existing"
-reason = "The optional GDAL backend's 17 baseline FFI blocks; two additions (#485) query a valid borrowed geometry size before budget charging and export into an exactly sized fallible buffer. The safe API exports infallibly allocated WKB. One addition (#740) reads DateTimeEx from a live borrowed feature into initialized stack outputs because the safe wrapper loses milliseconds and raw timezone flags."
+reason = "The optional GDAL backend's 17 baseline FFI blocks; two additions (#614) read field subtypes from the live layer definition by index, and read list fields from a live borrowed feature, copying them before it changes, because the safe Feature::field slices the null pointer GDAL gives for an empty numeric list; two additions (#485) query a valid borrowed geometry size before budget charging and export into an exactly sized fallible buffer. The safe API exports infallibly allocated WKB. One addition (#740) reads DateTimeEx from a live borrowed feature into initialized stack outputs because the safe wrapper loses milliseconds and raw timezone flags."
 
 [files."crates/terrio/src/lib.rs"]
 count = 10
@@ -78,14 +78,9 @@ origin = "added"
 reason = "Windows RPF frame identity: GetFileInformationByHandle on an owned live file handle into a correctly sized initialized output, with its return value checked"
 
 [files."crates/terrio/src/par.rs"]
-count = 7
+count = 9
 origin = "added"
-reason = "native module: pthread_atfork registration (1), pool publication (4), held-back jobs (2); lines 148; 91, 125, 127, 131; 188, 208"
-
-[files."crates/terrio/src/pointcloud/ept_append.rs"]
-count = 1
-origin = "existing"
-reason = "libc::flock on a file descriptor owned for as long as the lock: the lock of an EPT dataset appended to"
+reason = "native module: pthread_atfork registration (1), pool publication (5, one reading the started pool without starting it, for #1302), held-back jobs (2); lines 225; 147, 154, 202, 204, 208; 265, 285; and helped (1, #2044): a borrowed closure lent to queued jobs as 'static, taken back, with the jobs in it waited for, before the call returns or unwinds"
 
 [files."crates/terrio/src/vsi/sozip.rs"]
 count = 1
@@ -118,14 +113,14 @@ origin = "added"
 reason = "Arrow C data import for WKB arrays: named live PyCapsules retain the borrowed schema; FFI_ArrowArray::from_raw moves the array out and leaves a released value, transferring its release callback once to Arrow's owned ArrayData"
 
 [files."crates/terrio/src/deflate_compress.rs"]
-count = 22
+count = 40
 origin = "added"
-reason = "The libdeflate port's match finder: unaligned 4- and 8-byte loads, match extension and prefetches by raw pointer, as libdeflate does, each bounded by its caller (the greedy, lazy and lazy2 parsers of levels 1 to 9); and the same load and extension at the position one row back, at most the row length before the current position"
+reason = "The libdeflate port's match finder: unaligned 4- and 8-byte loads, match extension and prefetches by raw pointer, as libdeflate does, each bounded by its caller (the greedy, lazy and lazy2 parsers of levels 1 to 9); and the same load and extension at the position one row back, at most the row length before the current position; plus the CLB fork's probe-repeat match-finder variants and its cfg(kani) proof harnesses of load_u32_at and lz_extend (18 sites, present in the fork before the 2026-12-19 upstream sync)"
 
-[files."python/src/hugepage_alloc.rs"]
+[files."crates/terrio/src/hugepage_alloc.rs"]
 count = 11
 origin = "added"
-reason = "The extension's global allocator: forwards every call to System, and madvise(MADV_HUGEPAGE) on whole pages (sysconf's page size) of large allocations, as NumPy does"
+reason = "HugePageAllocator, the global allocator of the Python extension and the terrio command: forwards every call to System, and madvise(MADV_HUGEPAGE) on whole pages (sysconf's page size) of large allocations, as NumPy does"
 
 [files."crates/terrio/src/ops/window.rs"]
 count = 1
@@ -133,6 +128,31 @@ origin = "added"
 reason = "avx2_rows!: a row loop's AVX2 copy called after is_x86_feature_detected!; the macro gives four row loops of ops/dem.rs and ops/neighbors.rs"
 
 [files."crates/terrio/src/ops/overview_kernel.rs"]
-count = 12
+count = 16
 origin = "added"
-reason = "Runtime-dispatched x86-64 AVX2/AVX-512F 2x2 AVERAGE reduction: 4 fixed-array unaligned load/store helpers ([f64; 4] and [f64; 8]) and 8 runtime feature-checked dispatch calls guarded by is_x86_feature_detected!"
+reason = "Runtime-dispatched x86-64 AVX2/AVX-512F 2x2 AVERAGE reduction: 4 fixed-array unaligned load/store helpers ([f64; 4] and [f64; 8]) and 12 runtime feature-checked dispatch calls guarded by is_x86_feature_detected! (the CLB fork's u8/u16 and masked AVX2 paths, present in the fork before the 2026-12-19 upstream sync)"
+
+[files."crates/terrio/src/jpeg/decode_simd.rs"]
+count = 11
+origin = "added"
+reason = "Runtime-dispatched AVX2 baseline JPEG decoder kernels (islow IDCT, fancy 2x1 and 2x2 upsampling, YCbCr to RGB): the 4 calls of target_feature functions after AVX2 detection, and unaligned loads and stores of fixed-size slices or arrays"
+
+[files."crates/terrio/src/jpeg/encode_simd.rs"]
+count = 60
+origin = "added"
+reason = "Runtime-dispatched SSE2, AVX2 and NEON baseline JPEG encoder kernels (RGB-to-YCbCr conversion, 4:2:0 downsampling, forward DCT and quantization); all raw-pointer loads and stores are guarded by slice length assertions at the safe dispatch boundaries"
+
+[files."crates/terrio/src/tiff_codecs.rs"]
+count = 37
+origin = "added"
+reason = "copy_earlier, the TIFF LZW decoder's 16-byte string copy by raw pointer without per-code bounds checks, and its two calls: ROOM bytes of output are kept past the write position (more than the longest string, 4096 bytes, and a 16-byte copy past it), and each table entry's string ends at or before the write position (an entry is at most the previous string plus one byte); debug assertions check both and tests compare every stream with weezl; plus the CLB fork's runtime-dispatched AVX2 TIFF predictor kernels (horizontal-differencing undo, floating-point predictor byte-plane interleave for f16/f32/f64, and their is_x86_feature_detected!-guarded calls; 33 sites, present in the fork before the 2026-12-19 upstream sync)"
+
+[files."crates/terrio/src/drivers/gdal_overview.rs"]
+count = 30
+origin = "added"
+reason = "The CLB fork's AVX2 overview resampling kernels (unmasked and masked 2x2 averages for u8/u16/f32 and the cubic convolution's vertical pass): target_feature functions and their calls after avx2_enabled() verified AVX2 support, with unaligned loads and stores bounded by slice lengths; present in the fork before the 2026-12-19 upstream sync"
+
+[files."crates/terrio/src/ops/mod.rs"]
+count = 47
+origin = "added"
+reason = "The CLB fork's AVX2 per-data-type value conversion and clamping kernels (f64/f32 slices converted in place to an output type's range): target_feature functions and their calls after avx2_convert_enabled() verified AVX2 support, and 4-lane unaligned loads and stores guarded by i + 4 <= len; present in the fork before the 2026-12-19 upstream sync (fork PR #78 replaced the in-place f32 NaN-quieting AVX2 loop with a scalar quiet bit)"

@@ -21,9 +21,26 @@
 use super::geojson_lists::{self, State, Typing};
 use crate::crs::SpatialRef;
 use crate::ops::vector_schema::OgrType;
+use crate::vector::{Coord, Curve, CurveSegment, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring, Surface};
 use crate::{Error, Result};
 use serde_json::{Map, Value, json};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
+
+/// Options for formatting a single [`Geometry`] as a GeoJSON or JSON-FG geometry object
+/// (matching GDAL 3.13.3's `OGR_G_ExportToJson`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GeoJsonGeometryOptions {
+    /// Preserve ISO SQL/MM circular-arc curve geometry types (`CircularString`, `CompoundCurve`,
+    /// `CurvePolygon`, `MultiCurve`, `MultiSurface`) as JSON-FG geometry objects (GDAL's
+    /// `ALLOW_CURVE=YES`). When `false` (default), curved geometries are linearized to RFC 7946
+    /// GeoJSON types.
+    pub allow_curve: bool,
+    /// Enforce RFC 7946 polygon ring winding order (exterior counter-clockwise, holes clockwise).
+    /// Default `false` (preserves input vertex order, matching `OGR_G_ExportToJson`).
+    pub rfc7946: bool,
+    /// Maximum angular step in degrees when linearizing circular arcs (`allow_curve == false`).
+    /// `None` uses GDAL's default of `4.0` degrees.
+    pub max_angle_step_deg: Option<f64>,
+}
 
 /// Options for writing GeoJSON and GeoJSON text sequences.
 #[derive(Debug, Clone, Default)]
@@ -159,14 +176,53 @@ fn atoi(s: &str) -> i64 {
 
 /// Reads a GeoJSON file.
 pub fn read(path: &str) -> Result<Layer> {
+    if let Some(layer) = read_collection(path)? {
+        return Ok(layer);
+    }
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
     parse(&std::fs::read(path)?, stem)
 }
 
+/// The layer of a file that holds a FeatureCollection, read from the file feature by feature, so
+/// that memory never holds its text. `None` for anything else, which [`parse`] takes whole, and for
+/// a pipe, which gives its bytes only once.
+pub(crate) fn read_collection(path: &str) -> Result<Option<Layer>> {
+    let Some(len) = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len()) else { return Ok(None) };
+    reserve_parse_memory(usize::try_from(len).unwrap_or(usize::MAX), "GeoJSON")?;
+    let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    // Opened once, so that both passes read one document even if another replaces it meanwhile.
+    let file = std::fs::File::open(path)?;
+    let open = || {
+        let mut file = file.try_clone()?;
+        std::io::Seek::rewind(&mut file)?;
+        Ok(file)
+    };
+    // Rewritten in place, it may have given each pass another document.
+    let before = stamp(&file);
+    Ok(crate::stream::read_geojson_collection(open, stem, || stamp(&file) == before).unwrap_or(None))
+}
+
+/// What tells that an open file was written to: its length and modification time.
+fn stamp(file: &std::fs::File) -> Option<(u64, Option<std::time::SystemTime>)> {
+    file.metadata().ok().map(|m| (m.len(), m.modified().ok()))
+}
+
 /// Parses GeoJSON. `default_name` names a layer whose collection has no `name`.
 pub fn parse(bytes: &[u8], default_name: &str) -> Result<Layer> {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    reserve_parse_memory(bytes.len(), "GeoJSON")?;
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    reserve_parse_memory(text.len(), "GeoJSON")?;
+    // A FeatureCollection is read feature by feature, so that memory holds the layer and a batch of
+    // features rather than the document's tree; anything else, and any document the scan cannot take
+    // as the whole parse would, is parsed whole, errors included. The scan skips a byte order mark
+    // itself.
+    if let Ok(Some(layer)) = crate::stream::read_geojson_collection(|| Ok(bytes), default_name, || true) {
+        return Ok(layer);
+    }
+    parse_tree(text, default_name)
+}
+
+/// [`parse`] of a document read whole into a tree of values.
+fn parse_tree(bytes: &[u8], default_name: &str) -> Result<Layer> {
     let doc: Value = serde_json::from_slice(bytes).map_err(|e| Error::InvalidData(format!("GeoJSON: {e}")))?;
     check_integers(&doc)?;
     let features: Vec<&Value> = match doc["type"].as_str() {
@@ -241,11 +297,17 @@ pub(crate) struct SchemaScan {
     string_ids: bool,
     /// The first feature is a STAC item: foreign members become fields.
     stac: Option<bool>,
-    /// The fields in the order they first appear, with their merged kinds and the summary of
-    /// their values' OGR types, which tells their list types.
-    kinds: Vec<(String, Option<Kind>, Typing)>,
+    /// The fields in the order they first appear, with the summaries of their values' kinds,
+    /// which tell their types, and of their values' OGR types, which tell their list types.
+    kinds: Vec<(String, KindFold, Typing)>,
     /// The layer's geometry type as GDAL infers it, for the default CRS.
     geom: LayerGeom,
+    /// Integers at the ends of the 64-bit range are integers, as GDAL's TopoJSON reader reads
+    /// them, rather than the clamped reals of its GeoJSON reader.
+    exact_int64_ends: bool,
+    /// Some record is not of type `Feature`: its root is typed as a geometry, which [`parse`]
+    /// does not do for a member of a collection's `features`.
+    pub(crate) non_feature: bool,
 }
 
 /// What the schema scan needs of a feature, without building its geometry: its id, properties,
@@ -530,12 +592,37 @@ pub(crate) fn with_list_types<T>(f: impl FnOnce() -> T) -> (T, ListTypes) {
 /// Records the list fields of a layer read (see [`with_list_types`]).
 pub(crate) fn declare_lists(layer: &Layer, scan: &SchemaScan) {
     let types = scan.list_types();
-    if types.is_empty() {
+    if !types.is_empty() {
+        declare_list_types(&layer.name, types);
+    }
+}
+
+/// Records what a layer read from a whole document declares (see [`with_declared_geometry_types`]
+/// and [`with_list_types`]).
+pub(crate) fn declare_read(layer: &Layer, scan: &SchemaScan) {
+    declare(scan.geom);
+    declare_lists(layer, scan);
+}
+
+/// Records the OGR types of the list fields of a layer read by any driver (see
+/// [`with_list_types`]).
+pub(crate) fn declare_list_types(layer: &str, types: Vec<(String, OgrType)>) {
+    LISTS.with(|d| {
+        if let Some(lists) = d.borrow_mut().as_mut() {
+            lists.push((layer.to_string(), types));
+        }
+    });
+}
+
+/// Forgets the list fields recorded on this thread for the layers named, which a read left out
+/// (see [`with_list_types`]).
+pub(crate) fn forget_list_types(layers: &[String]) {
+    if layers.is_empty() {
         return;
     }
     LISTS.with(|d| {
         if let Some(lists) = d.borrow_mut().as_mut() {
-            lists.push((layer.name.clone(), types));
+            lists.retain(|(name, _)| !layers.contains(name));
         }
     });
 }
@@ -796,6 +883,7 @@ impl SchemaScan {
 
     /// Infers a root geometry by the same declared-type rules at every record position.
     fn observe_root_geometry(&mut self, raw: &[u8]) -> Result<()> {
+        self.non_feature = true;
         let root: GeomField = serde_json::from_slice(raw).map_err(|error| Error::InvalidData(format!("GeoJSON: {error}")))?;
         if let Some(geometry) = root.0 {
             self.geom = self.geom.add(geometry.geom_type(false));
@@ -810,12 +898,20 @@ impl SchemaScan {
 
     /// An empty scan that decodes features as this one does (STAC items or not).
     pub(crate) fn empty_like(&self) -> Self {
-        Self { string_ids: false, stac: self.stac, kinds: Vec::new(), geom: LayerGeom::Empty }
+        Self {
+            string_ids: false,
+            stac: self.stac,
+            kinds: Vec::new(),
+            geom: LayerGeom::Empty,
+            exact_int64_ends: self.exact_int64_ends,
+            non_feature: false,
+        }
     }
 
     /// Adds the scan of the features that follow those of this scan.
     pub(crate) fn merge(&mut self, other: SchemaScan) {
         self.string_ids |= other.string_ids;
+        self.non_feature |= other.non_feature;
         self.geom = self.geom.merge(other.geom);
         if self.stac.is_none() {
             self.stac = other.stac;
@@ -823,7 +919,7 @@ impl SchemaScan {
         for (k, t, typing) in other.kinds {
             match self.kinds.iter_mut().find(|(n, ..)| *n == k) {
                 Some((_, prev, prev_typing)) => {
-                    *prev = merge(*prev, t);
+                    prev.followed_by(&t);
                     prev_typing.then(&typing);
                 }
                 None => self.kinds.push((k, t, typing)),
@@ -832,7 +928,8 @@ impl SchemaScan {
     }
 
     fn add_kind(&mut self, k: &str, v: &Value) {
-        let t = kind(v);
+        let clamped_reals = !self.exact_int64_ends;
+        let t = kind(v, clamped_reals);
         let string = match t {
             Some(Kind::Date) => State::Date,
             Some(Kind::DateTime) => State::DateTime,
@@ -840,16 +937,14 @@ impl SchemaScan {
             _ => State::String,
         };
         let i = match self.kinds.iter().position(|(n, ..)| n == k) {
-            Some(i) => {
-                self.kinds[i].1 = merge(self.kinds[i].1, t);
-                i
-            }
+            Some(i) => i,
             None => {
-                self.kinds.push((k.to_string(), t, Typing::default()));
+                self.kinds.push((k.to_string(), KindFold::default(), Typing::default()));
                 self.kinds.len() - 1
             }
         };
-        if let Some(c) = geojson_lists::class(v, string) {
+        self.kinds[i].1.add(t);
+        if let Some(c) = geojson_lists::class(v, string, clamped_reals) {
             self.kinds[i].2.add(c);
         }
     }
@@ -862,6 +957,31 @@ impl SchemaScan {
     /// The OGR types of the fields that hold lists, by name.
     pub(crate) fn list_types(&self) -> Vec<(String, OgrType)> {
         self.list_states().filter_map(|(k, s)| s.list_type().map(|t| (k.to_string(), t))).collect()
+    }
+
+    /// A scan of the properties of TopoJSON features, which GDAL's TopoJSON reader types with its
+    /// GeoJSON reader's code (`OGRGeoJSONReaderAddOrUpdateField`), reading integers at the ends of
+    /// the 64-bit range as integers ([`Self::add_properties`]).
+    pub(crate) fn topojson() -> Self {
+        Self { exact_int64_ends: true, ..Self::default() }
+    }
+
+    /// Adds the properties of a feature read by another reader that types fields as GDAL's
+    /// GeoJSON reader does (see [`Self::topojson`]).
+    pub(crate) fn add_properties(&mut self, props: &Map<String, Value>) {
+        for (k, v) in props {
+            self.add_kind(k, v);
+        }
+    }
+
+    /// The fields of the properties added, in the order they first appear: each name with its
+    /// type, and its list type when it holds lists (then a field of JSON text).
+    pub(crate) fn property_fields(&self) -> impl Iterator<Item = (&str, FieldType, Option<State>)> {
+        self.kinds.iter().map(|(k, t, typing)| {
+            let list = typing.state().list_type().map(|_| typing.state());
+            let field_type = if list.is_some() { FieldType::Json } else { t.kind().map_or(FieldType::Text, Kind::field_type) };
+            (k.as_str(), field_type, list)
+        })
     }
 
     /// The layer a GeoJSON document's features make, without its features: without a `crs`
@@ -884,7 +1004,7 @@ impl SchemaScan {
         }
         for (k, t, _) in &self.kinds {
             if layer.schema.field_index(k).is_none() {
-                layer.add_field(FieldDef::new(k, t.map_or(FieldType::Text, Kind::field_type)));
+                layer.add_field(FieldDef::new(k, t.kind().map_or(FieldType::Text, Kind::field_type)));
             }
         }
         match crs {
@@ -1060,12 +1180,13 @@ fn is_datetime(b: &[u8]) -> bool {
     b.len() >= 19 && is_date(&b[..10]) && (b[10] == b'T' || b[10] == b' ') && is_time(&b[11..])
 }
 
-fn kind(v: &Value) -> Option<Kind> {
+/// The kind of a value; `clamped_reals` reads integers at the ends of the 64-bit range as reals,
+/// as GDAL's GeoJSON reader takes them for clamped ones.
+fn kind(v: &Value, clamped_reals: bool) -> Option<Kind> {
     Some(match v {
         Value::Null => return None,
         Value::Bool(_) => Kind::Boolean,
-        // GDAL takes integers at the ends of the 64-bit range as clamped, and reads them as reals.
-        Value::Number(n) if n.as_i64().is_some_and(|i| i == i64::MIN || i == i64::MAX) => Kind::Real,
+        Value::Number(n) if clamped_reals && geojson_lists::clamped(n) => Kind::Real,
         Value::Number(n) if n.is_i64() || n.is_u64() => Kind::Integer,
         Value::Number(_) => Kind::Real,
         Value::String(s) if is_datetime(s.as_bytes()) => Kind::DateTime,
@@ -1077,8 +1198,9 @@ fn kind(v: &Value) -> Option<Kind> {
 }
 
 /// The kind of a field holding values of two kinds, as GDAL widens field types: booleans fold
-/// into numbers, integers into reals, dates into date-times; strings mixed with anything else,
-/// and anything mixed with JSON, make JSON text.
+/// into numbers, integers into reals, dates into date-times, and dates and times mixed with
+/// strings into strings; strings mixed with anything else, and anything mixed with JSON, make
+/// JSON text.
 fn merge(a: Option<Kind>, b: Option<Kind>) -> Option<Kind> {
     use Kind as K;
     Some(match (a, b) {
@@ -1088,8 +1210,67 @@ fn merge(a: Option<Kind>, b: Option<Kind>) -> Option<Kind> {
         (Some(K::Integer | K::Boolean), Some(K::Integer | K::Boolean)) => K::Integer,
         (Some(K::Integer | K::Real | K::Boolean), Some(K::Integer | K::Real | K::Boolean)) => K::Real,
         (Some(K::Date | K::DateTime), Some(K::Date | K::DateTime)) => K::DateTime,
+        (Some(K::String), Some(K::Date | K::DateTime | K::Time)) | (Some(K::Date | K::DateTime | K::Time), Some(K::String)) => K::String,
         _ => K::Json,
     })
+}
+
+/// The kinds a field widens to over consecutive values ([`merge`] folded in feature order), from
+/// each kind the values before them may have left it: `merge` is not associative (a date then a
+/// time make JSON, which a string keeps, where a time then a string make a string), so the
+/// summaries of consecutive parts of the features compose exactly only as functions of the kind
+/// coming in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct KindFold([Option<Kind>; KindFold::STATES]);
+
+impl KindFold {
+    /// The kinds, in declaration order (`Kind as usize`).
+    const KINDS: [Kind; 8] = [Kind::Integer, Kind::Real, Kind::Boolean, Kind::Date, Kind::DateTime, Kind::Time, Kind::String, Kind::Json];
+    /// No kind yet (no value, or only nulls), then each kind.
+    const STATES: usize = Self::KINDS.len() + 1;
+
+    fn index(k: Option<Kind>) -> usize {
+        k.map_or(0, |k| k as usize + 1)
+    }
+
+    /// The kind of the field after the values summarized, when none came before them.
+    fn kind(&self) -> Option<Kind> {
+        self.0[0]
+    }
+
+    /// Adds a value of kind `k` (`None` for null) after those summarized.
+    fn add(&mut self, k: Option<Kind>) {
+        for s in &mut self.0 {
+            *s = merge(*s, k);
+        }
+    }
+
+    /// Adds the values `next` summarizes after those summarized.
+    fn followed_by(&mut self, next: &Self) {
+        for s in &mut self.0 {
+            *s = next.0[Self::index(*s)];
+        }
+    }
+}
+
+impl Default for KindFold {
+    /// No values: each kind coming in is left as it is.
+    fn default() -> Self {
+        let mut states = [None; Self::STATES];
+        for k in Self::KINDS {
+            states[Self::index(Some(k))] = Some(k);
+        }
+        Self(states)
+    }
+}
+
+/// A property's value in a field of type `t` that holds lists of type `list`, as GDAL's GeoJSON
+/// reader sets it (`OGRGeoJSONReaderSetField`); see [`SchemaScan::property_fields`].
+pub(crate) fn property_value(v: &Value, t: FieldType, list: Option<State>) -> FieldValue {
+    match list {
+        Some(s) => geojson_lists::value(v, s),
+        None => value(v, t),
+    }
 }
 
 fn value(v: &Value, t: FieldType) -> FieldValue {
@@ -1109,7 +1290,7 @@ fn value(v: &Value, t: FieldType) -> FieldValue {
 
 /// Fails on integers beyond the 64-bit signed range anywhere in a document, which GDAL's JSON
 /// parser refuses ("Unrecognized number").
-fn check_integers(v: &Value) -> Result<()> {
+pub(crate) fn check_integers(v: &Value) -> Result<()> {
     match v {
         Value::Number(n) if n.is_u64() && !n.is_i64() => Err(Error::InvalidData(format!("GeoJSON: unrecognized number {n}"))),
         Value::Array(a) => a.iter().try_for_each(check_integers),
@@ -1124,15 +1305,14 @@ fn position(v: &Value) -> Option<Coord> {
 }
 
 fn positions(v: &Value) -> Vec<Coord> {
-    v.as_array().into_iter().flatten().filter_map(position).collect()
+    let list = v.as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = Vec::with_capacity(list.len());
+    out.extend(list.iter().filter_map(position));
+    out
 }
 
 fn ring(v: &Value) -> Ring {
-    let mut cs = positions(v);
-    if cs.len() > 1 && cs.first().map(|c| (c.x, c.y)) == cs.last().map(|c| (c.x, c.y)) {
-        cs.pop();
-    }
-    Ring::new(cs)
+    crate::vector::open_ring(positions(v))
 }
 
 fn polygon(v: &Value) -> Option<(Ring, Vec<Ring>)> {
@@ -1141,7 +1321,13 @@ fn polygon(v: &Value) -> Option<(Ring, Vec<Ring>)> {
     Some((exterior, rings.collect()))
 }
 
-/// Parses a GeoJSON geometry object.
+/// Maximum nesting depth accepted when parsing GeoJSON/JSON-FG geometry collections and curves.
+const MAX_GEOMETRY_DEPTH: usize = 64;
+
+/// Parses a GeoJSON or JSON-FG geometry object, returning `None` on invalid or unsupported input.
+///
+/// Use [`parse_geometry`] or [`parse_geometry_value`] when you need an explicit error explaining
+/// why a geometry was rejected.
 pub fn geometry(g: &Value) -> Option<Geometry> {
     let c = &g["coordinates"];
     let list = || c.as_array().into_iter().flatten();
@@ -1162,14 +1348,299 @@ pub fn geometry(g: &Value) -> Option<Geometry> {
         "GeometryCollection" => {
             Geometry::GeometryCollection(g["geometries"].as_array().into_iter().flatten().filter_map(geometry).collect())
         }
+        "CircularString" | "CompoundCurve" | "CurvePolygon" | "MultiCurve" | "MultiSurface" => parse_geometry_value(g).ok()?,
         _ => return None,
     })
+}
+
+/// Parses a single GeoJSON or JSON-FG geometry string into a [`Geometry`], returning a descriptive
+/// error when the JSON or geometry structure is invalid (matching GDAL 3.13.3's
+/// `OGR_G_CreateGeometryFromJson`).
+///
+/// Supports both plain RFC 7946 GeoJSON geometry types (`Point`, `MultiPoint`, `LineString`,
+/// `MultiLineString`, `Polygon`, `MultiPolygon`, `GeometryCollection`) and JSON-FG circular-arc
+/// curve types (`CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`).
+/// Positions decode `[x, y]` or `[x, y, z]`; any extra elements beyond index 2 are validated as
+/// finite numbers and ignored per RFC 7946 §3.1.1 (while JSON-FG `measures` members are rejected).
+pub fn parse_geometry(json: &str) -> Result<Geometry> {
+    let value: Value = serde_json::from_str(json).map_err(|e| Error::InvalidData(format!("GeoJSON/JSON-FG: invalid JSON: {e}")))?;
+    parse_geometry_value(&value)
+}
+
+/// Parses a single GeoJSON or JSON-FG geometry [`serde_json::Value`] into a [`Geometry`],
+/// returning a descriptive error when invalid (matching GDAL 3.13.3's
+/// `OGR_G_CreateGeometryFromJson`).
+pub fn parse_geometry_value(value: &Value) -> Result<Geometry> {
+    parse_geometry_depth(value, 0)
+}
+
+fn parse_position_strict(v: &Value, kind: &str) -> Result<Coord> {
+    let Some(a) = v.as_array() else {
+        return Err(Error::InvalidData(format!("GeoJSON/JSON-FG {kind}: position must be a JSON array")));
+    };
+    if a.len() < 2 {
+        return Err(Error::InvalidData(format!("GeoJSON/JSON-FG {kind}: position must have at least 2 coordinates, got {}", a.len())));
+    }
+    let num = |i: usize| -> Result<f64> {
+        a[i].as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| Error::InvalidData(format!("GeoJSON/JSON-FG {kind}: coordinate at index {i} must be a finite number")))
+    };
+    let x = num(0)?;
+    let y = num(1)?;
+    let z = if a.len() >= 3 { Some(num(2)?) } else { None };
+    for i in 3..a.len() {
+        let _ = num(i)?;
+    }
+    Ok(Coord { x, y, z, m: None })
+}
+
+fn parse_positions_strict(v: &Value, kind: &str) -> Result<Vec<Coord>> {
+    let Some(a) = v.as_array() else {
+        return Err(Error::InvalidData(format!("GeoJSON/JSON-FG {kind}: coordinates must be a JSON array")));
+    };
+    a.iter().map(|p| parse_position_strict(p, kind)).collect()
+}
+
+fn parse_polygon_strict(v: &Value, kind: &str) -> Result<(Ring, Vec<Ring>)> {
+    let Some(rings) = v.as_array() else {
+        return Err(Error::InvalidData(format!("GeoJSON/JSON-FG {kind}: polygon coordinates must be an array of rings")));
+    };
+    if rings.is_empty() {
+        return Ok((Ring::new(Vec::new()), Vec::new()));
+    }
+    let mut parsed = rings.iter().map(|r| parse_positions_strict(r, kind).map(crate::vector::open_ring));
+    let exterior = parsed.next().transpose()?.unwrap_or_default();
+    let interiors = parsed.collect::<Result<Vec<_>>>()?;
+    Ok((exterior, interiors))
+}
+
+fn require_member<'a>(obj: &'a Map<String, Value>, member: &str, kind: &str) -> Result<&'a Value> {
+    obj.get(member).ok_or_else(|| Error::InvalidData(format!("GeoJSON/JSON-FG {kind}: missing '{member}' member")))
+}
+
+fn require_geometries<'a>(obj: &'a Map<String, Value>, kind: &str) -> Result<&'a [Value]> {
+    require_member(obj, "geometries", kind)?
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| Error::InvalidData(format!("GeoJSON/JSON-FG {kind}: 'geometries' must be a JSON array")))
+}
+
+fn parse_geometry_depth(value: &Value, depth: usize) -> Result<Geometry> {
+    if depth > MAX_GEOMETRY_DEPTH {
+        return Err(Error::InvalidData("GeoJSON/JSON-FG: geometry nesting depth exceeds limit".into()));
+    }
+    let Some(obj) = value.as_object() else {
+        return Err(Error::InvalidData("GeoJSON/JSON-FG: geometry must be a JSON object".into()));
+    };
+    if obj.contains_key("measures") {
+        return Err(Error::InvalidData("GeoJSON/JSON-FG: 'measures' member is not supported".into()));
+    }
+    let Some(kind) = obj.get("type").and_then(Value::as_str) else {
+        return Err(Error::InvalidData("GeoJSON/JSON-FG: missing or non-string 'type' member".into()));
+    };
+    match kind.to_ascii_lowercase().as_str() {
+        "point" => {
+            let c = require_member(obj, "coordinates", "Point")?;
+            Ok(Geometry::Point(parse_position_strict(c, "Point")?))
+        }
+        "multipoint" => {
+            let c = require_member(obj, "coordinates", "MultiPoint")?;
+            Ok(Geometry::MultiPoint(parse_positions_strict(c, "MultiPoint")?))
+        }
+        "linestring" => {
+            let c = require_member(obj, "coordinates", "LineString")?;
+            Ok(Geometry::LineString(parse_positions_strict(c, "LineString")?))
+        }
+        "multilinestring" => {
+            let c = require_member(obj, "coordinates", "MultiLineString")?;
+            let Some(lines) = c.as_array() else {
+                return Err(Error::InvalidData("GeoJSON/JSON-FG MultiLineString: 'coordinates' must be an array of lines".into()));
+            };
+            let parsed = lines.iter().map(|l| parse_positions_strict(l, "MultiLineString")).collect::<Result<Vec<_>>>()?;
+            Ok(Geometry::MultiLineString(parsed))
+        }
+        "polygon" => {
+            let c = require_member(obj, "coordinates", "Polygon")?;
+            let (exterior, interiors) = parse_polygon_strict(c, "Polygon")?;
+            Ok(Geometry::Polygon { exterior, interiors })
+        }
+        "multipolygon" => {
+            let c = require_member(obj, "coordinates", "MultiPolygon")?;
+            let Some(polys) = c.as_array() else {
+                return Err(Error::InvalidData("GeoJSON/JSON-FG MultiPolygon: 'coordinates' must be an array of polygons".into()));
+            };
+            let parsed = polys.iter().map(|p| parse_polygon_strict(p, "MultiPolygon")).collect::<Result<Vec<_>>>()?;
+            Ok(Geometry::MultiPolygon(parsed))
+        }
+        "geometrycollection" => {
+            let items = require_geometries(obj, "GeometryCollection")?;
+            let parsed = items.iter().map(|g| parse_geometry_depth(g, depth + 1)).collect::<Result<Vec<_>>>()?;
+            Ok(Geometry::GeometryCollection(parsed))
+        }
+        "circularstring" => {
+            let c = require_member(obj, "coordinates", "CircularString")?;
+            let cs = parse_positions_strict(c, "CircularString")?;
+            if !crate::vector::curve::is_valid_circular_string_len(cs.len()) {
+                return Err(Error::InvalidData(format!(
+                    "JSON-FG CircularString: expected 0 or an odd number >= 3 of positions, got {}",
+                    cs.len()
+                )));
+            }
+            Ok(Geometry::CircularString(cs))
+        }
+        "compoundcurve" => {
+            let items = require_geometries(obj, "CompoundCurve")?;
+            let mut segs = Vec::with_capacity(items.len());
+            let mut prev_end: Option<Coord> = None;
+            for item in items {
+                let seg = match parse_geometry_depth(item, depth + 1)? {
+                    Geometry::LineString(cs) => CurveSegment::LineString(cs),
+                    Geometry::CircularString(cs) => CurveSegment::CircularString(cs),
+                    other => {
+                        return Err(Error::InvalidData(format!(
+                            "JSON-FG CompoundCurve: members must be LineString or CircularString, got {}",
+                            other.geom_type().as_str()
+                        )));
+                    }
+                };
+                if let (Some(prev), Some(start)) = (&prev_end, seg.coords().first())
+                    && !crate::vector::coord_spatial_eq(prev, start)
+                {
+                    return Err(Error::InvalidData("JSON-FG CompoundCurve: consecutive curve segments must be contiguous".into()));
+                }
+                if let Some(end) = seg.coords().last() {
+                    prev_end = Some(end.clone());
+                }
+                segs.push(seg);
+            }
+            Ok(Geometry::CompoundCurve(segs))
+        }
+        "curvepolygon" => {
+            let items = require_geometries(obj, "CurvePolygon")?;
+            if items.is_empty() {
+                return Ok(Geometry::CurvePolygon { exterior: Curve::LineString(Vec::new()), interiors: Vec::new() });
+            }
+            let mut rings = Vec::with_capacity(items.len());
+            for item in items {
+                let ring_curve = match parse_geometry_depth(item, depth + 1)? {
+                    Geometry::LineString(cs) => Curve::LineString(cs),
+                    Geometry::CircularString(cs) => Curve::CircularString(cs),
+                    Geometry::CompoundCurve(segs) => Curve::CompoundCurve(segs),
+                    other => {
+                        return Err(Error::InvalidData(format!(
+                            "JSON-FG CurvePolygon: rings must be LineString, CircularString, or CompoundCurve, got {}",
+                            other.geom_type().as_str()
+                        )));
+                    }
+                };
+                if !ring_curve.is_closed() {
+                    return Err(Error::InvalidData("JSON-FG CurvePolygon: ring must be closed".into()));
+                }
+                rings.push(ring_curve);
+            }
+            let mut iter = rings.into_iter();
+            let exterior = iter.next().unwrap();
+            Ok(Geometry::CurvePolygon { exterior, interiors: iter.collect() })
+        }
+        "multicurve" => {
+            let items = require_geometries(obj, "MultiCurve")?;
+            let mut curves = Vec::with_capacity(items.len());
+            for item in items {
+                let curve = match parse_geometry_depth(item, depth + 1)? {
+                    Geometry::LineString(cs) => Curve::LineString(cs),
+                    Geometry::CircularString(cs) => Curve::CircularString(cs),
+                    Geometry::CompoundCurve(segs) => Curve::CompoundCurve(segs),
+                    other => {
+                        return Err(Error::InvalidData(format!(
+                            "JSON-FG MultiCurve: members must be LineString, CircularString, or CompoundCurve, got {}",
+                            other.geom_type().as_str()
+                        )));
+                    }
+                };
+                curves.push(curve);
+            }
+            Ok(Geometry::MultiCurve(curves))
+        }
+        "multisurface" => {
+            let items = require_geometries(obj, "MultiSurface")?;
+            let mut surfaces = Vec::with_capacity(items.len());
+            for item in items {
+                let surface = match parse_geometry_depth(item, depth + 1)? {
+                    Geometry::Polygon { exterior, interiors } => Surface::Polygon { exterior, interiors },
+                    Geometry::CurvePolygon { exterior, interiors } => Surface::CurvePolygon { exterior, interiors },
+                    other => {
+                        return Err(Error::InvalidData(format!(
+                            "JSON-FG MultiSurface: members must be Polygon or CurvePolygon, got {}",
+                            other.geom_type().as_str()
+                        )));
+                    }
+                };
+                surfaces.push(surface);
+            }
+            Ok(Geometry::MultiSurface(surfaces))
+        }
+        _ => Err(Error::InvalidData(format!("GeoJSON/JSON-FG: unsupported geometry type '{kind}'"))),
+    }
+}
+
+/// Encodes a single [`Geometry`] as a GeoJSON or JSON-FG [`serde_json::Value`] (matching GDAL
+/// 3.13.3's `OGR_G_ExportToJson`).
+///
+/// With `options.allow_curve == true`, circular-arc curve geometries (`CircularString`,
+/// `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`) are emitted as JSON-FG geometry
+/// objects; otherwise they are linearized to plain GeoJSON types.
+pub fn geometry_to_value(geometry: &Geometry, options: &GeoJsonGeometryOptions) -> Result<Value> {
+    if let Some(step) = options.max_angle_step_deg
+        && (!step.is_finite() || step <= 0.0)
+    {
+        return Err(Error::InvalidArgument("max_angle_step_deg must be a positive finite number".into()));
+    }
+    validate_finite_geometry(geometry)?;
+    encode_with_options(geometry, options, true)
+}
+
+fn validate_finite_geometry(geometry: &Geometry) -> Result<()> {
+    if geometry.all_coords().iter().any(|c| !c.x.is_finite() || !c.y.is_finite() || c.z.is_some_and(|z| !z.is_finite())) {
+        return Err(Error::InvalidData("GeoJSON/JSON-FG: non-finite coordinate cannot be serialized to JSON".into()));
+    }
+    Ok(())
+}
+
+/// Serializes a single [`Geometry`] as a GeoJSON or JSON-FG JSON string (matching GDAL 3.13.3's
+/// `OGR_G_ExportToJson`).
+pub fn format_geometry(geometry: &Geometry, options: &GeoJsonGeometryOptions) -> Result<String> {
+    Ok(geometry_to_value(geometry, options)?.to_string())
 }
 
 /// Writes a layer as GeoJSON.
 pub fn write(layer: &Layer, path: &str, options: &GeoJsonOptions) -> Result<()> {
     std::fs::write(path, to_string(layer, options)?)?;
     Ok(())
+}
+
+/// Encodes a layer as a GeoJSON FeatureCollection in its current CRS without reprojecting or
+/// failing on unnamed CRSs (used for in-memory GeoJSON / `__geo_interface__` exports).
+pub fn to_feature_collection_string(layer: &Layer) -> String {
+    let fields = layer.schema.fields();
+    let features: Vec<Value> = layer
+        .features
+        .iter()
+        .map(|f| {
+            let mut obj = feature_json(f, fields, false, None);
+            if fields.is_empty()
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("properties".into(), Value::Null);
+            }
+            obj
+        })
+        .collect();
+    json!({
+        "type": "FeatureCollection",
+        "features": features,
+    })
+    .to_string()
 }
 
 /// Encodes a layer as a GeoJSON FeatureCollection.
@@ -1365,21 +1836,97 @@ fn ring_json(r: &Ring, exterior: bool, ccw: bool) -> Value {
     if ccw && (r.signed_area() > 0.0) != exterior {
         cs.reverse();
     }
-    if let Some(first) = cs.first().cloned()
-        && cs.len() > 1
-        && cs.last().map(|l| (l.x, l.y)) != Some((first.x, first.y))
-    {
-        cs.push(first);
+    if crate::vector::ring_needs_closing(&cs) {
+        cs.push(cs[0].clone());
     }
     Value::Array(cs.iter().map(pos).collect())
 }
 
 fn polygon_json(e: &Ring, hs: &[Ring], ccw: bool) -> Value {
+    if e.0.is_empty() && hs.iter().all(|r| r.0.is_empty()) {
+        return Value::Array(Vec::new());
+    }
     Value::Array(std::iter::once(ring_json(e, true, ccw)).chain(hs.iter().map(|h| ring_json(h, false, ccw))).collect())
 }
 
-fn encode(g: &Geometry, ccw: bool) -> Value {
-    match g {
+fn encode_curve_segment(seg: &CurveSegment) -> Value {
+    match seg {
+        CurveSegment::LineString(cs) => json!({"type": "LineString", "coordinates": cs.iter().map(pos).collect::<Vec<_>>()}),
+        CurveSegment::CircularString(cs) => json!({"type": "CircularString", "coordinates": cs.iter().map(pos).collect::<Vec<_>>()}),
+    }
+}
+
+fn encode_curve(c: &Curve, close_linear_ring: bool) -> Value {
+    match c {
+        Curve::LineString(cs) => {
+            let mut pts = cs.clone();
+            if close_linear_ring && crate::vector::ring_needs_closing(&pts) {
+                pts.push(pts[0].clone());
+            }
+            json!({"type": "LineString", "coordinates": pts.iter().map(pos).collect::<Vec<_>>()})
+        }
+        Curve::CircularString(cs) => json!({"type": "CircularString", "coordinates": cs.iter().map(pos).collect::<Vec<_>>()}),
+        Curve::CompoundCurve(segs) => json!({
+            "type": "CompoundCurve",
+            "geometries": segs.iter().map(encode_curve_segment).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+fn reverse_curve_segment(seg: &CurveSegment) -> CurveSegment {
+    match seg {
+        CurveSegment::LineString(cs) => CurveSegment::LineString(cs.iter().rev().cloned().collect()),
+        CurveSegment::CircularString(cs) => CurveSegment::CircularString(cs.iter().rev().cloned().collect()),
+    }
+}
+
+fn reverse_curve(c: &Curve) -> Curve {
+    match c {
+        Curve::LineString(cs) => Curve::LineString(cs.iter().rev().cloned().collect()),
+        Curve::CircularString(cs) => Curve::CircularString(cs.iter().rev().cloned().collect()),
+        Curve::CompoundCurve(segs) => Curve::CompoundCurve(segs.iter().rev().map(reverse_curve_segment).collect()),
+    }
+}
+
+fn curve_ring_signed_area(c: &Curve) -> f64 {
+    let pts = match c {
+        Curve::LineString(cs) => cs.clone(),
+        Curve::CircularString(cs) => crate::vector::curve::linearize_circular_string(cs, crate::vector::curve::DEFAULT_ARC_STEP_DEG),
+        Curve::CompoundCurve(segs) => crate::vector::curve::linearize_compound_curve(segs, crate::vector::curve::DEFAULT_ARC_STEP_DEG),
+    };
+    Ring(pts).signed_area()
+}
+
+fn encode_curve_ring(c: &Curve, exterior: bool, ccw: bool) -> Value {
+    if ccw && !c.is_empty() && (curve_ring_signed_area(c) > 0.0) != exterior {
+        let rev = reverse_curve(c);
+        return encode_curve(&rev, true);
+    }
+    encode_curve(c, true)
+}
+
+fn encode_curve_polygon(exterior: &Curve, interiors: &[Curve], ccw: bool) -> Value {
+    if exterior.is_empty() && interiors.iter().all(Curve::is_empty) {
+        return json!({"type": "CurvePolygon", "geometries": []});
+    }
+    let rings: Vec<Value> =
+        std::iter::once(encode_curve_ring(exterior, true, ccw)).chain(interiors.iter().map(|h| encode_curve_ring(h, false, ccw))).collect();
+    json!({"type": "CurvePolygon", "geometries": rings})
+}
+
+fn encode_with_options(g: &Geometry, options: &GeoJsonGeometryOptions, validate_linearized: bool) -> Result<Value> {
+    if !options.allow_curve && g.is_curved() {
+        let linear = match options.max_angle_step_deg {
+            Some(step) => g.to_linear_with_step(step),
+            None => g.to_linear(),
+        };
+        if validate_linearized {
+            validate_finite_geometry(&linear)?;
+        }
+        return encode_with_options(&linear, options, validate_linearized);
+    }
+    let ccw = options.rfc7946;
+    Ok(match g {
         Geometry::Point(c) => json!({"type": "Point", "coordinates": pos(c)}),
         Geometry::MultiPoint(cs) => json!({"type": "MultiPoint", "coordinates": cs.iter().map(pos).collect::<Vec<_>>()}),
         Geometry::LineString(cs) => json!({"type": "LineString", "coordinates": cs.iter().map(pos).collect::<Vec<_>>()}),
@@ -1391,14 +1938,217 @@ fn encode(g: &Geometry, ccw: bool) -> Value {
         Geometry::MultiPolygon(ps) => {
             json!({"type": "MultiPolygon", "coordinates": ps.iter().map(|(e, h)| polygon_json(e, h, ccw)).collect::<Vec<_>>()})
         }
-        Geometry::GeometryCollection(gs) => {
-            json!({"type": "GeometryCollection", "geometries": gs.iter().map(|g| encode(g, ccw)).collect::<Vec<_>>()})
-        }
-    }
+        Geometry::GeometryCollection(gs) => json!({
+            "type": "GeometryCollection",
+            "geometries": gs.iter().map(|g| encode_with_options(g, options, validate_linearized)).collect::<Result<Vec<_>>>()?,
+        }),
+        Geometry::CircularString(cs) => json!({"type": "CircularString", "coordinates": cs.iter().map(pos).collect::<Vec<_>>()}),
+        Geometry::CompoundCurve(segs) => json!({
+            "type": "CompoundCurve",
+            "geometries": segs.iter().map(encode_curve_segment).collect::<Vec<_>>(),
+        }),
+        Geometry::CurvePolygon { exterior, interiors } => encode_curve_polygon(exterior, interiors, ccw),
+        Geometry::MultiCurve(curves) => json!({
+            "type": "MultiCurve",
+            "geometries": curves.iter().map(|c| encode_curve(c, false)).collect::<Vec<_>>(),
+        }),
+        Geometry::MultiSurface(surfaces) => json!({
+            "type": "MultiSurface",
+            "geometries": surfaces
+                .iter()
+                .map(|s| match s {
+                    Surface::Polygon { exterior, interiors } => {
+                        json!({"type": "Polygon", "coordinates": polygon_json(exterior, interiors, ccw)})
+                    }
+                    Surface::CurvePolygon { exterior, interiors } => encode_curve_polygon(exterior, interiors, ccw),
+                })
+                .collect::<Vec<_>>(),
+        }),
+    })
+}
+
+fn encode(g: &Geometry, ccw: bool) -> Value {
+    encode_with_options(g, &GeoJsonGeometryOptions { allow_curve: false, rfc7946: ccw, max_angle_step_deg: None }, false)
+        .expect("geojson encode is infallible when validate_linearized is false")
 }
 
 #[cfg(test)]
 mod tests {
+    /// A file read feature by feature is the layer [`parse`] makes of its text, with the geometry
+    /// type and list types it declares, or the error it gives: for feature collections of every
+    /// shape of feature, and for the files that are read whole.
+    #[test]
+    fn a_collection_file_reads_as_the_document_parsed_whole() {
+        let feature = |id: &str, geometry: &str, properties: &str| {
+            format!(r#"{{"type":"Feature"{id},"geometry":{geometry},"properties":{properties}}}"#)
+        };
+        let point = |x: f64| format!(r#"{{"type":"Point","coordinates":[{x},2.5]}}"#);
+        let wrap =
+            |features: &[String], members: &str| format!(r#"{{"type":"FeatureCollection",{members}"features":[{}]}}"#, features.join(","));
+        let mixed = [
+            feature(
+                r#","id":1"#,
+                &point(1.0),
+                r#"{"n":1,"x":1.5,"s":"a","b":true,"d":"2024-01-02","dt":"2024-01-02T03:04:05Z","l":[1,2],"o":{"k":1}}"#,
+            ),
+            feature(
+                r#","id":"two""#,
+                r#"{"type":"LineString","coordinates":[[0,0,5],[1,1,6]]}"#,
+                r#"{"n":5000000000,"x":2,"s":null,"l":["a"],"t":"10:20:30"}"#,
+            ),
+            feature("", "null", r#"{"n":"text","x":1e3,"l":[1.5]}"#),
+            feature(r#","id":3"#, r#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}"#, "null"),
+            feature(r#","id":12345678901"#, &point(3.0), "{}"),
+        ];
+        let stac = |id: &str| {
+            format!(
+                r#"{{"type":"Feature","stac_version":"1.0.0","id":"{id}","geometry":{},"bbox":[1,2,1,2],"properties":{{"datetime":"2024-01-01T00:00:00Z"}},"links":[],"assets":{{"a":{{"href":"x.tif"}}}}}}"#,
+                point(1.0)
+            )
+        };
+        let docs = vec![
+            wrap(&mixed, ""),
+            format!("\u{feff}{}", wrap(&mixed, "")),
+            wrap(&mixed[..2], r#""name":"first","#),
+            format!(r#"{{"type":"FeatureCollection","features":[{}],"name":"late","crs":{{"type":"name","properties":{{"name":"urn:ogc:def:crs:EPSG::3857"}}}},"bbox":[0,0,1,1]}}"#, mixed.join(",")),
+            format!(r#"{{"type":"FeatureCollection","crs":null,"features":[{}]}}"#, mixed[4]),
+            wrap(&[stac("a"), stac("b")], ""),
+            wrap(&[], ""),
+            r#"{"type":"FeatureCollection"}"#.to_string(),
+            r#"{"type":"FeatureCollection","features":null}"#.to_string(),
+            feature("", &point(1.0), r#"{"a":1}"#),
+            point(4.0),
+            wrap(&[point(1.0)], ""),
+            wrap(&[mixed[0].clone(), r#"{"type":"feature","geometry":null,"properties":{"z":1}}"#.into()], ""),
+            wrap(&[feature("", "null", r#"{"big":18446744073709551615}"#)], ""),
+            wrap(&[feature("", "null", r#"{"a":1}"#)], r#""extra":18446744073709551615,"#),
+            wrap(&[feature("", "null", r#"{"a":-9223372036854775808,"b":9223372036854775807}"#)], ""),
+            format!("{} trailing", wrap(&mixed, "")),
+            format!("{}\n\n  ", wrap(&mixed, "")),
+            format!("{} {}", wrap(&mixed[..1], ""), wrap(&mixed[..1], "")),
+            wrap(&mixed, "").replace("\"Point\"", "\"Pont\""),
+            wrap(&mixed, "")[..120].to_string(),
+            r#"{"type":"FeatureCollection","features":[null]}"#.to_string(),
+            r#"{"type":"FeatureCollection","features":[1,2]}"#.to_string(),
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"a":1},"geometry":null}"#.to_string(),
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"a":1}}, {"type":"Feature","properties":{"a":2.5},"geometry":null}]}"#.to_string(),
+            String::new(),
+            "[]".to_string(),
+            r#"{"type":"FeatureCollection" "features":[]}"#.to_string(),
+            format!(r#"{{"type":"FeatureCollection","features":[{} {}]}}"#, mixed[0], mixed[1]),
+            format!(r#"{{"type":"FeatureCollection","features":[{},]}}"#, mixed[0]),
+            format!(r#"{{"type":"FeatureCollection","features":[{}],}}"#, mixed[0]),
+            format!(r#"{{"type":"FeatureCollection","features":[,{}]}}"#, mixed[0]),
+            format!(r#"{{,"type":"FeatureCollection","features":[{}]}}"#, mixed[0]),
+            format!("{}\u{c}", wrap(&mixed, "")),
+            format!("{}\u{feff}", wrap(&mixed, "")),
+            format!("{{\"type\":\"FeatureCollection\",\"features\":[{},\u{feff}{}]}}", mixed[0], mixed[1]),
+            format!(r#"{{"type":"FeatureCollection","features":[{}],"features":[{}]}}"#, mixed[0], mixed[1]),
+            format!(r#"{{"type":"FeatureCollection","features":[{}],"features":null}}"#, mixed[0]),
+            format!(r#"{{"type":"FeatureCollection","features":null,"features":[{}]}}"#, mixed[1]),
+            format!("\u{feff}\u{feff}{}", wrap(&mixed, "")),
+        ];
+        // Several batches of features, fields first met late and a type that widens.
+        let many: Vec<String> = (0..40_000)
+            .map(|i| match i {
+                17_000 => feature("", &point(1.0), r#"{"i":1,"late":"x"}"#),
+                30_000 => feature("", &point(2.0), r#"{"i":1.5,"s":"y"}"#),
+                39_999 => feature(r#","id":"last""#, "null", r#"{"i":2}"#),
+                _ => feature("", &point(i as f64), &format!(r#"{{"i":{i},"s":"x"}}"#)),
+            })
+            .collect();
+        let mut docs = docs;
+        docs.push(wrap(&many, r#""name":"many","#));
+        let dir = tempfile::tempdir().unwrap();
+        let mut streamed = Vec::new();
+        for (k, doc) in docs.iter().enumerate() {
+            let path = dir.path().join(format!("doc{k}.geojson"));
+            std::fs::write(&path, doc).unwrap();
+            let name = format!("doc{k}");
+            let record = |open: &dyn Fn() -> Result<Layer>| {
+                let ((layer, lists), geoms) = with_declared_geometry_types(|| with_list_types(open));
+                let layer = layer
+                    .map(|l| format!("{:?} {:?} {:?} {:?} {:?} {:?}", l.name, l.geom_type, l.crs, l.schema.fields(), l.features, l.extent));
+                (layer.map_err(|e| e.to_string()), lists, geoms)
+            };
+            let text = doc.as_bytes();
+            let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
+            let want = record(&|| parse_tree(text, &name));
+            for got in [record(&|| parse(doc.as_bytes(), &name)), record(&|| read(path.to_str().unwrap()))] {
+                assert_eq!(got, want, "document {k}: {doc:.200}");
+            }
+            let open = || Ok(std::fs::File::open(&path)?);
+            streamed.push(matches!(crate::stream::read_geojson_collection(open, &name, || true), Ok(Some(_))));
+        }
+        // The collections that stream as they parse are read as streams; a document of another
+        // shape, a number past the 64-bit range, a member that is no feature, an invalid or
+        // truncated document, a missing or extra comma, text after the document (a form feed or a
+        // byte order mark included) and a repeated `features` member are read whole.
+        let expected = "TTTTTTTFFFFFFFFTFTFTFFFFTFFFFFFFFFFFFFFFT";
+        assert_eq!(streamed.iter().map(|&s| if s { 'T' } else { 'F' }).collect::<String>(), expected);
+    }
+
+    /// A file rewritten in place between the two passes is not read as a mix of its documents, and
+    /// leaves no field type behind.
+    #[test]
+    fn a_file_rewritten_in_place_between_the_passes_is_not_streamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.geojson");
+        let write = |key: &str| {
+            let feature = format!(r#"{{"type":"Feature","properties":{{"{key}":[1]}},"geometry":null}}"#);
+            std::fs::write(&path, format!(r#"{{"type":"FeatureCollection","features":[{feature}]}}"#)).unwrap();
+        };
+        for rewritten in [false, true] {
+            write("a");
+            let file = std::fs::File::open(&path).unwrap();
+            let (before, passes) = (stamp(&file), std::cell::Cell::new(0));
+            let open = || {
+                passes.set(passes.get() + 1);
+                if rewritten && passes.get() == 2 {
+                    // Longer than the steps of the file system's clock.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    write("b");
+                }
+                Ok(std::fs::File::open(&path)?)
+            };
+            let read = || crate::stream::read_geojson_collection(open, "doc", || stamp(&file) == before).unwrap();
+            let (layer, lists) = with_list_types(read);
+            assert_eq!((layer.is_none(), lists.is_empty()), (rewritten, rewritten));
+        }
+    }
+
+    /// A file replaced while it is read gives the old layer or the new one, never the features of
+    /// one with the fields of the other.
+    #[test]
+    fn a_file_replaced_while_it_is_read_is_one_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, next) = (dir.path().join("doc.geojson"), dir.path().join("next"));
+        let write = |to: &std::path::Path, key: &str| {
+            let feature = format!(r#"{{"type":"Feature","properties":{{"{key}":1}},"geometry":null}}"#);
+            std::fs::write(to, format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, vec![feature; 2000].join(","))).unwrap();
+        };
+        write(&path, "a");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for key in ["b", "a"].iter().cycle() {
+                    if done.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    write(&next, key);
+                    std::fs::rename(&next, &path).unwrap();
+                }
+            });
+            let mixed = (0..200).filter(|_| {
+                let layer = read_collection(path.to_str().unwrap()).unwrap().unwrap();
+                layer.features.iter().any(|f| f.attributes != [FieldValue::Integer(1)])
+            });
+            let mixed = mixed.count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(mixed, 0, "reads of 200 that mix the two documents");
+        });
+    }
+
     #[test]
     fn retained_unresolvable_authority_is_not_a_writable_crs_name() {
         let mut layer = Layer::new("points");
@@ -1408,6 +2158,60 @@ mod tests {
         .apply_to_layer(&mut layer);
         assert_eq!(SpatialRef::from_layer(&layer).epsg, Some(5800));
         assert!(matches!(GeoJsonOptions::default().crs_name(&layer), Err(Error::Unsupported(message)) if message.contains("cannot name")));
+    }
+
+    /// Field types folded in feature order are the same whether the features are scanned whole
+    /// or in consecutive parts merged in order, as the streaming reader scans them in parallel.
+    #[test]
+    fn field_types_of_parts_merged_in_order_are_the_whole_scans() {
+        let values = [
+            json!(null),
+            json!(true),
+            json!(1),
+            json!(1.5),
+            json!("2020-01-01"),
+            json!("2020-01-01T10:20:30"),
+            json!("10:20:30"),
+            json!("x"),
+            json!({}),
+        ];
+        let field_types = |scan: &SchemaScan| scan.layer("f", None).schema.fields().iter().map(|f| f.field_type).collect::<Vec<_>>();
+        let raw = |v: &Value| json!({"type": "Feature", "properties": {"d": v}, "geometry": null}).to_string().into_bytes();
+        // Every sequence of up to four values, split into three consecutive parts every way.
+        let mut seqs: Vec<Vec<&Value>> = vec![Vec::new()];
+        for _ in 0..4 {
+            seqs = seqs.iter().flat_map(|s| values.iter().map(move |v| [s.clone(), vec![v]].concat())).collect();
+            for s in &seqs {
+                let mut whole = SchemaScan::default();
+                s.iter().for_each(|v| whole.observe_raw(&raw(v)).unwrap());
+                for a in 0..=s.len() {
+                    for b in a..=s.len() {
+                        let mut scan = SchemaScan::default();
+                        for part in [&s[..a], &s[a..b], &s[b..]] {
+                            let mut p = scan.empty_like();
+                            part.iter().for_each(|v| p.observe_raw(&raw(v)).unwrap());
+                            scan.merge(p);
+                        }
+                        assert_eq!(field_types(&scan), field_types(&whole), "{s:?} split at {a}, {b}");
+                    }
+                }
+            }
+        }
+        // GDAL widens a date then a time to JSON, which a later string keeps; a date then a
+        // string then a time make a string. Checked with GDAL 3.12.1; the first two values are
+        // the `date_then_time` case of tests/data/geojson_lists, JSON in GDAL 3.13.2 too.
+        let mut scan = SchemaScan::default();
+        for v in ["2020-01-01", "10:20:30", "x"] {
+            scan.observe_raw(&raw(&json!(v))).unwrap();
+        }
+        assert_eq!(field_types(&scan), [FieldType::Json]);
+        let mut scan = SchemaScan::default();
+        for v in ["2020-01-01", "x", "10:20:30"] {
+            scan.observe_raw(&raw(&json!(v))).unwrap();
+        }
+        assert_eq!(field_types(&scan), [FieldType::Text]);
+        // The fold's states are indexed by the kinds in declaration order.
+        assert_eq!(KindFold::KINDS.map(|k| k as usize), [0, 1, 2, 3, 4, 5, 6, 7]);
     }
 
     /// GDAL's declared geometry type depends on the object, not its sequence position.

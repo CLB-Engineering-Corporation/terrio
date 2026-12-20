@@ -9,10 +9,6 @@
 //! A row costs its crossing edges plus the cells they touch, never the whole bounding box.
 use crate::Geometry;
 
-#[path = "zonal_weighted_median.rs"]
-mod quantiles;
-pub(super) use quantiles::quantile;
-
 /// A ring edge `a` to `b` (in ring order) that crosses rows `first..end` of the window, with the
 /// sign turning its ring's signed area into coverage: + for an exterior ring, - for a hole,
 /// either way round.

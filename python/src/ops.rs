@@ -19,9 +19,9 @@ use terrio::ops::polygonize::PolygonizeOptions;
 use terrio::ops::rasterize::{Grid, MergeAlg, RasterizeOptions};
 use terrio::ops::translate::{Scale, Size, TranslateOptions};
 use terrio::ops::vector_filter::{GeometryConversion, VectorTranslateOptions, WriteMode};
-use terrio::ops::warp::{Cutline, Nodata, RegionWarp, WarpOptions, window as warp_window};
+use terrio::ops::warp::{AlphaBand, Cutline, Nodata, ProgressCallback, RegionWarp, WarpOptions, window as warp_window};
+use terrio::raster::RasterData;
 use terrio::{DataType, Dataset, RasterDataset, VectorOpenOptions, VectorWriteOptions, Window, WindowOptions};
-use wbraster::raster::RasterData;
 
 /// Registers the functions in the module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -63,6 +63,19 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 pub(crate) fn vector_write_options(driver: Option<&str>) -> PyResult<VectorWriteOptions> {
     let driver = driver.map(|d| VectorDriver::from_name(d).ok_or_else(|| invalid(format!("unknown vector format '{d}'")))).transpose()?;
     Ok(VectorWriteOptions { driver, ..Default::default() })
+}
+
+/// Vector write options from a driver name and layer creation options, as `--lco` sets them,
+/// for the output at `path`. Names are case-insensitive and must not repeat (see
+/// `VectorWriteOptions::set_creation_options`).
+pub(crate) fn layer_write_options(
+    driver: Option<&str>,
+    path: &str,
+    creation_options: Option<std::collections::BTreeMap<String, String>>,
+) -> PyResult<VectorWriteOptions> {
+    let mut options = vector_write_options(driver)?;
+    options.set_creation_options(path, creation_options.unwrap_or_default()).py()?;
+    Ok(options)
 }
 
 pub(crate) fn parse_cityjson_version(value: Option<&str>) -> PyResult<Option<terrio::CityJsonVersion>> {
@@ -174,13 +187,26 @@ fn open_vrt(py: Python<'_>, xml: &str, sources: &Bound<'_, PyDict>) -> PyResult<
 #[pyo3(signature = (path, lazy=false))]
 fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'py, PyRaster>> {
     if lazy {
-        let r = crate::with_warnings(py, || terrio::open_raster_lazy(path))?;
-        let reopens = r.is_lazy();
+        let (resolved, can_reopen) = terrio::vfs::absolutize_reader_path(path);
+        // The primary opens the name as given, so its file list reports the file as it was named.
+        let mut r = crate::with_warnings(py, || terrio::open_raster_lazy(path))?;
+        // Another thread may `chdir` while the open is detached, binding the primary to another
+        // directory than `resolved`: spare readers reopen the pinned path only when the name still
+        // resolves to it after the open.
+        let can_reopen = can_reopen && terrio::vfs::absolutize_reader_path(path) == (resolved.clone(), true);
+        let shared_template = r.try_clone_pinned();
+        let lazy = r.is_lazy();
         let r = Bound::new(py, PyRaster { inner: r })?;
-        // Reads that overlap open more readers of the path (a raster read whole into memory once
-        // is not opened again).
-        if reopens {
-            r.setattr(pyo3::intern!(py, "_readers"), crate::raster::Readers::new(path))?;
+        // Reads that overlap clone the already-open handle when supported (keeping netCDF/HDF5
+        // spare readers pinned to the same file revision) or open another reader of the pinned
+        // path; a raster read whole into memory once is not opened again.
+        let readers = match shared_template {
+            Some(template) if lazy => Some(crate::raster::Readers::from_template(template)),
+            _ if lazy && can_reopen => crate::raster::Readers::new(&resolved),
+            _ => None,
+        };
+        if let Some(readers) = readers {
+            r.setattr(pyo3::intern!(py, "_readers"), readers)?;
         }
         return Ok(r);
     }
@@ -197,12 +223,15 @@ fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'
 ///         max_x, max_y)`, in the layer's CRS. GeoPackages find them through their R-tree
 ///         index, FlatGeobuf files with a spatial index through it (by range requests when
 ///         remote) and GeoParquet files through their bounding-box columns, without reading the
-///         other features; unindexed FlatGeobuf files and other formats are read whole, then
-///         filtered.
+///         other features; a shapefile at a URL with a `.shx` and a `.qix` is read by range
+///         requests, the `.qix` nodes, then the records found and their `.dbf` rows; unindexed
+///         FlatGeobuf files and other formats are read whole, then filtered.
 ///     options: Driver open options by their GDAL names, as `terrio convert --oo` takes them:
-///         the CSV options (`X_POSSIBLE_NAMES`, ...), the tile archive options (`ZOOM_LEVEL`,
-///         ...) and the HECRAS options of HEC-RAS geometry and plan files (`CELL_SUMMARIES`,
-///         `TIME_STEP`, ...; see the HEC-RAS page of the documentation).
+///         the CSV options (`X_POSSIBLE_NAMES`, ...), the Shapefile options (`ENCODING`,
+///         `ORGANIZE_POLYGONS`), the tile archive options (`ZOOM_LEVEL`, ...), the GML options
+///         (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES`, `XSD`) and
+///         the HECRAS options of HEC-RAS geometry and plan files (`CELL_SUMMARIES`, `TIME_STEP`,
+///         ...; see the HEC-RAS page of the documentation).
 ///
 /// Returns:
 ///     VectorDataset: The dataset.
@@ -238,7 +267,7 @@ fn open_vector(
 }
 
 /// Sets driver open options by their GDAL names (`KEY` to `VALUE`).
-fn set_open_options(o: &mut VectorOpenOptions, options: Option<std::collections::BTreeMap<String, String>>) -> PyResult<()> {
+pub(crate) fn set_open_options(o: &mut VectorOpenOptions, options: Option<std::collections::BTreeMap<String, String>>) -> PyResult<()> {
     for (key, value) in options.unwrap_or_default() {
         if !o.set(&key, &value).py()? {
             return Err(invalid(format!("unknown open option '{key}'")));
@@ -421,11 +450,16 @@ fn write_netcdf_groups(
 ///     cityjson_version: CityJSON output: "1.1" or "2.0" (the default).
 ///     citygml_version: CityGML output: "2.0" or "3.0" (the default).
 ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
+///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes them
+///         (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`, GeoJSON
+///         `RFC7946`, XLSX `HEADER_STYLE`, GeoParquet `COMPRESSION` or vector tile `MAXZOOM`.
 ///
 /// Raises:
-///     InvalidArgumentError: If several layers go to a single-layer format.
+///     InvalidArgumentError: If several layers go to a single-layer format, or no writer of
+///         the output takes an option (outputs other than XLSX and vector tiles take the CSV
+///         and GeoJSON names, each for its own format).
 #[pyfunction]
-#[pyo3(signature = (data, path, driver=None, layer_name=None, crs=None, append=false, overwrite=false, *, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None))]
+#[pyo3(signature = (data, path, driver=None, layer_name=None, crs=None, append=false, overwrite=false, *, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]
 #[allow(clippy::too_many_arguments)]
 fn write_vector(
     py: Python<'_>,
@@ -441,17 +475,39 @@ fn write_vector(
     cityjson_version: Option<&str>,
     citygml_version: Option<&str>,
     citygml_lod0_surface: Option<&str>,
+    options: Option<std::collections::BTreeMap<String, String>>,
 ) -> PyResult<()> {
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
-    let layers = layers_from_object(data, Some(layer_name.unwrap_or(&stem)), crs)?;
-    let mut options = vector_write_options(driver)?;
+    // A layer, or a dataset of one layer, is written where it is, as a copy of a large one would
+    // double its memory; lists of layers and other data are converted (copied) first.
+    let held = match data.cast::<PyLayer>() {
+        Ok(l) => Some(l.clone().unbind()),
+        Err(_) => data.cast::<PyVectorDataset>().ok().and_then(|ds| ds.borrow().sole_layer(py)),
+    };
+    let layer = held.as_ref().map(|l| l.borrow(py));
+    let resolved = layer.as_ref().map(|l| l.resolved());
+    let layers = match &resolved {
+        Some(_) => Vec::new(),
+        None => layers_from_object(data, Some(layer_name.unwrap_or(&stem)), crs)?,
+    };
+    let mut options = layer_write_options(driver, path, options)?;
     options.preserve_declared_geometry_type = preserve_declared_geometry_type;
     options.preserve_fid = preserve_fid;
     options.cityjson_version = parse_cityjson_version(cityjson_version)?;
     options.citygml_version = parse_citygml_version(citygml_version)?;
     options.citygml_lod0_surface = parse_citygml_lod0_surface(citygml_lod0_surface)?;
     let mode = write_mode(append, overwrite)?;
-    crate::with_warnings(py, || terrio::ops::vector_filter::write_vector_with_mode(&layers, path, &options, mode))
+    let to_write = match &resolved {
+        Some(layer) => std::slice::from_ref(&**layer),
+        None => &layers,
+    };
+    let _ = terrio::warnings::take();
+    let written = py.detach_result(|| terrio::ops::vector_filter::write_vector_with_mode(to_write, path, &options, mode)).py();
+    // The layer is released before the warnings are issued: a handler may change it.
+    drop(resolved);
+    drop(layer);
+    let warned = crate::issue_warnings(py, terrio::warnings::take());
+    written.and(warned)
 }
 
 /// Converts a dataset to another format, optionally reprojecting, subsetting and filtering it,
@@ -478,7 +534,10 @@ fn write_vector(
 ///     sql: Read the documented SQL subset, including expressions, DISTINCT, grouped summaries,
 ///         LEFT JOIN and spatial functions.
 ///     nln: The output layer name.
-///     nlt: Convert geometries: `"PROMOTE_TO_MULTI"`, `"POINT"`, `"MULTIPOLYGON"`...
+///     nlt: Convert geometries: `"PROMOTE_TO_MULTI"`, `"POINT"`, `"MULTIPOLYGON"`...;
+///         `"NONE"` drops them, and a streamed conversion of GeoParquet (no `sql`) then
+///         leaves its geometry column unread unless `spat`, `explodecollections`, `simplify`
+///         or `segmentize` needs it.
 ///     explodecollections: Write each part of multi-part geometries as its own feature.
 ///     simplify: Simplify geometries with this tolerance, preserving topology, before
 ///         reprojection (`ogr2ogr -simplify`).
@@ -489,12 +548,19 @@ fn write_vector(
 ///     append: Add the features to the layers of an existing output.
 ///     overwrite: Replace the layers of the same name in an existing output.
 ///     preserve_fid: GPKG: use feature IDs as primary keys. Conflicting keys raise an error.
-///     options: Raster creation options, as GDAL names them (a mapping or `(key, value)` pairs),
-///         such as COG `OVERVIEW_RESAMPLING`, `RESAMPLING` and `OVERVIEW_COUNT`.
+///     options: Creation options, as GDAL names them (a mapping or `(key, value)` pairs): for a
+///         raster, raster creation options (`terrio convert --co`), such as COG
+///         `OVERVIEW_RESAMPLING`, `RESAMPLING` and `OVERVIEW_COUNT`; for a vector dataset, layer
+///         creation options (`terrio convert --lco`), such as CSV `GEOMETRY` and `SEPARATOR`.
+///         A COG written from a GeoTIFF with overviews copies them as GDAL's COG driver does
+///         (`OVERVIEWS` `AUTO`, the default, or `FORCE_USE_EXISTING`), at their sizes and with
+///         their pixels and masks; `IGNORE_EXISTING` computes new ones and `NONE` writes none,
+///         and `OVERVIEW_COUNT` keeps the first levels of the source's. Copied overviews take
+///         no resampling.
 ///     cityjson_version: CityJSON output: "1.1" or "2.0" (the default).
 ///     citygml_version: CityGML output: "2.0" or "3.0" (the default).
 ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
-///     overview_resampling: The resampling of COG overviews (`"cubic"`, the default, as GDAL's
+///     overview_resampling: The resampling of the COG overviews it computes (`"cubic"`, the default, as GDAL's
 ///         COG driver; `"nearest"`, `"average"`, `"rms"`, `"bilinear"`, `"cubicspline"`,
 ///         `"lanczos"`, `"mode"`; terrio's `"area_matched"` and `"area_matched_mode"`, which keep
 ///         the valid area of a raster with nodata).
@@ -520,7 +586,7 @@ fn convert(
     compress: Option<String>,
     tile_size: Option<u32>,
     bigtiff: bool,
-    srcwin: Option<(usize, usize, usize, usize)>,
+    srcwin: Option<&Bound<'_, PyAny>>,
     overview: Option<usize>,
     r#where: Option<String>,
     spat: Option<(f64, f64, f64, f64)>,
@@ -562,6 +628,7 @@ fn convert(
     if simplify.is_some() && segmentize.is_some() {
         return Err(invalid("simplify and segmentize cannot be combined"));
     }
+    let srcwin = srcwin.map(|w| crate::raster::parse_window(w, "srcwin")).transpose()?;
     // As ogr2ogr, values that are not positive leave the geometries unchanged.
     let geometry_op = GeometryOp::from_ogr2ogr(simplify, segmentize);
     let transform_options = TransformOptions::from_strict_options(&ct_opt.unwrap_or_default().into_iter().collect::<Vec<_>>()).py()?;
@@ -607,7 +674,7 @@ fn convert(
         Some(None) => None,
         _ => {
             let mut o = write_options(format, compress, tile_size, bigtiff)?;
-            o.creation_options = creation_options;
+            o.creation_options = creation_options.clone();
             o.overview_resampling = overview_resampling;
             Some(o)
         }
@@ -623,10 +690,28 @@ fn convert(
             Some(options)
         }
     };
+    // The layer creation options, set when the input is a vector dataset.
+    let layer_options = |o: &mut VectorWriteOptions| o.set_creation_options(dst, creation_options.iter().map(|(k, v)| (k, v)));
+    // An output only a vector dataset can be written to refuses its options before the input is
+    // read, whatever the input (a raster cannot be written there either). Outputs a raster can be
+    // written to as well check them once the input turns out to be a vector dataset, so a raster
+    // input to those reports its own errors.
+    if VectorDriver::is_vector_only_output(format, dst)
+        && let Some(o) = &vector_write
+    {
+        layer_options(&mut o.clone()).py()?;
+    }
     crate::with_warnings(py, || -> terrio::Result<()> {
         // Vector conversions between formats read and written as streams go a chunk of
-        // features at a time, in bounded memory.
-        if srcwin.is_none() && overview.is_none() && mode == WriteMode::Create && !terrio::tiles::is_archive(src) {
+        // features at a time, in bounded memory. Options a vector output refuses are reported
+        // when the input is read whole, below.
+        let mut stream_write = vector_write.clone().unwrap_or_default();
+        if srcwin.is_none()
+            && overview.is_none()
+            && mode == WriteMode::Create
+            && !terrio::tiles::is_archive(src)
+            && layer_options(&mut stream_write).is_ok()
+        {
             let stream = terrio::stream::ConvertOptions {
                 open: VectorOpenOptions {
                     layers: layers.clone().unwrap_or_default(),
@@ -634,43 +719,48 @@ fn convert(
                     ..Default::default()
                 },
                 translate: vector_options.clone(),
-                write: vector_write.clone().unwrap_or_default(),
+                write: stream_write,
                 ..Default::default()
             };
             if vector_write.is_some() && terrio::stream::can_convert_stream(src, dst, &stream) {
                 return terrio::stream::convert(src, dst, &stream);
             }
         }
+        use terrio::formats::RasterDriver as D;
+        let plain_raster =
+            srcwin.is_none() && overview.is_none() && t_srs.is_none() && !vector_set && layers.is_none() && !terrio::tiles::is_archive(src);
+        let output = raster_options.as_ref().and_then(|o| o.driver.or_else(|| D::for_extension(dst)));
         // A raster written as a tile archive is read by window and tiled a tile row at a time.
-        if srcwin.is_none()
-            && overview.is_none()
-            && t_srs.is_none()
-            && !vector_set
-            && layers.is_none()
+        if plain_raster
             && terrio::tiles::is_archive(dst)
-            && !terrio::tiles::is_archive(src)
             && let Some(options) = &raster_options
-            && matches!(
-                options.driver.or_else(|| terrio::formats::RasterDriver::for_extension(dst)),
-                Some(terrio::formats::RasterDriver::PMTiles | terrio::formats::RasterDriver::MBTiles)
-            )
+            && matches!(output, Some(D::PMTiles | D::MBTiles))
             && let Ok(mut r) = terrio::open_raster_lazy(src)
         {
             return r.write(dst, options);
         }
+        // A raster written as a GeoTIFF, a COG or a Zarr store (its overviews each from the level
+        // above) is read and written a strip of rows at a time, as the CLI's convert does.
+        if plain_raster
+            && let Some(options) = &raster_options
+            && matches!(output, Some(D::GTiff | D::Cog | D::Zarr))
+            && let Some(mut r) = terrio::open_raster_by_window(src)
+        {
+            let mut options = options.clone();
+            r.keep_unreferenced(&mut options, dst);
+            return r.write(dst, &options);
+        }
         let ds = if srcwin.is_some() || overview.is_some() {
             let mut r = terrio::open_raster_lazy(src)?;
-            let window = match srcwin {
-                Some((x, y, w, h)) => Window::new(x, y, w, h),
-                None => {
-                    let (w, h) = match overview {
-                        Some(i) => r.overviews().get(i).copied().ok_or_else(|| {
-                            terrio::Error::InvalidArgument(format!("no overview {i}: the raster has {} overview(s)", r.overviews().len()))
-                        })?,
-                        None => (r.width(), r.height()),
-                    };
-                    Window::full(w, h)
-                }
+            let (lw, lh) = match overview {
+                Some(i) => r.overviews().get(i).copied().ok_or_else(|| {
+                    terrio::Error::InvalidArgument(format!("no overview {i}: the raster has {} overview(s)", r.overviews().len()))
+                })?,
+                None => (r.width(), r.height()),
+            };
+            let window = match srcwin.as_ref() {
+                Some(w) => w.resolve_window(lw, lh)?,
+                None => Window::full(lw, lh),
             };
             Dataset::Raster(r.read_window(window, &WindowOptions { bands: Vec::new(), overview })?)
         } else {
@@ -702,15 +792,20 @@ fn convert(
                         ..Default::default()
                     };
                     r = terrio::ops::warp::warp(&[&r], &o)?;
-                } else if srcwin.is_none() && overview.is_none() {
-                    // GDAL computes COG overviews in blocks of the source's (square) blocks.
-                    options.source_block_size = terrio::LazyRaster::open_tiff(src).ok().flatten().and_then(|t| t.block_size());
+                } else {
+                    // A source without a geotransform gives an output without one, as the CLI's.
+                    r.keep_unreferenced(&mut options, dst);
+                    if srcwin.is_none() && overview.is_none() {
+                        // GDAL computes COG overviews in blocks of the source's (square) blocks.
+                        options.source_block_size = terrio::LazyRaster::open_tiff(src).ok().flatten().and_then(|t| t.block_size());
+                    }
                 }
                 terrio::write_raster_dataset(&r, dst, &options)
             }
             Dataset::Vector(v) => {
                 let mut options = vector_write
                     .ok_or_else(|| terrio::Error::InvalidArgument(format!("unknown vector format '{}'", format.unwrap_or_default())))?;
+                layer_options(&mut options)?;
                 // A KML or KMZ output holds the shared styles; elsewhere each feature gets its style.
                 let output = options.driver.or_else(|| VectorDriver::for_extension(dst));
                 let source = if output.is_some_and(|d| d.holds_style_table()) {
@@ -751,20 +846,27 @@ pub(crate) fn input_layers(py: Python<'_>, src: &Bound<'_, PyAny>, layers: Optio
 ///     query: SELECT statement, including computed columns, DISTINCT, grouped summaries,
 ///         LEFT JOIN or the documented spatial functions.
 ///     layers: Restrict the available input layers.
+///     nlt: Convert the result's geometries, as `ogr2ogr -sql ... -nlt` does: `"NONE"` drops
+///         them (a single-layer query of a GeoParquet path then leaves its geometry column
+///         unread unless it uses it; joins and WHERE clauses with spatial functions read the
+///         layer whole), `"PROMOTE_TO_MULTI"`, `"POINT"`, `"MULTIPOLYGON"`...
 ///
 /// Returns:
-///     Layer: The query result. DISTINCT, GROUP BY and summaries discard geometry.
-///     Spatial geometry expressions replace the primary geometry; see docs/sql.md for scope.
+///     Layer: The query result. As in GDAL's OGR SQL, it keeps the geometry without the query
+///     naming it; DISTINCT, GROUP BY and summaries discard geometry. Spatial geometry
+///     expressions replace the primary geometry; see docs/sql.md for scope.
 #[pyfunction]
-#[pyo3(signature = (src, query, *, layers=None))]
-fn sql(py: Python<'_>, src: &Bound<'_, PyAny>, query: &str, layers: Option<Vec<String>>) -> PyResult<PyLayer> {
-    // A path passes the query's WHERE clause to its reader (GeoParquet row-group pruning).
+#[pyo3(signature = (src, query, *, layers=None, nlt=None))]
+fn sql(py: Python<'_>, src: &Bound<'_, PyAny>, query: &str, layers: Option<Vec<String>>, nlt: Option<&str>) -> PyResult<PyLayer> {
+    let geometry_type = nlt.map(GeometryConversion::parse).transpose().py()?;
+    // A path passes the query's WHERE clause to its reader (GeoParquet row-group pruning, a
+    // GeoPackage on disk streamed with its geometries decoded for matching rows only).
     if let Some(path) = crate::vector::vector_path(src)? {
         let options = VectorOpenOptions { layers: layers.unwrap_or_default(), ..Default::default() };
-        return Ok(PyLayer::from(py.detach_result(|| terrio::ops::sql::query_path(&path, query, &options)).py()?));
+        return Ok(PyLayer::from(py.detach_result(|| terrio::ops::sql::query_path_with(&path, query, &options, geometry_type)).py()?));
     }
     let inputs = input_layers(py, src, layers)?;
-    let inner = py.detach_result(|| terrio::ops::sql::query(&inputs, query)).py()?;
+    let inner = py.detach_result(|| terrio::ops::sql::query_with(&inputs, query, geometry_type)).py()?;
     Ok(PyLayer::from(inner))
 }
 
@@ -930,18 +1032,16 @@ fn rasterize(
     };
     let write =
         dst.map(|_| crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, creation_options)).transpose()?;
-    let out = py
-        .detach_result(|| -> terrio::Result<RasterDataset> {
-            let out = match &background {
-                Some(raster) => terrio::ops::rasterize::rasterize_on(raster, &to_burn, &options)?,
-                None => terrio::ops::rasterize::rasterize(&to_burn, &options)?,
-            };
-            if let (Some(path), Some(o)) = (dst, &write) {
-                terrio::write_raster_dataset(&out, path, o)?;
-            }
-            Ok(out)
-        })
-        .py()?;
+    let out = crate::with_warnings(py, || -> terrio::Result<RasterDataset> {
+        let out = match &background {
+            Some(raster) => terrio::ops::rasterize::rasterize_on(raster, &to_burn, &options)?,
+            None => terrio::ops::rasterize::rasterize(&to_burn, &options)?,
+        };
+        if let (Some(path), Some(o)) = (dst, &write) {
+            terrio::write_raster_dataset(&out, path, o)?;
+        }
+        Ok(out)
+    })?;
     Ok(PyRaster::from_dataset(out))
 }
 
@@ -1253,6 +1353,34 @@ fn list_crs<'py>(
     py.import("json")?.call_method1("loads", (text,))
 }
 
+/// Parses a source or destination alpha argument: `None` / `"auto"` for the default,
+/// `False` / `0` / `"none"` to disable, `True` / `"last"` for the last band, or a 1-based band
+/// index.
+fn alpha_arg(v: Option<&Bound<'_, PyAny>>) -> PyResult<AlphaBand> {
+    let Some(v) = v else { return Ok(AlphaBand::Auto) };
+    if v.is_none() {
+        return Ok(AlphaBand::Auto);
+    }
+    if let Ok(b) = v.extract::<bool>() {
+        return Ok(if b { AlphaBand::Last } else { AlphaBand::None });
+    }
+    if let Ok(n) = v.extract::<isize>() {
+        if n < 0 {
+            return Err(invalid("alpha band index must be >= 0"));
+        }
+        return Ok(if n == 0 { AlphaBand::None } else { AlphaBand::Band(n as usize) });
+    }
+    if let Ok(s) = v.extract::<String>() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(AlphaBand::Auto),
+            "none" => Ok(AlphaBand::None),
+            "last" => Ok(AlphaBand::Last),
+            _ => Err(invalid(format!("invalid alpha band option '{s}'; expected 'auto', 'none', 'last', bool, or band index"))),
+        };
+    }
+    Err(invalid("alpha band option must be None, bool, int, or 'auto'/'none'/'last'"))
+}
+
 /// Parses a nodata argument: `None` for the datasets' own, `"none"` to ignore them, a number, or
 /// one number per band.
 fn nodata_arg(v: Option<&Bound<'_, PyAny>>) -> PyResult<Nodata> {
@@ -1337,7 +1465,10 @@ pub(crate) fn finish_raster(
 ///
 /// Args:
 ///     src: The raster: a path or a `Raster`.
-///     dst: Also write the result to this path.
+///     dst: Also write the result to this path, with what `terrio translate` writes (a COG
+///         byte for byte; a GeoTIFF with the same pixels, mask, tags and profile, though not its
+///         layout of strips): a COG copies the overviews of a path or lazy `Raster`, and a
+///         GeoTIFF or COG keeps its dataset mask, which other formats refuse.
 ///     bands: The bands to keep, numbered from 1. All by default.
 ///     ot: The output data type: `"Byte"`, `"Int16"`, `"UInt16"`, `"Int32"`, `"Float32"`...
 ///     srcwin: A window in pixels, `(col_off, row_off, width, height)`.
@@ -1445,19 +1576,60 @@ fn translate(
         assign_srs: srs(a_srs)?,
         assign_ullr: a_ullr,
     };
+    let write = match dst {
+        Some(path) => Some((path, crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, options)?)),
+        None => None,
+    };
     // As `terrio translate`: a raster read by window is read for the output alone (the tiles its
     // window touches, of its bands, from the overview `overview` selects), and one in memory, or
-    // that the lazy reader cannot read (GDAL may), whole at full resolution.
+    // that the lazy reader cannot read (GDAL may), whole at full resolution. The core writes
+    // `dst`, as the command does: the output alone lacks the source's overviews and mask.
     let out = match raster_path(src)? {
-        Some(path) => crate::with_warnings(py, || terrio::ops::translate::translate_path(&path, &o, overview))?,
+        Some(source) => crate::with_warnings(py, || match &write {
+            Some((path, w)) => terrio::ops::translate::translate_path_and_write(&source, &o, overview, path, w),
+            None => terrio::ops::translate::translate_path(&source, &o, overview),
+        })?,
         None => {
             // A handle sharing the Raster's reader (pixels are not copied), so that the Raster
             // is not borrowed while the GIL is released.
             let mut lazy = input_lazy_raster(py, src)?;
-            crate::with_warnings(py, || terrio::ops::translate::translate_lazy(&mut lazy, &o, overview))?
+            crate::with_warnings(py, || match &write {
+                Some((path, w)) => terrio::ops::translate::translate_lazy_and_write(&mut lazy, &o, overview, path, w),
+                None => terrio::ops::translate::translate_lazy(&mut lazy, &o, overview),
+            })?
         }
     };
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    Ok(PyRaster::from_dataset(out))
+}
+
+// The warp runs with the GIL released. Reattach only to invoke the callback, and
+// retain its exception until the core has unwound the cancelled operation.
+#[derive(Default)]
+struct WarpCallbackError(std::sync::Arc<std::sync::Mutex<Option<PyErr>>>);
+
+impl WarpCallbackError {
+    fn callback(&self, progress: Py<PyAny>) -> ProgressCallback {
+        let raised = self.0.clone();
+        ProgressCallback::from(move |fraction| {
+            Python::attach(|py| {
+                let result = progress.call1(py, (fraction,)).and_then(|value| {
+                    let value = value.into_bound(py);
+                    Ok(value.is_none() || value.is_truthy()?)
+                });
+                result.unwrap_or_else(|err| {
+                    *raised.lock().unwrap() = Some(err);
+                    false
+                })
+            })
+        })
+    }
+
+    fn restore<T>(&self, result: PyResult<T>) -> PyResult<T> {
+        match self.0.lock().unwrap().take() {
+            Some(err) => Err(err),
+            None => result,
+        }
+    }
 }
 
 /// Reprojects, resamples, crops or mosaics rasters, like `terrio warp` (GDAL's `gdalwarp`).
@@ -1485,6 +1657,12 @@ fn translate(
 ///         resolution exactly.
 ///     srcnodata: The sources' nodata: a number, one per band, or `"none"` to ignore theirs.
 ///     dstnodata: The output nodata, or `"none"`. By default, the sources'.
+///     src_alpha: Source alpha band handling: `None` / `"auto"` (default, uses the last band
+///         when tagged `"Alpha"`), `False` / `0` / `"none"` (disable), `True` / `"last"`
+///         (force last band as alpha), or a 1-based band index.
+///     dst_alpha: Destination alpha band handling: `None` / `"auto"` (default, mirrors a tagged
+///         source alpha band), `False` / `0` / `"none"` (disable), `True` / `"last"`
+///         (write/append an output alpha band), or a 1-based band index.
 ///     ot: The output data type.
 ///     cutline: Polygons masking the sources, as vector data (a path, a `Layer`, a GeoDataFrame,
 ///         GeoJSON, WKT, Shapely geometries...; see "Vector inputs" in the Python guide).
@@ -1526,6 +1704,11 @@ fn translate(
 ///         grid, in any type), as GDAL warps without `INIT_DEST`: pixels no valid source pixel
 ///         reaches keep them. By default the output starts at its nodata value, else 0.
 ///     options: Format-specific creation options, as with `Raster.write(options=...)`.
+///     progress: Called synchronously with a nondecreasing fraction in [0, 1], at the
+///         start, between output chunks or whole sources, and before publication at 1.
+///         VRT creation reports only the start and end of planning. None or a truthy
+///         return continues. A falsy return other than None raises CancelledError.
+///         Callback exceptions propagate. The callback is used only during this call.
 ///
 /// Returns:
 ///     Raster: The result. Source paths warped to a `dst` path are returned opened lazily from
@@ -1535,10 +1718,10 @@ fn translate(
 #[pyfunction]
 #[pyo3(signature = (
     src, dst=None, *, s_srs=None, t_srs=None, tr=None, te=None, te_srs=None, ts=None, dst_transform=None, tap=false,
-    resampling="near", overview=None, srcnodata=None, dstnodata=None, ot=None, cutline=None, crop_to_cutline=false, et=0.125,
+    resampling="near", overview=None, srcnodata=None, dstnodata=None, src_alpha=None, dst_alpha=None, ot=None, cutline=None, crop_to_cutline=false, et=0.125,
     format=None, compress=None, tile_size=None, bigtiff=false, options=None, gcps=None, order=0, gcp_method="auto",
     rpc=None, to=None, wo=None, geoloc=false, geolocation=None, kernel_version=None, grid_invariant=None, max_memory_mib=None,
-    init=None, _sum_scale=1.0, periodic_longitude=None
+    init=None, _sum_scale=1.0, periodic_longitude=None, progress=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn warp(
@@ -1557,6 +1740,8 @@ fn warp(
     overview: Option<&Bound<'_, PyAny>>,
     srcnodata: Option<&Bound<'_, PyAny>>,
     dstnodata: Option<&Bound<'_, PyAny>>,
+    src_alpha: Option<&Bound<'_, PyAny>>,
+    dst_alpha: Option<&Bound<'_, PyAny>>,
     ot: Option<&str>,
     cutline: Option<&Bound<'_, PyAny>>,
     crop_to_cutline: bool,
@@ -1580,6 +1765,7 @@ fn warp(
     init: Option<&Bound<'_, PyAny>>,
     _sum_scale: f64,
     periodic_longitude: Option<bool>,
+    progress: Option<Py<PyAny>>,
 ) -> PyResult<PyRaster> {
     if max_memory_mib.is_some_and(|m| m.is_nan() || m <= 0.0) {
         return Err(invalid("max_memory_mib must be positive"));
@@ -1611,7 +1797,14 @@ fn warp(
     // Default options warn about an unknown TERRIO_WARP_GRID or TERRIO_GDAL_COMPAT. Drop warnings
     // left by earlier calls, then issue those now: the `with_warnings` calls below would drop them.
     let _ = terrio::warnings::take();
+    let cancel = crate::cancel::current_cancellation(py)?;
+    if let Some(c) = &cancel {
+        c.check().py()?;
+    }
+    let callback_error = WarpCallbackError::default();
     let mut o = WarpOptions {
+        progress: progress.map(|callback| callback_error.callback(callback)),
+        cancel,
         src_srs: srs(s_srs)?,
         dst_srs: srs(t_srs)?,
         resolution: tr,
@@ -1624,6 +1817,8 @@ fn warp(
         overview: overview_arg(overview)?,
         src_nodata: nodata_arg(srcnodata)?,
         dst_nodata: nodata_arg(dstnodata)?,
+        src_alpha: alpha_arg(src_alpha)?,
+        dst_alpha: alpha_arg(dst_alpha)?,
         output_type: ot.map(terrio::ops::parse_data_type).transpose().py()?,
         cutline,
         crop_to_cutline,
@@ -1666,10 +1861,10 @@ fn warp(
         }
         let initial = input_raster(py, init)?;
         let sources = input_rasters(py, src)?;
-        let out = crate::with_warnings(py, || {
+        let out = callback_error.restore(crate::with_warnings(py, || {
             let refs: Vec<&RasterDataset> = sources.iter().map(|(_, ds)| &**ds).collect();
             terrio::ops::warp::warp_onto(&refs, &o, &initial.raster.data)
-        })?;
+        }))?;
         return finish_raster(py, out, dst, format, compress, tile_size, bigtiff, creation_options);
     }
     enum Input {
@@ -1721,6 +1916,17 @@ fn warp(
                 }),
             }
         }
+        fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+            match self {
+                Self::File(r) => terrio::ops::warp::WarpSource::overview_geo_transform(r.as_mut(), overview),
+                // A raster in use here is in use for the window reads that follow, which refuse it:
+                // the warp fails rather than read the scaled level.
+                Self::Python(obj) => Python::attach(|py| {
+                    let mut r = obj.bind(py).try_borrow_mut().ok()?;
+                    terrio::ops::warp::WarpSource::overview_geo_transform(&mut r.inner, overview)
+                }),
+            }
+        }
         fn read_window(&mut self, window: Window, options: &WindowOptions) -> terrio::Result<RasterDataset> {
             match self {
                 Self::File(r) => r.read_window(window, options),
@@ -1763,7 +1969,7 @@ fn warp(
             _ => return Err(invalid("serialized warped VRT output needs a single source path")),
         };
         let options = crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, creation_options)?;
-        crate::with_warnings(py, || terrio::ops::warp::warp_to_path(&[source], &o, path, &options))?;
+        callback_error.restore(crate::with_warnings(py, || terrio::ops::warp::warp_to_path(&[source], &o, path, &options)))?;
         return Ok(PyRaster { inner: py.detach_result(|| terrio::open_raster_lazy(path)).py()? });
     }
     // Source paths to a path: read by window and written a chunk of rows at a time.
@@ -1833,7 +2039,7 @@ fn warp(
         };
         o.geolocation = Some(terrio::ops::geolocation::GeolocationTransformer::new(&metadata, &xs[0].1, &ys[0].1, width, height).py()?);
     }
-    let out = crate::with_warnings(py, || {
+    let out = callback_error.restore(crate::with_warnings(py, || {
         let prepared = if let Some(path) = first_path.as_deref() {
             let header = terrio::ops::warp::WarpSource::info(&mut inputs[0])?.raster;
             terrio::ops::warp::with_file_gcps(&o, path, &header)?
@@ -1842,7 +2048,7 @@ fn warp(
         };
         let mut refs = inputs.iter_mut().map(|r| r as &mut dyn terrio::ops::warp::WarpSource).collect::<Vec<_>>();
         terrio::ops::warp::warp_sources(&mut refs, &prepared)
-    })?;
+    }))?;
     finish_raster(py, out, dst, format, compress, tile_size, bigtiff, creation_options)
 }
 
@@ -1852,7 +2058,12 @@ fn warp(
 ///
 /// Args:
 ///     srcs: The rasters: paths or `Raster`s.
-///     dst: Also write the mosaic to this path (a `.vrt` writes a virtual mosaic).
+///     dst: Also write the mosaic to this path (a `.vrt` writes a virtual mosaic). A lossless
+///         GeoTIFF of sources given as paths, named `.tif` or `.tiff` and not an existing file the
+///         command writes in place (hard-linked, of another group, in a folder that refuses new
+///         files), is what `terrio mosaic` writes with the same options, by strips of rows (sources
+///         in different CRSs, or one that is `dst`, are read whole), and the `Raster` returned
+///         reads the file.
 ///     resolution: `"highest"`, `"lowest"` or `"average"` of the sources' resolutions.
 ///     tr: The output resolution `(xres, yres)`, overriding `resolution`.
 ///     te: The output extent `(min_x, min_y, max_x, max_y)`.
@@ -1872,10 +2083,8 @@ fn warp(
 ///     options: Format-specific creation options, as with `Raster.write(options=...)`.
 ///
 /// Returns:
-///     Raster | None: The mosaic; `None` when a `.vrt` was written. Source paths mosaicked to a
-///     `dst` path are written with `mosaic_to_path` (read by window and written a strip at a time
-///     when every source is copied pixel for pixel), and the mosaic is returned opened lazily from
-///     `dst`; otherwise it is in memory.
+///     Raster | None: The mosaic, in memory, or read lazily from `dst` when it is a lossless
+///     `.tif` or `.tiff` GeoTIFF written from paths (see `dst`); `None` when a `.vrt` was written.
 #[pyfunction]
 #[pyo3(signature = (
     srcs, dst=None, *, resolution="average", tr=None, te=None, tap=false, separate=false, bands=None, nodata=None,
@@ -1932,24 +2141,15 @@ fn mosaic(
     {
         return Err(invalid("creation options do not apply to a VRT output"));
     }
-    // Source paths to a path (but a VRT): read by window where the sources allow.
-    let paths: Option<Vec<String>> = match srcs.extract::<String>() {
-        Ok(p) => Some(vec![p]),
-        Err(_) if srcs.cast::<PyRaster>().is_ok() => None,
-        Err(_) => srcs.extract::<Vec<String>>().ok(),
-    };
-    if let (Some(path), Some(paths)) = (dst.filter(|d| !d.to_ascii_lowercase().ends_with(".vrt")), paths.filter(|p| !p.is_empty())) {
-        let options = crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, options)?;
-        let out = crate::with_warnings(py, || {
-            terrio::ops::mosaic::mosaic_to_path(&paths, &o, path, &options)?;
-            terrio::open_raster_lazy(path)
-        })?;
-        return Ok(Some(PyRaster { inner: out }));
-    }
-    let inputs = input_rasters(py, srcs)?;
     if let Some(path) = dst.filter(|d| d.to_ascii_lowercase().ends_with(".vrt")) {
-        if inputs.iter().any(|(p, _)| p.starts_with(MEMORY_PREFIX)) {
-            return Err(invalid("a .vrt mosaic references its sources: give them as paths"));
+        // Only the headers of the sources are read, not their pixels.
+        let mut inputs = Vec::new();
+        for item in raster_items(srcs)? {
+            let Some(path) = raster_path(&item)? else {
+                return Err(invalid("a .vrt mosaic references its sources: give them as paths"));
+            };
+            let source = crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&path))?;
+            inputs.push((path, source.into_lazy().header()));
         }
         py.detach_result(|| {
             let sources: Vec<MosaicSource> = inputs.iter().map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();
@@ -1959,6 +2159,26 @@ fn mosaic(
         .py()?;
         return Ok(None);
     }
+    // Paths to a lossless GeoTIFF, as `terrio mosaic` does: the sources are read by windows and the
+    // file is written a strip of rows at a time, so neither the sources nor the mosaic are held
+    // whole. The `Raster` returned is opened lazily on the file, as `terrio.dem` and `pansharpen`
+    // do. Other formats are written whole by the command, a lossy file would change the pixels
+    // returned, and a COG written by strips is not faster than the whole mosaic yet, so they keep
+    // the mosaic in memory.
+    if let Some(path) = dst {
+        let paths = raster_items(srcs)?.iter().map(raster_path).collect::<PyResult<Option<Vec<String>>>>()?;
+        if let Some(paths) = paths {
+            let write = crate::raster::write_options_with_creation(format, compress.clone(), tile_size, bigtiff, options.clone())?;
+            if write.driver.or_else(|| terrio::formats::RasterDriver::for_extension(path)) == Some(terrio::formats::RasterDriver::GTiff)
+                && stores_pixels_exactly(&write)
+                && streams_to(path)
+            {
+                crate::with_warnings(py, || terrio::ops::mosaic::mosaic_to_path(&paths, &o, path, &write))?;
+                return Ok(Some(PyRaster { inner: py.detach_result(|| terrio::open_raster_lazy(path)).py()? }));
+            }
+        }
+    }
+    let inputs = input_rasters(py, srcs)?;
     let out = py
         .detach_result(|| {
             let sources: Vec<MosaicSource> = inputs.iter().map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();
@@ -1966,6 +2186,46 @@ fn mosaic(
         })
         .py()?;
     finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options).map(Some)
+}
+
+/// Whether `mosaic` may write `path` by strips and read it back: a `.tif` or `.tiff` name (the
+/// `Raster` returned is opened from its extension, which a raster allow-list also checks), and no
+/// file that the command writes in place (other hard links, another owner or group, a folder that
+/// refuses new files): a source that fails to read would empty it, where the whole-in-memory path
+/// leaves it as it was.
+fn streams_to(path: &str) -> bool {
+    let name = path.to_ascii_lowercase();
+    (name.ends_with(".tif") || name.ends_with(".tiff")) && terrio::ops::mosaic::output_survives_a_failed_mosaic(path)
+}
+
+/// Whether a GeoTIFF written with `write` holds the pixels it is given as they are: no
+/// compression, or a lossless one (LERC without a `MAX_Z_ERROR`), and no creation option that changes
+/// values (`NBITS`, `JPEG_QUALITY`, `MAX_Z_ERROR`...). Only these options are known to leave them as they are; any other keeps the
+/// mosaic in memory, so that the `Raster` returned is the mosaic computed, not the one stored.
+fn stores_pixels_exactly(write: &terrio::RasterWriteOptions) -> bool {
+    const LOSSLESS: [&str; 9] = ["NONE", "DEFLATE", "ZIP", "LZW", "ZSTD", "PACKBITS", "LERC", "LERC_DEFLATE", "LERC_ZSTD"];
+    const NEUTRAL: [&str; 14] = [
+        "TILED",
+        "BLOCKXSIZE",
+        "BLOCKYSIZE",
+        "BLOCKSIZE",
+        "BIGTIFF",
+        "PREDICTOR",
+        "ZLEVEL",
+        "ZSTD_LEVEL",
+        "NUM_THREADS",
+        "INTERLEAVE",
+        "OVERVIEWS",
+        "OVERVIEW_RESAMPLING",
+        "RESAMPLING",
+        "SPARSE_OK",
+    ];
+    let lossless = |name: &str| LOSSLESS.contains(&name.to_ascii_uppercase().as_str());
+    write.compression.as_deref().is_none_or(lossless)
+        && write.creation_options.iter().all(|(key, value)| {
+            let key = key.to_ascii_uppercase();
+            if key == "COMPRESS" { lossless(value) } else { NEUTRAL.contains(&key.as_str()) }
+        })
 }
 
 /// Refuses, before it is read, a `sum`'s source window of `pixels` pixels of `pixel_bytes` bytes
@@ -2026,7 +2286,7 @@ pub struct PyRegionWarp {
 #[pymethods]
 impl PyRegionWarp {
     #[new]
-    #[pyo3(signature = (src_size, src_transform, src_crs, dst_crs, dst_transform, resampling, error_threshold, dtype, src_nodata, dst_nodata=None, gcps=None, gcp_order=0, gcp_method="auto", rpc=None, rpc_options=None, kernel_version=None, sum_scale=1.0, grid_invariant=None, periodic_longitude=None))]
+    #[pyo3(signature = (src_size, src_transform, src_crs, dst_crs, dst_transform, resampling, error_threshold, dtype, src_nodata, dst_nodata=None, gcps=None, gcp_order=0, gcp_method="auto", rpc=None, rpc_options=None, kernel_version=None, sum_scale=1.0, grid_invariant=None, periodic_longitude=None, source_extra=None, sample_steps_all=false, resolve_working_type=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -2049,6 +2309,9 @@ impl PyRegionWarp {
         sum_scale: f64,
         grid_invariant: Option<bool>,
         periodic_longitude: Option<bool>,
+        source_extra: Option<usize>,
+        sample_steps_all: bool,
+        resolve_working_type: bool,
     ) -> PyResult<Self> {
         if !(sum_scale.is_finite() && sum_scale > 0.0) {
             return Err(invalid(format!("sum_scale must be a positive number, not {sum_scale}")));
@@ -2083,7 +2346,10 @@ impl PyRegionWarp {
                     .with_kernel_version(kernel_version)
                     .with_grid_invariance(grid_invariant)
                     .with_periodic_longitude(periodic_longitude)
-                    .with_sum_scale(sum_scale),
+                    .with_sum_scale(sum_scale)
+                    .with_source_extra(source_extra)
+                    .with_sample_steps_all(sample_steps_all)
+                    .with_resolved_working_type(resolve_working_type),
             });
         }
         let inner = match gcps {
@@ -2125,14 +2391,30 @@ impl PyRegionWarp {
                 .with_kernel_version(kernel_version)
                 .with_grid_invariance(grid_invariant)
                 .with_periodic_longitude(periodic_longitude)
-                .with_sum_scale(sum_scale),
+                .with_sum_scale(sum_scale)
+                .with_source_extra(source_extra)
+                .with_sample_steps_all(sample_steps_all)
+                .with_resolved_working_type(resolve_working_type),
         })
     }
 
     /// The source window `(x, y, width, height)` a region `(x, y, width, height)` of the grid
-    /// reads, or None when the region cannot be transformed. Empty outside the source.
-    fn source_window(&self, region: (usize, usize, usize, usize)) -> Option<(usize, usize, usize, usize)> {
-        self.inner.source_window(region)
+    /// reads, or None when the region cannot be transformed. Empty outside the source. A large
+    /// region's window may hold a margin around what its kernels read.
+    ///
+    /// Computed without the GIL: transforming a large region's pixels can take a sizable share
+    /// of a `WarpedVRT` read, during which other Python threads keep running.
+    fn source_window(&self, py: Python<'_>, region: (usize, usize, usize, usize)) -> PyResult<Option<(usize, usize, usize, usize)>> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
+        let inner = &self.inner;
+        let out = py.detach_value(|| inner.source_window(region))?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
+        Ok(out)
     }
 
     /// Warps a region of the grid from its source window.
@@ -2148,11 +2430,13 @@ impl PyRegionWarp {
     ///     init: The value of pixels no valid source pixel reaches.
     ///     padded_scale: Compute the kernel's scale from the padded source window, as GDAL's
     ///         warped VRT does when it warps a read straight into the buffer.
+    ///     src_nodata: Optional per-band source nodata values when warping a subset of bands.
+    ///     progress: Optional callback invoked synchronously with intermediate fractions in `(0, 1)`.
     ///
     /// Returns:
     ///     tuple: The region's pixels `(bands, height, width)` and a bool array `(height, width)`
     ///     of the pixels warped.
-    #[pyo3(signature = (region, window, data, mask=None, init=0.0, padded_scale=false))]
+    #[pyo3(signature = (region, window, data, mask=None, init=0.0, padded_scale=false, src_nodata=None, *, progress=None))]
     #[allow(clippy::too_many_arguments)]
     fn warp<'py>(
         &self,
@@ -2163,31 +2447,72 @@ impl PyRegionWarp {
         mask: Option<&Bound<'py, PyUntypedArray>>,
         init: f64,
         padded_scale: bool,
+        src_nodata: Option<Vec<Option<f64>>>,
+        progress: Option<Py<PyAny>>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
+        let callback_error = WarpCallbackError::default();
+        let progress_cb = progress.map(|cb| callback_error.callback(cb));
         let mask: Option<Vec<bool>> = match mask {
             None => None,
             Some(m) => Some(match crate::raster::from_numpy(m)? {
-                wbraster::raster::RasterData::U8(v) => v.into_iter().map(|x| x != 0).collect(),
+                terrio::raster::RasterData::U8(v) => v.into_iter().map(|x| x != 0).collect(),
                 other => other.to_f64_vec().into_iter().map(|x| x != 0.0).collect(),
             }),
         };
+        let out_bands = src_nodata.as_ref().map_or(self.bands, Vec::len);
         let inner = &self.inner;
-        let result = crate::raster::with_numpy(data, |data, borrowed| {
-            let warp = || inner.warp(region, window, data, mask.as_deref(), init, padded_scale);
-            if borrowed {
-                // Preserve detach_result's panic conversion without releasing the GIL or
-                // invoking Python callbacks while the NumPy slice is borrowed.
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(warp)).unwrap_or_else(|p| Err(crate::panicked(p)))
-            } else {
-                py.detach_result(warp)
-            }
-        });
+        let result = if cancel.is_some() || progress_cb.is_some() {
+            // Release the GIL when cooperative cancellation or progress callbacks are active so
+            // other threads can set tokens and callbacks cannot observe a borrowed NumPy slice.
+            let owned = crate::raster::from_numpy(data)?;
+            Ok(py.detach_result(|| match src_nodata.as_deref() {
+                Some(nd) => inner.warp_bands_with_progress(
+                    region,
+                    window,
+                    &owned,
+                    mask.as_deref(),
+                    nd,
+                    init,
+                    padded_scale,
+                    cancel.as_ref(),
+                    progress_cb.as_ref(),
+                ),
+                None => inner.warp_with_progress(
+                    region,
+                    window,
+                    &owned,
+                    mask.as_deref(),
+                    init,
+                    padded_scale,
+                    cancel.as_ref(),
+                    progress_cb.as_ref(),
+                ),
+            }))
+        } else {
+            crate::raster::with_numpy(data, |data, borrowed| {
+                let warp = || match src_nodata.as_deref() {
+                    Some(nd) => inner.warp_bands(region, window, data, mask.as_deref(), nd, init, padded_scale),
+                    None => inner.warp(region, window, data, mask.as_deref(), init, padded_scale),
+                };
+                if borrowed {
+                    // Preserve detach_result's panic conversion without releasing the GIL or
+                    // invoking Python callbacks while the NumPy slice is borrowed.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(warp)).unwrap_or_else(|p| Err(crate::panicked(p)))
+                } else {
+                    py.detach_result(warp)
+                }
+            })
+        };
         // The NumPy borrow has ended. Forward warnings on success and failure before converting
         // errors or arrays, since Python loggers may reenter terrio or mutate aliases.
         crate::pass_on_http_retries(py);
         crate::pass_on_nodata_warnings(py);
-        let (out, written) = result?.py()?;
-        region_arrays(py, region, self.bands, out, written)
+        let (out, written) = callback_error.restore(result?.py())?;
+        region_arrays(py, region, out_bands, out, written)
     }
 
     /// Reads a region's source window from a `Raster` and warps the region from it, the GIL
@@ -2211,13 +2536,16 @@ impl PyRegionWarp {
     ///         left out, or None.
     ///     dataset_mask: Whether the raster's own mask of the window marks the valid pixels
     ///         (non-zero), used without `alpha`.
+    ///     src_nodata: Optional per-band source nodata values when warping a subset of bands;
+    ///         length must match `bands`.
     ///
     /// Returns:
     ///     tuple: As for `warp`.
     ///
     /// Raises:
+    ///     ResourceLimitError: If reading the window exceeds a resource limit or available memory.
     ///     RasterioIOError: If the window cannot be read, as `DatasetReader._read_level` raises it.
-    #[pyo3(name = "_warp_from", signature = (raster, level, region, window, bands, init=0.0, padded_scale=false, dtype=None, alpha=None, dataset_mask=false))]
+    #[pyo3(name = "_warp_from", signature = (raster, level, region, window, bands, init=0.0, padded_scale=false, dtype=None, alpha=None, dataset_mask=false, src_nodata=None, *, progress=None))]
     #[allow(clippy::too_many_arguments)]
     fn warp_from<'py>(
         &self,
@@ -2232,15 +2560,57 @@ impl PyRegionWarp {
         dtype: Option<&str>,
         alpha: Option<usize>,
         dataset_mask: bool,
+        src_nodata: Option<Vec<Option<f64>>>,
+        progress: Option<Py<PyAny>>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
+        let callback_error = WarpCallbackError::default();
+        let progress_cb = progress.map(|cb| callback_error.callback(cb));
         let work = dtype.map(terrio::ops::parse_data_type).transpose().py()?;
+        if let Some(ref nd) = src_nodata {
+            if nd.is_empty() {
+                return Err(invalid("no bands to warp"));
+            }
+            if nd.len() != bands.len() {
+                return Err(invalid(format!("src_nodata length {} does not match {} bands", nd.len(), bands.len())));
+            }
+        }
         if alpha.is_some_and(|a| a == 0 || a > bands.len()) {
             return Err(invalid(format!("alpha must be one of the {} bands read", bands.len())));
         }
+        let out_bands = src_nodata.as_ref().map_or(self.bands, Vec::len);
         if region.2 == 0 || region.3 == 0 {
             let empty = RasterData::U8(Vec::new());
-            let (out, written) = py.detach_result(|| self.inner.warp(region, window, &empty, None, init, padded_scale)).py()?;
-            return region_arrays(py, region, self.bands, out, written);
+            let (out, written) = callback_error.restore(
+                py.detach_result(|| match src_nodata.as_deref() {
+                    Some(nd) => self.inner.warp_bands_with_progress(
+                        region,
+                        window,
+                        &empty,
+                        None,
+                        nd,
+                        init,
+                        padded_scale,
+                        cancel.as_ref(),
+                        progress_cb.as_ref(),
+                    ),
+                    None => self.inner.warp_with_progress(
+                        region,
+                        window,
+                        &empty,
+                        None,
+                        init,
+                        padded_scale,
+                        cancel.as_ref(),
+                        progress_cb.as_ref(),
+                    ),
+                })
+                .py(),
+            )?;
+            return region_arrays(py, region, out_bands, out, written);
         }
         let (x, y, w, h) = window;
         let win = Window::new(x, y, w, h);
@@ -2249,9 +2619,16 @@ impl PyRegionWarp {
             // Borrowed by a read on another thread: the error a read raises then.
             let mut raster = raster.try_borrow_mut().map_err(|e| read_failed(py, e.into()))?;
             let source = &mut raster.inner;
+            let cancel_ref = cancel.as_ref();
             py.detach_value(|| -> Result<(RasterData, Option<Vec<u8>>), WindowWarpError> {
+                if let Some(c) = cancel_ref {
+                    c.check().map_err(WindowWarpError::Other)?;
+                }
                 let options = WindowOptions { bands, overview: level };
-                let data = source.read_window(win, &options).map_err(WindowWarpError::Read)?.raster.data;
+                let data = source.read_window_with_cancel(win, &options, cancel_ref).map_err(WindowWarpError::Read)?.raster.data;
+                if let Some(c) = cancel_ref {
+                    c.check().map_err(WindowWarpError::Other)?;
+                }
                 let mask =
                     if dataset_mask && alpha.is_none() { source.read_mask(win, level).map_err(WindowWarpError::Other)? } else { None };
                 Ok((data, mask))
@@ -2259,13 +2636,19 @@ impl PyRegionWarp {
         };
         let (mut data, mask) = match read {
             Ok(read) => read,
+            Err(WindowWarpError::Read(e)) if e.is_resource_refusal() || matches!(e, terrio::Error::Cancelled) => {
+                return Err(crate::to_py(e));
+            }
             Err(WindowWarpError::Read(e)) => return Err(read_failed(py, crate::to_py(e))),
             Err(WindowWarpError::Other(e)) => return Err(crate::to_py(e)),
         };
         // The validity, the conversion and the warp, with the `Raster` free for other reads.
         let inner = &self.inner;
-        let (out, written) = py
-            .detach_result(|| {
+        let (out, written) = callback_error.restore(
+            py.detach_result(|| {
+                if let Some(c) = &cancel {
+                    c.check()?;
+                }
                 let mask: Option<Vec<bool>> = match alpha {
                     Some(a) => Some(warp_window::alpha_validity(&data, a - 1, w * h)?),
                     None => mask.map(|m| m.into_iter().map(|v| v != 0).collect()),
@@ -2275,10 +2658,33 @@ impl PyRegionWarp {
                 {
                     data = warp_window::convert(&data, t)?;
                 }
-                inner.warp(region, window, &data, mask.as_deref(), init, padded_scale)
+                match src_nodata.as_deref() {
+                    Some(nd) => inner.warp_bands_with_progress(
+                        region,
+                        window,
+                        &data,
+                        mask.as_deref(),
+                        nd,
+                        init,
+                        padded_scale,
+                        cancel.as_ref(),
+                        progress_cb.as_ref(),
+                    ),
+                    None => inner.warp_with_progress(
+                        region,
+                        window,
+                        &data,
+                        mask.as_deref(),
+                        init,
+                        padded_scale,
+                        cancel.as_ref(),
+                        progress_cb.as_ref(),
+                    ),
+                }
             })
-            .py()?;
-        region_arrays(py, region, self.bands, out, written)
+            .py(),
+        )?;
+        region_arrays(py, region, out_bands, out, written)
     }
 }
 
@@ -2305,9 +2711,17 @@ enum WindowWarpError {
 }
 
 /// The `RasterioIOError("Read failed: ...")` that `DatasetReader._read_level` raises when a window
-/// cannot be read, `cause` (the read's own error) as its cause; `cause` itself if that error
-/// cannot be built (`terrio.rio.errors` unavailable).
+/// cannot be read, `cause` (the read's own error) as its cause; preserves `ResourceLimitError`
+/// unchanged and returns `cause` itself if `RasterioIOError` cannot be built (`terrio.rio.errors`
+/// unavailable).
 fn read_failed(py: Python<'_>, cause: PyErr) -> PyErr {
+    if let Ok(errors) = py.import("terrio.errors") {
+        for name in ["ResourceLimitError", "CancelledError"] {
+            if errors.getattr(name).is_ok_and(|class| cause.value(py).is_instance(&class).unwrap_or(false)) {
+                return cause;
+            }
+        }
+    }
     let message = format!("Read failed: {}", cause.value(py));
     match py.import("terrio.rio.errors").and_then(|m| m.getattr("RasterioIOError")).and_then(|class| class.call1((message,))) {
         Ok(raised) => {

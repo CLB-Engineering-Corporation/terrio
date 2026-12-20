@@ -17,7 +17,7 @@ pub struct VectorArgs {
     #[arg(long = "where", value_name = "EXPR", help_heading = "Vector options")]
     where_clause: Option<String>,
     /// Keep the features intersecting this rectangle.
-    #[arg(long, num_args = 4, value_names = ["XMIN", "YMIN", "XMAX", "YMAX"], allow_negative_numbers = true, help_heading = "Vector options")]
+    #[arg(action = clap::ArgAction::Set, long, num_args = 4, value_names = ["XMIN", "YMIN", "XMAX", "YMAX"], allow_negative_numbers = true, help_heading = "Vector options")]
     spat: Option<Vec<f64>>,
     /// The CRS of the --spat rectangle. By default, that of the layer.
     #[arg(long = "spat-srs", value_name = "CRS", help_heading = "Vector options")]
@@ -35,7 +35,9 @@ pub struct VectorArgs {
     #[arg(long, value_name = "NAME", help_heading = "Vector options")]
     nln: Option<String>,
     /// Convert geometries: PROMOTE_TO_MULTI, POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING,
-    /// MULTIPOLYGON, GEOMETRYCOLLECTION, GEOMETRY or CONVERT_TO_LINEAR.
+    /// MULTIPOLYGON, GEOMETRYCOLLECTION, GEOMETRY or CONVERT_TO_LINEAR; NONE drops them (a streamed
+    /// conversion of GeoParquet then leaves its geometry column unread, unless --spat,
+    /// --explodecollections, --simplify or --segmentize needs it).
     #[arg(long, value_name = "TYPE", help_heading = "Vector options")]
     nlt: Option<String>,
     /// Write each part of multi-part geometries as its own feature.
@@ -93,14 +95,14 @@ impl VectorArgs {
     }
 
     /// The `--spat` rectangle, for the drivers of `input` that can skip features outside it
-    /// while reading (GeoPackage, GeoParquet), when it is in the layer's CRS.
+    /// while reading (GeoPackage, GeoParquet, OAPIF, WFS), when it is in the layer's CRS.
     pub fn spatial_hint(&self, input: &str) -> Option<(f64, f64, f64, f64)> {
         self.to_options(None).ok()?.read_filter(input)
     }
 
-    /// Bound OAPIF reads only when no earlier row filter can change the requested limit.
+    /// Bound OAPIF and WFS reads only when no earlier row filter can change the requested limit.
     pub fn source_limit(&self, input: &str) -> Option<usize> {
-        let service = input.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("OAPIF:"));
+        let service = input.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("OAPIF:")) || terrio::is_wfs_service(input);
         if service && self.where_clause.is_none() && self.sql.is_none() && self.spat.is_none() { self.limit } else { None }
     }
 

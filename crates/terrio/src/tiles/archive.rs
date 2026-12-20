@@ -306,7 +306,7 @@ impl TileArchive {
 /// Whether a path (or URL) names a PMTiles or MBTiles archive.
 pub fn is_archive(path: &str) -> bool {
     let loc = crate::vfs::Location::parse(path);
-    !matches!(loc, crate::vfs::Location::Zip { .. }) && archive_kind(&loc.file_name()).is_some()
+    !matches!(loc, crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. }) && archive_kind(&loc.file_name()).is_some()
 }
 
 /// Opens a tile archive as a dataset: a raster for image tiles (at the zoom level of
@@ -604,7 +604,7 @@ pub fn update_raster_bytes(bytes: Vec<u8>, ds: &crate::RasterDataset, o: &TileWr
 /// `overwrite` replace that layer in every tile; other layers are kept, and the metadata
 /// (`vector_layers`, `tilestats`, bounds, zoom levels) is merged. GDAL's MBTiles and PMTiles
 /// drivers cannot update vector tiles: the result is what writing all the layers at once gives.
-pub fn update_vector_bytes(bytes: Vec<u8>, layers: &[wbvector::Layer], o: &TileWriteOptions, overwrite: bool) -> Result<Vec<u8>> {
+pub fn update_vector_bytes(bytes: Vec<u8>, layers: &[crate::vector::Layer], o: &TileWriteOptions, overwrite: bool) -> Result<Vec<u8>> {
     let mut archive = TileArchive::from_bytes_judged(bytes, &[crate::formats::Kind::Vector])?;
     let kind = archive.kind();
     let (o, items) = options_of(&archive, o);
@@ -623,19 +623,40 @@ fn replace_file(path: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Reads an archive to write it anew. SQLite would apply a pending write-ahead log of the old
+/// file to the new one, so such an MBTiles file is refused.
+#[cfg(fs)]
+fn read_for_update(path: &str) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path)?;
+    if bytes.starts_with(b"SQLite format 3\0") {
+        crate::drivers::sqlite_edit::ensure_no_wal(std::path::Path::new(path))?;
+    }
+    Ok(bytes)
+}
+
 /// Adds a raster to a local PMTiles or MBTiles archive of image tiles: see
 /// [`update_raster_bytes`]. The archive is rewritten, and replaced once complete.
+/// Fails while another update of the archive runs.
 #[cfg(fs)]
 pub fn update_raster(path: &str, ds: &crate::RasterDataset, o: &TileWriteOptions) -> Result<()> {
-    let bytes = update_raster_bytes(std::fs::read(path)?, ds, o)?;
+    let _lock = crate::update_lock::UpdateLock::beside(path)?;
+    let bytes = update_raster_bytes(read_for_update(path)?, ds, o)?;
     replace_file(path, &bytes)
 }
 
 /// Adds vector layers to a local PMTiles or MBTiles archive of vector tiles: see
 /// [`update_vector_bytes`]. The archive is rewritten, and replaced once complete.
+/// Fails while another update of the archive runs.
 #[cfg(fs)]
-pub fn update_vector(path: &str, layers: &[wbvector::Layer], o: &TileWriteOptions, overwrite: bool) -> Result<()> {
-    let bytes = update_vector_bytes(std::fs::read(path)?, layers, o, overwrite)?;
+pub fn update_vector(path: &str, layers: &[crate::vector::Layer], o: &TileWriteOptions, overwrite: bool) -> Result<()> {
+    let _lock = crate::update_lock::UpdateLock::beside(path)?;
+    update_vector_locked(path, layers, o, overwrite)
+}
+
+/// [`update_vector`] for a caller that holds the archive's lock.
+#[cfg(fs)]
+pub(crate) fn update_vector_locked(path: &str, layers: &[crate::vector::Layer], o: &TileWriteOptions, overwrite: bool) -> Result<()> {
+    let bytes = update_vector_bytes(read_for_update(path)?, layers, o, overwrite)?;
     replace_file(path, &bytes)
 }
 
@@ -646,7 +667,7 @@ pub(crate) fn raster_to_bytes(ds: &crate::RasterDataset, o: &TileWriteOptions, n
 }
 
 /// Writes vector layers as a PMTiles or MBTiles archive of vector tiles.
-pub(crate) fn vector_to_bytes(layers: &[wbvector::Layer], o: &TileWriteOptions, name: &str, kind: ArchiveKind) -> Result<Vec<u8>> {
+pub(crate) fn vector_to_bytes(layers: &[crate::vector::Layer], o: &TileWriteOptions, name: &str, kind: ArchiveKind) -> Result<Vec<u8>> {
     let vt = vector::make_tiles(layers, o)?;
     write_vector_archive(&vt, o, name, kind)
 }
@@ -654,7 +675,7 @@ pub(crate) fn vector_to_bytes(layers: &[wbvector::Layer], o: &TileWriteOptions, 
 /// Reads a directory of MVT tiles (`z/x/y.pbf` with a `metadata.json`), as GDAL's MVT driver
 /// does: the tiles of one zoom level (the highest by default).
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn read_mvt_dir(path: &std::path::Path, options: &crate::VectorOpenOptions) -> Result<Vec<wbvector::Layer>> {
+pub(crate) fn read_mvt_dir(path: &std::path::Path, options: &crate::VectorOpenOptions) -> Result<Vec<crate::vector::Layer>> {
     let text = std::fs::read_to_string(path.join("metadata.json"))?;
     let mut md: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error::InvalidData(format!("metadata.json: {e}")))?;
     let zooms: Vec<u8> = std::fs::read_dir(path)?
@@ -729,14 +750,14 @@ pub(crate) fn write_raster(
 
 /// Writes vector layers as a PMTiles or MBTiles archive, or a directory of MVT tiles.
 pub(crate) fn write_vector(
-    layers: &[wbvector::Layer],
+    layers: &[crate::vector::Layer],
     path: &str,
     driver: crate::formats::VectorDriver,
     o: &TileWriteOptions,
 ) -> Result<()> {
     #[cfg(not(target_family = "wasm"))]
     {
-        let schemas: Vec<wbvector::Layer> = layers.iter().map(crate::stream::schema_of).collect();
+        let schemas: Vec<crate::vector::Layer> = layers.iter().map(crate::stream::schema_of).collect();
         let mut writer = super::vector_stream::VectorTileStreamWriter::create(path, driver, &schemas, o)?;
         for (li, layer) in layers.iter().enumerate() {
             for feats in layer.features.chunks(crate::stream::DEFAULT_CHUNK) {
@@ -767,7 +788,7 @@ pub(crate) fn is_mvt(b: &[u8]) -> bool {
 
 /// Reads a local MVT tile (`.mvt`, `.mvt.gz`, or a `.pbf` that is not OpenStreetMap data) or a
 /// directory of tiles with a `metadata.json`. `None` when the path is neither.
-pub(crate) fn open_mvt_local(path: &str, options: &crate::VectorOpenOptions) -> Option<Result<Vec<wbvector::Layer>>> {
+pub(crate) fn open_mvt_local(path: &str, options: &crate::VectorOpenOptions) -> Option<Result<Vec<crate::vector::Layer>>> {
     let p = std::path::Path::new(path);
     // Found by the `metadata.json` beside its tiles, or by the content of a `.pbf` (OpenStreetMap's
     // extension), whatever driver the name points to: read only if the MVT driver is allowed.

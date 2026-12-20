@@ -82,6 +82,17 @@ pub struct Subdataset {
     pub description: String,
 }
 
+/// A band's color table summary, matching `gdalinfo -json`'s `colorTable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ColorTableInfo {
+    /// Palette interpretation (`"RGB"`).
+    pub palette: String,
+    /// Number of entries in `entries`.
+    pub count: usize,
+    /// `[red, green, blue, alpha]` entries from index 0.
+    pub entries: Vec<[u8; 4]>,
+}
+
 /// One band's summary.
 #[derive(Debug, Clone, Serialize)]
 pub struct BandInfo {
@@ -103,6 +114,51 @@ pub struct BandInfo {
     /// The band's metadata items (GDAL's default domain), for drivers that give them (GRIB).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub metadata: Vec<(String, String)>,
+    /// The offset added to scaled pixel values, as `gdalinfo -json` gives it: with the scale,
+    /// when the band's scale is not 1 or its offset not 0 (an unset one is 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<f64>,
+    /// The scale applied to pixel values, given with [`BandInfo::offset`] (an unset one is 1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    /// The unit of the band's values, as `gdalinfo -json`'s `unit`: when not empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// The band's color table, matching `gdalinfo -json`'s `colorTable`.
+    #[serde(rename = "colorTable", skip_serializing_if = "Option::is_none")]
+    pub color_table: Option<ColorTableInfo>,
+    /// Category names of a classified band, matching `gdalinfo -json`'s `categories`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    /// The band's raster attribute table, matching `gdalinfo -json`'s `rat`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rat: Option<crate::RasterAttributeTable>,
+}
+
+/// A band's `(offset, scale)` as `gdalinfo` reports them (GDAL 3.13.2): both, when the scale is
+/// not 1 or the offset not 0, with 0 and 1 for an unset one.
+fn offset_scale(md: Option<&crate::BandMetadata>) -> (Option<f64>, Option<f64>) {
+    let offset = md.and_then(|m| m.offset).unwrap_or(0.0);
+    let scale = md.and_then(|m| m.scale).unwrap_or(1.0);
+    if offset != 0.0 || scale != 1.0 { (Some(offset), Some(scale)) } else { (None, None) }
+}
+
+fn color_table_info(table: &[[u8; 4]], nodata: Option<f64>, driver: crate::formats::RasterDriver) -> Option<ColorTableInfo> {
+    if table.is_empty() {
+        return None;
+    }
+    let mut entries = table.to_vec();
+    if matches!(driver, crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog)
+        && entries.iter().all(|c| c[3] == 255)
+        && let Some(nd) = nodata
+        && nd.is_finite()
+        && nd >= 0.0
+        && nd.fract() == 0.0
+        && let Some(entry) = entries.get_mut(nd as usize)
+    {
+        entry[3] = 0;
+    }
+    Some(ColorTableInfo { palette: "RGB".into(), count: entries.len(), entries })
 }
 
 fn serialize_nodata<S: serde::Serializer>(v: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
@@ -261,14 +317,22 @@ fn raster_info_at(ds: &RasterDataset, options: &InfoOptions, path: Option<&str>,
                 })
                 .flatten();
             let md = ds.band_metadata.get(b);
+            let (offset, scale) = offset_scale(md);
+            let nodata = ds.band_nodata(b * part + 1);
             BandInfo {
                 band: b + 1,
                 data_type: ds.data_type_name(),
-                nodata: ds.band_nodata(b * part + 1),
+                nodata,
                 statistics,
                 histogram,
                 description: md.and_then(|m| m.description.clone()),
                 metadata: md.map(|m| m.items.clone()).unwrap_or_default(),
+                offset,
+                scale,
+                unit: md.and_then(|m| m.unit.clone()).filter(|u| !u.is_empty()),
+                color_table: color_table_info(ds.band_color_table(b + 1), nodata, ds.driver),
+                categories: md.map(|m| m.categories.clone()).unwrap_or_default(),
+                rat: md.and_then(|m| m.rat.clone()).filter(|rat| !rat.is_empty()),
             }
         })
         .collect();
@@ -388,14 +452,22 @@ fn lazy_raster_info_at(r: &mut LazyRaster, options: &InfoOptions, path: Option<&
     let bands = (0..r.band_count() / part)
         .map(|b| {
             let md = r.band_metadata().get(b);
+            let (offset, scale) = offset_scale(md);
+            let nodata = r.band_nodata(b * part + 1);
             BandInfo {
                 band: b + 1,
                 data_type: data_type.clone(),
-                nodata: r.band_nodata(b * part + 1),
+                nodata,
                 statistics: None,
                 histogram: None,
                 description: md.and_then(|m| m.description.clone()),
                 metadata: md.map(|m| m.items.clone()).unwrap_or_default(),
+                offset,
+                scale,
+                unit: md.and_then(|m| m.unit.clone()).filter(|u| !u.is_empty()),
+                color_table: color_table_info(r.band_color_table(b + 1), nodata, r.driver()),
+                categories: md.map(|m| m.categories.clone()).unwrap_or_default(),
+                rat: md.and_then(|m| m.rat.clone()).filter(|rat| !rat.is_empty()),
             }
         })
         .collect();
@@ -462,6 +534,9 @@ pub fn info_path(path: &str, options: &InfoOptions) -> crate::Result<Info> {
     if let Some(result) = crate::stac::info(path, options) {
         return result;
     }
+    if let Some(v) = shapefile_vector_info(path) {
+        return Ok(Info::Vector(v));
+    }
     // A feature-service query's server may ignore the ranges the probes below ask for.
     #[cfg(remote)]
     if let Some(result) = crate::dataset::open_remote_vector(path, &Default::default()) {
@@ -471,6 +546,7 @@ pub fn info_path(path: &str, options: &InfoOptions) -> crate::Result<Info> {
         let mut r = r?;
         // Refused as an open refuses it, before statistics decode it (see `crate::declared`).
         crate::declared::check_lazy(&r)?;
+        r.find_sidecar_ovr(path)?;
         return Ok(Info::Raster(Box::new(lazy_raster_info_at(&mut r, options, Some(path))?)));
     }
     #[cfg(feature = "pointcloud")]
@@ -485,7 +561,9 @@ pub fn info_path(path: &str, options: &InfoOptions) -> crate::Result<Info> {
     // Tile archives (local or remote) are read in place: rasters by their headers only.
     let loc = crate::vfs::Location::parse(path);
     #[cfg(feature = "tiles")]
-    if !matches!(loc, crate::vfs::Location::Zip { .. }) && crate::tiles::archive_kind(&loc.file_name()).is_some() {
+    if !matches!(loc, crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. })
+        && crate::tiles::archive_kind(&loc.file_name()).is_some()
+    {
         let archive = crate::tiles::TileArchive::open(path)?;
         if archive.is_vector() {
             return Ok(info(&crate::tiles::archive_dataset(archive, &loc.file_name(), &Default::default())?, options));
@@ -506,9 +584,25 @@ pub fn info_path(path: &str, options: &InfoOptions) -> crate::Result<Info> {
     if let Some(v) = osm_vector_info(path)? {
         return Ok(Info::Vector(v));
     }
+    // A GeoPackage of rasters only, local or at a URL: its first raster table by its header, as a
+    // window read opens it, the others listed.
+    #[cfg(feature = "sqlite")]
+    if let Some(result) = crate::drivers::gpkg::info_lazy(path) {
+        let (mut lazy, subdatasets) = result?;
+        lazy.find_sidecar_ovr(path)?;
+        let mut info = lazy_raster_info_at(&mut lazy, options, Some(path))?;
+        if subdatasets.len() > 1 {
+            info.subdatasets = subdatasets.into_iter().map(|(name, description)| Subdataset { name, description }).collect();
+        }
+        return Ok(Info::Raster(Box::new(info)));
+    }
     #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))]
     let mut summary = match crate::open(path)? {
-        Dataset::Raster(r) => Info::Raster(Box::new(raster_info_at(&r, options, Some(path), None))),
+        Dataset::Raster(r) => {
+            let mut lazy = LazyRaster::from(r);
+            lazy.find_sidecar_ovr(path)?;
+            Info::Raster(Box::new(lazy_raster_info_at(&mut lazy, options, Some(path))?))
+        }
         Dataset::Vector(v) => Info::Vector(vector_info(&v)),
     };
     // A GeoPackage's raster tables: all of them besides vector layers, or besides the first.
@@ -542,7 +636,7 @@ pub fn band_statistics(ds: &RasterDataset, band: usize) -> Option<Statistics> {
 
 /// Statistics accumulated over pixels given in order (Welford's method): adding a band's pixels
 /// whole, or row by row in order, gives the same values.
-struct StatsAcc {
+pub(crate) struct StatsAcc {
     nodata: Option<f64>,
     n: u64,
     min: f64,
@@ -552,25 +646,30 @@ struct StatsAcc {
 }
 
 impl StatsAcc {
-    fn new(nodata: Option<f64>) -> Self {
+    pub(crate) fn new(nodata: Option<f64>) -> Self {
         Self { nodata, n: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, mean: 0.0, m2: 0.0 }
     }
 
-    fn add(&mut self, values: &[f64]) {
+    #[inline]
+    pub(crate) fn push(&mut self, v: f64) {
+        if v.is_nan() || self.nodata.is_some_and(|nd| v == nd) {
+            return;
+        }
+        self.n += 1;
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
+        let d = v - self.mean;
+        self.mean += d / self.n as f64;
+        self.m2 += d * (v - self.mean);
+    }
+
+    pub(crate) fn add(&mut self, values: &[f64]) {
         for &v in values {
-            if v.is_nan() || self.nodata.is_some_and(|nd| v == nd) {
-                continue;
-            }
-            self.n += 1;
-            self.min = self.min.min(v);
-            self.max = self.max.max(v);
-            let d = v - self.mean;
-            self.mean += d / self.n as f64;
-            self.m2 += d * (v - self.mean);
+            self.push(v);
         }
     }
 
-    fn finish(&self) -> Option<Statistics> {
+    pub(crate) fn finish(&self) -> Option<Statistics> {
         (self.n > 0).then(|| Statistics {
             min: self.min,
             max: self.max,
@@ -603,8 +702,8 @@ fn lazy_band_statistics(r: &mut LazyRaster) -> crate::Result<Vec<Option<Statisti
 }
 
 /// GDAL's name for a data type.
-pub fn gdal_type_name(t: wbraster::DataType) -> &'static str {
-    use wbraster::DataType as T;
+pub fn gdal_type_name(t: crate::raster::DataType) -> &'static str {
+    use crate::raster::DataType as T;
     match t {
         T::U8 => "Byte",
         T::I8 => "Int8",
@@ -623,7 +722,7 @@ pub fn gdal_type_name(t: wbraster::DataType) -> &'static str {
 pub fn vector_info(ds: &VectorDataset) -> VectorInfo {
     // LIBKML reports a container's bounds, which take in its nested containers' features too.
     let kml = matches!(ds.driver, crate::formats::VectorDriver::KML | crate::formats::VectorDriver::KMZ);
-    let extent = |l: &wbvector::Layer| match (&l.extent, kml) {
+    let extent = |l: &crate::vector::Layer| match (&l.extent, kml) {
         (Some(b), true) => Some((b.min_x, b.min_y, b.max_x, b.max_y)),
         _ => crate::vector::layer_extent(l),
     };
@@ -632,7 +731,7 @@ pub fn vector_info(ds: &VectorDataset) -> VectorInfo {
 }
 
 /// Summarizes a layer, given its feature count, geometry type name and extent.
-fn layer_info(l: &wbvector::Layer, feature_count: usize, geometry_type: String, extent: Option<(f64, f64, f64, f64)>) -> LayerInfo {
+fn layer_info(l: &crate::vector::Layer, feature_count: usize, geometry_type: String, extent: Option<(f64, f64, f64, f64)>) -> LayerInfo {
     let crs = SpatialRef::from_layer(l);
     LayerInfo {
         name: l.name.clone(),
@@ -647,6 +746,32 @@ fn layer_info(l: &wbvector::Layer, feature_count: usize, geometry_type: String, 
             .map(|f| FieldInfo { name: f.name.clone(), field_type: f.field_type.as_str().to_string() })
             .collect(),
     }
+}
+
+/// Summarizes a shapefile, local or at a URL, from the headers of its files, as GDAL 3.13.3's
+/// `ogrinfo -so` does (see [`crate::drivers::vector::shapefile::Summary`]). `None` for another
+/// path, and for a shapefile that is read whole instead, whatever stopped its summary: the read
+/// reports it.
+fn shapefile_vector_info(path: &str) -> Option<VectorInfo> {
+    use crate::drivers::vector::shapefile;
+    use crate::formats::VectorDriver;
+    let summary = if matches!(crate::vfs::Location::parse(path), crate::vfs::Location::Local(_)) {
+        if VectorDriver::for_extension(path) != Some(VectorDriver::Shapefile) || !std::path::Path::new(path).is_file() {
+            return None;
+        }
+        shapefile::summary(path)
+    } else {
+        // `shapefile_remote::target` judges a URL by its file name (without its query), before
+        // any request.
+        #[cfg(remote)]
+        let summary = crate::drivers::vector::shapefile_remote::summary(path);
+        #[cfg(not(remote))]
+        let summary = Ok(None);
+        summary
+    };
+    let s = summary.ok().flatten()?;
+    let layers = vec![layer_info(&s.layer, s.feature_count, s.geometry_type, s.extent)];
+    Some(VectorInfo { driver: VectorDriver::Shapefile.name().to_string(), layers, subdatasets: Vec::new() })
 }
 
 /// Summarizes the vector layers of a local GeoPackage without reading their attributes. `None`
@@ -722,7 +847,7 @@ fn osm_vector_info(path: &str) -> crate::Result<Option<VectorInfo>> {
         .zip(acc)
         .map(|(l, a)| {
             let types = l.geom_type.into_iter().take(usize::from(a.geometries > 0));
-            layer_info(l, a.count, crate::vector::geometry_type_name_of(l.geom_type, types, a.has_z), a.extent)
+            layer_info(l, a.count, crate::vector::geometry_type_name_of(l.geom_type, types, a.has_z, false), a.extent)
         })
         .collect();
     Ok(Some(VectorInfo { driver: crate::formats::VectorDriver::OSM.name().to_string(), layers, subdatasets: Vec::new() }))
@@ -818,6 +943,12 @@ impl Info {
                     if let Some(d) = &b.description {
                         let _ = writeln!(s, "  Description = {d}");
                     }
+                    if let (Some(offset), Some(scale)) = (b.offset, b.scale) {
+                        let _ = writeln!(s, "  Offset: {offset}, Scale: {scale}");
+                    }
+                    if let Some(unit) = &b.unit {
+                        let _ = writeln!(s, "  Unit Type: {unit}");
+                    }
                     for (k, v) in &b.metadata {
                         let _ = writeln!(s, "  Metadata: {k}={v}");
                     }
@@ -830,6 +961,15 @@ impl Info {
                     }
                     if let Some(h) = &b.histogram {
                         s.push_str(&h.to_text());
+                    }
+                    if let Some(ct) = &b.color_table {
+                        let _ = writeln!(s, "  Color Table ({} with {} entries)", ct.palette, ct.count);
+                    }
+                    if !b.categories.is_empty() {
+                        let _ = writeln!(s, "  Categories: {}", b.categories.join(", "));
+                    }
+                    if let Some(rat) = &b.rat {
+                        let _ = writeln!(s, "  RAT: {} ({} columns, {} rows)", rat.table_type.as_str(), rat.columns.len(), rat.rows.len());
                     }
                 }
             }

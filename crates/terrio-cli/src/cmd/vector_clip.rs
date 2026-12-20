@@ -17,7 +17,8 @@ pub struct Args {
     #[command(flatten)]
     output: VectorOutput,
     /// Clip to xmin,ymin,xmax,ymax in the input CRS, unless --bbox-crs is supplied.
-    #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+    // A fixed 4-tuple, unlike open-ended comma lists, so a second occurrence is an error (Set).
+    #[arg(action = clap::ArgAction::Set, long, value_delimiter = ',', allow_hyphen_values = true)]
     bbox: Option<Vec<f64>>,
     #[arg(long, requires = "bbox")]
     bbox_crs: Option<String>,
@@ -57,10 +58,7 @@ pub fn run(a: Args) -> Result<()> {
         let path = a.like.as_deref().unwrap();
         ClipRegion::from_path(path, &ClipTemplateOptions { layer: a.like_layer, where_clause: a.like_where, sql: a.like_sql })?
     };
-    let input = terrio::ops::vector_filter::open_layers(
-        &a.input.input,
-        &terrio::VectorOpenOptions { layers: a.input.layers, ..Default::default() },
-    )?;
+    let input = a.input.open()?;
     let layers = input.iter().map(|l| terrio::ops::vector_clip::clip(l, &region)).collect::<Result<Vec<_>>>()?;
     a.output.write(layers)
 }

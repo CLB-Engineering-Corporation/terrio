@@ -7,9 +7,9 @@
 
 use super::common::{self, Interleave, Layout, RawRaster};
 use crate::formats::RasterDriver;
+use crate::raster::{CrsInfo, DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use std::path::Path;
-use wbraster::{CrsInfo, DataType, Raster};
 
 /// Opens an Idrisi raster through its `.rst` or `.rdc` file, reading only the `.rdc` header now:
 /// its pixels are read by window.
@@ -35,13 +35,15 @@ pub(crate) fn open(path: &Path) -> Result<RawRaster> {
     }
     let (cols, rows) = (int("columns").ok_or_else(|| bad("columns"))?, int("rows").ok_or_else(|| bad("rows"))?);
     let layout = Layout { cols, rows, bands, data_type, little_endian: true, interleave: Interleave::Bip, offset: 0, bottom_up: false };
-    let (x0, x1, y0, y1) = (
-        num("min. x").unwrap_or(0.0),
-        num("max. x").unwrap_or(cols as f64),
-        num("min. y").unwrap_or(0.0),
-        num("max. y").unwrap_or(rows as f64),
-    );
-    let gt = [x0, (x1 - x0) / cols as f64, 0.0, y1, 0.0, -(y1 - y0) / rows as f64];
+    let bounds = match (num("min. x"), num("max. x"), num("min. y"), num("max. y")) {
+        (Some(x0), Some(x1), Some(y0), Some(y1)) => Some((x0, x1, y0, y1)),
+        _ => None,
+    };
+    let has_gt = bounds.is_some();
+    let gt = match bounds {
+        Some((x0, x1, y0, y1)) => [x0, (x1 - x0) / cols as f64, 0.0, y1, 0.0, -(y1 - y0) / rows as f64],
+        None => common::NO_GEOTRANSFORM,
+    };
     let flag_def = get("flag def'n").unwrap_or_default().to_ascii_lowercase();
     let nodata = (flag_def == "missing data" || flag_def == "background").then(|| num("flag value")).flatten();
     let refsys = get("ref. system").unwrap_or_default();
@@ -54,7 +56,9 @@ pub(crate) fn open(path: &Path) -> Result<RawRaster> {
         })
         .unwrap_or_default();
     let raster = common::raster_header(cols, rows, bands, data_type, gt, crs, nodata)?;
-    let raw = RawRaster::open(RasterDataset::with_driver(raster, RasterDriver::RST, nodata.is_some()), &data, layout, &[&rdc])?;
+    let mut ds = RasterDataset::with_driver(raster, RasterDriver::RST, nodata.is_some());
+    ds.geotransform_present = Some(has_gt);
+    let raw = RawRaster::open(ds, &data, layout, &[&rdc])?;
     // RGB24 is stored blue, green, red by pixel.
     Ok(if bands == 3 { raw.with_stored_bands(vec![2, 1, 0]) } else { raw })
 }
@@ -98,7 +102,13 @@ fn crs_from_ref(name: &str, path: &Path) -> Option<CrsInfo> {
 
 /// Writes an Idrisi raster: `.rst` and `.rdc`. Byte, Int16 and Float32 are stored as they are;
 /// other types become Int16 (Int8) or Float32.
-pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> {
+pub(crate) fn write(
+    r: &Raster,
+    nodata: Option<f64>,
+    path: &Path,
+    band_metadata: &[crate::BandMetadata],
+    color_table: &[[u8; 4]],
+) -> Result<()> {
     let (to, name) = match (r.data_type, r.bands) {
         (DataType::U8, 1) => (DataType::U8, "byte"),
         (DataType::U8, 3) => (DataType::U8, "RGB24"),
@@ -108,7 +118,7 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> 
     };
     let mut r = common::convert(r, to);
     if r.bands == 3
-        && let wbraster::raster::RasterData::U8(v) = &mut r.data
+        && let crate::raster::RasterData::U8(v) = &mut r.data
     {
         let n = r.cols * r.rows;
         let (red, rest) = v.split_at_mut(n);
@@ -153,15 +163,13 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> 
     }
     h.push_str("legend cats : 0\nlineage     : \ncomment     : \n");
     common::write_replacing(path.with_extension("rdc"), h)?;
-    if pam {
-        common::write_pam(&data, &r.crs)?;
-    }
+    common::write_pam_with_bands(&data, pam.then_some(&r.crs), None, r.bands, &r.metadata, band_metadata, color_table)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use wbraster::raster::RasterData;
+    use crate::raster::RasterData;
 
     /// A 4 x 3 RGB24 raster as GDAL's RST driver writes it: blue, green and red by pixel, with
     /// red `10 + i`, green `100 + i` and blue `200 + i` for pixel `i`.
@@ -199,5 +207,38 @@ mod tests {
             let want: Vec<u8> = bands.iter().flat_map(|b| [5u8, 6, 7, 9, 10, 11].map(|i| [10, 100, 200][b - 1] + i)).collect();
             assert_eq!(got, want, "{bands:?}");
         }
+    }
+
+    #[test]
+    fn overwriting_rst_and_ers_without_pam_removes_stale_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let raster = super::common::make_raster(
+            2,
+            2,
+            1,
+            RasterData::U8(vec![0, 1, 2, 3]),
+            [0.0, 1.0, 0.0, 2.0, 0.0, -1.0],
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let stale_pam =
+            "<PAMDataset><PAMRasterBand band=\"1\"><CategoryNames><Category>stale</Category></CategoryNames></PAMRasterBand></PAMDataset>";
+
+        // RST overwrite without CRS or band metadata removes any pre-existing .rst.aux.xml.
+        let rst = dir.path().join("plain.rst");
+        let rst_aux = dir.path().join("plain.rst.aux.xml");
+        std::fs::write(&rst_aux, stale_pam).unwrap();
+        super::write(&raster, None, &rst, &[], &[]).unwrap();
+        assert!(!rst_aux.exists());
+        assert!(crate::open_raster(rst.to_str().unwrap()).unwrap().band_categories(1).is_empty());
+
+        // ERS overwrite without CRS or band metadata removes any pre-existing .ers.aux.xml.
+        let ers = dir.path().join("plain.ers");
+        let ers_aux = dir.path().join("plain.ers.aux.xml");
+        std::fs::write(&ers_aux, stale_pam).unwrap();
+        crate::drivers::ers::write(&raster, None, &ers, &[], &[]).unwrap();
+        assert!(!ers_aux.exists());
+        assert!(crate::open_raster(ers.to_str().unwrap()).unwrap().band_categories(1).is_empty());
     }
 }

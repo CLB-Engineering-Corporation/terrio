@@ -21,7 +21,7 @@ use terrio::ops::polygonize::{PolygonizeOptions, polygonize};
 use terrio::ops::sieve::{SieveOptions, sieve};
 use terrio::raster::RasterData;
 use terrio::{DataType, Raster, RasterConfig, RasterDataset};
-use wbvector::{FieldValue, Geometry, Layer};
+use terrio::{FieldValue, Geometry, Layer};
 
 /// The system allocator, tracking the bytes in use and their peak.
 struct Tracking;

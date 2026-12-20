@@ -1,13 +1,13 @@
 //! The COG writer that writes a few rows at a time: `terrio.rio`'s COG writes stream through it.
 
-use crate::raster::{GcpTuple, parse_band_metadata, parse_gcps, raster_array_data, string_pairs, write_options};
+use crate::raster::{GcpTuple, parse_band_metadata, parse_gcps, promote_band1_color_table, raster_array_data, string_pairs, write_options};
 use crate::{PyResultExt, invalid, with_warnings};
 use numpy::{PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use terrio::crs::SpatialRef;
+use terrio::raster::RasterData;
 use terrio::{DataType, RasterDataset};
-use wbraster::raster::RasterData;
 
 /// A Cloud Optimized GeoTIFF written a few rows at a time, without the whole raster in memory:
 /// each level's rows of tiles are compressed as they are complete (into temporary files), its
@@ -98,7 +98,9 @@ impl PyCogWriter {
         let mut raster = terrio::Raster::new(cfg);
         raster.cols = width;
         raster.rows = height;
-        raster.bands = count * if complex { 2 } else { 1 };
+        raster.bands = count
+            .checked_mul(if complex { 2 } else { 1 })
+            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("band count overflows"))?;
         raster.data = RasterData::new_filled(data_type, 0, 0.0);
         let mut header = RasterDataset::new(raster, nodata.is_some());
         header.complex = complex;
@@ -106,7 +108,7 @@ impl PyCogWriter {
         let mut o = write_options(Some("COG"), compress, None, bigtiff)?;
         o.creation_options = crate::raster::validated_creation_options(options)?;
         o.band_metadata = band_metadata.unwrap_or_default().iter().map(parse_band_metadata).collect::<PyResult<_>>()?;
-        o.color_table = colormap.unwrap_or_default();
+        o.color_table = promote_band1_color_table(&mut o.band_metadata, colormap.unwrap_or_default())?;
         o.gcps = parse_gcps(gcps);
         o.rpc = rpc.unwrap_or_default();
         o.overview_resampling = overview_resampling;
@@ -174,5 +176,10 @@ impl PyCogWriter {
             Some(w) => with_warnings(py, || w.finish()),
             None => Ok(()),
         }
+    }
+
+    /// Closes the file without completing it: one for an object store is removed, and not sent.
+    fn _discard(&mut self) {
+        self.inner = None;
     }
 }

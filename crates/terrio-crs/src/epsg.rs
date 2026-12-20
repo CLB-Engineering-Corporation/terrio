@@ -20,10 +20,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-/// The EPSG table, which WebAssembly modules hold compressed: native builds embed it decompressed
-/// ([`epsg_text`]).
-#[cfg(any(target_family = "wasm", test))]
-static DATA: &[u8] = include_bytes!("../data/epsg.tsv.zst");
 static ESRI_DATA: &[u8] = include_bytes!("../data/esri.tsv.zst");
 /// Transformations between EPSG vertical CRSs (`scripts/gen_vertical_table.py`).
 static VERTICAL_DATA: &[u8] = include_bytes!("../data/epsg_vertical.tsv.zst");
@@ -110,6 +106,8 @@ pub(crate) struct Compound {
     pub horizontal: u32,
     pub vertical: u32,
     pub wkt: String,
+    /// Its area of use (west, south, east, north in degrees), when known.
+    pub area: Option<[f64; 4]>,
 }
 
 /// Transformations without and with grids.
@@ -135,7 +133,13 @@ struct PairLists {
 /// The table: its text and an index of its lines, built once. Entries are parsed on first use.
 struct Table {
     text: Cow<'static, str>,
-    crs: HashMap<u32, Lazy<Option<Entry>>>,
+    /// Whether its transformations are shared with [`canonical_op`] (the EPSG table's).
+    shared: bool,
+    /// Each entry boxed: indexing the table writes a slot per CRS line, not an entry's size.
+    crs: HashMap<u32, Lazy<Option<Box<Entry>>>>,
+    /// The codes and lines of the CRSs, in the table's order: indexes built from every CRS line
+    /// read the text in order rather than in the map's.
+    crs_lines: Vec<(u32, (u32, u32))>,
     ops: HashMap<u32, Lazy<Option<Arc<Op>>>>,
     /// Direct transformations between geographic CRSs, by (source, target) code.
     pairs: HashMap<(u32, u32), Lazy<PairLists>>,
@@ -157,6 +161,8 @@ struct Table {
     /// The transformations PROJ lists for a geographic 3D or geocentric CRS in another direction
     /// than into WGS 84 (3D), where they differ, by code and direction.
     directed: HashMap<(u32, Direction), Lazy<OpLists>>,
+    /// The names PROJ reports for registered concatenations, by `O` row id (`N` rows).
+    reported: HashMap<u32, (usize, usize)>,
 }
 
 /// A direction between a geographic 3D or geocentric CRS and WGS 84 other than into WGS 84 (3D),
@@ -193,34 +199,327 @@ pub(crate) fn decompress(data: &[u8]) -> String {
     zrip::decompress(data).ok().and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default()
 }
 
-/// The EPSG table's text. Native builds embed it decompressed (`build.rs`, 7.7 MB of read-only
-/// data), so that the first lookup of a process indexes it without decompressing it first.
-/// WebAssembly modules keep it compressed and decompress it on first use.
-fn epsg_text() -> Cow<'static, str> {
-    #[cfg(not(target_family = "wasm"))]
-    return Cow::Borrowed(include_str!(concat!(env!("OUT_DIR"), "/epsg.tsv")));
-    #[cfg(target_family = "wasm")]
-    Cow::Owned(decompress(DATA))
+/// The EPSG table in WebAssembly: chunks of about 128 KiB of its text, each a Zstandard frame of
+/// its own (`build.rs`), and an index of the CRSs (`C`), the transformations (`O`, with the `N`
+/// line after them), the deprecated CRSs (`X`) and the compound (`K`) and vertical (`V`) CRSs by key. A lookup of a CRS decompresses the chunk
+/// that holds its line and those that hold the lines of its transformations (a few hundred bytes
+/// for most), and keeps them: it neither decompresses nor indexes the whole table, 7.7 MB, which
+/// the table's other lookups still do (their text is [`text`]).
+#[cfg(any(target_family = "wasm", test))]
+mod chunked {
+    use super::{Compound, Entry, Vertical, lookup};
+    use std::sync::OnceLock;
+
+    static BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/epsg_chunks.bin"));
+
+    fn u32_at(at: usize) -> usize {
+        u32::from_le_bytes([BLOB[at], BLOB[at + 1], BLOB[at + 2], BLOB[at + 3]]) as usize
+    }
+
+    /// The number of chunks, and where the index of `C`, `O`, `X`, `K` and `V` lines starts, ending where
+    /// the frames start.
+    struct Layout {
+        chunks: usize,
+        /// For each kind: the number of lines, and the offsets of their keys and of their chunks.
+        kinds: [(usize, usize, usize); 5],
+        frames: usize,
+        text: Vec<OnceLock<String>>,
+    }
+
+    fn layout() -> &'static Layout {
+        static LAYOUT: OnceLock<Layout> = OnceLock::new();
+        LAYOUT.get_or_init(|| {
+            let chunks = u32_at(0);
+            let mut at = 8 + 4 * (chunks + 1);
+            let mut kinds = [(0, 0, 0); 5];
+            for kind in &mut kinds {
+                let lines = u32_at(at);
+                *kind = (lines, at + 4, at + 4 + 4 * lines);
+                at += 4 + 6 * lines;
+            }
+            Layout { chunks, kinds, frames: at, text: (0..chunks).map(|_| OnceLock::new()).collect() }
+        })
+    }
+
+    /// The text of a chunk, decompressed once.
+    fn chunk(i: usize) -> &'static str {
+        let l = layout();
+        l.text[i].get_or_init(|| {
+            let (a, b) = (l.frames + u32_at(8 + 4 * i), l.frames + u32_at(12 + 4 * i));
+            zrip::decompress(&BLOB[a..b]).ok().and_then(|t| String::from_utf8(t).ok()).unwrap_or_default()
+        })
+    }
+
+    /// The whole table's text, decompressed in one buffer (not through the cache of chunks, which
+    /// would keep a second copy of what it joins).
+    pub(super) fn text() -> String {
+        let l = layout();
+        let mut text = Vec::with_capacity(u32_at(4));
+        for i in 0..l.chunks {
+            let (a, b) = (l.frames + u32_at(8 + 4 * i), l.frames + u32_at(12 + 4 * i));
+            zrip::decompress_into(&BLOB[a..b], &mut text).expect("a chunk decompresses");
+        }
+        String::from_utf8(text).expect("the table is UTF-8")
+    }
+
+    /// The line of a kind (0 `C`, 1 `O`, 2 `X`, 3 `K`, 4 `V`) with a key, after its key, and the line after it
+    /// if that is the `N` line of the same key.
+    pub(super) fn line(kind: usize, key: u32) -> Option<(&'static str, Option<&'static str>)> {
+        let l = layout();
+        let (lines, keys, owners) = l.kinds[kind];
+        let (mut lo, mut hi) = (0, lines);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match u32_at(keys + 4 * mid).cmp(&(key as usize)) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let at = owners + 2 * mid;
+                    let text = chunk(usize::from(u16::from_le_bytes([BLOB[at], BLOB[at + 1]])));
+                    let head = format!("{}\t{key}\t", b"COXKV"[kind] as char);
+                    let start = if text.starts_with(&head) { 0 } else { text.find(&format!("\n{head}"))? + 1 };
+                    let rest = &text[start + head.len()..];
+                    let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
+                    let line = line.trim_end_matches('\r');
+                    let name = next.strip_prefix(&format!("N\t{key}\t")).and_then(|n| n.split('\n').next());
+                    return Some((line, name.map(|n| n.trim_end_matches('\r'))));
+                }
+            }
+        }
+        None
+    }
+
+    /// The chunk that holds a line, and how many lines of a kind there are (tests).
+    #[cfg(test)]
+    pub(super) fn chunk_of(kind: usize, key: u32) -> Option<usize> {
+        let (lines, keys, owners) = layout().kinds[kind];
+        let at = (0..lines).find(|i| u32_at(keys + 4 * i) == key as usize)?;
+        Some(usize::from(u16::from_le_bytes([BLOB[owners + 2 * at], BLOB[owners + 2 * at + 1]])))
+    }
+
+    #[cfg(test)]
+    pub(super) fn lines(kind: usize) -> usize {
+        layout().kinds[kind].0
+    }
+
+    /// The entry of a CRS of the table, read from its chunks; `None` when it is not a CRS of the
+    /// table (a vertical or compound one, for the whole table to find).
+    pub(super) fn entry(code: u32) -> Option<&'static Entry> {
+        lookup::entry(line, code)
+    }
+
+    /// The compound CRS with a code: `None` for a code that is not one.
+    pub(super) fn compound(code: u32) -> Option<&'static Compound> {
+        lookup::compound(line, code)
+    }
+
+    /// The vertical CRS with a code: `None` for a code that is not one.
+    pub(super) fn vertical(code: u32) -> Option<&'static Vertical> {
+        lookup::vertical(line, code)
+    }
+
+    /// The CRSs that replace a deprecated one: `None` for a CRS that is not deprecated.
+    pub(super) fn replacements(code: u32) -> Option<&'static [u32]> {
+        lookup::replacements(line, code)
+    }
 }
 
+/// The lookups that read a CRS's lines without the whole table: the chunks in WebAssembly (and in
+/// tests, which check them against the table), the embedded text's index natively.
+#[cfg(any(target_family = "wasm", test))]
+use chunked as fast;
+#[cfg(not(any(target_family = "wasm", test)))]
+use direct as fast;
+
+/// The lines of a kind (0 `C`, 1 `O`, 2 `X`, 3 `K`, 4 `V`) with a key, after their key, and the line
+/// after it if that is the `N` line of the same key: what [`lookup`] reads the table through.
+type Line = fn(usize, u32) -> Option<(&'static str, Option<&'static str>)>;
+
+/// The lookups of a CRS in the table that read only its lines, with the lines of its
+/// transformations (a few hundred bytes for most), through a [`Line`] of the chunks or of the
+/// embedded text: they neither decompress nor index the whole table. What they parse is kept for
+/// good, by code.
+mod lookup {
+    use super::{Compound, Entry, Line, Vertical, canonical_op, parse_compound, parse_entry, parse_op, parse_vertical};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    fn op(line: Line, id: u32) -> Option<Arc<super::Op>> {
+        canonical_op(id, || {
+            let (line, reported) = line(1, id)?;
+            parse_op(line, reported)
+        })
+    }
+
+    pub(super) fn entry(line: Line, code: u32) -> Option<&'static Entry> {
+        static ENTRIES: Mutex<Option<HashMap<u32, &'static Entry>>> = Mutex::new(None);
+        cached(&ENTRIES, code, |code| {
+            let (text, _) = line(0, code)?;
+            parse_entry(text, |ids| ids.split(',').filter_map(|i| i.parse().ok()).filter_map(|i| op(line, i)).collect())
+        })
+    }
+
+    pub(super) fn compound(line: Line, code: u32) -> Option<&'static Compound> {
+        static COMPOUNDS: Mutex<Option<HashMap<u32, &'static Compound>>> = Mutex::new(None);
+        cached(&COMPOUNDS, code, |code| Some(Box::new(parse_compound(line(3, code)?.0)?)))
+    }
+
+    pub(super) fn vertical(line: Line, code: u32) -> Option<&'static Vertical> {
+        static VERTICALS: Mutex<Option<HashMap<u32, &'static Vertical>>> = Mutex::new(None);
+        cached(&VERTICALS, code, |code| Some(Box::new(parse_vertical(line(4, code)?.0)?)))
+    }
+
+    /// A parsed line kept for good, by code.
+    fn cached<T: 'static>(
+        cache: &Mutex<Option<HashMap<u32, &'static T>>>,
+        code: u32,
+        parse: impl FnOnce(u32) -> Option<Box<T>>,
+    ) -> Option<&'static T> {
+        if let Some(found) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&code)) {
+            return Some(found);
+        }
+        let parsed = parse(code)?;
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        Some(*cache.get_or_insert_with(HashMap::new).entry(code).or_insert_with(|| Box::leak(parsed)))
+    }
+
+    pub(super) fn replacements(line: Line, code: u32) -> Option<&'static [u32]> {
+        static REPLACEMENTS: Mutex<Option<HashMap<u32, &'static [u32]>>> = Mutex::new(None);
+        let mut cache = REPLACEMENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = cache.get_or_insert_with(HashMap::new);
+        if let Some(r) = cache.get(&code) {
+            return Some(r);
+        }
+        let (text, _) = line(2, code)?;
+        let codes: Vec<u32> = text.split(',').filter_map(|c| c.parse().ok()).collect();
+        Some(*cache.entry(code).or_insert_with(|| Box::leak(codes.into_boxed_slice())))
+    }
+}
+
+/// The EPSG table in native builds: the lines a lookup of a CRS needs are found by an index of the
+/// embedded text (`build.rs`), so that the first lookup of a process reads a few lines, not the
+/// 7.7 MB the whole table's index scans (about 2.5 ms). Entries and transformations are the whole
+/// table's, `Arc` for `Arc` ([`canonical_op`]).
+#[cfg(not(target_family = "wasm"))]
+mod direct {
+    use super::{Compound, Entry, Vertical, lookup};
+
+    static INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/epsg_index.bin"));
+
+    fn u32_at(at: usize) -> usize {
+        u32::from_le_bytes([INDEX[at], INDEX[at + 1], INDEX[at + 2], INDEX[at + 3]]) as usize
+    }
+
+    /// The number of lines of a kind (0 `C`, 1 `O`, 2 `X`, 3 `K`, 4 `V`), and where their keys and
+    /// offsets start in the index.
+    fn kind(kind: usize) -> (usize, usize, usize) {
+        let mut at = 0;
+        for _ in 0..kind {
+            at += 4 + 8 * u32_at(at);
+        }
+        let lines = u32_at(at);
+        (lines, at + 4, at + 4 + 4 * lines)
+    }
+
+    /// Whether a datum has an EPSG geographic 2D CRS of its own (see `geographic_on`).
+    pub(super) fn has_geographic_on(datum: u32) -> bool {
+        let at = (0..5).fold(0, |at, _| at + 4 + 8 * u32_at(at));
+        let lines = u32_at(at);
+        let (mut lo, mut hi) = (0, lines);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match u32_at(at + 4 + 4 * mid).cmp(&(datum as usize)) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+
+    /// The line of a kind with a key, after its key, and the line after it if that is the `N` line
+    /// of the same key.
+    pub(super) fn line(kind_of: usize, key: u32) -> Option<(&'static str, Option<&'static str>)> {
+        let (lines, keys, offsets) = kind(kind_of);
+        let (mut lo, mut hi) = (0, lines);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match u32_at(keys + 4 * mid).cmp(&(key as usize)) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let rest = &super::EMBEDDED_TEXT[u32_at(offsets + 4 * mid)..];
+                    let head = format!("{}\t{key}\t", b"COXKV"[kind_of] as char);
+                    let rest = rest.strip_prefix(&head)?;
+                    let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
+                    let name = next.strip_prefix(&format!("N\t{key}\t")).and_then(|n| n.split('\n').next());
+                    return Some((line.trim_end_matches('\r'), name.map(|n| n.trim_end_matches('\r'))));
+                }
+            }
+        }
+        None
+    }
+
+    /// The number of lines of a kind (tests).
+    #[cfg(test)]
+    pub(super) fn lines(kind_of: usize) -> usize {
+        kind(kind_of).0
+    }
+
+    pub(super) fn entry(code: u32) -> Option<&'static Entry> {
+        lookup::entry(line, code)
+    }
+
+    pub(super) fn compound(code: u32) -> Option<&'static Compound> {
+        lookup::compound(line, code)
+    }
+
+    pub(super) fn vertical(code: u32) -> Option<&'static Vertical> {
+        lookup::vertical(line, code)
+    }
+
+    pub(super) fn replacements(code: u32) -> Option<&'static [u32]> {
+        lookup::replacements(line, code)
+    }
+}
+
+/// The embedded EPSG table, once in the binary for both [`epsg_text`] and [`direct`].
+#[cfg(not(target_family = "wasm"))]
+static EMBEDDED_TEXT: &str = include_str!(concat!(env!("OUT_DIR"), "/epsg.tsv"));
+
+/// The EPSG table's text. Native builds embed it decompressed (`build.rs`, 7.7 MB of read-only
+/// data), so that the first lookup of a process indexes it without decompressing it first.
+/// WebAssembly modules hold it in chunks ([`chunked`]) and join them when something needs the
+/// whole table.
+fn epsg_text() -> Cow<'static, str> {
+    #[cfg(not(target_family = "wasm"))]
+    return Cow::Borrowed(EMBEDDED_TEXT);
+    #[cfg(target_family = "wasm")]
+    Cow::Owned(chunked::text())
+}
+
+/// The EPSG table, once something has needed all of it.
+static TABLE: OnceLock<Table> = OnceLock::new();
+
 fn table() -> &'static Table {
-    static TABLE: OnceLock<Table> = OnceLock::new();
-    TABLE.get_or_init(|| load(epsg_text()))
+    // Where lookups without the table parse transformations too, the table shares them (`canonical_op`).
+    TABLE.get_or_init(|| load(epsg_text(), true))
 }
 
 fn vertical_table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
-    TABLE.get_or_init(|| load(decompress(VERTICAL_DATA).into()))
+    TABLE.get_or_init(|| load(decompress(VERTICAL_DATA).into(), false))
 }
 
 fn esri_table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
-    TABLE.get_or_init(|| load(decompress(ESRI_DATA).into()))
+    TABLE.get_or_init(|| load(decompress(ESRI_DATA).into(), false))
 }
 
-/// Indexes the lines of a table's text.
-fn load(text: Cow<'static, str>) -> Table {
-    let (mut crs, mut ops, mut pairs) = (HashMap::new(), HashMap::new(), HashMap::new());
+/// Indexes the lines of a table's text. `shared`: the transformations it parses are those the
+/// chunks parse ([`canonical_op`]), by id.
+fn load(text: Cow<'static, str>, shared: bool) -> Table {
+    let (mut crs, mut crs_lines, mut ops, mut pairs) = (HashMap::new(), Vec::new(), HashMap::new(), HashMap::new());
     let (mut verticals, mut compounds, mut geoids) = (HashMap::new(), HashMap::new(), HashMap::<u32, Vec<_>>::new());
     let mut vertical_ops = HashMap::new();
     let mut alternatives = HashMap::<String, Vec<String>>::new();
@@ -228,6 +527,7 @@ fn load(text: Cow<'static, str>) -> Table {
     let (mut geodetic, mut registered) = (Vec::new(), Vec::new());
     let mut replacements = HashMap::new();
     let mut directed = HashMap::new();
+    let mut reported = HashMap::new();
     let mut pos = 0;
     for line in text.split_inclusive('\n') {
         let start = pos;
@@ -250,6 +550,7 @@ fn load(text: Cow<'static, str>) -> Table {
             "C" => {
                 if let Ok(code) = key.parse::<u32>() {
                     crs.insert(code, Lazy::new(rest, end));
+                    crs_lines.push((code, (rest as u32, end as u32)));
                 }
             }
             "P" => {
@@ -301,6 +602,11 @@ fn load(text: Cow<'static, str>) -> Table {
                     directed.insert((code, direction), Lazy::new(after_second(), end));
                 }
             }
+            "N" => {
+                if let Ok(id) = key.parse::<u32>() {
+                    reported.insert(id, (rest, end));
+                }
+            }
             "E" => geodetic.push((start + 2, end)),
             "R" => registered.push((start + 2, end)),
             _ => {}
@@ -308,7 +614,9 @@ fn load(text: Cow<'static, str>) -> Table {
     }
     Table {
         text,
+        shared,
         crs,
+        crs_lines,
         ops,
         pairs,
         verticals,
@@ -321,46 +629,82 @@ fn load(text: Cow<'static, str>) -> Table {
         registered,
         replacements,
         directed,
+        reported,
     }
 }
 
+/// The transformation of an `O` line (after its key): `bounds`, `accuracy`, `flags`, `steps`,
+/// `name`, `chain accuracy`, `chain bounds`; `reported` is the name PROJ reports for it, from its
+/// `N` line.
+fn parse_op(line: &str, reported: Option<&str>) -> Option<Arc<Op>> {
+    let mut f = line.split('\t');
+    let (Some(bounds), Some(accuracy), Some(flags)) = (f.next(), f.next(), f.next()) else { return None };
+    let b: Vec<f64> = bounds.split(',').filter_map(|v| v.parse().ok()).collect();
+    let (true, Some(steps)) = (b.len() == 4, parse_steps(f.next().unwrap_or(""))) else { return None };
+    let name = f.next().unwrap_or("").to_string();
+    let accuracy = accuracy.parse().unwrap_or(-1.0);
+    let bounds = [b[0], b[1], b[2], b[3]];
+    Some(Arc::new(Op {
+        bounds,
+        accuracy,
+        chain_accuracy: f.next().and_then(|a| a.parse().ok()).unwrap_or(accuracy),
+        chain_bounds: f
+            .next()
+            .map(|v| v.split(',').filter_map(|v| v.parse().ok()).collect::<Vec<f64>>())
+            .and_then(|v| <[f64; 4]>::try_from(v).ok())
+            .unwrap_or(bounds),
+        offshore: flags.contains('o'),
+        unknown_area: flags.contains('u'),
+        ballpark: flags.contains('b'),
+        framed: false,
+        concatenated: flags.contains('c'),
+        between_3d: flags.contains('h'),
+        geocentric: flags.contains('g'),
+        priority: flags.contains('p'),
+        keeps_height: flags.contains('z'),
+        keeps_wgs84_leg_height: false,
+        keeps_height_3d: flags.contains('k'),
+        reported: reported.map(Arc::from),
+        steps,
+        name,
+    }))
+}
+
+/// The CRS of a `C` line (after its key), its transformations resolved from their ids.
+fn parse_entry(line: &str, resolve: impl Fn(&str) -> Vec<Arc<Op>>) -> Option<Box<Entry>> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    let [name, datum, geog, op_ids, grid_ids, flags, area, proj, wkt] = fields[..] else { return None };
+    let area: Vec<f64> = area.split(',').filter_map(|v| v.parse().ok()).collect();
+    Some(Box::new(Entry {
+        name: name.to_string(),
+        datum: datum.parse().unwrap_or(0),
+        geog: geog.parse().unwrap_or(0),
+        ops: resolve(op_ids),
+        grid_ops: resolve(grid_ids),
+        dynamic: flags.contains('d'),
+        three_d: flags.contains('3'),
+        area: (area.len() == 4).then(|| [area[0], area[1], area[2], area[3]]),
+        proj: proj.to_string(),
+        wkt: wkt.to_string(),
+    }))
+}
+
+/// The EPSG table's transformation with an id, parsed once: by the chunks or by the whole table,
+/// whichever needs it first, so that a CRS read from either lists the same `Arc`s.
+fn canonical_op(id: u32, parse: impl FnOnce() -> Option<Arc<Op>>) -> Option<Arc<Op>> {
+    static OPS: std::sync::Mutex<Option<HashMap<u32, Option<Arc<Op>>>>> = std::sync::Mutex::new(None);
+    let mut ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    ops.get_or_insert_with(HashMap::new).entry(id).or_insert_with(parse).clone()
+}
+
 impl Table {
-    /// The transformation with an id, parsed from its line (`bounds`, `accuracy`, `flags`,
-    /// `steps`, `name`, `chain accuracy`, `chain bounds`).
+    /// The transformation with an id, parsed from its line (see [`parse_op`]).
     fn op(&self, id: u32) -> Option<Arc<Op>> {
         self.ops
             .get(&id)?
             .get(&self.text, |line| {
-                let mut f = line.split('\t');
-                let (Some(bounds), Some(accuracy), Some(flags)) = (f.next(), f.next(), f.next()) else { return None };
-                let b: Vec<f64> = bounds.split(',').filter_map(|v| v.parse().ok()).collect();
-                let (true, Some(steps)) = (b.len() == 4, parse_steps(f.next().unwrap_or(""))) else { return None };
-                let name = f.next().unwrap_or("").to_string();
-                let accuracy = accuracy.parse().unwrap_or(-1.0);
-                let bounds = [b[0], b[1], b[2], b[3]];
-                Some(Arc::new(Op {
-                    bounds,
-                    accuracy,
-                    chain_accuracy: f.next().and_then(|a| a.parse().ok()).unwrap_or(accuracy),
-                    chain_bounds: f
-                        .next()
-                        .map(|v| v.split(',').filter_map(|v| v.parse().ok()).collect::<Vec<f64>>())
-                        .and_then(|v| <[f64; 4]>::try_from(v).ok())
-                        .unwrap_or(bounds),
-                    offshore: flags.contains('o'),
-                    unknown_area: flags.contains('u'),
-                    ballpark: flags.contains('b'),
-                    framed: false,
-                    concatenated: flags.contains('c'),
-                    between_3d: flags.contains('h'),
-                    geocentric: flags.contains('g'),
-                    priority: flags.contains('p'),
-                    keeps_height: flags.contains('z'),
-                    keeps_wgs84_leg_height: false,
-                    keeps_height_3d: flags.contains('k'),
-                    steps,
-                    name,
-                }))
+                let reported = || self.reported.get(&id).map(|&(start, end)| &self.text[start..end]);
+                if self.shared { canonical_op(id, || parse_op(line, reported())) } else { parse_op(line, reported()) }
             })
             .clone()
     }
@@ -390,26 +734,7 @@ impl Table {
     }
 
     fn entry(&self, code: u32) -> Option<&Entry> {
-        self.crs
-            .get(&code)?
-            .get(&self.text, |line| {
-                let fields: Vec<&str> = line.split('\t').collect();
-                let [name, datum, geog, op_ids, grid_ids, flags, area, proj, wkt] = fields[..] else { return None };
-                let area: Vec<f64> = area.split(',').filter_map(|v| v.parse().ok()).collect();
-                Some(Entry {
-                    name: name.to_string(),
-                    datum: datum.parse().unwrap_or(0),
-                    geog: geog.parse().unwrap_or(0),
-                    ops: self.resolve(op_ids),
-                    grid_ops: self.resolve(grid_ids),
-                    dynamic: flags.contains('d'),
-                    three_d: flags.contains('3'),
-                    area: (area.len() == 4).then(|| [area[0], area[1], area[2], area[3]]),
-                    proj: proj.to_string(),
-                    wkt: wkt.to_string(),
-                })
-            })
-            .as_ref()
+        self.crs.get(&code)?.get(&self.text, |line| parse_entry(line, |ids| self.resolve(ids))).as_deref()
     }
 
     fn lists(&self, ids: &str) -> OpLists {
@@ -424,6 +749,62 @@ impl Table {
             PairLists { lists: (next(), next()) }
         }))
     }
+}
+
+/// An EPSG ellipsoid's semi-major axis in metres and inverse flattening (0 for a sphere), by its
+/// code, as the registry's WKT 1 gives it, for GeoKeys giving the code without the values
+/// (libgeotiff's `GTIFGetEllipsoidInfo`, #1012 item 34). Also EPSG:7047, the deprecated GRS 1980
+/// authalic sphere no CRS is on (6370997 m, PROJ's `+ellps=sphere`, as GDAL 3.12 reads it).
+pub(crate) fn ellipsoid(code: u32) -> Option<(f64, f64)> {
+    if code == 7047 {
+        return Some((6_370_997.0, 0.0));
+    }
+    static ELLIPSOIDS: OnceLock<HashMap<u32, (f64, f64)>> = OnceLock::new();
+    ELLIPSOIDS.get_or_init(|| nodes("SPHEROID[").filter_map(|n| Some((n.epsg()?, (n.num(1)?, n.num(2)?)))).collect()).get(&code).copied()
+}
+
+/// An EPSG prime meridian's longitude in degrees, by its code, as the registry's WKT 1 gives it
+/// (Paris, EPSG:8903, 2.33722917), for GeoKeys giving the code without the longitude (#1012
+/// item 34).
+pub(crate) fn prime_meridian(code: u32) -> Option<f64> {
+    static MERIDIANS: OnceLock<HashMap<u32, f64>> = OnceLock::new();
+    MERIDIANS.get_or_init(|| nodes("PRIMEM[").filter_map(|n| Some((n.epsg()?, n.num(1)?))).collect()).get(&code).copied()
+}
+
+/// The WKT 1 nodes of a keyword in the registry's CRSs.
+fn nodes(keyword: &'static str) -> impl Iterator<Item = crate::wkt1::Node> {
+    let text = &table().text;
+    text.match_indices(keyword).filter_map(move |(i, _)| {
+        let mut depth = 0;
+        let end = text[i..].char_indices().find(|&(_, c)| {
+            depth += match c {
+                '[' => 1,
+                ']' => -1,
+                _ => 0,
+            };
+            c == ']' && depth == 0
+        })?;
+        crate::wkt1::parse(&text[i..=i + end.0])
+    })
+}
+
+/// An EPSG geodetic or vertical datum's anchor epoch, as PROJ 9.9.0's database gives it
+/// (`scripts/gen_datum_anchor_epochs.py`), which PROJ writes in PROJJSON (#1012 item 65).
+pub(crate) fn anchor_epoch(datum: u32) -> Option<f64> {
+    static EPOCHS: OnceLock<HashMap<u32, f64>> = OnceLock::new();
+    EPOCHS
+        .get_or_init(|| {
+            include_str!("../data/datum_anchor_epochs.tsv")
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .filter_map(|l| {
+                    let (code, epoch) = l.split_once('\t')?;
+                    Some((code.parse().ok()?, epoch.parse().ok()?))
+                })
+                .collect()
+        })
+        .get(&datum)
+        .copied()
 }
 
 /// The transformations PROJ lists for an EPSG geographic 3D or geocentric CRS in a direction
@@ -454,8 +835,18 @@ pub(crate) fn prefetch() {
     });
 }
 
+/// Whether the whole table has been indexed: a lookup of a CRS does not need it (tests).
+pub(crate) fn table_loaded() -> bool {
+    TABLE.get().is_some()
+}
+
 /// The table's entry for an EPSG code.
 pub(crate) fn get(code: u32) -> Option<&'static Entry> {
+    if TABLE.get().is_none()
+        && let Some(entry) = fast::entry(code)
+    {
+        return Some(entry);
+    }
     table().entry(code).or_else(|| variant_c(code))
 }
 
@@ -520,9 +911,9 @@ pub(crate) fn esri(code: u32) -> Option<&'static Entry> {
 /// An index of a table's CRSs by name, as `key` gives it.
 fn name_index(t: &Table, key: impl Fn(&str) -> String) -> HashMap<String, Vec<u32>> {
     let mut names = HashMap::<String, Vec<u32>>::new();
-    for (code, l) in &t.crs {
-        if let Some(n) = t.text[l.line.0 as usize..l.line.1 as usize].split('\t').next() {
-            names.entry(key(n)).or_default().push(*code);
+    for &(code, (start, end)) in &t.crs_lines {
+        if let Some(n) = t.text[start as usize..end as usize].split('\t').next() {
+            names.entry(key(n)).or_default().push(code);
         }
     }
     names.values_mut().for_each(|c| c.sort_unstable());
@@ -715,6 +1106,18 @@ fn kind_of(projected: bool, three_d: bool) -> u8 {
 /// EPSG codes by kind and name, with whether each is current.
 type NameIndex = HashMap<(u8, String), Vec<(u32, bool)>>;
 
+/// The fields of a CRS line before its WKT: its name, datum, geographic CRS, transformation and
+/// grid transformation ids, flags, area of use and PROJ string. `None` for a line without its
+/// WKT field, which has no entry either.
+fn crs_fields(t: &'static Table, (start, end): (u32, u32)) -> Option<[&'static str; 8]> {
+    let mut f = t.text[start as usize..end as usize].splitn(9, '\t');
+    let mut fields = [""; 8];
+    for field in &mut fields {
+        *field = f.next()?;
+    }
+    f.next().map(|_| fields)
+}
+
 /// The EPSG geographic and projected CRSs of the table by kind ([`kind_of`]) and official name,
 /// its ASCII letters in lowercase, with whether each is current.
 fn officially_named() -> &'static NameIndex {
@@ -722,9 +1125,8 @@ fn officially_named() -> &'static NameIndex {
     INDEX.get_or_init(|| {
         let t = table();
         let mut index = NameIndex::new();
-        for (code, l) in &t.crs {
-            let f: Vec<&str> = t.text[l.line.0 as usize..l.line.1 as usize].splitn(9, '\t').collect();
-            let [name, _, _, _, _, flags, _, proj, _] = f[..] else { continue };
+        for &(code, line) in &t.crs_lines {
+            let Some([name, _, _, _, _, flags, _, proj]) = crs_fields(t, line) else { continue };
             let kind = if proj.starts_with("+proj=longlat") {
                 kind_of(false, flags.contains('3'))
             } else if proj.starts_with("+proj=geocent") {
@@ -733,7 +1135,7 @@ fn officially_named() -> &'static NameIndex {
                 b'p'
             };
             let current = !flags.contains('x');
-            index.entry((kind, name.to_ascii_lowercase())).or_default().push((*code, current));
+            index.entry((kind, name.to_ascii_lowercase())).or_default().push((code, current));
         }
         index
     })
@@ -741,12 +1143,18 @@ fn officially_named() -> &'static NameIndex {
 
 /// Whether an EPSG CRS (geographic, geocentric, projected, vertical or compound) is deprecated.
 pub(crate) fn is_deprecated(code: u32) -> bool {
+    if TABLE.get().is_none() {
+        return fast::replacements(code).is_some();
+    }
     table().replacements.contains_key(&code)
 }
 
 /// The EPSG CRSs that replace a deprecated one, those PROJ lists, in order of code (none for a
 /// current CRS, or a deprecated one without replacement).
 pub(crate) fn replacements(code: u32) -> &'static [u32] {
+    if TABLE.get().is_none() {
+        return fast::replacements(code).unwrap_or(&[]);
+    }
     table().replacements.get(&code).map_or(&[], Vec::as_slice)
 }
 
@@ -775,21 +1183,30 @@ pub(crate) fn geographic_on(datum: u32) -> &'static [u32] {
     let index = INDEX.get_or_init(|| {
         let t = table();
         let mut index = HashMap::<u32, Vec<u32>>::new();
-        for (code, l) in &t.crs {
-            let f: Vec<&str> = t.text[l.line.0 as usize..l.line.1 as usize].splitn(9, '\t').collect();
-            let [_, datum_field, geog, _, _, flags, _, proj, ..] = f[..] else { continue };
-            if geog.parse() == Ok(*code)
+        for &(code, line) in &t.crs_lines {
+            let Some([_, datum_field, geog, _, _, flags, _, proj]) = crs_fields(t, line) else { continue };
+            if geog.parse() == Ok(code)
                 && !flags.contains('3')
                 && proj.starts_with("+proj=longlat")
                 && let Ok(d) = datum_field.parse::<u32>()
             {
-                index.entry(d).or_default().push(*code);
+                index.entry(d).or_default().push(code);
             }
         }
         index.values_mut().for_each(|c| c.sort_unstable_by_key(|c| (is_deprecated(*c), *c)));
         index
     });
     index.get(&datum).map_or(&[], Vec::as_slice)
+}
+
+/// Whether an EPSG geographic 2D CRS is on a datum: `!geographic_on(datum).is_empty()`, without
+/// indexing the whole table natively when it is not loaded yet.
+pub(crate) fn has_geographic_on(datum: u32) -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    if TABLE.get().is_none() {
+        return direct::has_geographic_on(datum);
+    }
+    !geographic_on(datum).is_empty()
 }
 
 /// The EPSG projected CRSs on a geographic CRS, current ones first, each in order of code, with
@@ -799,15 +1216,14 @@ pub(crate) fn projected_on(geog: u32) -> &'static [(u32, &'static str)] {
     let index = INDEX.get_or_init(|| {
         let t = table();
         let mut index = HashMap::<u32, Vec<(u32, &'static str)>>::new();
-        for (code, l) in &t.crs {
-            let f: Vec<&'static str> = t.text[l.line.0 as usize..l.line.1 as usize].splitn(9, '\t').collect();
-            let [_, _, geog, _, _, flags, _, proj, _] = f[..] else { continue };
+        for &(code, line) in &t.crs_lines {
+            let Some([_, _, geog, _, _, flags, _, proj]) = crs_fields(t, line) else { continue };
             let method = proj.split_whitespace().next().unwrap_or_default();
             if !flags.contains('3')
                 && method != "+proj=longlat"
                 && let Ok(g) = geog.parse::<u32>()
             {
-                index.entry(g).or_default().push((*code, method));
+                index.entry(g).or_default().push((code, method));
             }
         }
         index.values_mut().for_each(|c| c.sort_unstable_by_key(|(c, _)| (is_deprecated(*c), *c)));
@@ -943,34 +1359,46 @@ pub(crate) fn pair_all(from: u32, to: u32) -> Option<(Vec<Arc<Op>>, bool)> {
 
 /// An EPSG vertical CRS.
 pub(crate) fn vertical(code: u32) -> Option<&'static Vertical> {
+    if TABLE.get().is_none() {
+        return fast::vertical(code);
+    }
     let t = table();
-    t.verticals
-        .get(&code)?
-        .get(&t.text, |line| {
-            let f: Vec<&str> = line.split('\t').collect();
-            let [name, datum, unit, direction, wkt] = f[..] else { return None };
-            Some(Vertical {
-                name: name.to_string(),
-                datum: datum.parse().unwrap_or(0),
-                to_meter: unit.parse().unwrap_or(1.0),
-                down: direction == "down",
-                wkt: wkt.to_string(),
-            })
-        })
-        .as_ref()
+    t.verticals.get(&code)?.get(&t.text, parse_vertical).as_ref()
+}
+
+/// The vertical CRS of a `V` line (after its key).
+fn parse_vertical(line: &str) -> Option<Vertical> {
+    let f: Vec<&str> = line.split('\t').collect();
+    let [name, datum, unit, direction, wkt] = f[..] else { return None };
+    Some(Vertical {
+        name: name.to_string(),
+        datum: datum.parse().unwrap_or(0),
+        to_meter: unit.parse().unwrap_or(1.0),
+        down: direction == "down",
+        wkt: wkt.to_string(),
+    })
 }
 
 /// An EPSG compound CRS.
 pub(crate) fn compound(code: u32) -> Option<&'static Compound> {
+    if TABLE.get().is_none() {
+        return fast::compound(code);
+    }
     let t = table();
-    t.compounds
-        .get(&code)?
-        .get(&t.text, |line| {
-            let f: Vec<&str> = line.split('\t').collect();
-            let [name, h, v, wkt] = f[..] else { return None };
-            Some(Compound { name: name.to_string(), horizontal: h.parse().ok()?, vertical: v.parse().ok()?, wkt: wkt.to_string() })
-        })
-        .as_ref()
+    t.compounds.get(&code)?.get(&t.text, parse_compound).as_ref()
+}
+
+/// The compound CRS of a `K` line (after its key).
+fn parse_compound(line: &str) -> Option<Compound> {
+    let f: Vec<&str> = line.split('\t').collect();
+    let (name, h, v, wkt, area) = match f[..] {
+        [name, h, v, wkt] => (name, h, v, wkt, ""),
+        [name, h, v, wkt, area] => (name, h, v, wkt, area),
+        _ => return None,
+    };
+    let area: Vec<f64> = area.split(',').filter_map(|x| x.parse().ok()).collect();
+    let area = <[f64; 4]>::try_from(area).ok();
+    Some(Compound { name: name.to_string(), horizontal: h.parse().ok()?, vertical: v.parse().ok()?, wkt: wkt.to_string(), area })
 }
 
 /// The EPSG compound CRS of a horizontal and a vertical EPSG CRS: the only one of the table, or
@@ -1092,6 +1520,27 @@ pub(crate) fn grid_alternatives(name: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Indexing the table writes each CRS line's position and an empty slot, a pointer and its
+    /// once-state: a slot holding an [`Entry`] itself would take the size of one for every CRS line.
+    #[test]
+    fn crs_index_slots_do_not_hold_parsed_entries() {
+        fn slot_size<V>(_: &HashMap<u32, V>) -> usize {
+            std::mem::size_of::<V>()
+        }
+        assert!(slot_size(&table().crs) <= std::mem::size_of::<(u32, u32)>() + 2 * std::mem::size_of::<usize>());
+    }
+
+    /// The indexes built by scanning the CRS lines in the table's order see each CRS of the map
+    /// once, at its line.
+    #[test]
+    fn crs_lines_are_the_indexed_lines_in_table_order() {
+        for t in [table(), esri_table()] {
+            assert_eq!(t.crs_lines.len(), t.crs.len());
+            assert!(t.crs_lines.iter().all(|(code, line)| t.crs[code].line == *line));
+            assert!(t.crs_lines.windows(2).all(|w| w[0].1.0 < w[1].1.0));
+        }
+    }
+
     #[test]
     fn geocentric_registry_entries_are_usable() {
         let codes: Vec<u32> = table()
@@ -1157,7 +1606,146 @@ mod tests {
     fn embedded_table_is_the_compressed_table() {
         let text = epsg_text();
         assert!(text.len() > 1_000_000);
-        assert!(text == decompress(DATA));
+        assert!(text == chunked::text());
+    }
+
+    fn compound_in(t: &Table, code: u32) -> Option<Compound> {
+        let lazy = t.compounds.get(&code)?;
+        parse_compound(&t.text[lazy.line.0 as usize..lazy.line.1 as usize])
+    }
+
+    fn vertical_in(t: &Table, code: u32) -> Option<Vertical> {
+        let lazy = t.verticals.get(&code)?;
+        parse_vertical(&t.text[lazy.line.0 as usize..lazy.line.1 as usize])
+    }
+
+    /// The same entries (with the same transformations, `Arc` for `Arc`) and the same deprecated
+    /// CRSs as the table's, from lookups that read a CRS's lines, not the whole table.
+    fn lookups_give_the_tables_entries(
+        lines: fn(usize) -> usize,
+        entry: fn(u32) -> Option<&'static Entry>,
+        compound: fn(u32) -> Option<&'static Compound>,
+        vertical: fn(u32) -> Option<&'static Vertical>,
+        replacements: fn(u32) -> Option<&'static [u32]>,
+    ) {
+        let t = table();
+        assert_eq!(lines(0), t.crs.len());
+        assert_eq!(lines(2), t.replacements.len());
+        let mut codes: Vec<u32> = t.crs.keys().copied().collect();
+        codes.sort_unstable();
+        for code in codes {
+            let (from_lines, from_table) = (entry(code), t.entry(code));
+            assert_eq!(format!("{from_lines:?}"), format!("{from_table:?}"), "EPSG:{code}");
+            if let (Some(a), Some(b)) = (from_lines, from_table) {
+                assert!(a.ops.iter().zip(&b.ops).chain(a.grid_ops.iter().zip(&b.grid_ops)).all(|(a, b)| Arc::ptr_eq(a, b)), "EPSG:{code}");
+            }
+        }
+        assert!(entry(5773).is_none(), "a vertical CRS is not a CRS of the table's `C` lines");
+        assert_eq!(lines(3), t.compounds.len());
+        assert_eq!(lines(4), t.verticals.len());
+        for code in t.compounds.keys() {
+            assert_eq!(format!("{:?}", compound(*code)), format!("{:?}", compound_in(t, *code)), "EPSG:{code}");
+        }
+        for code in t.verticals.keys() {
+            assert_eq!(format!("{:?}", vertical(*code)), format!("{:?}", vertical_in(t, *code)), "EPSG:{code}");
+        }
+        assert!(compound(32633).is_none() && vertical(32633).is_none());
+        for (code, replaced_by) in &t.replacements {
+            assert_eq!(replacements(*code), Some(replaced_by.as_slice()), "EPSG:{code}");
+        }
+        assert_eq!(replacements(32633), None);
+    }
+
+    /// A lookup in WebAssembly reads the CRS from chunks, not from the whole table.
+    #[test]
+    fn chunks_give_the_tables_entries() {
+        lookups_give_the_tables_entries(chunked::lines, chunked::entry, chunked::compound, chunked::vertical, chunked::replacements);
+    }
+
+    /// Every line a [`Line`] gives is what the table holds, read without the caches of [`lookup`]
+    /// (which the other tests fill, hiding a wrong line): the transformations, CRSs, compound and
+    /// vertical CRSs and deprecations parsed from the lines equal those of the table's index.
+    fn lines_are_the_tables(line: Line) {
+        let t = table();
+        let op = |id: u32| {
+            let (text, reported) = line(1, id)?;
+            parse_op(text, reported)
+        };
+        let mut ids: Vec<u32> = t.ops.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            assert_eq!(format!("{:?}", op(id)), format!("{:?}", t.op(id)), "operation {id}");
+        }
+        for (&code, lazy) in &t.crs {
+            let text = line(0, code).map(|(text, _)| text);
+            assert_eq!(text, Some(&t.text[lazy.line.0 as usize..lazy.line.1 as usize]), "EPSG:{code}");
+            let parsed =
+                text.and_then(|text| parse_entry(text, |ids| ids.split(',').filter_map(|i| i.parse().ok()).filter_map(op).collect()));
+            assert_eq!(format!("{parsed:?}"), format!("{:?}", t.entry(code)), "EPSG:{code}");
+        }
+        for (&code, lazy) in &t.compounds {
+            let text = line(3, code).map(|(text, _)| text);
+            assert_eq!(text, Some(&t.text[lazy.line.0 as usize..lazy.line.1 as usize]), "compound {code}");
+        }
+        for (&code, lazy) in &t.verticals {
+            let text = line(4, code).map(|(text, _)| text);
+            assert_eq!(text, Some(&t.text[lazy.line.0 as usize..lazy.line.1 as usize]), "vertical {code}");
+        }
+        for (code, replaced_by) in &t.replacements {
+            let parsed: Option<Vec<u32>> = line(2, *code).map(|(text, _)| text.split(',').filter_map(|c| c.parse().ok()).collect());
+            assert_eq!(parsed.as_ref(), Some(replaced_by), "replacements of EPSG:{code}");
+        }
+        assert!(line(0, 5773).is_none() && line(3, 32633).is_none() && line(4, 32633).is_none() && line(2, 32633).is_none());
+    }
+
+    #[test]
+    fn chunked_lines_are_the_tables() {
+        lines_are_the_tables(chunked::line);
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn indexed_lines_are_the_tables() {
+        lines_are_the_tables(direct::line);
+    }
+
+    /// A native lookup reads the CRS's lines through the index of the embedded text, not the whole
+    /// table.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn indexed_lines_give_the_tables_entries() {
+        lookups_give_the_tables_entries(direct::lines, direct::entry, direct::compound, direct::vertical, direct::replacements);
+    }
+
+    /// The index of the datums with a geographic CRS answers as the table's own index does, for
+    /// every datum the table's CRSs are on and for codes no CRS is on.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn indexed_datums_with_a_geographic_crs_are_the_tables() {
+        let t = table();
+        let mut datums: Vec<u32> = t.crs_lines.iter().filter_map(|&(_, line)| crs_fields(t, line)?[1].parse().ok()).collect();
+        datums.extend([0, 1, 6326, 99_999, u32::MAX]);
+        datums.sort_unstable();
+        datums.dedup();
+        assert!(datums.iter().any(|d| direct::has_geographic_on(*d)));
+        for d in datums {
+            assert_eq!(direct::has_geographic_on(d), !geographic_on(d).is_empty(), "datum {d}");
+        }
+    }
+
+    /// The lookup of a common CRS decompresses a few chunks of the 60, not the table.
+    #[test]
+    fn a_lookup_in_chunks_reads_few_of_them() {
+        for code in [4326, 32633, 3857, 2154, 26914] {
+            let lazy = table().crs.get(&code).unwrap();
+            let line = &table().text[lazy.line.0 as usize..lazy.line.1 as usize];
+            let ids = line.split('\t').skip(3).take(2).flat_map(|ids| ids.split(',')).filter_map(|i| i.parse::<u32>().ok());
+            let mut touched = vec![chunked::chunk_of(0, code).unwrap()];
+            touched.extend(ids.filter_map(|id| chunked::chunk_of(1, id)));
+            touched.sort_unstable();
+            touched.dedup();
+            assert!(touched.len() <= 5, "EPSG:{code}: chunks {touched:?}");
+        }
     }
 
     #[test]

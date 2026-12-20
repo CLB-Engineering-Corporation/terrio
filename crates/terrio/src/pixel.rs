@@ -3,9 +3,11 @@
 
 /// A sample type of `RasterData`.
 // `pub` in this private module: a supertrait of the sealed `RasterElement`, unnameable outside the crate.
-pub trait Pixel: Copy + Default + Send + Sync + PartialEq + 'static {
+pub trait Pixel: bytemuck::Pod + Default + Send + Sync + PartialEq {
     /// The size of a sample in bytes.
     const SIZE: usize;
+    /// Whether every value of this type is finite (integers, not floats).
+    const ALWAYS_FINITE: bool;
     /// The sample as `f64` (`as` conversion).
     fn to_f64(self) -> f64;
     /// A value as this type: integers rounded half away from zero and saturated (NaN becomes 0),
@@ -23,12 +25,16 @@ pub trait Pixel: Copy + Default + Send + Sync + PartialEq + 'static {
             v.put_le(d);
         }
     }
+    /// Whether two samples have identical bit patterns (distinguishing `+0.0` from `-0.0`, and
+    /// matching equal NaN payloads).
+    fn same_bits(self, other: Self) -> bool;
 }
 
 macro_rules! int_pixel {
     ($($t:ty),*) => {$(
         impl Pixel for $t {
             const SIZE: usize = std::mem::size_of::<$t>();
+            const ALWAYS_FINITE: bool = true;
             #[inline]
             fn to_f64(self) -> f64 {
                 self as f64
@@ -41,6 +47,10 @@ macro_rules! int_pixel {
             fn put_le(self, out: &mut [u8]) {
                 out.copy_from_slice(&self.to_le_bytes());
             }
+            #[inline]
+            fn same_bits(self, other: Self) -> bool {
+                self == other
+            }
         }
     )*};
 }
@@ -48,6 +58,7 @@ int_pixel!(u8, i8, u16, i16, u32, i32, u64, i64);
 
 impl Pixel for f32 {
     const SIZE: usize = 4;
+    const ALWAYS_FINITE: bool = false;
     #[inline]
     fn to_f64(self) -> f64 {
         self as f64
@@ -60,10 +71,15 @@ impl Pixel for f32 {
     fn put_le(self, out: &mut [u8]) {
         out.copy_from_slice(&self.to_le_bytes());
     }
+    #[inline]
+    fn same_bits(self, other: Self) -> bool {
+        self.to_bits() == other.to_bits()
+    }
 }
 
 impl Pixel for f64 {
     const SIZE: usize = 8;
+    const ALWAYS_FINITE: bool = false;
     #[inline]
     fn to_f64(self) -> f64 {
         self
@@ -75,6 +91,10 @@ impl Pixel for f64 {
     #[inline]
     fn put_le(self, out: &mut [u8]) {
         out.copy_from_slice(&self.to_le_bytes());
+    }
+    #[inline]
+    fn same_bits(self, other: Self) -> bool {
+        self.to_bits() == other.to_bits()
     }
 }
 
@@ -105,9 +125,9 @@ pub(crate) use with_data;
 /// When the target is not a supported complex component type.
 pub fn complex_components_from_iter(
     components: impl Iterator<Item = f64>,
-    target: wbraster::DataType,
-) -> crate::Result<wbraster::raster::RasterData> {
-    use wbraster::{DataType, raster::RasterData};
+    target: crate::raster::DataType,
+) -> crate::Result<crate::raster::RasterData> {
+    use crate::raster::{DataType, RasterData};
     macro_rules! cast {
         ($t:ty, $v:ident) => {
             RasterData::$v(components.map(<$t as Pixel>::from_f64).collect())
@@ -141,7 +161,7 @@ macro_rules! map_data {
 }
 pub(crate) use map_data;
 
-// The fields are mapped as `wbraster::Raster::new` maps them (wbraster 0.2.1): keep the two in
+// The fields are mapped as `crate::raster::Raster::new` maps them (wbraster 0.2.1): keep the two in
 // step, which `raster_from_data_matches_from_data_native` checks.
 /// A raster of `data` (band-major, of `cfg.data_type`), as `Raster::from_data_native` builds it
 /// but without first allocating and filling a buffer of nodata values that `data` replaces.
@@ -151,16 +171,16 @@ pub(crate) use map_data;
 /// When the length of `data` is not `cols × rows × bands` (at least one band), or overflows, or
 /// its type is not `cfg.data_type`. Like `from_data_native`, nothing else is checked: zero
 /// columns or rows and any cell size are accepted as given.
-pub fn raster_from_data(cfg: wbraster::RasterConfig, data: wbraster::raster::RasterData) -> crate::Result<wbraster::Raster> {
+pub fn raster_from_data(cfg: crate::raster::RasterConfig, data: crate::raster::RasterData) -> crate::Result<crate::raster::Raster> {
     let bands = cfg.bands.max(1);
     let Some(len) = cfg.cols.checked_mul(cfg.rows).and_then(|n| n.checked_mul(bands)) else {
-        return Err(wbraster::RasterError::InvalidDimensions { cols: cfg.cols, rows: cfg.rows }.into());
+        return Err(crate::raster::RasterError::InvalidDimensions { cols: cfg.cols, rows: cfg.rows }.into());
     };
     if data.len() != len || cfg.data_type != data.data_type() {
         // Let wbraster report the error.
-        return Ok(wbraster::Raster::from_data_native(cfg, data)?);
+        return Ok(crate::raster::Raster::from_data_native(cfg, data)?);
     }
-    Ok(wbraster::Raster {
+    Ok(crate::raster::Raster {
         cols: cfg.cols,
         rows: cfg.rows,
         bands,
@@ -179,7 +199,7 @@ pub fn raster_from_data(cfg: wbraster::RasterConfig, data: wbraster::raster::Ras
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbraster::{CrsInfo, DataType, Raster, RasterConfig, raster::RasterData};
+    use crate::raster::{CrsInfo, DataType, Raster, RasterConfig, RasterData};
 
     fn cfg() -> RasterConfig {
         RasterConfig {
@@ -257,7 +277,7 @@ mod tests {
 }
 
 pub(crate) mod sealed {
-    use wbraster::raster::RasterData;
+    use crate::raster::RasterData;
 
     /// The variant of `RasterData` holding a type.
     pub trait Sealed: super::Pixel + Sized {
@@ -272,39 +292,39 @@ pub(crate) mod sealed {
 }
 
 /// A type of raster pixels: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64`, `f32` or `f64`,
-/// the types [`RasterData`](wbraster::raster::RasterData)'s variants hold. Typed slices of pixels
+/// the types [`RasterData`](crate::raster::RasterData)'s variants hold. Typed slices of pixels
 /// ([`GeoTiffWriter::write_rows_slice`](crate::GeoTiffWriter::write_rows_slice)) and, with the
 /// `ndarray` feature, arrays viewing a raster's pixels are of these types.
 ///
 /// Implemented for these types only.
 pub trait RasterElement: sealed::Sealed + Copy + Send + Sync + 'static {
-    /// The data type of rasters holding this type: [`DataType::F32`](wbraster::DataType::F32) for
+    /// The data type of rasters holding this type: [`DataType::F32`](crate::raster::DataType::F32) for
     /// `f32`.
-    const DATA_TYPE: wbraster::DataType;
+    const DATA_TYPE: crate::raster::DataType;
 }
 
 macro_rules! element {
     ($($t:ty: $variant:ident, $slice:ident, $slice_mut:ident;)*) => {$(
         impl sealed::Sealed for $t {
-            fn slice(data: &wbraster::raster::RasterData) -> Option<&[Self]> {
+            fn slice(data: &crate::raster::RasterData) -> Option<&[Self]> {
                 data.$slice()
             }
-            fn slice_mut(data: &mut wbraster::raster::RasterData) -> Option<&mut [Self]> {
+            fn slice_mut(data: &mut crate::raster::RasterData) -> Option<&mut [Self]> {
                 data.$slice_mut()
             }
-            fn take(data: &mut wbraster::raster::RasterData) -> Option<Vec<Self>> {
+            fn take(data: &mut crate::raster::RasterData) -> Option<Vec<Self>> {
                 match data {
-                    wbraster::raster::RasterData::$variant(values) => Some(std::mem::take(values)),
+                    crate::raster::RasterData::$variant(values) => Some(std::mem::take(values)),
                     _ => None,
                 }
             }
-            fn wrap(values: Vec<Self>) -> wbraster::raster::RasterData {
-                wbraster::raster::RasterData::$variant(values)
+            fn wrap(values: Vec<Self>) -> crate::raster::RasterData {
+                crate::raster::RasterData::$variant(values)
             }
         }
 
         impl RasterElement for $t {
-            const DATA_TYPE: wbraster::DataType = wbraster::DataType::$variant;
+            const DATA_TYPE: crate::raster::DataType = crate::raster::DataType::$variant;
         }
     )*};
 }

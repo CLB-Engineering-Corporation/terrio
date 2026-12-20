@@ -3,17 +3,22 @@
 //! Opening reads metadata. Array views select dimensions and transpose lazily; `read` fetches
 //! only the selected source hyperslab and preserves packed values and native integer widths.
 //! The existing raster interfaces remain available for spatial two-dimensional views.
+use crate::raster::RasterData;
 use crate::{DataType, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
-use wbraster::raster::RasterData;
 
 mod mosaic;
 #[cfg(feature = "netcdf-hdf5")]
 mod netcdf;
+#[cfg(all(feature = "netcdf-hdf5", not(target_family = "wasm")))]
+mod netcdf_writer;
+mod schema;
 pub(crate) mod write;
 pub use mosaic::{MosaicOptions, mosaic};
+#[cfg(all(feature = "netcdf-hdf5", not(target_family = "wasm")))]
+pub use netcdf_writer::{ArrayAppend, NetcdfOptions, NetcdfWriter};
 
 fn bad(message: impl std::fmt::Display) -> Error {
     Error::InvalidArgument(format!("multidim: {message}"))
@@ -143,6 +148,13 @@ pub struct UnsupportedArray {
     /// Source shape.
     pub shape: Vec<usize>,
 }
+/// Backing reader for 0-D / 1-D string datasets that are not part of numeric [`Group::arrays`].
+#[derive(Clone)]
+pub(crate) enum StringSource {
+    #[cfg(feature = "netcdf-hdf5")]
+    Netcdf { file: Arc<netcdf_reader::NcFile>, hdf: Option<Arc<hdf5_reader::Hdf5File>> },
+}
+
 /// A group and its locally defined dimensions, arrays and children.
 #[derive(Debug, Clone, Serialize)]
 pub struct Group {
@@ -154,6 +166,8 @@ pub struct Group {
     pub attributes: Value,
     #[serde(skip)]
     pub(crate) attribute_types: AttributeTypes,
+    #[serde(skip)]
+    pub(crate) string_source: Option<StringSource>,
     /// Dimensions defined in this group.
     pub dimensions: Vec<Dimension>,
     /// Numeric arrays, without reading their elements.
@@ -163,11 +177,22 @@ pub struct Group {
     /// Child groups.
     pub groups: Vec<Group>,
 }
+impl std::fmt::Debug for StringSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StringSource")
+    }
+}
 impl Group {
     /// Sets an attribute and its native numeric type (including scalar and vector attributes).
     /// Values must be representable in that type; no array payload is modified.
     pub fn set_typed_attribute(&mut self, name: &str, value: Value, dtype: DataType) -> Result<()> {
         write::typed_attribute(&mut self.attributes, &mut self.attribute_types, name, value, dtype)
+    }
+    /// Declares the native type of a numeric attribute already present in `attributes`.
+    pub fn set_attribute_type(&mut self, name: &str, data_type: DataType) -> Result<()> {
+        write::validate_attribute(&self.attributes, name, data_type)?;
+        self.attribute_types.numeric.insert(name.into(), data_type);
+        Ok(())
     }
     /// Constructs an empty group at an absolute path.
     pub fn new(given: &str) -> Self {
@@ -177,6 +202,7 @@ impl Group {
             path: p,
             attributes: serde_json::json!({}),
             attribute_types: AttributeTypes::new(),
+            string_source: None,
             dimensions: Vec::new(),
             arrays: Vec::new(),
             unsupported_arrays: Vec::new(),
@@ -189,6 +215,9 @@ impl Group {
     }
     fn find(&self, p: &str) -> Option<&Array> {
         self.arrays.iter().find(|a| a.info.path == p).or_else(|| self.groups.iter().find_map(|g| g.find(p)))
+    }
+    fn find_group(&self, p: &str) -> Option<&Group> {
+        if self.path == p { Some(self) } else { self.groups.iter().find_map(|g| g.find_group(p)) }
     }
     /// All numeric and unsupported array paths, recursively in group order.
     pub(crate) fn array_paths_recursive(&self) -> Vec<&str> {
@@ -224,20 +253,55 @@ impl Dataset {
         write::validate_options(options)?;
         #[cfg(feature = "netcdf-hdf5")]
         {
-            write::netcdf_bytes(self, options)
+            write::fork_netcdf_bytes(self, options)
         }
         #[cfg(not(feature = "netcdf-hdf5"))]
         {
             Err(Error::disabled("netcdf-hdf5"))
         }
     }
+    /// Declares a numeric dataset from a JSON group schema without allocating array payloads.
+    /// Groups contain `attributes`, optional numeric `attribute_types`, `dimensions`, `arrays`
+    /// and child `groups`. Dimensions declare `name`, `size`, optional `unlimited` and
+    /// `indexing_variable`; arrays declare `name`, `data_type`, dimension names/paths, optional
+    /// `chunks`, `attributes`, `attribute_types` and `coordinates`. Children declare a local
+    /// `name`. Attribute types use the same names as array types (for example `Int64`).
+    /// Unknown fields, dimension references and unrepresentable typed attributes are errors.
+    pub fn from_schema_json(json: &str) -> Result<Self> {
+        schema::parse(json)
+    }
+    /// Looks up a group by absolute path (`"/"` or `""` returns the root group).
+    pub fn group(&self, given: &str) -> Option<&Group> {
+        let p = if given.trim_matches('/').is_empty() { "/".into() } else { format!("/{}", given.trim_matches('/')) };
+        self.root.find_group(&p)
+    }
     /// Looks up an absolute array path (a root array may omit its leading slash).
     pub fn array(&self, given: &str) -> Result<Array> {
         let p = format!("/{}", given.trim_matches('/'));
         self.root.find(&p).cloned().ok_or_else(|| bad(format!("no numeric array named '{given}'")))
     }
+    /// Reads a 0-D or 1-D string/character dataset at an absolute path.
+    pub fn read_strings(&self, given: &str) -> Result<Vec<String>> {
+        #[cfg(feature = "netcdf-hdf5")]
+        if let Some(StringSource::Netcdf { file, hdf }) = &self.root.string_source {
+            let p = format!("/{}", given.trim_matches('/'));
+            return netcdf::read_strings(file, hdf.as_deref(), &p);
+        }
+        Err(bad(format!("string dataset reads are not supported by '{}' datasets (requested '{given}')", self.driver)))
+    }
+    /// Reads a scalar (or single-element) string/character dataset at an absolute path.
+    pub fn read_string(&self, given: &str) -> Result<String> {
+        let mut strings = self.read_strings(given)?;
+        if strings.len() == 1 {
+            Ok(strings.pop().unwrap())
+        } else {
+            Err(bad(format!("expected a single string at '{given}', found {}", strings.len())))
+        }
+    }
     /// Writes a numeric snapshot, retaining coordinates, dimensions, attributes and chunk shapes.
     /// The destination extension selects netCDF-4 (`.nc`) or Zarr v2 (`.zarr`).
+    /// Native numeric netCDF snapshots copy bounded source windows; compound attributes use
+    /// the existing buffered encoder. Explicit byte exports and WASM remain buffered.
     pub fn write(&self, destination: &str) -> Result<()> {
         write::write(self, destination)
     }
@@ -275,6 +339,12 @@ impl Dataset {
 }
 #[derive(Clone)]
 pub(crate) enum Source {
+    Declared,
+    #[cfg(test)]
+    Observed {
+        source: Arc<Source>,
+        windows: Arc<std::sync::Mutex<Vec<Vec<usize>>>>,
+    },
     Memory(Arc<Vec<u8>>),
     Mosaic(Arc<mosaic::MosaicSource>),
     #[cfg(feature = "netcdf-hdf5")]
@@ -303,6 +373,25 @@ impl Array {
     /// Values must be representable in that type; the packed payload is never rescaled.
     pub fn set_typed_attribute(&mut self, name: &str, value: Value, dtype: DataType) -> Result<()> {
         write::typed_attribute(&mut self.info.attributes, &mut self.attribute_types, name, value, dtype)
+    }
+    /// Declares a numeric array without allocating or supplying its payload.
+    /// Read attempts fail; use it in a schema passed to `NetcdfWriter::create`
+    /// on native builds, then submit windows separately.
+    pub fn declare(info: ArrayInfo) -> Result<Self> {
+        if info.chunks.as_ref().is_some_and(|c| c.len() != info.dimensions.len() || c.contains(&0)) {
+            return Err(bad("chunk shape must have one positive size per dimension"));
+        }
+        Ok(Self { info, source: Source::Declared, attribute_types: AttributeTypes::new() })
+    }
+    /// Declares the native type of a numeric attribute already present in `info.attributes`.
+    /// `_FillValue` must use this array's data type.
+    pub fn set_attribute_type(&mut self, name: &str, data_type: DataType) -> Result<()> {
+        if name == "_FillValue" {
+            write::validate_fill_type(self.info.data_type, data_type)?;
+        }
+        write::validate_attribute(&self.info.attributes, name, data_type)?;
+        self.attribute_types.numeric.insert(name.into(), data_type);
+        Ok(())
     }
     /// Constructs an array from native little-endian row-major numeric bytes.
     pub fn from_bytes(info: ArrayInfo, bytes: Vec<u8>) -> Result<Self> {
@@ -337,6 +426,23 @@ impl Array {
         self.view().read()
     }
 }
+fn read_source(source: &Source, array: &Array, axes: &[Selection], size: usize) -> Result<Vec<u8>> {
+    match source {
+        #[cfg(test)]
+        Source::Observed { source, windows } => {
+            windows.lock().expect("read observations").push(axes.iter().map(|s| s.count).collect());
+            read_source(source, array, axes, size)
+        }
+        Source::Declared => Err(bad("declared array has no readable payload")),
+        Source::Memory(b) => select_bytes(b, &array.shape(), axes, size),
+        Source::Mosaic(source) => source.read(axes),
+        #[cfg(feature = "netcdf-hdf5")]
+        Source::Netcdf(file) => netcdf::read(file, &array.info.path, array.info.data_type, axes),
+        #[cfg(feature = "zarr")]
+        Source::Zarr(source) => source.read(axes),
+    }
+}
+
 /// One source-axis hyperslab selection.
 #[derive(Debug, Clone)]
 pub(crate) struct Selection {
@@ -447,6 +553,9 @@ impl View {
     }
     /// Fetches the selected hyperslab, then transposes the requested elements without converting types.
     pub fn read(&self) -> Result<Buffer> {
+        if matches!(self.array.source, Source::Declared) {
+            return Err(bad("declared array has no readable payload"));
+        }
         let shape = self.shape();
         let n = elements(&shape)?;
         let size = self.data_type().size_bytes();
@@ -454,14 +563,7 @@ impl View {
         if n == 0 {
             return Ok(Buffer { data_type: self.data_type(), shape, bytes: Vec::new() });
         }
-        let raw = match &self.array.source {
-            Source::Mosaic(source) => source.read(&self.axes)?,
-            Source::Memory(b) => select_bytes(b, &self.array.shape(), &self.axes, size)?,
-            #[cfg(feature = "netcdf-hdf5")]
-            Source::Netcdf(f) => netcdf::read(f, &self.array.info.path, self.data_type(), &self.axes)?,
-            #[cfg(feature = "zarr")]
-            Source::Zarr(s) => s.read(&self.axes)?,
-        };
+        let raw = read_source(&self.array.source, &self.array, &self.axes, size)?;
         if raw.len() != bytes {
             return Err(Error::InvalidData("multidim: backend returned the wrong byte length".into()));
         }
@@ -574,7 +676,7 @@ impl Buffer {
         })
     }
 }
-/// Opens local netCDF/HDF5 or a local/remote Zarr store without reading array payloads.
+/// Opens local or remote netCDF/HDF5 or a local/remote Zarr store without reading array payloads.
 pub fn open(name: &str) -> Result<Dataset> {
     #[cfg(feature = "zarr")]
     if name.to_ascii_lowercase().ends_with(".zarr")

@@ -37,20 +37,23 @@
 //! conversions (`A.astype(float32)`, `float32(A)`) and the constants `pi`, `e`, `nan`, `inf`.
 //! Functions may be prefixed with `numpy.` or `np.`. Nothing else is evaluated.
 
+mod compile;
+#[cfg(test)]
+mod engines;
 pub mod eval;
 pub mod expr;
-mod fused;
 
 pub use eval::DType;
 pub use expr::Expr;
 
 use super::mosaic::{MosaicOptions, MosaicSource, mosaic_allow_empty};
-use super::{Grid, build_raster, build_raster_data};
+use super::{Grid, build_raster_data};
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
 use eval::{Arr, Data, Evaluator, Val};
 use std::borrow::Cow;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
+use std::ops::Range;
 
 /// An input of [`calc`]: a band of a raster, known by a name in the expressions.
 #[derive(Debug, Clone)]
@@ -216,76 +219,151 @@ fn dtype_of(dt: DataType) -> DType {
     }
 }
 
-/// Reads pixels `start..end` of a band as an array.
-fn read_chunk(r: &wbraster::Raster, band: usize, start: usize, end: usize) -> Arr {
-    let off = (band - 1) * r.rows * r.cols;
-    values_of(&r.data, off + start, off + end)
+/// The values of an input's band over the pixels evaluated: those of `data` from `off`, read as
+/// type `dt` (the raster's declared type).
+#[derive(Clone, Copy)]
+struct BandValues<'a> {
+    data: &'a RasterData,
+    off: usize,
+    dt: DataType,
 }
 
-/// Values `s..e` of raster data as an array of its type.
-fn values_of(data: &RasterData, s: usize, e: usize) -> Arr {
-    macro_rules! ints {
-        ($v:expr) => {
-            Data::I($v[s..e].iter().map(|x| *x as i128).collect())
-        };
+impl<'a> BandValues<'a> {
+    /// A band of a raster, from 1.
+    fn of_raster(r: &'a crate::raster::Raster, band: usize) -> Self {
+        Self { data: &r.data, off: (band - 1) * r.rows * r.cols, dt: r.data_type }
     }
-    let dt = data.data_type();
-    let data = match data {
-        RasterData::U8(v) => ints!(v),
-        RasterData::I8(v) => ints!(v),
-        RasterData::U16(v) => ints!(v),
-        RasterData::I16(v) => ints!(v),
-        RasterData::U32(v) => ints!(v),
-        RasterData::I32(v) => ints!(v),
-        RasterData::U64(v) => ints!(v),
-        RasterData::I64(v) => ints!(v),
-        RasterData::F32(v) => Data::F(v[s..e].iter().map(|x| *x as f64).collect()),
-        RasterData::F64(v) => Data::F(v[s..e].to_vec()),
-    };
-    Arr { dt: dtype_of(dt), data }
+
+    /// Whether the values are of the declared type (a raster's fields are public, so they may
+    /// not be): only then are they given to a compiled program.
+    fn typed(&self) -> bool {
+        self.data.data_type() == self.dt
+    }
+
+    /// Pixels `start..end` as an array.
+    fn chunk(&self, start: usize, end: usize) -> Arr {
+        let (s, e) = (self.off + start, self.off + end);
+        macro_rules! ints {
+            ($v:expr) => {
+                Data::I($v[s..e].iter().map(|x| *x as i128).collect())
+            };
+        }
+        let data = match self.data {
+            RasterData::U8(v) => ints!(v),
+            RasterData::I8(v) => ints!(v),
+            RasterData::U16(v) => ints!(v),
+            RasterData::I16(v) => ints!(v),
+            RasterData::U32(v) => ints!(v),
+            RasterData::I32(v) => ints!(v),
+            RasterData::U64(v) => ints!(v),
+            RasterData::I64(v) => ints!(v),
+            RasterData::F32(v) => Data::F(v[s..e].iter().map(|x| *x as f64).collect()),
+            RasterData::F64(v) => Data::F(v[s..e].to_vec()),
+        };
+        Arr { dt: dtype_of(self.dt), data }
+    }
+
+    /// The first `n` pixels as a compiled program's input.
+    fn slice(&self, n: usize) -> compile::Slice<'a> {
+        let (s, e) = (self.off, self.off + n);
+        match self.data {
+            RasterData::U8(v) => compile::Slice::U8(&v[s..e]),
+            RasterData::I8(v) => compile::Slice::I8(&v[s..e]),
+            RasterData::U16(v) => compile::Slice::U16(&v[s..e]),
+            RasterData::I16(v) => compile::Slice::I16(&v[s..e]),
+            RasterData::U32(v) => compile::Slice::U32(&v[s..e]),
+            RasterData::I32(v) => compile::Slice::I32(&v[s..e]),
+            RasterData::U64(v) => compile::Slice::U64(&v[s..e]),
+            RasterData::I64(v) => compile::Slice::I64(&v[s..e]),
+            RasterData::F32(v) => compile::Slice::F32(&v[s..e]),
+            RasterData::F64(v) => compile::Slice::F64(&v[s..e]),
+        }
+    }
+}
+
+/// GDAL's conversion (`GDALCopyWords()`) of one value to an output type, as `f64`: integers are
+/// clamped to the type's range, floats rounded half away from zero (in `float32` for a `float32`
+/// value) and clamped, NaN giving 0.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OutputConversion {
+    /// The output type.
+    pub(crate) out: DataType,
+    /// The output type's range.
+    pub(crate) lo: f64,
+    pub(crate) hi: f64,
+    /// Whether the output type is an integer type.
+    pub(crate) int_out: bool,
+    unsigned: bool,
+}
+
+impl OutputConversion {
+    pub(crate) fn new(out: DataType) -> Self {
+        let (lo, hi) = super::type_range(out);
+        Self {
+            out,
+            lo,
+            hi,
+            int_out: !matches!(out, DataType::F32 | DataType::F64),
+            unsigned: matches!(out, DataType::U8 | DataType::U16 | DataType::U32 | DataType::U64),
+        }
+    }
+
+    /// An integer value: through `i64` where it fits, which converts without `i128`'s software
+    /// routine and rounds alike (to nearest, ties to even).
+    pub(crate) fn int(&self, x: i128) -> f64 {
+        if self.int_out {
+            let x = x.clamp(self.lo as i128, self.hi as i128);
+            i64::try_from(x).map_or(x as f64, |x| x as f64)
+        } else if self.out == DataType::F32 {
+            i64::try_from(x).map_or(x as f32, |x| x as f32) as f64
+        } else {
+            i64::try_from(x).map_or(x as f64, |x| x as f64)
+        }
+    }
+
+    /// A floating-point value, of type `float32` when `f32_src`.
+    pub(crate) fn float(&self, x: f64, f32_src: bool) -> f64 {
+        if !self.int_out {
+            return if self.out == DataType::F32 { x as f32 as f64 } else { x };
+        }
+        if x.is_nan() {
+            return 0.0;
+        }
+        let r = if f32_src {
+            let x = x as f32;
+            (if self.unsigned || x > 0.0 { x + 0.5 } else { x - 0.5 }) as f64
+        } else if self.unsigned || x > 0.0 {
+            x + 0.5
+        } else {
+            x - 0.5
+        };
+        r.clamp(self.lo, self.hi).trunc()
+    }
 }
 
 /// Converts an array to an output type as GDAL's `GDALCopyWords()` does (NumPy booleans are
-/// written as bytes), returning each value as `f64`.
-fn to_output(a: &Arr, out: DataType, n: usize) -> Vec<f64> {
-    let int_out = !matches!(out, DataType::F32 | DataType::F64);
-    let (lo, hi) = super::type_range(out);
-    let unsigned = matches!(out, DataType::U8 | DataType::U16 | DataType::U32 | DataType::U64);
-    let conv = |i: usize| -> f64 {
-        let i = if a.len() == 1 { 0 } else { i };
-        match &a.data {
-            Data::B(v) => v[i] as u8 as f64,
-            Data::I(v) => {
-                let x = v[i];
-                if int_out {
-                    (x.clamp(lo as i128, hi as i128)) as f64
-                } else if out == DataType::F32 {
-                    x as f32 as f64
-                } else {
-                    x as f64
-                }
-            }
-            Data::F(v) => {
-                let x = v[i];
-                if !int_out {
-                    return if out == DataType::F32 { x as f32 as f64 } else { x };
-                }
-                if x.is_nan() {
-                    return 0.0;
-                }
-                let r = if a.dt == DType::F32 {
-                    let x = x as f32;
-                    (if unsigned || x > 0.0 { x + 0.5 } else { x - 0.5 }) as f64
-                } else if unsigned || x > 0.0 {
-                    x + 0.5
-                } else {
-                    x - 0.5
-                };
-                r.clamp(lo, hi).trunc()
-            }
+/// written as bytes), into `dst` through `put` (from the value as `f64`).
+fn to_output<T>(a: &Arr, out: DataType, dst: &mut [T], put: impl Fn(f64) -> T) -> Result<()> {
+    let conv = OutputConversion::new(out);
+    let f32_src = a.dt == DType::F32;
+    // A single value (a scalar result) fills the output.
+    fn each<S: Copy, T>(v: &[S], dst: &mut [T], f: impl Fn(S) -> f64, put: impl Fn(f64) -> T) -> Result<()> {
+        if v.len() != 1 && v.len() != dst.len() {
+            return Err(Error::InvalidArgument(format!("the expression gives {} values for {} pixels", v.len(), dst.len())));
         }
-    };
-    (0..n).map(conv).collect()
+        if v.len() == 1 {
+            let x = f(v[0]);
+            dst.iter_mut().for_each(|d| *d = put(x));
+        } else {
+            dst.iter_mut().zip(v).for_each(|(d, x)| *d = put(f(*x)));
+        }
+        Ok(())
+    }
+    match &a.data {
+        Data::B(v) => each(v, dst, |x| x as u8 as f64, put),
+        Data::I(v) => each(v, dst, |x| conv.int(x), put),
+        Data::F(v) => each(v, dst, |x| conv.float(x, f32_src), put),
+    }
 }
 
 /// Python's `%` on floats.
@@ -349,128 +427,53 @@ impl Rect {
     }
 }
 
-fn unfused_forced() -> bool {
-    std::env::var_os("TERRIO_CALC_UNFUSED").is_some_and(|v| v == "1")
-}
-
-/// Copies an evaluated `f64` band slice into `out[offset..offset + src.len()]` in its native type.
-fn write_f64_band(out: &mut RasterData, offset: usize, src: &[f64]) {
-    let n = src.len();
-    let len = crate::par::chunk_len(n, 1 << 16);
-    macro_rules! fill {
-        ($v:expr, $t:ty) => {
-            crate::par::chunks_mut(&mut $v[offset..offset + n], len, |i, o| {
-                for (o, x) in o.iter_mut().zip(&src[i * len..]) {
-                    *o = *x as $t;
-                }
-            })
-        };
-    }
-    match out {
-        RasterData::U8(v) => fill!(v, u8),
-        RasterData::I8(v) => fill!(v, i8),
-        RasterData::U16(v) => fill!(v, u16),
-        RasterData::I16(v) => fill!(v, i16),
-        RasterData::U32(v) => fill!(v, u32),
-        RasterData::I32(v) => fill!(v, i32),
-        RasterData::U64(v) => fill!(v, u64),
-        RasterData::I64(v) => fill!(v, i64),
-        RasterData::F32(v) => fill!(v, f32),
-        RasterData::F64(v) => fill!(v, f64),
-    }
-}
-
 /// Evaluates expressions over input bands, as `gdal_calc.py` does.
+///
+/// Each expression is compiled to a typed program over blocks of pixels, run in parallel (see
+/// `compile`), whose results are those of the interpreter of [`eval`], bit for bit but for the sign
+/// and payload of NaNs; the few expressions it does not compile are evaluated by the interpreter.
 pub fn calc(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
-    calc_impl(inputs, o, unfused_forced())
+    calc_with(inputs, o, true)
 }
 
-/// Reference unfused [`calc`] evaluator, exposed for differential verification and benchmarking.
-#[doc(hidden)]
-pub fn calc_unfused(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
-    calc_impl(inputs, o, true)
+/// [`calc`] evaluating every expression with the interpreter of [`eval`]: the reference that
+/// compiled expressions are tested against.
+#[cfg(test)]
+fn calc_interpreted(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
+    calc_with(inputs, o, false)
 }
 
-fn calc_impl(inputs: &[CalcInput], o: &CalcOptions, force_unfused: bool) -> Result<RasterDataset> {
-    let plan = plan(inputs, o)?;
+fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<RasterDataset> {
+    let mut plan = plan(inputs, o)?;
     // Align inputs with different extents.
     let sources: Vec<Cow<RasterDataset>> = match &plan.align {
         None => inputs.iter().map(|a| Cow::Borrowed(a.ds)).collect(),
-        Some(mo) => {
-            // An input wholly outside the window keeps the mosaic's nodata/zero fill.
-            inputs
-                .iter()
-                .map(|a| mosaic_allow_empty(&[MosaicSource { path: a.name.clone(), ds: a.ds }], mo).map(Cow::Owned))
-                .collect::<Result<_>>()?
-        }
+        Some(mo) => inputs
+            .iter()
+            .map(|a| mosaic_allow_empty(&[MosaicSource { path: a.name.clone(), ds: a.ds }], mo).map(Cow::Owned))
+            .collect::<Result<_>>()?,
     };
-    // Each input band's own nodata value.
-    let in_nodata = |i: usize, band: usize| if o.hide_nodata { None } else { sources[i].band_nodata(band) };
-
-    let (width, height) = (plan.width, plan.height);
-    let n = width * height;
-    let chunk = chunk_len(width);
-    let grid = Grid { width, height, geo_transform: plan.geo_transform };
-
-    if !force_unfused {
-        let input_names: Vec<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
-        let input_dtypes: Vec<DType> = sources.iter().map(|s| dtype_of(s.raster.data_type)).collect();
-        let compiled: Vec<Option<fused::CompiledPlan>> = (0..plan.band_count)
-            .map(|b| {
-                let expr = &plan.exprs[if plan.exprs.len() > 1 { b } else { 0 }];
-                let nds: Vec<Option<f64>> = (0..inputs.len()).map(|i| in_nodata(i, plan.input_band(inputs, i, b))).collect();
-                fused::CompiledPlan::compile(expr, &input_names, &input_dtypes, &nds, plan.out_type, plan.out_nodata.as_ref(), n)
-            })
-            .collect();
-        if compiled.iter().any(Option::is_some) {
-            let mut out_data = RasterData::new_filled(plan.out_type, n * plan.band_count.max(1), 0.0);
-            let nchunks = n.div_ceil(chunk.max(1));
-            for (b, cp) in compiled.iter().enumerate() {
-                if let Some(cp) = cp {
-                    let slices: Vec<fused::InputSlice<'_>> = (0..inputs.len())
-                        .map(|i| {
-                            let band = plan.input_band(inputs, i, b);
-                            fused::InputSlice::from_raster_data(&sources[i].raster.data, (band - 1) * n, n)
-                        })
-                        .collect();
-                    cp.eval_band_parallel(&slices, &mut out_data, b * n, n, chunk, None);
-                } else {
-                    let run = |c: usize| -> Result<Vec<f64>> {
-                        let (start, end) = (c * chunk, ((c + 1) * chunk).min(n));
-                        let arrays = inputs
-                            .iter()
-                            .zip(&sources)
-                            .enumerate()
-                            .map(|(i, (_, s))| read_chunk(&s.raster, plan.input_band(inputs, i, b), start, end))
-                            .collect();
-                        plan.eval_chunk(inputs, b, arrays, &in_nodata, end - start)
-                    };
-                    let band_f64: Vec<f64> = run_chunks(nchunks, 16, &run)?.into_iter().flatten().collect();
-                    write_f64_band(&mut out_data, b * n, &band_f64);
-                }
-            }
-            return build_raster_data(grid, out_data, plan.band_count.max(1), plan.nodata(), &inputs[0].ds.crs());
-        }
+    if plan.align.is_some() {
+        plan.geo_transform = sources[0].geo_transform();
+        (plan.width, plan.height) = (sources[0].raster.cols, sources[0].raster.rows);
     }
-
-    // Fallback / unfused reference evaluator: evaluate in chunks of rows.
-    let nchunks = n.div_ceil(chunk.max(1));
-    let mut bands = Vec::with_capacity(plan.band_count);
+    // Aligned rasters can have different numbers of pixels, for example when their pixel sizes
+    // differ within the tolerance above.
+    if let Some(i) = sources.iter().position(|s| (s.raster.cols, s.raster.rows) != (plan.width, plan.height)) {
+        return Err(plan.size_error(&inputs[i].name, sources[i].raster.cols, sources[i].raster.rows));
+    }
+    let n = plan.width * plan.height;
+    // Each band is written to the output as it is computed.
+    let mut data = RasterData::new_filled(plan.out_type, n * plan.band_count, 0.0);
+    let compiled = compiled && !plan.one_pixel_chunk();
     for b in 0..plan.band_count {
-        let run = |c: usize| -> Result<Vec<f64>> {
-            let (start, end) = (c * chunk, ((c + 1) * chunk).min(n));
-            let arrays = inputs
-                .iter()
-                .zip(&sources)
-                .enumerate()
-                .map(|(i, (_, s))| read_chunk(&s.raster, plan.input_band(inputs, i, b), start, end))
-                .collect();
-            plan.eval_chunk(inputs, b, arrays, &in_nodata, end - start)
-        };
-        let chunks = run_chunks(nchunks, 16, &run)?;
-        bands.push(chunks.into_iter().flatten().collect::<Vec<f64>>());
+        let band_of = |i: usize| plan.input_band(inputs, i, b);
+        let values: Vec<BandValues> = sources.iter().enumerate().map(|(i, s)| BandValues::of_raster(&s.raster, band_of(i))).collect();
+        let nodata: Vec<Option<f64>> =
+            sources.iter().enumerate().map(|(i, s)| if o.hide_nodata { None } else { s.band_nodata(band_of(i)) }).collect();
+        plan.eval_band(inputs, b, &values, &nodata, compiled, &mut data, b * n..(b + 1) * n)?;
     }
-    build_raster(grid, bands, plan.out_type, plan.nodata(), &inputs[0].ds.crs(), |v, _| v)
+    build_raster_data(plan.grid(), data, plan.band_count, plan.nodata(), &inputs[0].ds.crs())
 }
 
 /// The memory budget of [`calc_to_path`] when none is given.
@@ -479,8 +482,8 @@ const DEFAULT_MEMORY_MIB: f64 = 256.0;
 /// [`calc`] over raster files, written to `path` a strip of rows at a time in about
 /// `max_memory_mib` of memory, instead of reading every input whole. The output is the one
 /// [`calc`] gives, value for value: inputs of different extents (`union`, `intersect`, a
-/// `projwin`) are aligned as [`mosaic`](crate::ops::mosaic::mosaic) aligns them for [`calc`], with its rounding, and every
-/// strip holds whole chunks of the rows [`calc`] evaluates at once.
+/// `projwin`) are aligned as [`mosaic`](crate::ops::mosaic::mosaic) aligns them for [`calc`], with
+/// its rounding, and every strip holds whole chunks of the rows [`calc`] evaluates at once.
 ///
 /// An output that is also an input is computed whole first. Formats written whole (not GeoTIFF)
 /// are buffered by the writer.
@@ -512,15 +515,30 @@ pub fn calc_to_path(inputs: &[CalcPathInput], o: &CalcOptions, path: &str, optio
         return crate::write_raster_dataset(&calc(&named, o)?, path, options);
     }
     let named: Vec<CalcInput> = inputs.iter().zip(&headers).map(|(a, ds)| CalcInput { name: a.name.clone(), ds, band: a.band }).collect();
-    let plan = plan(&named, o)?;
-    let (w, h) = (plan.width, plan.height);
+    let mut plan = plan(&named, o)?;
 
     // Each input's bands read: directly, or drawn on the inputs' common grid.
     let sources: Vec<[MosaicSource; 1]> = paths.iter().zip(&headers).map(|(p, ds)| [MosaicSource { path: p.clone(), ds }]).collect();
-    let vrts = match &plan.align {
-        Some(mo) => sources.iter().map(|s| super::mosaic::build_vrt_allow_empty(s, mo).map(Some)).collect::<Result<Vec<_>>>()?,
-        None => vec![None; inputs.len()],
+    let vrts: Vec<Option<super::vrt::VrtDataset>> = match &plan.align {
+        Some(mo) => sources.iter().map(|s| super::mosaic::build_vrt_allow_empty(s, mo).map(Some)).collect::<Result<_>>()?,
+        None => (0..inputs.len()).map(|_| None).collect(),
     };
+    if let Some(Some(v)) = vrts.first() {
+        // The grid of the first input's mosaic, as the mosaic's raster holds it.
+        (plan.width, plan.height) = (v.width, v.height);
+        let grid = Grid { width: v.width, height: v.height, geo_transform: v.geo_transform.unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]) };
+        plan.geo_transform = super::raster_header(grid, headers[0].raster.data_type, 1, None, &headers[0].crs())?.geo_transform();
+    }
+    let (w, h) = (plan.width, plan.height);
+    for (i, v) in vrts.iter().enumerate() {
+        let (cols, rows) = match v {
+            Some(v) => (v.width, v.height),
+            None => (headers[i].raster.cols, headers[i].raster.rows),
+        };
+        if (cols, rows) != (w, h) {
+            return Err(plan.size_error(&inputs[i].name, cols, rows));
+        }
+    }
     let bands: Vec<Vec<usize>> = (0..inputs.len())
         .map(|i| {
             let mut b: Vec<usize> = (0..plan.band_count).map(|k| plan.input_band(&named, i, k)).collect();
@@ -531,24 +549,19 @@ pub fn calc_to_path(inputs: &[CalcPathInput], o: &CalcOptions, path: &str, optio
     let mut strips = Vec::with_capacity(inputs.len());
     // Each input's nodata values, by band read (the order of `bands[i]`).
     let mut band_nodata: Vec<Vec<Option<f64>>> = Vec::with_capacity(inputs.len());
-    let mut input_dtypes: Vec<DType> = Vec::with_capacity(inputs.len());
     let mut value_bytes = 0;
     for (i, vrt) in vrts.iter().enumerate() {
         let nodata: Vec<Option<f64>> = match vrt {
             Some(v) => {
                 let zero_based: Vec<usize> = bands[i].iter().map(|b| b - 1).collect();
                 strips.push(Some(super::mosaic::Strips::new(v, &sources[i], &zero_based)?));
-                let dt = v.bands[0].data_type;
-                input_dtypes.push(dtype_of(dt));
-                value_bytes += bands[i].len() * dt.size_bytes();
+                value_bytes += bands[i].len() * v.bands[0].data_type.size_bytes();
                 let header = super::mosaic::mosaic_header(v)?;
                 bands[i].iter().map(|b| header.band_nodata(*b)).collect()
             }
             None => {
                 strips.push(None);
-                let dt = headers[i].raster.data_type;
-                input_dtypes.push(dtype_of(dt));
-                value_bytes += bands[i].len() * dt.size_bytes();
+                value_bytes += bands[i].len() * headers[i].raster.data_type.size_bytes();
                 bands[i].iter().map(|b| headers[i].band_nodata(*b)).collect()
             }
         };
@@ -557,43 +570,21 @@ pub fn calc_to_path(inputs: &[CalcPathInput], o: &CalcOptions, path: &str, optio
     let in_nodata = |i: usize, band: usize| {
         if o.hide_nodata { None } else { bands[i].iter().position(|b| *b == band).and_then(|k| band_nodata[i][k]) }
     };
-
-    // Pre-compile fused band plans once across all strips.
-    // Also disable fusion when `w <= 1` so a 1-pixel final strip cannot diverge on `A ** B`
-    // where `eval.rs` sees `b.len() == 1` and takes the scalar power fast path.
-    let compiled: Vec<Option<fused::CompiledPlan>> = if unfused_forced() || w <= 1 {
-        vec![None; plan.band_count]
-    } else {
-        let input_names: Vec<&str> = named.iter().map(|i| i.name.as_str()).collect();
-        (0..plan.band_count)
-            .map(|b| {
-                let expr = &plan.exprs[if plan.exprs.len() > 1 { b } else { 0 }];
-                let nds: Vec<Option<f64>> = (0..inputs.len()).map(|i| in_nodata(i, plan.input_band(&named, i, b))).collect();
-                fused::CompiledPlan::compile(expr, &input_names, &input_dtypes, &nds, plan.out_type, plan.out_nodata.as_ref(), w * h)
-            })
-            .collect()
-    };
-    let all_fused = compiled.iter().all(Option::is_some);
-    let any_fused = compiled.iter().any(Option::is_some);
+    // As in `calc`: a raster whose last chunk has one pixel is left to the interpreter.
+    let compiled = !plan.one_pixel_chunk();
 
     // Strips of whole chunks, sized to the budget: about three strips of inputs (read ahead,
-    // read, evaluated) and the output's values (queued in the writer, plus f64 staging if unfused).
+    // read, evaluated) and two of the output's values (computed, queued in the writer), plus the
+    // interpreter's temporary arrays of a chunk per thread.
     let chunk = chunk_len(w);
     let chunk_rows = (chunk / w.max(1)).max(1);
     let budget = (o.max_memory_mib.unwrap_or(DEFAULT_MEMORY_MIB) * 1048576.0) as usize;
-    let out_bytes =
-        if all_fused { plan.band_count * (2 * plan.out_type.size_bytes()) } else { plan.band_count * (8 + 2 * plan.out_type.size_bytes()) };
-    let row = w * (3 * value_bytes + out_bytes);
-    let per_chunk = if all_fused {
-        compiled.iter().flatten().map(fused::CompiledPlan::scratch_bytes).max().unwrap_or(0).max(32 * 1024)
-    } else {
-        chunk * 16 * (inputs.len() + 4)
-    };
-    let threads = (budget / 3 / per_chunk.max(1)).clamp(1, 16);
+    let row = w * (3 * value_bytes + 2 * plan.band_count * plan.out_type.size_bytes());
+    let per_thread = chunk * 16 * (inputs.len() + 4);
+    let threads = (budget / 3 / per_thread.max(1)).clamp(1, 16);
     let rows = ((budget / 2 / row.max(1)) / chunk_rows * chunk_rows).max(chunk_rows);
 
-    let grid = Grid { width: w, height: h, geo_transform: plan.geo_transform };
-    let header = super::raster_header(grid, plan.out_type, plan.band_count.max(1), plan.nodata(), &named[0].ds.crs())?;
+    let header = super::raster_header(plan.grid(), plan.out_type, plan.band_count.max(1), plan.nodata(), &headers[0].crs())?;
     let mut out = super::strips::StripWriter::create(&header, path, options)?;
     let span = |s: usize| (s * rows, ((s + 1) * rows).min(h));
     super::strips::pipelined(
@@ -616,72 +607,43 @@ pub fn calc_to_path(inputs: &[CalcPathInput], o: &CalcOptions, path: &str, optio
             }
             Ok(data)
         },
-        |s, data| {
+        |s, data: Vec<RasterData>| {
             let (y0, y1) = span(s);
             let n = w * (y1 - y0);
-            let nchunks = n.div_ceil(chunk);
-            if any_fused {
-                let mut strip_out = RasterData::new_filled(plan.out_type, n * plan.band_count.max(1), 0.0);
-                for (b, cp) in compiled.iter().enumerate() {
-                    if let Some(cp) = cp {
-                        let slices: Vec<fused::InputSlice<'_>> = (0..inputs.len())
-                            .map(|i| {
-                                let k = bands[i].iter().position(|x| *x == plan.input_band(&named, i, b)).expect("band read");
-                                fused::InputSlice::from_raster_data(&data[i], k * n, n)
-                            })
-                            .collect();
-                        cp.eval_band_parallel(&slices, &mut strip_out, b * n, n, chunk, Some(threads));
-                    } else {
-                        let run = |c: usize| -> Result<Vec<f64>> {
-                            let (start, end) = (c * chunk, ((c + 1) * chunk).min(n));
-                            let arrays = (0..inputs.len())
-                                .map(|i| {
-                                    let k = bands[i].iter().position(|x| *x == plan.input_band(&named, i, b)).expect("band read");
-                                    values_of(&data[i], k * n + start, k * n + end)
-                                })
-                                .collect();
-                            plan.eval_chunk(&named, b, arrays, &in_nodata, end - start)
-                        };
-                        let band_f64: Vec<f64> = run_chunks(nchunks, threads, &run)?.into_iter().flatten().collect();
-                        write_f64_band(&mut strip_out, b * n, &band_f64);
-                    }
-                }
-                drop(data);
-                out.write(strip_out, y1 - y0)
-            } else {
-                let mut values = Vec::with_capacity(plan.band_count);
+            let mut strip_out = RasterData::new_filled(plan.out_type, n * plan.band_count, 0.0);
+            crate::par::with_thread_limit(threads, || -> Result<()> {
                 for b in 0..plan.band_count {
-                    let run = |c: usize| -> Result<Vec<f64>> {
-                        let (start, end) = (c * chunk, ((c + 1) * chunk).min(n));
-                        let arrays = (0..inputs.len())
-                            .map(|i| {
-                                let k = bands[i].iter().position(|x| *x == plan.input_band(&named, i, b)).expect("band read");
-                                values_of(&data[i], k * n + start, k * n + end)
-                            })
-                            .collect();
-                        plan.eval_chunk(&named, b, arrays, &in_nodata, end - start)
-                    };
-                    values.push(run_chunks(nchunks, threads, &run)?.into_iter().flatten().collect::<Vec<f64>>());
+                    let values: Vec<BandValues> = (0..inputs.len())
+                        .map(|i| {
+                            let k = bands[i].iter().position(|x| *x == plan.input_band(&named, i, b)).expect("band read");
+                            BandValues { data: &data[i], off: k * n, dt: data[i].data_type() }
+                        })
+                        .collect();
+                    let nodata: Vec<Option<f64>> = (0..inputs.len()).map(|i| in_nodata(i, plan.input_band(&named, i, b))).collect();
+                    plan.eval_band(&named, b, &values, &nodata, compiled, &mut strip_out, b * n..(b + 1) * n)?;
                 }
-                drop(data);
-                out.write(super::bands_data(&values, n, plan.out_type, |v, _| v), y1 - y0)
-            }
+                Ok(())
+            })?;
+            drop(data);
+            out.write(strip_out, y1 - y0)
         },
     )?;
     out.finish()
 }
 
-/// The pixels of a chunk [`calc`] evaluates at once: whole rows of about 256 K pixels. Every
-/// chunk is evaluated on its own, so a strip of whole chunks gives the values of the whole
-/// raster.
+/// The pixels of a chunk the interpreter evaluates at once: whole rows of about 32,768 pixels.
+/// Each operation of an expression makes a temporary array of a chunk (256 KiB as float64, 512 KiB
+/// as integers), so that they stay in a core's cache. Every chunk is evaluated on its own, so a
+/// strip of whole chunks gives the values of the whole raster.
 fn chunk_len(width: usize) -> usize {
-    (262_144 / width.max(1)).max(1) * width
+    (32_768 / width.max(1)).max(1) * width
 }
 
 /// What [`calc`] computes, checked and planned from the inputs' headers (their pixels are not
 /// read).
 struct Plan {
     exprs: Vec<Expr>,
+    /// The output's size and geotransform (for aligned inputs, set from their aligned grid).
     width: usize,
     height: usize,
     geo_transform: [f64; 6],
@@ -699,6 +661,28 @@ impl Plan {
         if self.all_bands_index == Some(i) { b + 1 } else { inputs[i].band }
     }
 
+    fn grid(&self) -> Grid {
+        Grid { width: self.width, height: self.height, geo_transform: self.geo_transform }
+    }
+
+    /// Whether the last chunk has one pixel. The interpreter, which is the reference, takes an
+    /// array of one pixel for a scalar in places (a power by an array of one pixel is a power by
+    /// a number, `x * x` for `x ** 2`), so its results can depend on the chunks: such a raster is
+    /// left to it. Chunks are whole rows, so this is a single-column raster whose height is one
+    /// more than a multiple of the chunk's rows (32,768), or a raster of one pixel.
+    fn one_pixel_chunk(&self) -> bool {
+        let n = self.width * self.height;
+        n > 0 && (n - 1).is_multiple_of(chunk_len(self.width))
+    }
+
+    /// The error for an aligned input whose size is not the output's.
+    fn size_error(&self, name: &str, cols: usize, rows: usize) -> Error {
+        Error::InvalidArgument(format!(
+            "input '{name}' is {cols} x {rows} pixels, not {} x {} as the first input (their pixel sizes differ within the tolerance)",
+            self.width, self.height
+        ))
+    }
+
     /// The output nodata value.
     fn nodata(&self) -> Option<f64> {
         self.out_nodata.as_ref().map(|v| match v {
@@ -710,57 +694,100 @@ impl Plan {
         })
     }
 
-    /// Output band `b` of a chunk of `len` pixels from the inputs' `arrays` (in the inputs'
-    /// order), each input's pixels equal to the nodata value of its band read (`in_nodata`, by
-    /// input and one-based band) masked.
-    fn eval_chunk(
+    /// Evaluates output band `b` into `range` of `data`, from the inputs' `values` over the same
+    /// pixels (in the inputs' order), each input's pixels equal to its `nodata` value masked:
+    /// with a compiled program when `compiled` and the expression compiles, otherwise with the
+    /// interpreter in chunks of rows.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_band(
         &self,
         inputs: &[CalcInput],
         b: usize,
-        arrays: Vec<Arr>,
-        in_nodata: &(dyn Fn(usize, usize) -> Option<f64> + Sync),
-        len: usize,
-    ) -> Result<Vec<f64>> {
+        values: &[BandValues],
+        nodata: &[Option<f64>],
+        compiled: bool,
+        data: &mut RasterData,
+        range: Range<usize>,
+    ) -> Result<()> {
         let expr = &self.exprs[if self.exprs.len() > 1 { b } else { 0 }];
-        let mut mask: Option<Vec<bool>> = None;
-        let mut vars: Vec<(String, Val)> = Vec::with_capacity(inputs.len());
-        for (i, (a, arr)) in inputs.iter().zip(arrays).enumerate() {
-            if let Some(nd) = in_nodata(i, self.input_band(inputs, i, b)) {
-                let eq = eval::binary_compare_eq(&Val::Arr(arr.clone()), &Val::Float(nd))?;
-                let m = mask.get_or_insert_with(|| vec![false; len]);
-                for (m, e) in m.iter_mut().zip(eq) {
-                    *m |= e;
+        let n = range.len();
+        if compiled && n > 0 && values.iter().all(BandValues::typed) {
+            let compile_inputs: Vec<compile::Input> = inputs
+                .iter()
+                .zip(values)
+                .zip(nodata)
+                .map(|((a, v), nd)| compile::Input { name: a.name.clone(), dt: dtype_of(v.dt), nodata: *nd })
+                .collect();
+            let slices = || values.iter().map(|v| v.slice(n)).collect();
+            if try_run_compiled(expr, &compile_inputs, slices, self.out_nodata.as_ref(), data, range.clone()) {
+                return Ok(());
+            }
+        }
+        let chunk = chunk_len(self.width);
+        let run = |c: usize| -> Result<Arr> {
+            let (start, end) = (c * chunk, ((c + 1) * chunk).min(n));
+            let len = end - start;
+            let mut mask: Option<Vec<bool>> = None;
+            let mut vars: Vec<(String, Val)> = Vec::with_capacity(inputs.len());
+            for ((a, v), nd) in inputs.iter().zip(values).zip(nodata) {
+                let arr = v.chunk(start, end);
+                if let Some(nd) = *nd {
+                    let eq = eval::binary_compare_eq(&Val::Arr(arr.clone()), &Val::Float(nd))?;
+                    let m = mask.get_or_insert_with(|| vec![false; len]);
+                    for (m, e) in m.iter_mut().zip(eq) {
+                        *m |= e;
+                    }
                 }
+                vars.push((a.name.clone(), Val::Arr(arr)));
             }
-            vars.push((a.name.clone(), Val::Arr(arr)));
-        }
-        let lookup = |name: &str| vars.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
-        let mut result = Evaluator { lookup: &lookup }.eval(expr)?;
-        let is_array = matches!(&result, Val::Arr(a) if a.len() == len);
-        match (&mask, &self.out_nodata) {
-            (Some(m), Some(nd)) => {
-                let keep = Val::Arr(Arr { dt: DType::I64, data: Data::I(m.iter().map(|x| (!x) as i128).collect()) });
-                let masked = Val::Arr(Arr { dt: DType::I64, data: Data::I(m.iter().map(|x| *x as i128).collect()) });
-                let kept = eval::binary(expr::BinOp::Mul, &keep, &result)?;
-                let filled = eval::binary(expr::BinOp::Mul, nd, &masked)?;
-                result = eval::binary(expr::BinOp::Add, &kept, &filled)?;
+            let lookup = |name: &str| vars.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+            let mut result = Evaluator { lookup: &lookup }.eval(expr)?;
+            let is_array = matches!(&result, Val::Arr(a) if a.len() == len);
+            match (&mask, &self.out_nodata) {
+                (Some(m), Some(nd)) => {
+                    let keep = Val::Arr(Arr { dt: DType::I64, data: Data::I(m.iter().map(|x| (!x) as i128).collect()) });
+                    let masked = Val::Arr(Arr { dt: DType::I64, data: Data::I(m.iter().map(|x| *x as i128).collect()) });
+                    let kept = eval::binary(expr::BinOp::Mul, &keep, &result)?;
+                    let filled = eval::binary(expr::BinOp::Mul, nd, &masked)?;
+                    result = eval::binary(expr::BinOp::Add, &kept, &filled)?;
+                }
+                _ if !is_array => {
+                    let ones = Val::Arr(Arr { dt: DType::F64, data: Data::F(vec![1.0; len]) });
+                    result = eval::binary(expr::BinOp::Mul, &ones, &result)?;
+                }
+                _ => {}
             }
-            _ if !is_array => {
-                let ones = Val::Arr(Arr { dt: DType::F64, data: Data::F(vec![1.0; len]) });
-                result = eval::binary(expr::BinOp::Mul, &ones, &result)?;
-            }
-            _ => {}
-        }
-        let arr = match result {
-            Val::Arr(a) if a.dt == DType::F16 => a.cast(DType::F32),
-            Val::Arr(a) => a,
-            weak => eval::binary(expr::BinOp::Mul, &Val::Arr(Arr { dt: DType::F64, data: Data::F(vec![1.0; len]) }), &weak)?.into_arr(),
+            let arr = match result {
+                Val::Arr(a) if a.dt == DType::F16 => a.cast(DType::F32),
+                Val::Arr(a) => a,
+                weak => eval::binary(expr::BinOp::Mul, &Val::Arr(Arr { dt: DType::F64, data: Data::F(vec![1.0; len]) }), &weak)?.into_arr(),
+            };
+            Ok(arr)
         };
-        Ok(to_output(&arr, self.out_type, len))
+        let out_type = self.out_type;
+        macro_rules! fill {
+            ($v:expr) => {
+                run_chunks($v[range.clone()].chunks_mut(chunk.max(1)).collect(), &|c, out| to_output(&run(c)?, out_type, out, |x| x as _))?
+            };
+        }
+        match data {
+            RasterData::U8(v) => fill!(v),
+            RasterData::I8(v) => fill!(v),
+            RasterData::U16(v) => fill!(v),
+            RasterData::I16(v) => fill!(v),
+            RasterData::U32(v) => fill!(v),
+            RasterData::I32(v) => fill!(v),
+            RasterData::U64(v) => fill!(v),
+            RasterData::I64(v) => fill!(v),
+            RasterData::F32(v) => fill!(v),
+            RasterData::F64(v) => fill!(v),
+        }
+        Ok(())
     }
 }
 
-/// Checks the expressions and the inputs (their headers only) and plans [`calc`].
+/// Checks the expressions and the inputs (their headers only) and plans [`calc`]. The size and
+/// geotransform of aligned inputs are left to the caller, which aligns them.
 fn plan(inputs: &[CalcInput], o: &CalcOptions) -> Result<Plan> {
     if o.calc.is_empty() {
         return Err(Error::InvalidArgument("no calculation provided".into()));
@@ -862,7 +889,7 @@ fn plan(inputs: &[CalcInput], o: &CalcOptions) -> Result<Plan> {
     };
 
     // Align inputs with different extents.
-    let (mut width, mut height) = dims;
+    let (width, height) = dims;
     let mut align = None;
     if !matches!(o.extent, CalcExtent::Fail) && !ignore && (differ || o.projwin.is_some()) {
         let rect = match o.projwin {
@@ -883,14 +910,7 @@ fn plan(inputs: &[CalcInput], o: &CalcOptions) -> Result<Plan> {
         if rect.w <= 0.0 || rect.h <= 0.0 {
             return Err(Error::InvalidArgument("the requested extent is empty".into()));
         }
-        let mo = MosaicOptions { extent: Some((rect.x, rect.y, rect.max_x(), rect.max_y())), ..Default::default() };
-        // The grid of the first input's mosaic, which every input's shares.
-        let vrt = super::mosaic::build_vrt_allow_empty(&[MosaicSource { path: inputs[0].name.clone(), ds: first }], &mo)?;
-        (width, height) = (vrt.width, vrt.height);
-        // As the mosaic's raster holds it.
-        let grid = Grid { width, height, geo_transform: vrt.geo_transform.unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]) };
-        gt_check = super::raster_header(grid, first.raster.data_type, 1, None, &first.crs())?.geo_transform();
-        align = Some(mo);
+        align = Some(MosaicOptions { extent: Some((rect.x, rect.y, rect.max_x(), rect.max_y())), ..Default::default() });
     }
 
     // The output type and nodata value.
@@ -907,42 +927,81 @@ fn plan(inputs: &[CalcInput], o: &CalcOptions) -> Result<Plan> {
     Ok(Plan { exprs, width, height, geo_transform: gt_check, out_type, out_nodata, band_count, all_bands_index, align })
 }
 
-/// Runs `f` on chunks `0..n`, in parallel (at most `max_threads` at once) where threads are
-/// available.
-fn run_chunks(n: usize, max_threads: usize, f: &(dyn Fn(usize) -> Result<Vec<f64>> + Sync)) -> Result<Vec<Vec<f64>>> {
-    #[cfg(target_family = "wasm")]
-    let _ = max_threads;
+/// Evaluates `expr` into `range` of `data` with a compiled program, or returns `false` (and
+/// writes nothing) when the expression is left to the interpreter. `slices` gives the inputs'
+/// values for the band.
+fn try_run_compiled<'a>(
+    expr: &Expr,
+    inputs: &[compile::Input],
+    slices: impl FnOnce() -> Vec<compile::Slice<'a>>,
+    out_nodata: Option<&Val>,
+    data: &mut RasterData,
+    range: Range<usize>,
+) -> bool {
+    let Some(program) = compile::compile(expr, inputs, out_nodata) else { return false };
+    let slices = slices();
+    let conv = OutputConversion::new(data.data_type());
+    macro_rules! run {
+        ($v:expr) => {
+            run_compiled(&program, &slices, &mut $v[range], &conv)
+        };
+    }
+    match data {
+        RasterData::U8(v) => run!(v),
+        RasterData::I8(v) => run!(v),
+        RasterData::U16(v) => run!(v),
+        RasterData::I16(v) => run!(v),
+        RasterData::U32(v) => run!(v),
+        RasterData::I32(v) => run!(v),
+        RasterData::U64(v) => run!(v),
+        RasterData::I64(v) => run!(v),
+        RasterData::F32(v) => run!(v),
+        RasterData::F64(v) => run!(v),
+    }
+    #[cfg(test)]
+    compile::tests::COMPILED.with(|c| c.set(c.get() + 1));
+    true
+}
+
+/// Runs a compiled program over a band, in parallel over chunks of blocks of pixels.
+fn run_compiled<O: compile::OutNative>(program: &compile::Program, inputs: &[compile::Slice], out: &mut [O], conv: &OutputConversion) {
+    let size = crate::par::chunk_len(out.len(), 16 * compile::BLOCK).next_multiple_of(compile::BLOCK);
+    crate::par::chunks_mut_coarse(out, size, |c, part| {
+        let mut regs = program.registers();
+        for (k, block) in part.chunks_mut(compile::BLOCK).enumerate() {
+            program.run_block(inputs, c * size + k * compile::BLOCK, &mut regs, block, conv);
+        }
+    });
+}
+
+/// Runs `f` on each part with its index, in parallel where threads are available, and returns
+/// the error of the first part (in order) that fails.
+fn run_chunks<T: Send>(parts: Vec<T>, f: &(dyn Fn(usize, T) -> Result<()> + Sync)) -> Result<()> {
     #[cfg(not(target_family = "wasm"))]
     {
         use std::sync::Mutex;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let threads = crate::par::threads().min(max_threads).min(n.max(1));
+        let threads = crate::par::threads().min(16).min(parts.len().max(1));
         if threads > 1 {
-            let next = AtomicUsize::new(0);
-            let results: Mutex<Vec<Option<Result<Vec<f64>>>>> = Mutex::new((0..n).map(|_| None).collect());
+            let queue = Mutex::new(parts.into_iter().enumerate());
+            let errors = Mutex::new(Vec::new());
             std::thread::scope(|s| {
                 for _ in 0..threads {
                     s.spawn(|| {
                         loop {
-                            let c = next.fetch_add(1, Ordering::Relaxed);
-                            if c >= n {
-                                break;
+                            let next = queue.lock().expect("no panic while holding the lock").next();
+                            let Some((c, part)) = next else { break };
+                            if let Err(e) = f(c, part) {
+                                errors.lock().expect("no panic while holding the lock").push((c, e));
                             }
-                            let r = f(c);
-                            results.lock().expect("no panic while holding the lock")[c] = Some(r);
                         }
                     });
                 }
             });
-            return results
-                .into_inner()
-                .expect("no panic while holding the lock")
-                .into_iter()
-                .map(|r| r.expect("every chunk ran"))
-                .collect();
+            let first = errors.into_inner().expect("no panic while holding the lock").into_iter().min_by_key(|(c, _)| *c);
+            return first.map_or(Ok(()), |(_, e)| Err(e));
         }
     }
-    (0..n).map(f).collect()
+    parts.into_iter().enumerate().try_for_each(|(c, part)| f(c, part))
 }
 
 #[cfg(test)]
@@ -951,7 +1010,7 @@ mod tests {
 
     fn ds(values: Vec<f64>, w: usize, h: usize, dt: DataType, nodata: Option<f64>, x0: f64) -> RasterDataset {
         let grid = Grid { width: w, height: h, geo_transform: [x0, 1.0, 0.0, h as f64, 0.0, -1.0] };
-        build_raster(grid, vec![values], dt, nodata, &crate::crs::SpatialRef::default(), super::super::convert_value).unwrap()
+        super::super::build_raster(grid, vec![values], dt, nodata, &crate::crs::SpatialRef::default(), super::super::convert_value).unwrap()
     }
 
     fn input<'a>(name: &str, ds: &'a RasterDataset) -> CalcInput<'a> {
@@ -1003,6 +1062,25 @@ mod tests {
         assert!(calc(&[input("A", &a), input("C", &c)], &base).is_err());
     }
 
+    /// Pixel sizes that differ within the tolerance give aligned rasters of different widths: an
+    /// error (it panicked, or read the pixels of another row or band).
+    #[test]
+    fn aligned_inputs_of_different_sizes_are_an_error() {
+        let ds = |size: f64, x0: f64| {
+            let grid = Grid { width: 2000, height: 1, geo_transform: [x0, size, 0.0, 0.0, 0.0, -size] };
+            build_raster_data(grid, RasterData::U8(vec![1; 2000]), 1, None, &crate::crs::SpatialRef::default()).unwrap()
+        };
+        let (a, b) = (ds(1.0e-5, 0.0), ds(1.05e-5, 0.01));
+        let o = CalcOptions { calc: vec!["A + B".into()], extent: CalcExtent::Union, ..Default::default() };
+        for f in [calc, calc_interpreted] {
+            let e = f(&[input("A", &a), input("B", &b)], &o).unwrap_err().to_string();
+            assert!(
+                e.contains("input 'B' is 2952 x 1 pixels, not 3100 x 1 as the first input (their pixel sizes differ within the tolerance)"),
+                "{e}"
+            );
+        }
+    }
+
     /// An off-window input is aligned to fill pixels, as in GDAL 3.13.3 gdal_calc.
     #[test]
     fn projwin_keeps_fill_for_nonintersecting_inputs() {
@@ -1022,6 +1100,46 @@ mod tests {
         }
     }
 
+    /// The perf matrix's expression, over several chunks, gives the float32 arithmetic NumPy applies
+    /// to a float32 input for every pixel (`scripts/perf_matrix.py` compares this expression with
+    /// GDAL 3.13.3's `gdal_calc.py`); each output band holds its own pixels; and nodata pixels in
+    /// the first and last chunks are blended.
+    #[test]
+    fn chunked_output_matches_float32_bands_and_nodata() {
+        let (w, h) = (600, 500); // 300,000 pixels: ten chunks of rows
+        let edge = [0.0, -0.0, 1.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1e-45, -1e-45, 3.4e38, -3.4e38, 2.5, -7.25];
+        let values: Vec<f32> = (0..w * h).map(|i| edge.get(i).copied().unwrap_or(((i * 7919) % 20011) as f32 * 0.37 - 3700.0)).collect();
+        let a = ds(values.iter().map(|v| *v as f64).collect(), w, h, DataType::F32, None, 0.0);
+        let o = CalcOptions { calc: vec!["sqrt(abs(A)) * 2 + A / 3".into()], ..Default::default() };
+        let out = calc(&[input("A", &a)], &o).unwrap();
+        let RasterData::F32(got) = &out.raster.data else { panic!("a float32 output") };
+        assert_eq!(got.len(), w * h);
+        for (x, g) in values.iter().zip(got) {
+            let want = x.abs().sqrt() * 2.0 + x / 3.0;
+            assert!(g.to_bits() == want.to_bits() || g.is_nan() && want.is_nan(), "{x}: {g} != {want}");
+        }
+
+        // Two output bands, each over all chunks.
+        let o = CalcOptions { calc: vec!["A".into(), "-A".into()], ..Default::default() };
+        let out = calc(&[input("A", &a)], &o).unwrap();
+        let RasterData::F32(got) = &out.raster.data else { panic!("a float32 output") };
+        assert_eq!(got.len(), 2 * w * h);
+        for (i, x) in values.iter().enumerate() {
+            assert_eq!(got[i].to_bits(), x.to_bits());
+            assert_eq!(got[w * h + i].to_bits(), (-x).to_bits());
+        }
+
+        let mut values: Vec<f64> = values.iter().map(|v| *v as f64).collect();
+        values[w * h - 1] = -7.25;
+        let a = ds(values, w, h, DataType::F32, Some(-7.25), 0.0);
+        let o = CalcOptions { calc: vec!["2.5".into()], output_type: Some(DataType::I16), ..Default::default() };
+        let out = calc(&[input("A", &a)], &o).unwrap();
+        let RasterData::I16(got) = &out.raster.data else { panic!("an int16 output") };
+        let masked: Vec<usize> = (0..w * h).filter(|i| got[*i] != 3).collect();
+        assert_eq!(masked, [12, w * h - 1]);
+        assert!(masked.iter().all(|i| got[*i] == -32768));
+    }
+
     #[test]
     fn type_union() {
         assert_eq!(data_type_union(DataType::U8, DataType::I16), DataType::I16);
@@ -1034,8 +1152,15 @@ mod tests {
     #[test]
     fn output_conversion() {
         let a = Arr { dt: DType::F64, data: Data::F(vec![2.5, -2.5, 300.0, f64::NAN, -0.4]) };
-        assert_eq!(to_output(&a, DataType::U8, 5), vec![3.0, 0.0, 255.0, 0.0, 0.0]);
-        assert_eq!(to_output(&a, DataType::I16, 5), vec![3.0, -3.0, 300.0, 0.0, 0.0]);
+        let out = |dt| {
+            let mut v = vec![0.0; 5];
+            to_output(&a, dt, &mut v, |x| x).unwrap();
+            v
+        };
+        assert_eq!(out(DataType::U8), vec![3.0, 0.0, 255.0, 0.0, 0.0]);
+        assert_eq!(out(DataType::I16), vec![3.0, -3.0, 300.0, 0.0, 0.0]);
+        // A result of neither one value nor one per pixel is an error, not a truncated output.
+        assert!(to_output(&a, DataType::U8, &mut [0u8; 4], |x| x as u8).is_err());
         assert_eq!(py_mod(-7.5, 2.0), 0.5);
         assert_eq!(py_mod(1.0, -3.0), -2.0);
     }
@@ -1065,7 +1190,7 @@ mod streaming_tests {
                     .collect()
             })
             .collect();
-        build_raster(grid, values, dt, nodata, &crate::crs::SpatialRef::default(), super::super::convert_value).unwrap()
+        super::super::build_raster(grid, values, dt, nodata, &crate::crs::SpatialRef::default(), super::super::convert_value).unwrap()
     }
 
     /// A raster's value bits, geotransform, nodata, band count and type.

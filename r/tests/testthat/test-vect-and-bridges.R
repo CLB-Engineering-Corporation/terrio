@@ -1,0 +1,232 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
+
+test_that("vector formats (FlatGeobuf, GeoPackage, GeoJSON, Shapefile) round-trip cleanly", {
+  pts_df <- data.frame(
+    lon = c(-99.13, -103.35, -100.31),
+    lat = c(19.43, 20.67, 25.68),
+    city = c("CDMX", "GDL", "MTY"),
+    pop_m = c(9.2, 1.5, 1.1),
+    capital = c(TRUE, FALSE, FALSE),
+    rank = 1:3,
+    stringsAsFactors = FALSE
+  )
+  v <- tr_vect(pts_df, crs = "EPSG:4326")
+  expect_s3_class(v, "terrio_vect")
+  expect_identical(dim(v), c(3L, 4L))
+  expect_identical(tr_crs(v)$epsg, 4326L)
+
+  for (ext_fmt in c(".fgb", ".gpkg", ".geojson", ".shp")) {
+    tf <- tempfile(fileext = ext_fmt)
+    tr_write(v, tf)
+    v2 <- tr_vect(tf)
+    expect_identical(dim(v2)[1L], 3L)
+    df2 <- as.data.frame(v2)
+    df2 <- df2[order(df2$rank), , drop = FALSE]
+    expect_equal(df2$pop_m, pts_df$pop_m, tolerance = 1e-6)
+    unlink(Sys.glob(paste0(tools::file_path_sans_ext(tf), ".*")))
+  }
+
+  # Extent filters on a FlatGeobuf file, from a named extent or a `terrio_ext`
+  tf_fgb <- tempfile(fileext = ".fgb")
+  on.exit(unlink(tf_fgb), add = TRUE)
+  tr_write(v, tf_fgb, driver = "FlatGeobuf")
+  v_sub <- tr_vect(tf_fgb, ext = c(xmin = -100, ymin = 19, xmax = -98, ymax = 20))
+  expect_identical(dim(v_sub)[1L], 1L)
+  expect_identical(as.data.frame(v_sub)$city, "CDMX")
+
+  poly_ext <- tr_ext(tr_vect("POLYGON ((-100 19, -98 19, -98 20, -100 20, -100 19))", crs = "EPSG:4326"))
+  v_sub2 <- tr_vect(tf_fgb, ext = poly_ext)
+  expect_identical(as.data.frame(v_sub2)$city, "CDMX")
+})
+
+test_that("as_terra S3 generic round-trips rasters/vectors and preserves disk CRS and name overrides", {
+  skip_if_not_installed("terra")
+
+  m <- matrix(as.double(1:16), 4, 4, byrow = TRUE)
+  r <- tr_rast(m, ext = c(xmin = -100, ymin = 18, xmax = -96, ymax = 22), crs = "EPSG:4326", names = "band_a")
+  sr <- as_terra(r)
+  expect_s4_class(sr, "SpatRaster")
+  expect_identical(names(sr), "band_a")
+  r2 <- as_terrio(sr)
+  expect_equal(as.matrix(r2, wide = TRUE), m)
+
+  # Disk fast-path must preserve in-session `tr_crs<-` and `names<-` overrides
+  tf_tif <- tempfile(fileext = ".tif")
+  on.exit(unlink(tf_tif), add = TRUE)
+  tr_write(r, tf_tif)
+  r_disk <- tr_rast(tf_tif)
+  tr_crs(r_disk) <- "EPSG:3857"
+  names(r_disk) <- "elev_override"
+  sr_disk <- as_terra(r_disk)
+  expect_identical(names(sr_disk), "elev_override")
+  expect_match(terra::crs(sr_disk, describe = TRUE)$code, "3857")
+  expect_equal(matrix(terra::values(sr_disk), nrow = 4, ncol = 4, byrow = TRUE), m)
+
+  # Eager raster must convert from in-memory handle, not reopen a replaced file
+  r_eager <- tr_rast(tf_tif, lazy = FALSE)
+  tr_write(tr_rast(m * 10, ext = c(xmin = -100, ymin = 18, xmax = -96, ymax = 22), crs = "EPSG:4326"), tf_tif, overwrite = TRUE)
+  expect_equal(matrix(terra::values(as_terra(r_eager)), nrow = 4, ncol = 4, byrow = TRUE), m)
+
+  # Multi-source SpatRaster and NAflag override fall back to values cleanly
+  tf_tif2 <- tempfile(fileext = ".tif")
+  on.exit(unlink(tf_tif2), add = TRUE)
+  tr_write(r, tf_tif2)
+  sr_multi <- c(terra::rast(tf_tif), terra::rast(tf_tif2))
+  r_multi <- as_terrio(sr_multi)
+  expect_identical(dim(r_multi)[3L], 2L)
+  sr_na <- terra::rast(tf_tif2)
+  terra::NAflag(sr_na) <- 1
+  r_na <- as_terrio(sr_na)
+  expect_true(is.na(tr_values(r_na)[1L]))
+
+  vp <- tr_vect(data.frame(x = c(-99, -98), y = c(19, 20), val = c(1.5, 2.5)), crs = "EPSG:4326")
+  sv <- as_terra(vp)
+  expect_s4_class(sv, "SpatVector")
+  expect_equal(unname(terra::crds(sv)), cbind(c(-99, -98), c(19, 20)))
+  vp2 <- as_terrio(sv)
+  expect_equal(as.data.frame(vp2)$val, c(1.5, 2.5))
+  expect_identical(as.data.frame(vp2, geom = "wkt")$geometry, c("POINT (-99 19)", "POINT (-98 20)"))
+
+  expect_error(as_terra(structure(list(), class = "unknown_cls")), "not defined")
+})
+
+test_that("as_sf S3 generic round-trips vector geometries, attributes, CRS, and sf::st_bbox filters", {
+  skip_if_not_installed("sf")
+
+  vp <- tr_vect(data.frame(x = c(-99, -98), y = c(19, 20), name = c("a", "b")), crs = "EPSG:4326")
+  sfo <- as_sf(vp)
+  expect_s3_class(sfo, "sf")
+  expect_identical(sf::st_crs(sfo)$epsg, 4326L)
+  expect_equal(unname(sf::st_coordinates(sfo)[, c("X", "Y")]), cbind(c(-99, -98), c(19, 20)))
+  vp_back <- as_terrio(sfo)
+  expect_identical(as.data.frame(vp_back)$name, c("a", "b"))
+  expect_identical(as.data.frame(vp_back, geom = "wkt")$geometry, c("POINT (-99 19)", "POINT (-98 20)"))
+
+  # `tr_vect(ext = ...)` also accepts an `sf::st_bbox` object directly
+  tf_fgb <- tempfile(fileext = ".fgb")
+  on.exit(unlink(tf_fgb), add = TRUE)
+  tr_write(vp, tf_fgb)
+  bb_sf <- sf::st_bbox(c(xmin = -99.5, ymin = 18.5, xmax = -98.5, ymax = 19.5), crs = sf::st_crs(4326))
+  v_filtered <- tr_vect(tf_fgb, ext = bb_sf)
+  expect_identical(as.data.frame(v_filtered)$name, "a")
+
+  expect_error(as_sf(structure(list(), class = "unknown_cls")), "not defined")
+})
+
+test_that("Date attributes round-trip across GeoPackage, GeoJSON, and Shapefile", {
+  d_vals <- as.Date(c("2024-01-15", "2025-06-30"))
+  v_date <- tr_vect(
+    data.frame(x = c(-99, -98), y = c(19, 20), recorded = d_vals),
+    crs = "EPSG:4326"
+  )
+  for (ext in c(".gpkg", ".geojson", ".shp")) {
+    tf <- tempfile(fileext = ext)
+    on.exit(unlink(c(tf, paste0(tools::file_path_sans_ext(tf), ".", c("shx", "dbf", "prj", "cpg")))), add = TRUE)
+    tr_write(v_date, tf)
+    v_back <- tr_vect(tf)
+    got <- as.data.frame(v_back)$recorded
+    expect_equal(as.Date(got), d_vals, info = ext)
+  }
+})
+
+test_that("tr_vect point data.frames build points in core and preserve null geometries", {
+  pts <- data.frame(
+    x = c(1, NA_real_, NaN, 3),
+    y = c(2, 4, 5, NA_real_),
+    label = c("a", "b", "c", "d"),
+    stringsAsFactors = FALSE
+  )
+  v <- tr_vect(pts, crs = "EPSG:4326")
+  expect_s3_class(v, "terrio_vect")
+  expect_identical(dim(v), c(4L, 1L))
+  wkt <- as.data.frame(v, geom = "wkt")$geometry
+  expect_identical(is.na(wkt), c(FALSE, TRUE, TRUE, TRUE))
+  expect_identical(wkt[1L], "POINT (1 2)")
+  expect_true(all(is.finite(as.numeric(tr_ext(v)))))
+  expect_identical(as.data.frame(v)$label, c("a", "b", "c", "d"))
+  if (requireNamespace("sf", quietly = TRUE)) {
+    s <- as_sf(v)
+    expect_identical(nrow(s), 4L)
+    expect_identical(as.logical(sf::st_is_empty(s)), c(FALSE, TRUE, TRUE, TRUE))
+  }
+  expect_false(exists(".encode_point_wkb_le", envir = asNamespace("terrio"), inherits = FALSE))
+})
+
+test_that("[.terrio_vect subsets columns natively and preserves Date fields", {
+  d_vals <- as.Date(c("2024-01-15", "2025-06-30", NA))
+  v <- tr_vect(
+    data.frame(
+      x = c(-99, -98, -97),
+      y = c(19, 20, 21),
+      recorded = d_vals,
+      count = c(1L, 2L, NA_integer_),
+      active = c(TRUE, FALSE, NA),
+      label = c("a", "b", "c"),
+      stringsAsFactors = FALSE
+    ),
+    crs = "EPSG:4326"
+  )
+
+  rec <- v[, "recorded"]
+  expect_identical(names(rec), "recorded")
+  expect_identical(dim(rec), c(3L, 1L))
+  df_rec <- as.data.frame(rec)
+  expect_s3_class(df_rec$recorded, "Date")
+  expect_equal(df_rec$recorded, d_vals)
+  expect_identical(tr_crs(rec)$epsg, 4326L)
+
+  count <- v[, 2L]
+  expect_identical(names(count), "count")
+  expect_identical(as.data.frame(count)$count, c(1L, 2L, NA_integer_))
+
+  sub_lgl <- v[, c(TRUE, FALSE, FALSE, TRUE)]
+  expect_identical(names(sub_lgl), c("recorded", "label"))
+  expect_s3_class(as.data.frame(sub_lgl)$recorded, "Date")
+
+  expect_identical(names(v[, -1L]), c("count", "active", "label"))
+  expect_identical(names(v[, -c(1L, 3L)]), c("count", "label"))
+  expect_error(v[, c(1L, -2L)], "mix positive and negative")
+  expect_error(v[, -5L], "out of range")
+  expect_error(v[, 1.9], "finite whole numbers")
+  expect_error(v[, c(TRUE, FALSE)], "must have length 1 or 4, not 2")
+  expect_error(v[, rep(TRUE, 5L)], "must have length 1 or 4, not 5")
+  expect_error(v[, c("count", "count")], "Duplicate field name")
+  expect_error(v[, c(1L, 1L)], "Duplicate column index 1 is not allowed")
+  expect_error(v[, 5L], "out of bounds")
+  expect_identical(names(v[, 0L]), character())
+  expect_identical(names(v[, c(0L, 2L)]), "count")
+  expect_identical(names(v[, c(0L, -1L)]), c("count", "active", "label"))
+  expect_error(v[, 3e9], "within integer range")
+  expect_error(v[, -3e9], "within integer range")
+  expect_error(v[, "missing"], "Unknown field name")
+})
+
+test_that("inline WKT is recognised as core recognises it", {
+  v <- tr_vect("POINTZ (1 2 3)", crs = "EPSG:4326")
+  expect_identical(dim(v)[1L], 1L)
+  expect_error(tr_vect("POINTS_OF_INTEREST.gpkg"))
+})
+
+test_that("features without a geometry become empty in as_sf() and are refused by as_terra()", {
+  v <- tr_vect(c("POINT (1 2)", NA), attrs = data.frame(id = 1:2), crs = "EPSG:4326")
+  expect_identical(is.na(as.data.frame(v, geom = "wkt")$geometry), c(FALSE, TRUE))
+  if (requireNamespace("sf", quietly = TRUE)) {
+    s <- as_sf(v)
+    expect_identical(nrow(s), 2L)
+    expect_identical(s$id, 1:2)
+    expect_identical(as.logical(sf::st_is_empty(s)), c(FALSE, TRUE))
+  }
+  if (requireNamespace("terra", quietly = TRUE)) {
+    expect_error(as_terra(v), "without a geometry")
+  }
+})
+
+test_that("crs is refused for an existing terrio_vect and POSIXlt attributes are written as text", {
+  v <- tr_vect("POINT (1 2)", crs = "EPSG:4326")
+  expect_error(tr_vect(v, crs = "EPSG:3857"), "tr_crs<-")
+  d <- data.frame(x = 1, y = 2)
+  d$timestamp <- as.POSIXlt("2024-01-01 12:00:00", tz = "UTC")
+  vd <- tr_vect(d, crs = "EPSG:4326")
+  expect_identical(as.data.frame(vd)$timestamp, "2024-01-01 12:00:00")
+})

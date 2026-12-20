@@ -273,6 +273,60 @@ def ogr_style(dataset):
     return dataset[0].to_geojson()["features"][0]["properties"]["OGR_STYLE"]
 
 
+LISTS_GEOJSON = {
+    "type": "FeatureCollection",
+    "features": [
+        {
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [0, 0]},
+            "properties": {
+                "ints": [1, 2],
+                "reals": [1.25],
+                "texts": ["a"],
+                "empty": [],
+                "big": [2**53 + 1],
+                "flags": [True, False],
+                "obj": {"a": 1},
+            },
+        },
+        {"type": "Feature", "geometry": None, "properties": {"ints": None, "big": [-(2**53) - 1]}},
+    ],
+}
+
+
+def test_list_types_of_layers_and_datasets(tmp_path):
+    """Read list fields keep their OGR list types; other JSON fields are not listed."""
+    source = tmp_path / "lists.geojson"
+    source.write_text(json.dumps(LISTS_GEOJSON))
+    want = {
+        "ints": "IntegerList",
+        "reals": "RealList",
+        "texts": "StringList",
+        "big": "Integer64List",
+        "flags": "IntegerList(Boolean)",
+    }
+    for dataset in (
+        terrio.open_vector(str(source)),
+        terrio.open_bytes(source.read_bytes(), "lists.geojson"),
+    ):
+        layer = dataset[0]
+        assert layer.list_types == want
+        assert dataset.list_types == {layer.name: want}
+        assert layer.fields["ints"] == "Json"
+        columns = layer.columns()
+        assert json.loads(columns["big"][0]) == [2**53 + 1]
+        assert json.loads(columns["big"][1]) == [-(2**53) - 1]
+        assert columns["ints"][1] is None
+        assert json.loads(columns["flags"][0]) == [True, False]
+        # A reprojected layer keeps them.
+        assert layer.to_crs("EPSG:3857").list_types == want
+    # Layers made in memory have none, and a dataset without lists lists no layer.
+    assert terrio.Layer.from_geojson(json.dumps(LISTS_GEOJSON)).list_types == {}
+    plain = tmp_path / "plain.geojson"
+    plain.write_text(json.dumps({"type": "Feature", "geometry": None, "properties": {"n": 1}}))
+    assert terrio.open_vector(str(plain)).list_types == {}
+
+
 def test_kml_style_table_is_read_and_written(tmp_path):
     source = tmp_path / "a.kml"
     source.write_bytes(STYLED_KML)
@@ -350,3 +404,261 @@ def test_a_kmz_with_two_entries_of_one_name_is_refused(tmp_path):
         terrio.list_layers(path)
     with open(path, "rb") as f, pytest.raises(terrio.InvalidDataError, match=ambiguous):
         terrio.open_bytes(f.read(), "places.kmz")
+
+
+def test_geoparquet_sort_by_bbox_orders_rows_by_position(tmp_path):
+    # 64 points in a scrambled order: the rows of each group of 8 are neighbours once sorted.
+    order = [(k * 37) % 64 for k in range(64)]
+    layer = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"n": i},
+                    "geometry": {"type": "Point", "coordinates": [(i % 8) * 10.0, (i // 8) * 10.0]},
+                }
+                for i in order
+            ],
+        },
+        name="grid",
+        crs="EPSG:4326",
+    )
+    plain, sorted_ = str(tmp_path / "plain.parquet"), str(tmp_path / "sorted.parquet")
+    layer.write(plain, options={"ROW_GROUP_SIZE": "8"})
+    layer.write(sorted_, options={"ROW_GROUP_SIZE": "8", "SORT_BY_BBOX": "YES"})
+    plain_n = terrio.open_vector(plain)[0].columns()["n"]
+    sorted_n = terrio.open_vector(sorted_)[0].columns()["n"]
+    assert list(plain_n) == order
+    assert sorted(sorted_n) == sorted(order) and list(sorted_n) != order
+    # Each group of 8 sorted rows lies in a 2 x 4 or 4 x 2 block of the grid.
+    for g in range(0, 64, 8):
+        cells = [(i % 8, i // 8) for i in sorted_n[g : g + 8]]
+        xs, ys = [c[0] for c in cells], [c[1] for c in cells]
+        assert (max(xs) - min(xs) + 1) * (max(ys) - min(ys) + 1) <= 16
+    with pytest.raises(terrio.InvalidArgumentError):
+        layer.write(str(tmp_path / "bad.csv"), options={"SORT_BY_BBOX": "YES"})
+
+
+@pytest.mark.parametrize("level", [None, "1", "9", "-10"])
+def test_geoparquet_zstd_is_written_and_read_back(tmp_path, level):
+    # ZSTD is written in every build: with the zstd C library under `libzstd`, else with zrip,
+    # which writes a level outside -7 to 4 at the nearest of them.
+    layer = points("pts", [(f"p{i % 3}", i) for i in range(50)])
+    path = str(tmp_path / "zstd.parquet")
+    options = {"COMPRESSION": "ZSTD", "ROW_GROUP_SIZE": "16"}
+    if level is not None:
+        options["COMPRESSION_LEVEL"] = level
+    layer.write(path, options=options)
+    back = terrio.open_vector(path)[0].columns()
+    assert list(back["n"]) == list(range(50))
+    assert list(back["name"]) == [f"p{i % 3}" for i in range(50)]
+    pq = pytest.importorskip("pyarrow.parquet")
+    meta = pq.ParquetFile(path).metadata
+    assert meta.num_row_groups == 4
+    codecs = {
+        meta.row_group(r).column(c).compression for r in range(4) for c in range(meta.num_columns)
+    }
+    assert codecs == {"ZSTD"}
+
+
+def test_geoparquet_names_the_geometry_and_covering_columns(tmp_path):
+    pq = pytest.importorskip("pyarrow.parquet")
+    layer = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"n": 1},
+                    "geometry": {"type": "Point", "coordinates": [1.0, 2.0]},
+                }
+            ],
+        },
+        name="pts",
+        crs="EPSG:4326",
+    )
+
+    def written(name, options):
+        path = str(tmp_path / name)
+        layer.write(path, options=options)
+        return pq.ParquetFile(path).schema_arrow.names, path
+
+    assert written("default.parquet", {})[0] == ["n", "geometry", "geometry_bbox"]
+    assert written("geom.parquet", {"GEOMETRY_NAME": "geom"})[0] == ["n", "geom", "geom_bbox"]
+    assert written("bb.parquet", {"COVERING_BBOX_NAME": "bb"})[0] == ["n", "geometry", "bb"]
+    names, path = written("none.parquet", {"GEOMETRY_NAME": "geom", "WRITE_COVERING_BBOX": "NO"})
+    assert names == ["n", "geom"]
+    assert terrio.open_vector(path)[0].columns()["n"][0] == 1
+    for bad in ({"GEOMETRY_NAME": "n"}, {"GEOMETRY_NAME": ""}, {"WRITE_COVERING_BBOX": "MAYBE"}):
+        with pytest.raises(terrio.InvalidArgumentError):
+            layer.write(str(tmp_path / "bad.parquet"), options=bad)
+
+
+def test_geoparquet_geoarrow_interleaved_keeps_a_vertex_in_a_fixed_size_list(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    import json
+
+    layer = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"n": 1},
+                    "geometry": {"type": "LineString", "coordinates": [[1.0, 2.0], [3.0, 4.0]]},
+                }
+            ],
+        },
+        name="lines",
+        crs="EPSG:4326",
+    )
+    path = str(tmp_path / "interleaved.parquet")
+    layer.write(path, options={"GEOMETRY_ENCODING": "GEOARROW_INTERLEAVED"})
+    table = pq.read_table(path)
+    geometry = table.schema.field("geometry").type
+    assert pa.types.is_list(geometry) and pa.types.is_fixed_size_list(geometry.value_type)
+    assert geometry.value_type.list_size == 2
+    assert table.column("geometry").to_pylist() == [[[1.0, 2.0], [3.0, 4.0]]]
+    geo = json.loads(pq.read_metadata(path).metadata[b"geo"])
+    assert geo["columns"]["geometry"]["encoding"] == "geoarrow.linestring"
+    back = terrio.open_vector(path)[0]
+    assert back.columns()["n"][0] == 1
+    with pytest.raises(terrio.UnsupportedError):
+        layer.write(str(tmp_path / "wkt.parquet"), options={"GEOMETRY_ENCODING": "WKT"})
+
+
+def test_geoparquet_use_parquet_geo_types(tmp_path):
+    # pyarrow reads Parquet's Geometry logical type and geospatial statistics from version 21;
+    # the daily CI's conda environment has pyarrow 20, the Arrow of GDAL 3.12.
+    pytest.importorskip("pyarrow", minversion="21.0.0")
+    pq = pytest.importorskip("pyarrow.parquet")
+    import json
+
+    layer = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"id": 0},
+                    "geometry": {"type": "Point", "coordinates": [500000.0, 5000000.0]},
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"id": 1},
+                    "geometry": {"type": "Point", "coordinates": [600000.0, 5100000.0]},
+                },
+            ],
+        },
+        name="pts",
+        crs="EPSG:32632",
+    )
+
+    yes_path = str(tmp_path / "yes.parquet")
+    layer.write(yes_path, options={"USE_PARQUET_GEO_TYPES": "YES", "ROW_GROUP_SIZE": "1"})
+    yes_pf = pq.ParquetFile(yes_path)
+    assert yes_pf.schema_arrow.names == ["id", "geometry", "geometry_bbox"]
+    assert "Geometry(" in str(yes_pf.metadata.schema.column(1).logical_type)
+    assert b"geo" in (yes_pf.metadata.metadata or {})
+    assert json.loads(yes_pf.metadata.metadata[b"geo"])["version"] == "1.1.0"
+    gs0 = yes_pf.metadata.row_group(0).column(1).geo_statistics
+    assert gs0 is not None
+    assert (gs0.xmin, gs0.xmax, gs0.ymin, gs0.ymax) == (500000.0, 500000.0, 5000000.0, 5000000.0)
+    assert gs0.geospatial_types == [1]
+
+    only_path = str(tmp_path / "only.parquet")
+    layer.write(only_path, options={"USE_PARQUET_GEO_TYPES": "ONLY", "ROW_GROUP_SIZE": "1"})
+    only_pf = pq.ParquetFile(only_path)
+    assert only_pf.schema_arrow.names == ["id", "geometry"]
+    assert "Geometry(" in str(only_pf.metadata.schema.column(1).logical_type)
+    assert b"geo" not in (only_pf.metadata.metadata or {})
+    gs1 = only_pf.metadata.row_group(1).column(1).geo_statistics
+    assert gs1 is not None
+    assert (gs1.xmin, gs1.xmax, gs1.ymin, gs1.ymax) == (600000.0, 600000.0, 5100000.0, 5100000.0)
+
+    back = terrio.open_vector(only_path, bbox=(599999.0, 5099999.0, 600001.0, 5100001.0))[0]
+    assert back.crs == "EPSG:32632"
+    assert back.columns()["id"] == [1]
+
+    only_bbox_path = str(tmp_path / "only_bbox.parquet")
+    layer.write(
+        only_bbox_path,
+        options={"USE_PARQUET_GEO_TYPES": "ONLY", "WRITE_COVERING_BBOX": "YES"},
+    )
+    assert pq.ParquetFile(only_bbox_path).schema_arrow.names == ["id", "geometry", "geometry_bbox"]
+
+    for bad in (
+        {"USE_PARQUET_GEO_TYPES": "MAYBE"},
+        {"USE_PARQUET_GEO_TYPES": "YES", "GEOMETRY_ENCODING": "GEOARROW"},
+    ):
+        with pytest.raises(terrio.InvalidArgumentError):
+            layer.write(str(tmp_path / "bad.parquet"), options=bad)
+
+
+def _fgb_header(path):
+    """index node size, title and description of a FlatGeobuf header (a flatbuffer table)."""
+    import struct
+
+    with open(path, "rb") as f:
+        data = f.read()
+    h = data[12 : 12 + struct.unpack_from("<I", data, 8)[0]]
+    table = struct.unpack_from("<I", h, 0)[0]
+    vtable = table - struct.unpack_from("<i", h, table)[0]
+
+    def slot(i):
+        offset = (
+            struct.unpack_from("<H", h, vtable + 4 + 2 * i)[0]
+            if 4 + 2 * i < struct.unpack_from("<H", h, vtable)[0]
+            else 0
+        )
+        return table + offset if offset else None
+
+    def text(i):
+        p = slot(i)
+        if p is None:
+            return None
+        p += struct.unpack_from("<I", h, p)[0]
+        return h[p + 4 : p + 4 + struct.unpack_from("<I", h, p)[0]].decode()
+
+    node = slot(9)
+    return (struct.unpack_from("<H", h, node)[0] if node else 16), text(11), text(12)
+
+
+def test_flatgeobuf_layer_creation_options_set_index_title_and_description(tmp_path):
+    order = [(k * 37) % 64 for k in range(64)]
+    layer = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"n": i},
+                    "geometry": {"type": "Point", "coordinates": [(i % 8) * 10.0, (i // 8) * 10.0]},
+                }
+                for i in order
+            ],
+        },
+        name="grid",
+        crs="EPSG:4326",
+    )
+
+    def written(name, options):
+        path = str(tmp_path / name)
+        layer.write(path, options=options)
+        return path
+
+    default = written("default.fgb", {})
+    assert _fgb_header(default) == (16, None, None)
+    assert list(terrio.open_vector(default)[0].columns()["n"]) != order
+    flat = written(
+        "flat.fgb", {"SPATIAL_INDEX": "NO", "TITLE": "Grid", "DESCRIPTION": "A grid of points"}
+    )
+    assert _fgb_header(flat) == (0, "Grid", "A grid of points")
+    assert list(terrio.open_vector(flat)[0].columns()["n"]) == order
+    for bad in ({"SPATIAL_INDEX": "MAYBE"}, {"TEMPORARY_DIR": "/tmp"}):
+        with pytest.raises(terrio.InvalidArgumentError):
+            layer.write(str(tmp_path / "bad.fgb"), options=bad)
+    with pytest.raises(terrio.InvalidArgumentError):
+        layer.write(str(tmp_path / "bad.csv"), options={"SPATIAL_INDEX": "NO"})

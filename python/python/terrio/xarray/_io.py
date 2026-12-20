@@ -112,16 +112,25 @@ class _RasterPool:
     memory when opened is shared, behind a lock.
     """
 
-    def __init__(self, path: str, first: Any = None, max_rasters: int | None = None) -> None:
+    def __init__(
+        self,
+        path: str,
+        first: Any = None,
+        max_rasters: int | None = None,
+        retain: bool = True,
+    ) -> None:
         """Creates the pool.
 
         Args:
             path: The path terrio opens.
             first: An open `terrio.Raster` of the file to start with.
             max_rasters: The most rasters open at once (None: one per concurrent reader).
+            retain: Keep a lazily read raster (and the bytes it cached) after a read for the
+                next one; if False, it is closed and the next read opens the file again.
         """
         self.path = path
         self.max_rasters = max_rasters
+        self.retain = retain
         self._cond = threading.Condition()
         self._free: list[Any] = []
         self._open_count = 0
@@ -186,7 +195,10 @@ class _RasterPool:
             yield raster
         finally:
             with self._cond:
-                self._free.append(raster)
+                if self.retain:
+                    self._free.append(raster)
+                else:
+                    self._open_count -= 1
                 self._cond.notify()
 
     def close(self) -> None:
@@ -202,7 +214,7 @@ class _RasterPool:
         Returns:
             dict: The state.
         """
-        return {"path": self.path, "max_rasters": self.max_rasters}
+        return {"path": self.path, "max_rasters": self.max_rasters, "retain": self.retain}
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         """Restores a pickled pool.
@@ -210,7 +222,9 @@ class _RasterPool:
         Args:
             state: The state.
         """
-        self.__init__(state["path"], max_rasters=state.get("max_rasters"))  # type: ignore[misc]
+        self.__init__(  # type: ignore[misc]
+            state["path"], max_rasters=state.get("max_rasters"), retain=state.get("retain", True)
+        )
 
 
 @dataclass
@@ -347,7 +361,7 @@ def _overview_band_metadata(riods: DatasetReader, raster: Any, level: int) -> di
     Returns:
         dict: `scales`, `offsets`, `descriptions`, `units` and `band_tags`.
     """
-    s = _tiff.default_structure(raster)
+    s = _tiff.default_structure(raster, include_band_metadata=False)
     if riods.driver == "GTiff":
         try:
             ifds = _terrio.tiff_tags(_terrio_path(riods.name)) or []
@@ -1338,7 +1352,7 @@ def open_rasterio(
             name = f"band_{band}"
             opts = dict(common, parse_coordinates=band == 1 and parse_coordinates)
             da = _build(src, [band], band_only=True, default_name=name, **opts)
-            data_vars[name] = da.squeeze().drop_vars("band")
+            data_vars[name] = da.squeeze(da.dims[0], drop=True)
         dataset = xarray.Dataset(data_vars, attrs=_parse_tags(src.tags))
         dataset.set_close(src.pool.close)
         return dataset

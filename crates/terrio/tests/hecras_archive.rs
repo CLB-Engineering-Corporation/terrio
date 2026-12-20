@@ -193,7 +193,7 @@ fn the_file_has_every_layer_and_extra_layers() {
         .features
         .iter()
         .map(|f| match &f.attributes[k] {
-            wbvector::FieldValue::Text(t) => t.clone(),
+            terrio::FieldValue::Text(t) => t.clone(),
             other => panic!("layer {other:?}"),
         })
         .collect();

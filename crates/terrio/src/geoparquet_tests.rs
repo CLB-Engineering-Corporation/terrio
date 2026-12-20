@@ -202,7 +202,7 @@ fn layout_encoding_options() {
             .iter()
             .map(|c| (c.column_path().string(), c.dictionary_page_offset().is_some(), c.statistics().is_some(), c.compression()))
             .collect();
-        (chunks, meta.offset_index().is_some(), meta.file_metadata().schema_descr().root_schema().name().to_string())
+        (chunks, meta.page_index().is_some(), meta.file_metadata().schema_descr().root_schema().name().to_string())
     };
     let (chunks, page_index, root) = column_chunks(&GeoParquetWriteOptions::archive());
     assert_eq!(root, "schema");
@@ -353,7 +353,7 @@ fn open_sniffs_geoparquet_without_its_extension() {
     crate::config::pop_scope();
     let crate::Dataset::Vector(ds) = opened.unwrap() else { panic!("not a vector dataset") };
     assert_eq!(ds.layers[0].len(), 1);
-    assert_eq!(ds.layers[0].features[0].geometry, Some(wbvector::Geometry::point(1., 2.)));
+    assert_eq!(ds.layers[0].features[0].geometry, Some(crate::vector::Geometry::point(1., 2.)));
 }
 
 /// A layer of 70,000 polygons with a repetitive string column: two row groups of the archive's
@@ -391,10 +391,12 @@ fn zstd_pages_decompress_to_the_uncompressed_files_columns() {
             for group in meta.row_groups() {
                 assert!(group.columns().iter().all(|c| matches!(c.compression(), Compression::ZSTD(_))));
             }
-            match (statistics, meta.offset_index()) {
-                (ColumnStatistics::Page, Some(index)) => {
-                    for (g, group) in index.iter().enumerate() {
-                        for (c, chunk) in group.iter().enumerate() {
+            match (statistics, meta.page_index()) {
+                (ColumnStatistics::Page, Some(_)) => {
+                    for g in 0..meta.num_row_groups() {
+                        let index = meta.page_index_for_row_group(g);
+                        for c in 0..meta.row_group(g).num_columns() {
+                            let chunk = index.offset_index(c).expect("offset index for every column chunk");
                             let column = meta.row_group(g).column(c);
                             let first = chunk.page_locations()[0].offset;
                             assert_eq!(first, column.data_page_offset());

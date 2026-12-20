@@ -24,6 +24,8 @@ import tempfile
 import numpy as np
 from osgeo import gdal, osr
 
+import gdal_oracle
+
 gdal.UseExceptions()
 
 
@@ -112,15 +114,33 @@ def compare(gdal_path, terrio_path, tol):
     }
     px = abs(g["gt"][1]) or 1.0
     res["gt_diff_px"] = max(abs(a - b) for a, b in zip(g["gt"], t["gt"])) / px
-    if g["srs"] is None or t["srs"] is None:
-        res["same_crs"] = g["srs"] is None and t["srs"] is None
-    else:
-        res["same_crs"] = bool(g["srs"].IsSame(t["srs"], ["IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=YES", "CRITERION=EQUIVALENT_EXCEPT_AXIS_ORDER_GEOGCRS"]))
+    crs_diffs = gdal_oracle.compare_srs(g["srs"], t["srs"])
+    res["same_crs"] = not crs_diffs
     if gdal_path.endswith(".nc"):
         # netCDF attributes, as GDAL reads them from both files.
         res["same_metadata"] = g["metadata"] == t["metadata"]
     if not res["same_size"]:
         return res
+    # Check band color tables and color interpretation on formats that preserve them.
+    lower_path = gdal_path.lower()
+    check_ct = lower_path.endswith((".tif", ".tiff", ".vrt", ".png"))
+    check_ci = lower_path.endswith((".tif", ".tiff", ".vrt"))
+    if check_ct or check_ci:
+        g_ds, t_ds = gdal.Open(gdal_path), gdal.Open(terrio_path)
+        extra_diffs = gdal_oracle.compare_raster_datasets(
+            g_ds,
+            t_ds,
+            check_geotransform=False,
+            check_pixels=False,
+            check_crs=False,
+            check_nodata=False,
+            check_type=False,
+            check_masks=False,
+            check_color_table=check_ct,
+            check_color_interp=check_ci,
+        )
+        if extra_diffs:
+            res["extra_diffs"] = extra_diffs
     gd, td = g["data"], t["data"]
     gnd = g["nodata"][0]
     tnd = t["nodata"][0]
@@ -235,6 +255,34 @@ def integer_copy(raster, path, data_type, nodata):
     return path
 
 
+def rgba_with_holes(raster, path):
+    """Write a 256 x 256 Byte RGBA crop of a multiband raster with transparent holes and partial alpha.
+
+    Args:
+        raster: A multiband Byte raster path (e.g. Landsat).
+        path: The GeoTIFF file to write.
+
+    Returns:
+        The path.
+    """
+    src = gdal.Open(raster)
+    w, h = min(256, src.RasterXSize), min(256, src.RasterYSize)
+    ds = gdal.Translate(path, src, srcWin=[200, 200, w, h], bandList=[1, 2, 3, 4], outputType=gdal.GDT_Byte)
+    yy, xx = np.mgrid[:h, :w]
+    alpha = np.full((h, w), 255, dtype="uint8")
+    alpha[(yy - h // 2) ** 2 + (xx - w // 2) ** 2 < 28**2] = 0
+    alpha[:12, :] = 0
+    alpha[:, -12:] = 0
+    alpha[h - 32 : h - 16, :] = np.linspace(0, 255, w, dtype="uint8")
+    for idx, ci in enumerate((gdal.GCI_RedBand, gdal.GCI_GreenBand, gdal.GCI_BlueBand, gdal.GCI_AlphaBand), start=1):
+        band = ds.GetRasterBand(idx)
+        band.SetColorInterpretation(ci)
+        band.DeleteNoDataValue()
+    ds.GetRasterBand(4).WriteArray(alpha)
+    ds = None
+    return path
+
+
 def cases(d, tmp):
     """The comparison cases: name, GDAL commands, terrio commands, outputs and tolerance.
 
@@ -336,8 +384,14 @@ def cases(d, tmp):
     )
     add("warp UTM->WGS84 ECOSTRESS near", ["gdalwarp", "-t_srs", "EPSG:4326", eco], ["warp", eco, "--t-srs", "EPSG:4326"])
     add("warp UTM->WGS84 ECOSTRESS bilinear", ["gdalwarp", "-t_srs", "EPSG:4326", "-r", "bilinear", eco], ["warp", eco, "--t-srs", "EPSG:4326", "-r", "bilinear"], 1e-3)
+    add("warp landsat same-grid cubicspline", ["gdalwarp", "-r", "cubicspline", landsat], ["warp", landsat, "-r", "cubicspline"])
     add("warp landsat ->4326 near", ["gdalwarp", "-t_srs", "EPSG:4326", landsat], ["warp", landsat, "--t-srs", "EPSG:4326"])
     add("warp landsat ->3857 cubic", ["gdalwarp", "-t_srs", "EPSG:3857", "-r", "cubic", landsat], ["warp", landsat, "--t-srs", "EPSG:3857", "-r", "cubic"], 1.0)
+    rgba = rgba_with_holes(landsat, os.path.join(tmp, "landsat_rgba.tif"))
+    add("warp RGBA ->4326 bilinear", ["gdalwarp", "-t_srs", "EPSG:4326", "-r", "bilinear", rgba], ["warp", rgba, "--t-srs", "EPSG:4326", "-r", "bilinear"])
+    add("warp RGBA ->4326 cubic", ["gdalwarp", "-t_srs", "EPSG:4326", "-r", "cubic", rgba], ["warp", rgba, "--t-srs", "EPSG:4326", "-r", "cubic"])
+    add("warp RGBA ->4326 nosrcalpha", ["gdalwarp", "-nosrcalpha", "-t_srs", "EPSG:4326", "-r", "bilinear", rgba], ["warp", rgba, "--nosrcalpha", "--t-srs", "EPSG:4326", "-r", "bilinear"])
+    add("warp landsat ->4326 dstalpha", ["gdalwarp", "-dstalpha", "-t_srs", "EPSG:4326", "-r", "bilinear", landsat], ["warp", landsat, "--dstalpha", "--t-srs", "EPSG:4326", "-r", "bilinear"])
     add("warp cog 4326->3857 near", ["gdalwarp", "-t_srs", "EPSG:3857", cog], ["warp", cog, "--t-srs", "EPSG:3857"])
     add("warp las vegas ->4326 srcnodata dstnodata", ["gdalwarp", "-t_srs", "EPSG:4326", "-srcnodata", "0", "-dstnodata", "-1", lv], ["warp", lv, "--t-srs", "EPSG:4326", "--srcnodata", "0", "--dstnodata", "-1"])
     # Cropped to a cutline within the DEM (the city's bounds are 2,500 times its area: cropped to
@@ -345,6 +399,12 @@ def cases(d, tmp):
     inner = inner_cutline(lv, os.path.join(tmp, "las_vegas_inner.geojson"))
     add("warp cutline crop", ["gdalwarp", "-cutline", inner, "-crop_to_cutline", lv], ["warp", lv, "--cutline", inner, "--crop-to-cutline"])
     add("warp cutline reproject", ["gdalwarp", "-t_srs", "EPSG:32611", "-cutline", cut, "-dstnodata", "-9999", lv], ["warp", lv, "--t-srs", "EPSG:32611", "--cutline", cut, "--dstnodata", "-9999"])
+    landsat_cut = inner_cutline(landsat, os.path.join(tmp, "landsat_inner.geojson"))
+    add(
+        "warp multiband cutline bilinear UNIFIED_SRC_NODATA=NO",
+        ["gdalwarp", "-t_srs", "EPSG:4326", "-r", "bilinear", "-cutline", landsat_cut, "-wo", "UNIFIED_SRC_NODATA=NO", landsat],
+        ["warp", landsat, "--t-srs", "EPSG:4326", "-r", "bilinear", "--cutline", landsat_cut, "--wo", "UNIFIED_SRC_NODATA=NO"],
+    )
     if all(os.path.exists(t) for t in tiles):
         add("warp mosaic 4 tiles ->UTM (-ovr NONE)", ["gdalwarp", "-ovr", "NONE", "-t_srs", "EPSG:32613", "-tr", "90", "90"] + tiles, ["warp"] + tiles + ["--t-srs", "EPSG:32613", "--tr", "90", "90"])
         # Mosaics
@@ -472,11 +532,13 @@ def format_row(r):
         return f"{r['name']:<42} ERROR {r['error']}"
     if not r["same_size"]:
         return f"{r['name']:<42} size differs (GDAL {r['size']})"
+    extra = r.get("extra_diffs") or []
     return (
         f"{r['name']:<42} {r['size']:>14} type={'ok' if r['same_type'] else 'DIFF'} crs={'ok' if r['same_crs'] else 'DIFF'} "
         f"gt={r['gt_diff_px']:.1e}px valid_mismatch={r['valid_mismatch']} exact={100 * r['exact']:.3f}% ({r['differing']} differ) "
         f"tol={100 * r['within_tol']:.2f}% max={r['max_diff']:.3g}"
         + ("" if r.get("same_metadata", True) else " metadata=DIFF")
+        + (f" extra={'; '.join(extra)}" if extra else "")
     )
 
 

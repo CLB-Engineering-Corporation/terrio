@@ -10,14 +10,13 @@ LICENSE-THIRD-PARTY.md`, from `about.toml`.
 
 ## Overview
 
-- Apache License 2.0 (264)
-- MIT License (75)
+- Apache License 2.0 (261)
+- MIT License (73)
 - ISC License (20)
-- BSD 3-Clause "New" or "Revised" License (15)
+- BSD 3-Clause "New" or "Revised" License (18)
 - BSD 2-Clause "Simplified" License (9)
 - Mozilla Public License 2.0 (4)
 - Creative Commons Zero v1.0 Universal (2)
-- Independent JPEG Group License (2)
 - zlib License (2)
 - BSD Zero Clause License (1)
 - Community Data License Agreement Permissive 2.0 (1)
@@ -268,7 +267,7 @@ Used by:
 - [siphasher 1.0.4](https://github.com/jedisct1/rust-siphash)
 - [spade 2.15.1](https://github.com/Stoeoef/spade)
 - [static_assertions 1.1.0](https://github.com/nvzqz/static-assertions-rs)
-- [ureq-proto 0.7.1](https://github.com/algesten/ureq-proto)
+- [ureq-proto 0.7.2](https://github.com/algesten/ureq-proto)
 - [zeroize 1.9.1](https://github.com/RustCrypto/utils)
 - [zeroize_derive 1.5.0](https://github.com/RustCrypto/utils)
 
@@ -483,7 +482,7 @@ Used by:
 Used by:
 
 - [linux-raw-sys 0.12.1](https://github.com/sunfishcode/linux-raw-sys)
-- [rustix 1.1.5](https://github.com/bytecodealliance/rustix)
+- [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
 - [wasi 0.11.1+wasi-snapshot-preview1](https://github.com/bytecodealliance/wasi)
 - [wasip2 1.0.4+wasi-0.2.12](https://github.com/bytecodealliance/wasi-rs)
 - [wit-bindgen 0.57.1](https://github.com/bytecodealliance/wit-bindgen)
@@ -998,13 +997,14 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [arrow-array 59.3.3](https://github.com/apache/arrow-rs)
-- [arrow-buffer 59.3.3](https://github.com/apache/arrow-rs)
-- [arrow-data 59.3.3](https://github.com/apache/arrow-rs)
-- [arrow-ipc 59.3.3](https://github.com/apache/arrow-rs)
-- [arrow-schema 59.3.3](https://github.com/apache/arrow-rs)
-- [arrow-select 59.3.3](https://github.com/apache/arrow-rs)
-- [parquet 59.3.3](https://github.com/apache/arrow-rs)
+- [arrow-array 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow-buffer 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow-cmp 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow-data 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow-ipc 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow-schema 60.2.0](https://github.com/apache/arrow-rs)
+- [arrow-select 60.2.0](https://github.com/apache/arrow-rs)
+- [parquet 60.2.0](https://github.com/apache/arrow-rs)
 
 ```text
 
@@ -1438,9 +1438,11 @@ Used by:
 - [windows-core 0.62.2](https://github.com/microsoft/windows-rs)
 - [windows-implement 0.60.2](https://github.com/microsoft/windows-rs)
 - [windows-interface 0.59.3](https://github.com/microsoft/windows-rs)
+- [windows-link 0.101.0](https://github.com/microsoft/windows-rs)
 - [windows-link 0.2.1](https://github.com/microsoft/windows-rs)
 - [windows-result 0.4.1](https://github.com/microsoft/windows-rs)
 - [windows-strings 0.5.1](https://github.com/microsoft/windows-rs)
+- [windows-sys 0.101.0](https://github.com/microsoft/windows-rs)
 - [windows-sys 0.52.0](https://github.com/microsoft/windows-rs)
 - [windows-sys 0.61.2](https://github.com/microsoft/windows-rs)
 - [windows-targets 0.52.6](https://github.com/microsoft/windows-rs)
@@ -1643,217 +1645,6 @@ Used by:
       identification within third-party archives.
 
    Copyright (c) Microsoft Corporation.
-
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-
-```
-
-## Apache License 2.0
-
-Used by:
-
-- [zopfli 0.8.4](https://github.com/zopfli-rs/zopfli)
-
-```text
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      "License" shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      "Licensor" shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      "Legal Entity" shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      "control" means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      "You" (or "Your") shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      "Source" form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      "Object" form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      "Work" shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      "Derivative Works" shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      "Contribution" shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, "submitted"
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as "Not a Contribution."
-
-      "Contributor" shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a "NOTICE" text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an "AS IS" BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets "[]"
-      replaced with your own identifying information. (Don't include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same "printed page" as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright 2011 Google Inc.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -2299,7 +2090,218 @@ Used by:
 
 Used by:
 
-- [lzma-rust2 0.25.0](https://github.com/hasenbanck/lzma-rust2/)
+- [whichever 0.7.3](https://github.com/shergin/whichever)
+
+```text
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright 2026 Valentin Shergin
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+```
+
+## Apache License 2.0
+
+Used by:
+
+- [lzma-rust2 0.26.1](https://github.com/hasenbanck/lzma-rust2/)
 
 ```text
                                  Apache License
@@ -2509,10 +2511,9 @@ Used by:
 
 Used by:
 
-- [ureq 3.5.2](https://github.com/algesten/ureq)
-- [zune-core 0.5.3](https://github.com/etemesi254/zune-image)
+- [ureq 3.6.0](https://github.com/algesten/ureq)
+- [zune-core 0.5.4](https://github.com/etemesi254/zune-image)
 - [zune-jpeg 0.5.15](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg)
-- [zune-jpegxl 0.5.2](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpegxl)
 
 ```text
                                  Apache License
@@ -2723,8 +2724,8 @@ Used by:
 
 Used by:
 
-- [clap 4.6.9](https://github.com/clap-rs/clap)
-- [clap_builder 4.6.7](https://github.com/clap-rs/clap)
+- [clap 4.6.10](https://github.com/clap-rs/clap)
+- [clap_builder 4.6.10](https://github.com/clap-rs/clap)
 - [clap_derive 4.6.9](https://github.com/clap-rs/clap)
 - [clap_lex 1.1.1](https://github.com/clap-rs/clap)
 
@@ -4871,12 +4872,12 @@ Used by:
 - [fastrand 2.5.0](https://github.com/smol-rs/fastrand)
 - [filetime 0.2.29](https://github.com/alexcrichton/filetime)
 - [flate2 1.1.11](https://github.com/rust-lang/flate2-rs)
-- [geo-types 0.7.20](https://github.com/georust/geo)
+- [geo-types 0.7.21](https://github.com/georust/geo)
+- [geo 0.34.0](https://github.com/georust/geo)
 - [hash32 0.3.1](https://github.com/japaric/hash32)
 - [hashbrown 0.16.1](https://github.com/rust-lang/hashbrown)
 - [hashbrown 0.17.1](https://github.com/rust-lang/hashbrown)
-- [heapless 0.8.0](https://github.com/rust-embedded/heapless)
-- [heapless 0.9.3](https://github.com/rust-embedded/heapless)
+- [heapless 0.9.4](https://github.com/rust-embedded/heapless)
 - [heck 0.5.0](https://github.com/withoutboats/heck)
 - [httparse 1.10.1](https://github.com/seanmonstar/httparse)
 - [indexmap 2.14.2](https://github.com/indexmap-rs/indexmap)
@@ -4898,16 +4899,16 @@ Used by:
 - [parking_lot 0.12.5](https://github.com/Amanieu/parking_lot)
 - [parking_lot_core 0.9.12](https://github.com/Amanieu/parking_lot)
 - [percent-encoding 2.3.2](https://github.com/servo/rust-url/)
-- [png 0.17.16](https://github.com/image-rs/image-png)
 - [png 0.18.1](https://github.com/image-rs/image-png)
+- [rand_xoshiro 0.6.0](https://github.com/rust-random/rngs)
 - [rawpointer 0.2.1](https://github.com/bluss/rawpointer/)
 - [rayon-core 1.13.0](https://github.com/rayon-rs/rayon)
 - [rayon 1.12.0](https://github.com/rayon-rs/rayon)
 - [ring 0.17.14](https://github.com/briansmith/ring)
 - [robust 1.2.0](https://github.com/georust/robust)
 - [roxmltree 0.21.1](https://github.com/RazrFalcon/roxmltree)
-- [rustix 1.1.5](https://github.com/bytecodealliance/rustix)
-- [rustls 0.23.46](https://github.com/rustls/rustls)
+- [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
+- [rustls 0.23.49](https://github.com/rustls/rustls)
 - [scopeguard 1.2.0](https://github.com/bluss/scopeguard)
 - [smallvec 1.16.3](https://github.com/servo/rust-smallvec)
 - [stable_deref_trait 1.2.1](https://github.com/storyyeller/stable_deref_trait)
@@ -4922,7 +4923,6 @@ Used by:
 - [wasm-bindgen 0.2.129](https://github.com/wasm-bindgen/wasm-bindgen)
 - [web-sys 0.3.106](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys)
 - [wit-bindgen 0.57.1](https://github.com/bytecodealliance/wit-bindgen)
-- [xattr 1.6.1](https://github.com/Stebalien/xattr)
 
 ```text
                               Apache License
@@ -5352,7 +5352,7 @@ Used by:
 - [digest 0.11.3](https://github.com/RustCrypto/traits)
 - [hmac 0.13.0](https://github.com/RustCrypto/MACs)
 - [hybrid-array 0.4.15](https://github.com/RustCrypto/hybrid-array)
-- [sha2 0.11.1](https://github.com/RustCrypto/hashes)
+- [sha2 0.11.3](https://github.com/RustCrypto/hashes)
 
 ```text
                               Apache License
@@ -5775,6 +5775,7 @@ limitations under the License.
 Used by:
 
 - [rand_core 0.10.1](https://github.com/rust-random/rand_core)
+- [rand_core 0.6.4](https://github.com/rust-random/rand)
 - [rand_pcg 0.10.2](https://github.com/rust-random/rngs)
 
 ```text
@@ -5974,7 +5975,7 @@ Used by:
 
 - [getrandom 0.2.17](https://github.com/rust-random/getrandom)
 - [getrandom 0.3.4](https://github.com/rust-random/getrandom)
-- [getrandom 0.4.3](https://github.com/rust-random/getrandom)
+- [getrandom 0.4.4](https://github.com/rust-random/getrandom)
 
 ```text
                               Apache License
@@ -6185,217 +6186,6 @@ limitations under the License.
 
 Used by:
 
-- [jpeg-encoder 0.6.1](https://github.com/vstroebel/jpeg-encoder)
-- [jpeg-encoder 0.7.1](https://github.com/vstroebel/jpeg-encoder)
-
-```text
-                             Apache License
-                       Version 2.0, January 2004
-                    http://www.apache.org/licenses/
-
-TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-1. Definitions.
-
-  "License" shall mean the terms and conditions for use, reproduction,
-  and distribution as defined by Sections 1 through 9 of this document.
-
-  "Licensor" shall mean the copyright owner or entity authorized by
-  the copyright owner that is granting the License.
-
-  "Legal Entity" shall mean the union of the acting entity and all
-  other entities that control, are controlled by, or are under common
-  control with that entity. For the purposes of this definition,
-  "control" means (i) the power, direct or indirect, to cause the
-  direction or management of such entity, whether by contract or
-  otherwise, or (ii) ownership of fifty percent (50%) or more of the
-  outstanding shares, or (iii) beneficial ownership of such entity.
-
-  "You" (or "Your") shall mean an individual or Legal Entity
-  exercising permissions granted by this License.
-
-  "Source" form shall mean the preferred form for making modifications,
-  including but not limited to software source code, documentation
-  source, and configuration files.
-
-  "Object" form shall mean any form resulting from mechanical
-  transformation or translation of a Source form, including but
-  not limited to compiled object code, generated documentation,
-  and conversions to other media types.
-
-  "Work" shall mean the work of authorship, whether in Source or
-  Object form, made available under the License, as indicated by a
-  copyright notice that is included in or attached to the work
-  (an example is provided in the Appendix below).
-
-  "Derivative Works" shall mean any work, whether in Source or Object
-  form, that is based on (or derived from) the Work and for which the
-  editorial revisions, annotations, elaborations, or other modifications
-  represent, as a whole, an original work of authorship. For the purposes
-  of this License, Derivative Works shall not include works that remain
-  separable from, or merely link (or bind by name) to the interfaces of,
-  the Work and Derivative Works thereof.
-
-  "Contribution" shall mean any work of authorship, including
-  the original version of the Work and any modifications or additions
-  to that Work or Derivative Works thereof, that is intentionally
-  submitted to Licensor for inclusion in the Work by the copyright owner
-  or by an individual or Legal Entity authorized to submit on behalf of
-  the copyright owner. For the purposes of this definition, "submitted"
-  means any form of electronic, verbal, or written communication sent
-  to the Licensor or its representatives, including but not limited to
-  communication on electronic mailing lists, source code control systems,
-  and issue tracking systems that are managed by, or on behalf of, the
-  Licensor for the purpose of discussing and improving the Work, but
-  excluding communication that is conspicuously marked or otherwise
-  designated in writing by the copyright owner as "Not a Contribution."
-
-  "Contributor" shall mean Licensor and any individual or Legal Entity
-  on behalf of whom a Contribution has been received by Licensor and
-  subsequently incorporated within the Work.
-
-2. Grant of Copyright License. Subject to the terms and conditions of
-  this License, each Contributor hereby grants to You a perpetual,
-  worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-  copyright license to reproduce, prepare Derivative Works of,
-  publicly display, publicly perform, sublicense, and distribute the
-  Work and such Derivative Works in Source or Object form.
-
-3. Grant of Patent License. Subject to the terms and conditions of
-  this License, each Contributor hereby grants to You a perpetual,
-  worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-  (except as stated in this section) patent license to make, have made,
-  use, offer to sell, sell, import, and otherwise transfer the Work,
-  where such license applies only to those patent claims licensable
-  by such Contributor that are necessarily infringed by their
-  Contribution(s) alone or by combination of their Contribution(s)
-  with the Work to which such Contribution(s) was submitted. If You
-  institute patent litigation against any entity (including a
-  cross-claim or counterclaim in a lawsuit) alleging that the Work
-  or a Contribution incorporated within the Work constitutes direct
-  or contributory patent infringement, then any patent licenses
-  granted to You under this License for that Work shall terminate
-  as of the date such litigation is filed.
-
-4. Redistribution. You may reproduce and distribute copies of the
-  Work or Derivative Works thereof in any medium, with or without
-  modifications, and in Source or Object form, provided that You
-  meet the following conditions:
-
-  (a) You must give any other recipients of the Work or
-      Derivative Works a copy of this License; and
-
-  (b) You must cause any modified files to carry prominent notices
-      stating that You changed the files; and
-
-  (c) You must retain, in the Source form of any Derivative Works
-      that You distribute, all copyright, patent, trademark, and
-      attribution notices from the Source form of the Work,
-      excluding those notices that do not pertain to any part of
-      the Derivative Works; and
-
-  (d) If the Work includes a "NOTICE" text file as part of its
-      distribution, then any Derivative Works that You distribute must
-      include a readable copy of the attribution notices contained
-      within such NOTICE file, excluding those notices that do not
-      pertain to any part of the Derivative Works, in at least one
-      of the following places: within a NOTICE text file distributed
-      as part of the Derivative Works; within the Source form or
-      documentation, if provided along with the Derivative Works; or,
-      within a display generated by the Derivative Works, if and
-      wherever such third-party notices normally appear. The contents
-      of the NOTICE file are for informational purposes only and
-      do not modify the License. You may add Your own attribution
-      notices within Derivative Works that You distribute, alongside
-      or as an addendum to the NOTICE text from the Work, provided
-      that such additional attribution notices cannot be construed
-      as modifying the License.
-
-  You may add Your own copyright statement to Your modifications and
-  may provide additional or different license terms and conditions
-  for use, reproduction, or distribution of Your modifications, or
-  for any such Derivative Works as a whole, provided Your use,
-  reproduction, and distribution of the Work otherwise complies with
-  the conditions stated in this License.
-
-5. Submission of Contributions. Unless You explicitly state otherwise,
-  any Contribution intentionally submitted for inclusion in the Work
-  by You to the Licensor shall be under the terms and conditions of
-  this License, without any additional terms or conditions.
-  Notwithstanding the above, nothing herein shall supersede or modify
-  the terms of any separate license agreement you may have executed
-  with Licensor regarding such Contributions.
-
-6. Trademarks. This License does not grant permission to use the trade
-  names, trademarks, service marks, or product names of the Licensor,
-  except as required for reasonable and customary use in describing the
-  origin of the Work and reproducing the content of the NOTICE file.
-
-7. Disclaimer of Warranty. Unless required by applicable law or
-  agreed to in writing, Licensor provides the Work (and each
-  Contributor provides its Contributions) on an "AS IS" BASIS,
-  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-  implied, including, without limitation, any warranties or conditions
-  of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-  PARTICULAR PURPOSE. You are solely responsible for determining the
-  appropriateness of using or redistributing the Work and assume any
-  risks associated with Your exercise of permissions under this License.
-
-8. Limitation of Liability. In no event and under no legal theory,
-  whether in tort (including negligence), contract, or otherwise,
-  unless required by applicable law (such as deliberate and grossly
-  negligent acts) or agreed to in writing, shall any Contributor be
-  liable to You for damages, including any direct, indirect, special,
-  incidental, or consequential damages of any character arising as a
-  result of this License or out of the use or inability to use the
-  Work (including but not limited to damages for loss of goodwill,
-  work stoppage, computer failure or malfunction, or any and all
-  other commercial damages or losses), even if such Contributor
-  has been advised of the possibility of such damages.
-
-9. Accepting Warranty or Additional Liability. While redistributing
-  the Work or Derivative Works thereof, You may choose to offer,
-  and charge a fee for, acceptance of support, warranty, indemnity,
-  or other liability obligations and/or rights consistent with this
-  License. However, in accepting such obligations, You may act only
-  on Your own behalf and on Your sole responsibility, not on behalf
-  of any other Contributor, and only if You agree to indemnify,
-  defend, and hold each Contributor harmless for any liability
-  incurred by, or claims asserted against, such Contributor by reason
-  of your accepting any such warranty or additional liability.
-
-END OF TERMS AND CONDITIONS
-
-APPENDIX: How to apply the Apache License to your work.
-
-  To apply the Apache License to your work, attach the following
-  boilerplate notice, with the fields enclosed by brackets "[]"
-  replaced with your own identifying information. (Don't include
-  the brackets!)  The text should be enclosed in the appropriate
-  comment syntax for the file format. We also recommend that a
-  file or class name and description of purpose be included on the
-  same "printed page" as the copyright notice for easier
-  identification within third-party archives.
-
-Copyright [yyyy] [name of copyright owner]
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-   http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-```
-
-## Apache License 2.0
-
-Used by:
-
 - [bytemuck 1.25.2](https://github.com/Lokathor/bytemuck)
 - [safe_arch 1.2.0](https://github.com/Lokathor/safe_arch)
 
@@ -6475,22 +6265,23 @@ Used by:
 - [android_system_properties 0.1.6](https://github.com/nical/android_system_properties)
 - [anyhow 1.0.104](https://github.com/dtolnay/anyhow)
 - [atomig-macro 0.4.0](https://github.com/LukasKalbertodt/atomig/)
+- [better_io 0.2.0](https://github.com/pcodec/pcodec)
 - [constant_time_eq 0.6.1](https://codeberg.org/cesarb/constant_time_eq)
+- [dtype_dispatch 0.2.1](https://github.com/pcodec/pcodec)
 - [fdeflate 0.3.7](https://github.com/image-rs/fdeflate)
 - [fearless_simd 1.2.0](https://github.com/linebender/fearless_simd)
 - [flatbuffers 24.12.23](https://github.com/google/flatbuffers)
 - [flatbuffers 25.12.19](https://github.com/google/flatbuffers)
 - [geo-traits 0.3.0](https://github.com/georust/geo)
-- [geo 0.33.1](https://github.com/georust/geo)
 - [geozero 0.15.1](https://github.com/georust/geozero)
-- [graviola 0.4.2](https://github.com/ctz/graviola/)
+- [graviola 0.4.6](https://github.com/ctz/graviola/)
 - [half 2.7.1](https://github.com/VoidStarKat/half-rs)
 - [hdf5-core 0.12.1](https://github.com/roteiro-gis/netcdf-rust)
 - [hdf5-core 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
 - [hdf5-reader 0.12.1](https://github.com/roteiro-gis/netcdf-rust)
 - [hdf5-reader 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
-- [i_overlay 4.5.2](https://github.com/iShape-Rust/iOverlay)
-- [image-webp 0.2.4](https://github.com/image-rs/image-webp)
+- [i_overlay 9.2.1](https://github.com/iShape-Rust/iOverlay)
+- [image-webp 0.2.5](https://github.com/image-rs/image-webp)
 - [itoa 1.0.18](https://github.com/dtolnay/itoa)
 - [jxl-bitstream 1.1.0](https://github.com/tirr-c/jxl-oxide.git)
 - [jxl-coding 1.0.1](https://github.com/tirr-c/jxl-oxide.git)
@@ -6515,7 +6306,8 @@ Used by:
 - [netcdf-core 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
 - [netcdf-reader 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
 - [paste 1.0.15](https://github.com/dtolnay/paste)
-- [pin-project-lite 0.2.17](https://github.com/taiki-e/pin-project-lite)
+- [pco 1.1.0](https://github.com/pcodec/pcodec)
+- [pin-project-lite 0.2.19](https://github.com/taiki-e/pin-project-lite)
 - [portable-atomic-util 0.2.8](https://github.com/taiki-e/portable-atomic-util)
 - [portable-atomic 1.15.0](https://github.com/taiki-e/portable-atomic)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
@@ -6525,18 +6317,17 @@ Used by:
 - [pyo3 0.29.3](https://github.com/pyo3/pyo3)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
 - [r-efi 5.3.0](https://github.com/r-efi/r-efi)
-- [r-efi 6.0.0](https://github.com/r-efi/r-efi)
+- [r-efi 7.2.0](https://github.com/r-efi/r-efi)
 - [rand 0.10.3](https://github.com/rust-random/rand)
-- [rstar 0.12.2](https://github.com/georust/rstar)
 - [rstar 0.14.0](https://github.com/georust/rstar)
 - [rustc-hash 2.1.3](https://github.com/rust-lang/rustc-hash)
-- [rustls-graviola 0.4.0](https://github.com/ctz/graviola/)
+- [rustls-graviola 0.4.6](https://github.com/ctz/graviola/)
 - [ryu 1.0.23](https://github.com/dtolnay/ryu)
 - [seq-macro 0.3.6](https://github.com/dtolnay/seq-macro)
-- [serde 1.0.229](https://github.com/serde-rs/serde)
-- [serde_core 1.0.229](https://github.com/serde-rs/serde)
-- [serde_derive 1.0.229](https://github.com/serde-rs/serde)
-- [serde_json 1.0.154](https://github.com/serde-rs/json)
+- [serde 1.0.230](https://github.com/serde-rs/serde)
+- [serde_core 1.0.230](https://github.com/serde-rs/serde)
+- [serde_derive 1.0.230](https://github.com/serde-rs/serde)
+- [serde_json 1.0.157](https://github.com/serde-rs/json)
 - [shlex 2.0.1](https://github.com/comex/rust-shlex)
 - [sif-itree 0.4.1](https://codeberg.org/adamreichold/sif-itree)
 - [simdutf8 0.1.5](https://github.com/rusticstuff/simdutf8)
@@ -6546,17 +6337,13 @@ Used by:
 - [thiserror-impl 2.0.21](https://github.com/dtolnay/thiserror)
 - [thiserror 1.0.69](https://github.com/dtolnay/thiserror)
 - [thiserror 2.0.21](https://github.com/dtolnay/thiserror)
-- [typed-path 0.12.3](https://github.com/chipsenkbeil/typed-path)
 - [typed-path 0.13.0](https://github.com/chipsenkbeil/typed-path)
 - [unicode-ident 1.0.27](https://github.com/dtolnay/unicode-ident)
 - [utf8-zero 0.8.1](https://github.com/algesten/utf8-zero)
 - [utf8parse 0.2.2](https://github.com/alacritty/vte)
 - [wasm_sync 0.1.2](https://github.com/DouglasDwyer/wasm_sync)
-- [wbgeotiff 0.1.2](https://github.com/jblindsay/whitebox_next_gen)
-- [wbhdf 0.1.0](https://github.com/jblindsay/whitebox_next_gen)
 - [wbprojection 0.3.3](https://github.com/jblindsay/whitebox_next_gen)
-- [wbraster 0.2.1](https://github.com/jblindsay/whitebox_next_gen)
-- [wbvector 0.1.6](https://github.com/jblindsay/whitebox_next_gen)
+- [whichever-macros 0.7.3](https://github.com/shergin/whichever)
 - [winapi-i686-pc-windows-gnu 0.4.0](https://github.com/retep998/winapi-rs)
 - [winapi-x86_64-pc-windows-gnu 0.4.0](https://github.com/retep998/winapi-rs)
 
@@ -6641,7 +6428,7 @@ limitations under the License.
 
 Used by:
 
-- [chrono 0.4.45](https://github.com/chronotope/chrono)
+- [chrono 0.4.46](https://github.com/chronotope/chrono)
 
 ```text
 Rust-chrono is dual-licensed under The MIT License [1] and
@@ -7207,7 +6994,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [zstd-sys 2.1.3+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
+- [zstd-sys 2.2.0+zstd.1.6.0](https://github.com/gyscos/zstd-rs)
 
 ```text
 The decoders for legacy formats, in zstd/lib/legacy/, include code under the
@@ -7311,10 +7098,10 @@ pub(crate) static GB18030_2022_OVERRIDE_BYTES: [[u8; 2]; 18] = [
 Used by:
 
 - [zstd-safe 7.4.0](https://github.com/gyscos/zstd-rs)
-- [zstd-safe 8.3.0](https://github.com/gyscos/zstd-rs)
-- [zstd-sys 2.1.3+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
+- [zstd-safe 8.4.0](https://github.com/gyscos/zstd-rs)
+- [zstd-sys 2.2.0+zstd.1.6.0](https://github.com/gyscos/zstd-rs)
 - [zstd 0.13.4](https://github.com/gyscos/zstd-rs)
-- [zstd 0.14.4](https://github.com/gyscos/zstd-rs)
+- [zstd 0.14.5](https://github.com/gyscos/zstd-rs)
 
 ```text
 BSD 3-Clause License
@@ -7352,7 +7139,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [zstd-sys 2.1.3+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
+- [zstd-sys 2.2.0+zstd.1.6.0](https://github.com/gyscos/zstd-rs)
 
 ```text
 BSD License
@@ -7393,8 +7180,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Used by:
 
 - [alloc-no-stdlib 2.0.4](https://github.com/dropbox/rust-alloc-no-stdlib)
+- [alloc-no-stdlib 3.0.0](https://github.com/dropbox/rust-alloc-no-stdlib)
 - [brotli-decompressor 5.0.3](https://github.com/dropbox/rust-brotli-decompressor)
-- [brotli 8.0.4](https://github.com/dropbox/rust-brotli)
+- [brotli-decompressor 6.4.2](https://github.com/dropbox/rust-brotli-decompressor)
+- [brotli 9.1.5](https://github.com/dropbox/rust-brotli)
 
 ```text
 Copyright (c) 2016 Dropbox, Inc.
@@ -7456,6 +7245,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Used by:
 
 - [alloc-stdlib 0.2.4](https://github.com/dropbox/rust-alloc-no-stdlib)
+- [alloc-stdlib 0.3.0](https://github.com/dropbox/rust-alloc-no-stdlib)
 
 ```text
 Copyright (c) <year> <owner>. 
@@ -7549,7 +7339,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [zstd-sys 2.1.3+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
+- [zstd-sys 2.2.0+zstd.1.6.0](https://github.com/gyscos/zstd-rs)
 
 ```text
 The auto-generated bindings are under the 3-clause BSD license:
@@ -7787,55 +7577,6 @@ agreement.
 5.4. "Results" means any outcome obtained by computational analysis
 of Data, including for example machine learning models and models'
 insights.
-
-```
-
-## Independent JPEG Group License
-
-Used by:
-
-- [jpeg-encoder 0.6.1](https://github.com/vstroebel/jpeg-encoder)
-- [jpeg-encoder 0.7.1](https://github.com/vstroebel/jpeg-encoder)
-
-```text
-Independent JPEG Group License
-
-LEGAL ISSUES
-
-In plain English:
-
-1. We don't promise that this software works. (But if you find any bugs, please let us know!)
-2. You can use this software for whatever you want. You don't have to pay us.
-3. You may not pretend that you wrote this software. If you use it in a program, you must acknowledge somewhere in your documentation that you've used the IJG code.
-
-In legalese:
-
-The authors make NO WARRANTY or representation, either express or implied, with respect to this software, its quality, accuracy, merchantability, or fitness for a particular purpose. This software is provided "AS IS", and you, its user, assume the entire risk as to its quality and accuracy.
-
-This software is copyright (C) 1991-1998, Thomas G. Lane. All Rights Reserved except as specified below.
-
-Permission is hereby granted to use, copy, modify, and distribute this software (or portions thereof) for any purpose, without fee, subject to these conditions:
-
-     (1) If any part of the source code for this software is distributed, then this README file must be included, with this copyright and no-warranty notice unaltered; and any additions, deletions, or changes to the original files must be clearly indicated in accompanying documentation.
-     (2) If only executable code is distributed, then the accompanying documentation must state that "this software is based in part on the work of the Independent JPEG Group".
-     (3) Permission for use of this software is granted only if the user accepts full responsibility for any undesirable consequences; the authors accept NO LIABILITY for damages of any kind.
-
-These conditions apply to any software derived from or based on the IJG code, not just to the unmodified library. If you use our work, you ought to acknowledge us.
-
-Permission is NOT granted for the use of any IJG author's name or company name in advertising or publicity relating to this software or products derived from it. This software may be referred to only as "the Independent JPEG Group's software".
-
-We specifically permit and encourage the use of this software as the basis of commercial products, provided that all warranty or liability claims are assumed by the product vendor.
-
-ansi2knr.c is included in this distribution by permission of L. Peter Deutsch, sole proprietor of its copyright holder, Aladdin Enterprises of Menlo Park, CA. ansi2knr.c is NOT covered by the above copyright and conditions, but instead by the usual distribution terms of the Free Software Foundation; principally, that you must include source code if you redistribute it. (See the file ansi2knr.c for full details.) However, since ansi2knr.c is not needed as part of any program generated from the IJG code, this does not limit you more than the foregoing paragraphs do.
-
-The Unix configuration script "configure" was produced with GNU Autoconf. It is copyright by the Free Software Foundation but is freely distributable. The same holds for its supporting scripts (config.guess, config.sub, ltconfig, ltmain.sh). Another support script, install-sh, is copyright by M.I.T. but is also freely distributable.
-
-It appears that the arithmetic coding option of the JPEG spec is covered by patents owned by IBM, AT&T, and Mitsubishi. Hence arithmetic coding cannot legally be used without obtaining one or more licenses. For this reason, support for arithmetic coding has been removed from the free JPEG software. (Since arithmetic coding provides only a marginal gain over the unpatented Huffman mode, it is unlikely that very many implementations will support it.) So far as we are aware, there are no patent restrictions on the remaining code.
-
-The IJG distribution formerly included code to read and write GIF files. To avoid entanglement with the Unisys LZW patent, GIF reading support has been removed altogether, and the GIF writer has been simplified to produce "uncompressed GIFs". This technique does not use the LZW algorithm; the resulting GIF files are larger than usual, but are readable by all standard GIF decoders.
-
-We are required to state that
-     "The Graphics Interchange Format(c) is the Copyright property of CompuServe Incorporated. GIF(sm) is a Service Mark property of CompuServe Incorporated."
 
 ```
 
@@ -8472,7 +8213,7 @@ THIS SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.1](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.2](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 Supercluster 8.0.1: ISC License
@@ -8501,7 +8242,7 @@ THIS SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.1](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.2](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 # MIT License
@@ -8561,7 +8302,7 @@ THE SOFTWARE.
 
 Used by:
 
-- [brotli 8.0.4](https://github.com/dropbox/rust-brotli)
+- [brotli 9.1.5](https://github.com/dropbox/rust-brotli)
 
 ```text
 Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
@@ -8820,7 +8561,7 @@ OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [e57 0.11.13](https://github.com/cry-inc/e57)
+- [e57 0.11.15](https://github.com/cry-inc/e57)
 
 ```text
 Copyright (c) 2023 cry-inc
@@ -9037,37 +8778,6 @@ SOFTWARE.
 
 Used by:
 
-- [ruzstd 0.8.3](https://github.com/KillingSpark/zstd-rs)
-
-```text
-MIT License
-
-Copyright (c) 2019 Moritz Borcherding
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-```
-
-## MIT License
-
-Used by:
-
 - [strum 0.27.2](https://github.com/Peternator7/strum)
 - [strum_macros 0.27.2](https://github.com/Peternator7/strum)
 
@@ -9133,7 +8843,7 @@ SOFTWARE.
 
 Used by:
 
-- [arrow-array 59.3.3](https://github.com/apache/arrow-rs)
+- [arrow-array 60.2.0](https://github.com/apache/arrow-rs)
 
 ```text
 MIT License
@@ -9201,8 +8911,8 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [i_float 1.16.0](https://github.com/iShape-Rust/iFloat)
-- [i_shape 1.18.0](https://github.com/iShape-Rust/iShape)
+- [i_float 5.0.0](https://github.com/iShape-Rust/iFloat)
+- [i_shape 5.0.0](https://github.com/iShape-Rust/i_shape)
 
 ```text
 MIT License
@@ -9233,7 +8943,7 @@ SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.1](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.2](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 MIT License
@@ -9264,7 +8974,7 @@ SOFTWARE.
 
 Used by:
 
-- [i_tree 0.18.0](https://github.com/iShape-Rust/iTree)
+- [i_tree 0.20.0](https://github.com/iShape-Rust/iTree)
 
 ```text
 MIT License
@@ -9331,7 +9041,10 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [zrip 0.8.25](https://github.com/paddor/zrip)
+- [zrip-core 0.14.7](https://github.com/paddor/zrip)
+- [zrip-decode 0.8.25](https://github.com/paddor/zrip)
+- [zrip-encode 0.10.11](https://github.com/paddor/zrip)
+- [zrip 0.8.35](https://github.com/paddor/zrip)
 
 ```text
 MIT License
@@ -9403,18 +9116,48 @@ licenses of the Rust crates terrio is built with.
 
 Used by:
 
+- [rust-hdf5 0.8.4](https://github.com/physwkim/rust-hdf5)
+
+```text
+MIT License
+
+Copyright (c) 2026 Sang Woo Kim
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+## MIT License
+
+Used by:
+
 - terrio-js (terrio's own crate)
 - terrio-js-cog (terrio's own crate)
+- terrio-crs-js (terrio's own crate)
+- terrio-crs-js-bindings (terrio's own crate)
 - terrio-js-fetch (terrio's own crate)
 - terrio-js-geoparquet (terrio's own crate)
 - terrio-js-zarr (terrio's own crate)
 - [gdal-sys 0.12.0](https://github.com/georust/gdal)
 - [gdal 0.19.0](https://github.com/georust/gdal)
-- [i_key_sort 0.10.3](https://github.com/iShape-Rust/iKeySort)
+- [i_key_sort 0.12.0](https://github.com/iShape-Rust/iKeySort)
 - [libm 0.2.16](https://github.com/rust-lang/compiler-builtins)
-- [zrip-core 0.14.1](https://github.com/paddor/zrip)
-- [zrip-decode 0.8.19](https://github.com/paddor/zrip)
-- [zrip-encode 0.10.2](https://github.com/paddor/zrip)
 
 ```text
 MIT License
@@ -9504,44 +9247,7 @@ SOFTWARE.
 
 Used by:
 
-- [bin-rs 0.0.10](https://github.com/mith-mmk/bin-rs)
-
-```text
-MIT License
-
-Copyright (c) 2023 MITH@mmk
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-```
-
-## MIT License
-
-Used by:
-
-- [ras-commander-fast-hdf 0.5.1](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.2](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 MIT License
@@ -9603,42 +9309,6 @@ SOFTWARE.
 
 Used by:
 
-- [webp-rust 0.2.1](https://github.com/mith-mmk/webp-rust)
-
-```text
-MIT License
-
-Copyright (c) 2026 MITH@mmk
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-```
-
-## MIT License
-
-Used by:
-
 - [zmij 1.0.23](https://github.com/dtolnay/zmij)
 
 ```text
@@ -9673,8 +9343,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [tracing-core 0.1.36](https://github.com/tokio-rs/tracing)
-- [zip 8.6.0](https://github.com/zip-rs/zip2)
-- [zip 9.8.2](https://github.com/zip-rs/zip2)
+- [zip 9.9.0](https://github.com/zip-rs/zip2)
 
 ```text
 The MIT License (MIT)
@@ -9738,7 +9407,7 @@ Used by:
 
 - [byteorder-lite 0.1.0](https://github.com/image-rs/byteorder-lite)
 - [byteorder 1.5.0](https://github.com/BurntSushi/byteorder)
-- [memchr 2.8.3](https://github.com/BurntSushi/memchr)
+- [memchr 2.8.4](https://github.com/BurntSushi/memchr)
 
 ```text
 The MIT License (MIT)
@@ -9769,7 +9438,7 @@ THE SOFTWARE.
 
 Used by:
 
-- [nix 0.31.3](https://github.com/nix-rust/nix)
+- [nix 0.32.0](https://github.com/nix-rust/nix)
 
 ```text
 The MIT License (MIT)
@@ -9993,7 +9662,6 @@ SOFTWARE.
 Used by:
 
 - [lz4_flex 0.11.6](https://github.com/pseitz/lz4_flex)
-- [lz4_flex 0.13.1](https://github.com/pseitz/lz4_flex)
 - [lz4_flex 0.14.2](https://github.com/pseitz/lz4_flex)
 
 ```text
@@ -10440,7 +10108,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 Used by:
 
-- [acadrust 0.6.8](https://github.com/hakanaktt/acadrust)
+- [acadrust 0.6.9](https://github.com/hakanaktt/acadrust)
 
 ```text
 Mozilla Public License Version 2.0
@@ -10874,7 +10542,7 @@ authorization of the copyright holder.
 
 Used by:
 
-- [zlib-rs 0.6.8](https://github.com/trifectatechfoundation/zlib-rs)
+- [zlib-rs 0.6.9](https://github.com/trifectatechfoundation/zlib-rs)
 
 ```text
 (C) 2024 Trifecta Tech Foundation 

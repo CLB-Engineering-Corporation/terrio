@@ -26,16 +26,32 @@
 //! or with the kernels of `RasterIOResampled` ([`ResampledRead`]), invalid pixels weighted as
 //! GDAL's mask bands weight them.
 
+use crate::cancel::Cancellation;
 use crate::cog::{MAX_PREFETCH_CHUNKS, read_bands};
 use crate::dataset::fallible;
-use crate::drivers::gdal_overview::{Method, ResampledRead, Sample, nbits_max};
+use crate::drivers::gdal_overview::{BandResampling, Method, ResampledRead, Sample, nbits_max};
 use crate::ops::Resampling;
 use crate::ops::overview::OverviewSelection;
 use crate::ops::translate::round_if_close;
+use crate::pixel::Pixel;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, RasterDataset, Result, Window, WindowOptions};
 use std::ops::Range;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
+use std::sync::Arc;
+
+/// GDAL 3.13.2 keeps physical kernel precision separate from the requested buffer type.
+pub(crate) fn kernel_working_type(source: DataType, buffer: DataType, resampling: Resampling) -> Option<DataType> {
+    if !matches!(buffer, DataType::F32 | DataType::F64) || matches!(resampling, Resampling::Nearest | Resampling::Mode) {
+        return None;
+    }
+    match source {
+        DataType::F32 | DataType::F64 => None,
+        DataType::U8 | DataType::U16 if matches!(resampling, Resampling::Average | Resampling::Rms) => None,
+        DataType::U8 | DataType::I8 | DataType::U16 | DataType::I16 => Some(DataType::F32),
+        DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64 => Some(DataType::F64),
+    }
+}
 
 /// What [`LazyRaster::read_resampled`] reads: bands of a source window, into an output of a given
 /// size, as GDAL's `RasterIO` reads them, which `gdal_translate -outsize` and rasterio's
@@ -56,7 +72,8 @@ pub struct ResampledReadOptions {
     pub size: (usize, usize),
     /// Nearest neighbour (the default), bilinear, cubic, cubic spline, Lanczos, average, RMS or
     /// mode. As in GDAL, a paletted band is read by nearest neighbour rather than with the
-    /// bilinear, cubic, cubic spline or Lanczos kernels.
+    /// bilinear, cubic, cubic spline or Lanczos kernels. Average and RMS use the chosen level's
+    /// palette colors and return indices into that palette, as GDAL 3.13.3 does.
     pub resampling: Resampling,
     /// The stored resolution read, as `gdal_translate -ovr` takes it. `Auto`, the default, is
     /// `RasterIO`'s choice when the output is smaller than the window: the overview whose
@@ -180,6 +197,8 @@ struct Read {
     resampling: Resampling,
     fixed: Option<Option<usize>>,
     window_sampling: WindowSampling,
+    working_type: Option<DataType>,
+    cancel: Option<Cancellation>,
 }
 
 impl Read {
@@ -218,15 +237,17 @@ impl LazyRaster {
     ///   with bilinear, cubic, cubic spline or Lanczos kernels, together as
     ///   `GDALDataset::RasterIOResampled` does, a strip of the source at a time. Invalid pixels
     ///   (masked out by the level's mask, their band's nodata value or an alpha band) carry no
-    ///   weight. As in GDAL, an overview without a mask of its own is all valid.
+    ///   weight. As in GDAL, an overview without a mask of its own is all valid. For palette
+    ///   Average and RMS, transparent palette entries and the declared nodata index are
+    ///   excluded. As in GDAL 3.13.3, mixed level-mask values do not change their color
+    ///   weights; a wholly invalid RasterIO block still uses its invalid-fill shortcut.
     ///
     /// # Errors
     ///
     /// When a band does not exist, the output is empty, the window is empty or not within the
     /// raster (reads past its edges are not supported, but for less than an output pixel past its
     /// right or bottom edge), the method is one only warps use (min, max, median, quartiles, sum),
-    /// the bands are complex and the method is not nearest neighbour, average and RMS reads of a
-    /// paletted band at full resolution (GDAL averages its colors), or the read fails.
+    /// the bands are complex and the method is not nearest neighbour, or the read fails.
     ///
     /// ```no_run
     /// use terrio::ResampledReadOptions;
@@ -243,6 +264,15 @@ impl LazyRaster {
         self.read_resampled_with_sampling(options, WindowSampling::Fractional)
     }
 
+    /// Reads as [`LazyRaster::read_resampled`], stopping when `cancel` fires.
+    ///
+    /// # Errors
+    ///
+    /// As [`LazyRaster::read_resampled`], or [`Error::Cancelled`] when cancelled.
+    pub fn read_resampled_with_cancel(&mut self, options: &ResampledReadOptions, cancel: Option<&Cancellation>) -> Result<RasterDataset> {
+        self.read_resampled_with_sampling_and_cancel(options, WindowSampling::Fractional, cancel)
+    }
+
     /// Reads as [`LazyRaster::read_resampled`] with the given [`WindowSampling`].
     ///
     /// # Errors
@@ -254,8 +284,22 @@ impl LazyRaster {
         options: &ResampledReadOptions,
         window_sampling: WindowSampling,
     ) -> Result<RasterDataset> {
+        self.read_resampled_with_sampling_and_cancel(options, window_sampling, None)
+    }
+
+    fn read_resampled_with_sampling_and_cancel(
+        &mut self,
+        options: &ResampledReadOptions,
+        window_sampling: WindowSampling,
+        cancel: Option<&Cancellation>,
+    ) -> Result<RasterDataset> {
+        let cancel = cancel.filter(|c| !c.is_empty());
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let _scope = self.enter_asset_read()?;
-        let read = self.check_resampled(options, window_sampling, true)?;
+        let mut read = self.check_resampled(options, window_sampling, true)?;
+        read.cancel = cancel.cloned();
         let kinds = self.mask_kinds(&read.bands);
         let data = self.resample_bands(&read, &kinds)?;
         self.resampled_dataset(&read, data)
@@ -269,7 +313,10 @@ impl LazyRaster {
     ///   all valid, from its own overviews (the levels with a mask of their own, the sidecar's)
     ///   chosen as for pixels, else from full resolution.
     /// - A nodata value masks the pixels [`LazyRaster::read_resampled`] reads that are that value
-    ///   (NaN for NaN), none when it is not one of the band's type's values.
+    ///   (NaN for NaN), none when it is not one of the band's type's values. The Int64 and
+    ///   UInt64 nodata tag of a GeoTIFF (or of a `.ovr` level, when that level's nodata is its
+    ///   own) is compared at its original precision; other nodata values, including PAM
+    ///   overrides, are compared as Float64.
     /// - The alpha band of a two- or four-band raster is the other bands' mask: a Byte one read as
     ///   a band, a UInt16 one rescaled to 0–255 as GDAL's `GDALRescaledAlphaBand` does, from full
     ///   resolution.
@@ -282,6 +329,15 @@ impl LazyRaster {
         self.read_resampled_masks_with_sampling(options, WindowSampling::Fractional)
     }
 
+    /// Reads as [`LazyRaster::read_resampled_masks`], stopping when `cancel` fires.
+    ///
+    /// # Errors
+    ///
+    /// As [`LazyRaster::read_resampled_masks`], or [`Error::Cancelled`] when cancelled.
+    pub fn read_resampled_masks_with_cancel(&mut self, options: &ResampledReadOptions, cancel: Option<&Cancellation>) -> Result<Vec<u8>> {
+        self.read_resampled_masks_in_with_cancel(options, WindowSampling::Fractional, None, cancel)
+    }
+
     /// Reads as [`LazyRaster::read_resampled_masks`] with the given [`WindowSampling`].
     ///
     /// # Errors
@@ -292,13 +348,51 @@ impl LazyRaster {
         options: &ResampledReadOptions,
         window_sampling: WindowSampling,
     ) -> Result<Vec<u8>> {
+        self.read_resampled_masks_in(options, window_sampling, None)
+    }
+
+    pub(crate) fn read_resampled_masks_in(
+        &mut self,
+        options: &ResampledReadOptions,
+        window_sampling: WindowSampling,
+        window: Option<(usize, usize, usize, usize)>,
+    ) -> Result<Vec<u8>> {
+        self.read_resampled_masks_in_with_cancel(options, window_sampling, window, None)
+    }
+
+    /// Reads the per-dataset mask (internal or `.msk` sidecar) resampled to `options.size` from
+    /// `options.window` and `options.overview`, without reading pixel data.
+    pub(crate) fn read_resampled_dataset_mask(&mut self, options: &ResampledReadOptions) -> Result<Vec<u8>> {
         let _scope = self.enter_asset_read()?;
-        let read = self.check_resampled(options, window_sampling, false)?;
+        let read = self.check_resampled(options, WindowSampling::Fractional, false)?;
+        self.resampled_mask_band(&read)
+    }
+
+    fn read_resampled_masks_in_with_cancel(
+        &mut self,
+        options: &ResampledReadOptions,
+        window_sampling: WindowSampling,
+        window: Option<(usize, usize, usize, usize)>,
+        cancel: Option<&Cancellation>,
+    ) -> Result<Vec<u8>> {
+        let cancel = cancel.filter(|c| !c.is_empty());
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        let _scope = self.enter_asset_read()?;
+        let mut read = self.check_resampled(options, window_sampling, false)?;
+        read.cancel = cancel.cloned();
+        if let Some(window) = window {
+            read.full.window = window;
+        }
         let kinds = self.read_mask_kinds(&read);
         self.check_resampled_mask_buffers(&read, &kinds, false)?;
         // A nodata mask band reads its band band by band, as a read of that band alone does.
         let mut nodata = Vec::with_capacity(read.bands.len());
         for (k, &b) in read.bands.iter().enumerate() {
+            if let Some(c) = &read.cancel {
+                c.check()?;
+            }
             nodata.push(match kinds[k] {
                 MaskKind::Nodata => Some(self.resample_bands(&Read { bands: vec![b], ..read.clone() }, &kinds[k..k + 1])?),
                 _ => None,
@@ -324,6 +418,19 @@ impl LazyRaster {
         self.read_resampled_with_masks_and_sampling(options, WindowSampling::Fractional)
     }
 
+    /// Reads as [`LazyRaster::read_resampled_with_masks`], stopping when `cancel` fires.
+    ///
+    /// # Errors
+    ///
+    /// As [`LazyRaster::read_resampled_with_masks`], or [`Error::Cancelled`] when cancelled.
+    pub fn read_resampled_with_masks_and_cancel(
+        &mut self,
+        options: &ResampledReadOptions,
+        cancel: Option<&Cancellation>,
+    ) -> Result<(RasterDataset, Vec<u8>)> {
+        self.read_resampled_with_masks_and_sampling_and_cancel(options, WindowSampling::Fractional, cancel)
+    }
+
     /// Reads as [`LazyRaster::read_resampled_with_masks`] with the given [`WindowSampling`].
     ///
     /// # Errors
@@ -334,8 +441,22 @@ impl LazyRaster {
         options: &ResampledReadOptions,
         window_sampling: WindowSampling,
     ) -> Result<(RasterDataset, Vec<u8>)> {
+        self.read_resampled_with_masks_and_sampling_and_cancel(options, window_sampling, None)
+    }
+
+    fn read_resampled_with_masks_and_sampling_and_cancel(
+        &mut self,
+        options: &ResampledReadOptions,
+        window_sampling: WindowSampling,
+        cancel: Option<&Cancellation>,
+    ) -> Result<(RasterDataset, Vec<u8>)> {
+        let cancel = cancel.filter(|c| !c.is_empty());
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let _scope = self.enter_asset_read()?;
-        let read = self.check_resampled(options, window_sampling, false)?;
+        let mut read = self.check_resampled(options, window_sampling, false)?;
+        read.cancel = cancel.cloned();
         let kinds = self.read_mask_kinds(&read);
         self.check_resampled_mask_buffers(&read, &kinds, true)?;
         let data = self.resample_bands(&read, &kinds)?;
@@ -379,6 +500,25 @@ impl LazyRaster {
         }
         let data = data.ok_or_else(|| Error::InvalidArgument("no band to read".into()))?;
         self.resampled_dataset(&read, data)
+    }
+
+    /// Resamples a VRT source into its working buffer. Build validity from the source's own
+    /// samples before widening integer samples for a floating-point buffer.
+    pub(crate) fn read_vrt_source(
+        &mut self,
+        options: &ResampledReadOptions,
+        window: (usize, usize, usize, usize),
+        working_type: Option<DataType>,
+    ) -> Result<RasterData> {
+        let _scope = self.enter_asset_read()?;
+        let mut read = self.check_resampled(options, WindowSampling::Fractional, true)?;
+        if let Some(dtype) = working_type {
+            Self::check_resampled_buffer(read.buf, 1, dtype.size_bytes(), "a VRT source read")?;
+        }
+        read.full.window = window;
+        read.working_type = working_type;
+        let kinds = self.mask_kinds(&read.bands);
+        self.resample_bands(&read, &kinds)
     }
 
     /// Checks a read and resolves its bands and windows.
@@ -444,8 +584,12 @@ impl LazyRaster {
         let (xi, yi) = (x.max(0.0) as usize, y.max(0.0) as usize);
         let window = (xi, yi, (xs.max(1.0) as usize).min(w - xi), (ys.max(1.0) as usize).min(h - yi));
         let full = Request { level: None, size: (w, h), window, fwindow };
-        let fixed = fixed_level(o.overview, &self.overviews(), bw);
-        Ok(Read { bands, full, buf: o.size, resampling: o.resampling, fixed, window_sampling })
+        let fixed = match o.overview {
+            OverviewSelection::Auto | OverviewSelection::AutoOffset(0) => None,
+            OverviewSelection::None => Some(None),
+            selection => fixed_level(selection, &self.overviews(), bw),
+        };
+        Ok(Read { bands, full, buf: o.size, resampling: o.resampling, fixed, window_sampling, working_type: None, cancel: None })
     }
 
     /// The output masks and the buffers retained while producing them. All-valid masks
@@ -542,23 +686,74 @@ impl LazyRaster {
 
     /// The pixels of a read, `(bands, rows, cols)`.
     fn resample_bands(&mut self, read: &Read, kinds: &[MaskKind]) -> Result<RasterData> {
-        // A source of several files (a STAC mosaic) reads each from the overview it chooses.
-        if read.fixed.is_none() && !read.full.is_copy(read.buf) {
-            let options = ResampledReadOptions {
+        let vrt = self.driver() == crate::formats::RasterDriver::VRT;
+        // When a non-TIFF source (such as a VRT) has an external `.ovr` sidecar and Auto overview
+        // selection chooses one of those `.ovr` levels, GDAL 3.13.3 reads from the `.ovr` rather
+        // than forwarding the read to the VRT's underlying sources.
+        let uses_sidecar_ovr =
+            self.has_sidecar_ovr() && read.fixed.is_none() && self.overview_of(read, read.full, &self.level_overviews(None)).is_some();
+        if !read.full.is_copy(read.buf) && !uses_sidecar_ovr && (read.fixed.is_none() || (vrt && read.fixed == Some(None))) {
+            let mut options = ResampledReadOptions {
                 bands: read.bands.clone(),
                 window: Some(read.full.fwindow),
                 size: read.buf,
                 resampling: read.resampling,
-                overview: OverviewSelection::Auto,
+                overview: if read.fixed.is_none() { OverviewSelection::Auto } else { OverviewSelection::None },
             };
-            if let Some(data) = self.source_read_resampled(&options)? {
+            if vrt && read.resampling != Resampling::Nearest {
+                // A VRT decides whether to forward the read to its sources for each band.
+                if read.bands.len() == 1 {
+                    if let Some(data) = self.source_read_resampled_as(&options, read.working_type)? {
+                        return Ok(data);
+                    }
+                } else {
+                    let mut forwarded = Vec::with_capacity(read.bands.len());
+                    for &band in &read.bands {
+                        options.bands.clear();
+                        options.bands.push(band);
+                        forwarded.push(self.source_read_resampled_as(&options, read.working_type)?);
+                    }
+                    if forwarded.iter().any(Option::is_some) {
+                        let mut parts = Vec::with_capacity(read.bands.len());
+                        for (i, data) in forwarded.into_iter().enumerate() {
+                            parts.push(match data {
+                                Some(data) => data,
+                                None => {
+                                    self.read_resampled_parts(&Read { bands: vec![read.bands[i]], ..read.clone() }, &kinds[i..i + 1])?
+                                }
+                            });
+                        }
+                        let data_type = crate::ops::common_type(parts.iter().map(RasterData::data_type));
+                        for data in &mut parts {
+                            if data.data_type() != data_type {
+                                *data = RasterData::from_f64_vec(data_type, data.to_f64_vec());
+                            }
+                        }
+                        return Ok(concat(parts));
+                    }
+                }
+            } else if !vrt && let Some(data) = self.source_read_resampled_as(&options, read.working_type)? {
                 return Ok(data);
             }
         }
+        self.read_resampled_parts(read, kinds)
+    }
+
+    fn read_resampled_parts(&mut self, read: &Read, kinds: &[MaskKind]) -> Result<RasterData> {
+        // Derived and composited VRTs may decline typed forwarding. Their native samples still
+        // use native kernel precision before the caller converts the resulting buffer.
+        let adjusted = read.working_type.and_then(|buffer| {
+            let working_type = kernel_working_type(self.band_data_type(read.bands[0]), buffer, read.resampling);
+            (working_type != read.working_type).then(|| Read { working_type, ..read.clone() })
+        });
+        let read = adjusted.as_ref().unwrap_or(read);
         let parts = self.plan(read, kinds);
         let n = read.buf.0 * read.buf.1;
         let mut out: Option<RasterData> = None;
         for part in &parts {
+            if let Some(c) = &read.cancel {
+                c.check()?;
+            }
             let mut data = self.read_part(read, kinds, part)?;
             // A part of every band is the read: kept rather than copied.
             if out.is_none() && data.len() == read.bands.len() * n {
@@ -576,7 +771,7 @@ impl LazyRaster {
     }
 
     /// The dataset of a read's pixels, georeferenced to the output.
-    fn resampled_dataset(&self, read: &Read, data: RasterData) -> Result<RasterDataset> {
+    fn resampled_dataset(&mut self, read: &Read, data: RasterData) -> Result<RasterDataset> {
         let gt = self.geo_transform();
         let (x, y, xs, ys) = read.full.fwindow;
         let (bw, bh) = (read.buf.0 as f64, read.buf.1 as f64);
@@ -588,14 +783,27 @@ impl LazyRaster {
         // The nodata values of the dataset read: a level read alone is one of its own
         // (`gdal_translate -ovr`), whose bands an external overview's tags describe.
         let nodata = self.level_band_nodata(&read.bands, read.fixed.flatten());
+        // RasterDataset carries one table for a single-band palette result. Multi-band
+        // outputs, including duplicate band requests, follow window_dataset's no-table policy.
+        let colors = if read.bands == [1] && self.has_color_table_metadata() {
+            let kinds = self.read_mask_kinds(read);
+            let plan = self.plan(read, &kinds);
+            let level = plan.first().map_or(read.fixed.flatten(), |part| part.request.level);
+            Some(self.level_color_table(level)?.to_vec())
+        } else {
+            None
+        };
         let mut dataset = self.window_dataset(&read.bands, nodata, data, read.buf, geo_transform, gcp, whole)?;
+        if let Some(colors) = colors {
+            dataset.color_table = colors;
+        }
         if let Some(level) = read.fixed {
             if let Some(bits) = self.level_sample_bits(level) {
                 dataset.set_sample_bits(bits);
             } else if level.is_some() {
                 dataset.set_sample_bits(0);
             }
-        } else if self.dataset().is_none() {
+        } else if self.dataset().is_none() || self.has_sidecar_ovr() {
             // Include the base even without overviews. Every candidate width must be known.
             dataset.set_sample_bits(self.widest_sample_bits().unwrap_or(0));
         }
@@ -642,23 +850,25 @@ impl LazyRaster {
                 return self.plan_from(read, kinds, request, &levels);
             }
             let request = self.auto_request(read, base, chosen);
-            return vec![Part { bands: all, request, how: self.band_how(read, request) }];
+            return self.band_parts(read, all, request);
         }
         if together {
             return self.at_level(read, kinds, all, base, true);
         }
         let chosen = self.overview_of(read, base, levels);
         let request = self.auto_request(read, base, chosen);
-        vec![Part { bands: all, request, how: self.band_how(read, request) }]
+        vec![Part { bands: all, request, how: self.band_how(read, request, &read.bands) }]
     }
 
     /// The parts of a read of some bands from a level, through `GDALDataset::IRasterIO` there
     /// when bands may be resampled `together`: the first bands sharing a mask together, the
     /// others band by band.
     fn at_level(&mut self, read: &Read, kinds: &[MaskKind], bands: Range<usize>, request: Request, together: bool) -> Vec<Part> {
-        let how = self.band_how(read, request);
+        if request.is_copy(read.buf) {
+            return vec![Part { bands, request, how: How::Copy }];
+        }
         if !together || read.buf == (request.window.2, request.window.3) {
-            return vec![Part { bands, request, how }];
+            return self.band_parts(read, bands, request);
         }
         let shared = self.shared_bands(read, kinds, request.level);
         let mut parts = Vec::new();
@@ -666,18 +876,34 @@ impl LazyRaster {
             parts.push(Part { bands: bands.start..bands.start + shared, request, how: How::Kernel { dataset: true } });
         }
         if bands.start + shared < bands.end {
-            parts.push(Part { bands: bands.start + shared..bands.end, request, how });
+            parts.extend(self.band_parts(read, bands.start + shared..bands.end, request));
         }
         parts
     }
 
-    /// How `GDALRasterBand::IRasterIO` reads a band from a level: a copy, by nearest neighbour
-    /// (for nearest neighbour, and a paletted band with an interpolating kernel at full
-    /// resolution: GDAL's GeoTIFF overviews report no color table), or resampled.
-    fn band_how(&self, read: &Read, request: Request) -> How {
+    /// The parts of a read of `bands` from a level read band by band, as
+    /// `GDALRasterBand::IRasterIO` reads each: consecutive bands read the same way (by nearest
+    /// neighbour for a paletted band with an interpolating kernel, else resampled) share a part.
+    fn band_parts(&self, read: &Read, bands: Range<usize>, request: Request) -> Vec<Part> {
+        let mut parts: Vec<Part> = Vec::new();
+        for i in bands {
+            let how = self.band_how(read, request, &read.bands[i..=i]);
+            match parts.last_mut() {
+                Some(part) if part.how == how => part.bands.end = i + 1,
+                _ => parts.push(Part { bands: i..i + 1, request, how }),
+            }
+        }
+        parts
+    }
+
+    /// How `GDALRasterBand::IRasterIO` reads `bands` from a level: a copy, by nearest neighbour
+    /// (for nearest neighbour, and a paletted band with an interpolating kernel), or resampled.
+    fn band_how(&self, read: &Read, request: Request, bands: &[usize]) -> How {
         if request.is_copy(read.buf) {
             How::Copy
-        } else if read.resampling == Resampling::Nearest || (interpolates(read.resampling) && self.paletted_at(request.level)) {
+        } else if read.resampling == Resampling::Nearest
+            || (interpolates(read.resampling) && bands.iter().any(|&b| self.level_band_has_color_table(b, request.level)))
+        {
             How::Nearest
         } else {
             How::Kernel { dataset: false }
@@ -688,13 +914,12 @@ impl LazyRaster {
     /// one type, without a color table, sharing a mask band (the dataset's mask, an alpha band)
     /// or all valid, a nodata mask ending them.
     fn shared_bands(&mut self, read: &Read, kinds: &[MaskKind], level: Option<usize>) -> usize {
-        let paletted = self.paletted_at(level);
         let mut first: Option<(LevelMask, DataType)> = None;
         let mut count = 0;
         for (k, &b) in read.bands.iter().enumerate() {
             let mask = self.level_mask(self.kind_at(kinds[k], b, level), b, level);
             let data_type = self.band_data_type(b);
-            if (paletted && b == 1) || mask == LevelMask::Nodata {
+            if self.level_band_has_color_table(b, level) || mask == LevelMask::Nodata {
                 break;
             }
             match first {
@@ -710,12 +935,6 @@ impl LazyRaster {
             count += 1;
         }
         count
-    }
-
-    /// Whether the first band has a color table at a level: at full resolution, GDAL's GeoTIFF
-    /// overviews reporting none.
-    fn paletted_at(&self, level: Option<usize>) -> bool {
-        level.is_none() && self.has_color_table()
     }
 
     /// Where a band's validity comes from at a level whose band has mask band `kind` at full
@@ -767,7 +986,9 @@ impl LazyRaster {
 
     /// The request of the overview among `levels` that GDAL 3.13.3's `GDALBandGetBestOverviewLevel2` chooses
     /// for a request `base` of a band when the buffer is smaller than the window on either axis;
-    /// `None` when it reads `base`.
+    /// `None` when it reads `base`. The level is chosen as GDAL chooses it; a level placed apart from the
+    /// scaled full resolution is then read at the ground window mapped through its own transform
+    /// ([`placed_overview_request`]), where GDAL 3.13.3's `RasterIO` maps the window by the ratio of sizes.
     fn overview_of(&mut self, read: &Read, base: Request, levels: &[usize]) -> Option<Request> {
         if levels.is_empty() || !base.reduces(read.buf) {
             return None;
@@ -779,7 +1000,9 @@ impl LazyRaster {
         let level = best_overview_filtered(base.size, candidates, base.window, read.buf, threshold, |i| {
             !self.level_resampling(i).is_some_and(|r| r.to_ascii_uppercase().starts_with("AVERAGE_BIT2"))
         })?;
-        Some(overview_request(base, level, overviews[level], read.window_sampling))
+        let placed = self.placed_level_pixel_map(base.level, level);
+        // A placed level the window reaches too far past is declined: `base` is read.
+        placed_overview_request(base, level, overviews[level], read.window_sampling, placed)
     }
 
     /// Reads a part of a read.
@@ -791,11 +1014,11 @@ impl LazyRaster {
             How::Fill => {
                 let n = read.buf.0 * read.buf.1;
                 let nodata = self.level_band_nodata(&bands, request.level);
-                filled_bands(self.band_data_type(bands[0]), n, &nodata)
+                filled_bands_with_native(self.band_data_type(bands[0]), n, &nodata, |k| self.band_integer_nodata(bands[k], request.level))
             }
             How::Copy => {
                 let (x, y, w, h) = request.window;
-                Ok(self.read_window(Window::new(x, y, w, h), &options)?.raster.data)
+                Ok(self.read_window_with_cancel(Window::new(x, y, w, h), &options, read.cancel.as_ref())?.raster.data)
             }
             How::Nearest => {
                 let output_bytes = read
@@ -805,41 +1028,79 @@ impl LazyRaster {
                     .and_then(|n| n.checked_mul(bands.len()))
                     .and_then(|n| n.checked_mul(self.data_type().size_bytes()));
                 let (cols, rows) = nearest_pixels(request.fwindow, read.buf, request.size, output_bytes)?;
-                if let Some(data) = self.read_sampled(&cols, &rows, &options)? {
+                if let Some(data) = self.read_sampled_with_cancel(&cols, &rows, &options, read.cancel.as_ref())? {
                     return Ok(data);
                 }
                 let block = self.level_block_size(request.level).unwrap_or((request.size.0, SAMPLE_ROWS));
                 if let Some(windows) = nearest_prefetch_windows(&cols, &rows, block) {
+                    if let Some(c) = read.cancel.as_ref() {
+                        c.check()?;
+                    }
                     self.prefetch_windows(&windows, &options)?;
                 }
-                sample_by_blocks(&cols, &rows, block, &mut |w| Ok(self.read_window(w, &options)?.raster.data))
+                sample_by_blocks(&cols, &rows, block, read.cancel.as_ref(), &mut |w| {
+                    Ok(self.read_window_with_cancel(w, &options, read.cancel.as_ref())?.raster.data)
+                })
             }
             How::Kernel { dataset } => {
-                if matches!(read.resampling, Resampling::Average | Resampling::Rms) && bands.contains(&1) && self.paletted_at(request.level)
-                {
-                    return Err(Error::Unsupported(
-                        "average and RMS reads of a paletted band are not supported (GDAL averages its colors): use nearest or mode".into(),
-                    ));
+                // Each paletted band averages its colors, as GDAL 3.13.3 does band by band.
+                let mut palettes: Vec<Arc<[[u8; 4]]>> = Vec::new();
+                if matches!(read.resampling, Resampling::Average | Resampling::Rms) {
+                    for &band in &bands {
+                        let paletted = self.level_band_has_color_table(band, request.level);
+                        palettes.push(if paletted { self.level_band_color_table(band, request.level)? } else { Arc::from([]) });
+                    }
                 }
                 let mut resampled = self.resampled_read(read, request, dataset);
-                let maxima: Option<Vec<Option<f64>>> = self.dataset().map(|ds| {
-                    bands
-                        .iter()
-                        .map(|&band| ds.band_sample_bits(band - 1).and_then(|bits| nbits_max(u32::from(bits), ds.raster.data_type)))
-                        .collect()
-                });
+                // Overview levels keep their own sample width (from their `.ovr`), not the base's NBITS.
+                let maxima: Option<Vec<Option<f64>>> = if request.level.is_none() {
+                    self.dataset().map(|ds| {
+                        bands
+                            .iter()
+                            .map(|&band| ds.band_sample_bits(band - 1).and_then(|bits| nbits_max(u32::from(bits), ds.raster.data_type)))
+                            .collect()
+                    })
+                } else {
+                    None
+                };
                 if dataset && let Some(maxima) = &maxima {
                     // GDAL 3.13.3's shared dataset kernel uses the final selected band's NBITS.
                     resampled.max = maxima.last().copied().flatten();
                 }
                 let nodata = self.level_band_nodata(&bands, request.level);
+                if bands.iter().zip(&nodata).zip(&palettes).any(|((&band, &value), palette)| {
+                    !palette.is_empty()
+                        && value.is_some_and(|value| match self.band_data_type(band) {
+                            DataType::U8 => !(0.0..=f64::from(u8::MAX)).contains(&value.trunc()),
+                            DataType::U16 => !(0.0..=f64::from(u16::MAX)).contains(&value.trunc()),
+                            _ => false,
+                        })
+                }) {
+                    return Err(Error::Unsupported("palette Average/RMS requires nodata representable in the source data type".into()));
+                }
                 let kinds: Vec<MaskKind> =
                     kinds[part.bands.clone()].iter().zip(&bands).map(|(&k, &b)| self.kind_at(k, b, request.level)).collect();
                 let kinds = &kinds;
-                let sample_bytes = self.band_data_type(bands[0]).size_bytes();
-                resample(&resampled, &nodata, maxima.as_deref(), sample_bytes, &mut |w| {
-                    let data = self.read_window(w, &options)?.raster.data;
+                let working_type = read.working_type;
+                let source_bytes = self.band_data_type(bands[0]).size_bytes();
+                let sample_bytes = working_type.map_or(source_bytes, |dtype| source_bytes + dtype.size_bytes());
+                resample(&resampled, &nodata, maxima.as_deref(), &palettes, sample_bytes, read.cancel.as_ref(), &mut |w| {
+                    let mut data = self.read_window_for_resampling_with_cancel(w, &options, read.cancel.as_ref())?;
                     let masks = self.weights(w, request.level, &bands, kinds, &nodata, &data)?;
+                    if let Some(dtype) = working_type.filter(|&dtype| dtype != data.data_type()) {
+                        let what = "a VRT source kernel working buffer";
+                        data = if dtype == DataType::F32 {
+                            let mut samples = Vec::new();
+                            fallible::reserve(&mut samples, data.len(), what)?;
+                            crate::pixel::with_data!(&data, values => samples.extend(values.iter().map(|&v| v.to_f64() as f32)));
+                            RasterData::F32(samples)
+                        } else {
+                            let mut samples = Vec::new();
+                            fallible::reserve(&mut samples, data.len(), what)?;
+                            crate::pixel::with_data!(&data, values => samples.extend(values.iter().copied().map(Pixel::to_f64)));
+                            RasterData::F64(samples)
+                        };
+                    }
                     Ok((data, masks))
                 })
             }
@@ -881,7 +1142,7 @@ impl LazyRaster {
         for (k, kind) in kinds.iter().enumerate() {
             out.push(match *kind {
                 MaskKind::AllValid => None,
-                MaskKind::Nodata => nodata[k].and_then(|nd| nodata_mask(data, k, n, nd)),
+                MaskKind::Nodata => nodata[k].and_then(|nd| nodata_mask(data, k, n, nd, || self.band_integer_nodata(bands[k], level))),
                 MaskKind::PerDataset => {
                     if dataset.is_none() {
                         dataset = Some(self.read_level_mask(window, level)?);
@@ -920,10 +1181,11 @@ impl LazyRaster {
             match kinds[k] {
                 MaskKind::AllValid => out.resize(out.len() + n, 255),
                 MaskKind::Nodata => {
-                    let nd = self.level_band_nodata(&[b], read.fixed.flatten())[0]
+                    let level = read.fixed.flatten();
+                    let nd = self.level_band_nodata(&[b], level)[0]
                         .ok_or_else(|| Error::InvalidData(format!("band {b} has a nodata mask but no nodata value")))?;
                     let (data, j) = nodata(k).ok_or_else(|| Error::InvalidData("the pixels of a nodata mask were not read".into()))?;
-                    out.extend(nodata_mask(data, j, n, nd).unwrap_or_else(|| vec![255; n]));
+                    out.extend(nodata_mask(data, j, n, nd, || self.band_integer_nodata(b, level)).unwrap_or_else(|| vec![255; n]));
                 }
                 MaskKind::PerDataset => {
                     if dataset.is_none() {
@@ -984,7 +1246,7 @@ impl LazyRaster {
         // A nodata value the band's type cannot hold is no nodata to GDAL (`IsNoDataInRange`):
         // the alpha band, if any, is then the mask.
         if let Some(nodata) = self.level_band_nodata(&[band], overview)[0]
-            && let Some(mask) = nodata_mask(&samples(self, band)?, 0, n, nodata)
+            && let Some(mask) = nodata_mask(&samples(self, band)?, 0, n, nodata, || self.band_integer_nodata(band, overview))
         {
             return Ok(mask);
         }
@@ -1024,8 +1286,26 @@ impl LazyRaster {
                 let threshold = oversampling_threshold(read.resampling);
                 let mut request = read.full;
                 let mut next = best_overview(request.size, &mask_overviews, request.window, read.buf, threshold);
+                // The data level of a mask level's size, whose placement the mask shares, unless it
+                // is a `.msk` sidecar's, a TIFF on a grid of its own, mapped by the ratio of sizes.
+                let shares = self.mask_band_shares_placement();
+                // `mask` is an index of `mask_overviews`. A mask that shares the data's placement has a
+                // level of each data level's size, so it finds one; a `.msk` sidecar's need not, and is
+                // mapped by the ratio of sizes, as `shares` says.
+                let data_level = |r: &Self, mask: usize| r.overviews().iter().position(|s| *s == mask_overviews[mask]);
                 while let Some(j) = next {
-                    request = overview_request(request, j, mask_overviews[j], read.window_sampling);
+                    let level = data_level(self, j).filter(|_| shares);
+                    // The level read so far as a data level: its mask index `j` names another list.
+                    let from = match request.level {
+                        None => Some(None),
+                        Some(k) => data_level(self, k).map(Some),
+                    };
+                    let placed = level.zip(from).and_then(|(i, from)| self.placed_level_pixel_map(from, i));
+                    // A placed level the window reaches too far past is declined, as for pixels.
+                    let Some(found) = placed_overview_request(request, j, mask_overviews[j], read.window_sampling, placed) else {
+                        break;
+                    };
+                    request = found;
                     if read.window_sampling == WindowSampling::Fractional || !request.reduces(read.buf) {
                         break;
                     }
@@ -1065,7 +1345,7 @@ impl LazyRaster {
             if let Some(windows) = nearest_prefetch_windows(&cols, &rows, block) {
                 prefetch(self, &windows)?;
             }
-            sample_by_blocks(&cols, &rows, block, &mut |w| Ok(RasterData::U8(read_mask(self, w)?)))?
+            sample_by_blocks(&cols, &rows, block, read.cancel.as_ref(), &mut |w| Ok(RasterData::U8(read_mask(self, w)?)))?
         } else {
             // check_resampled restricts Integer sampling to Nearest, the only mode that
             // can select own_level rather than a mask-overview index.
@@ -1073,7 +1353,7 @@ impl LazyRaster {
             self.prefetch_mask_band_window(Window::new(x, y, w, h), request.level)?;
             let max = self.mask_band_bits().and_then(|bits| nbits_max(u32::from(bits), DataType::U8));
             let resampled = resampled_read(read, request, false, block.0, max);
-            resample(&resampled, &[None], None, 1, &mut |w| {
+            resample(&resampled, &[None], None, &[], 1, read.cancel.as_ref(), &mut |w| {
                 Ok((RasterData::U8(self.read_mask_band(w, request.level, sampling)?), vec![None]))
             })?
         };
@@ -1117,12 +1397,12 @@ impl LazyRaster {
             if let Some(windows) = nearest_prefetch_windows(&cols, &rows, block) {
                 self.prefetch_windows(&windows, &options)?;
             }
-            sample_by_blocks(&cols, &rows, block, &mut |w| rescaled(self, w))?
+            sample_by_blocks(&cols, &rows, block, read.cancel.as_ref(), &mut |w| rescaled(self, w))?
         } else {
             self.prefetch_window(Window::new(x, y, w, h), &options)?;
             let block_width = self.level_block_size(request.level).map_or(request.size.0, |b| b.0);
             let resampled = resampled_read(read, request, false, block_width, None);
-            resample(&resampled, &[None], None, 1, &mut |w| Ok((rescaled(self, w)?, vec![None])))?
+            resample(&resampled, &[None], None, &[], 1, read.cancel.as_ref(), &mut |w| Ok((rescaled(self, w)?, vec![None])))?
         };
         Ok(alpha_mask(&data))
     }
@@ -1284,6 +1564,62 @@ fn overview_request(base: Request, level: usize, (ow, oh): (usize, usize), windo
     Request { level: Some(level), size: (ow, oh), window: (ox, oy, oxs, oys), fwindow }
 }
 
+/// [`overview_request`], or, of a level placed apart from the scaled full resolution
+/// (`placed`, from [`LazyRaster::placed_level_pixel_map`]), the request of the same ground
+/// window on the level's own grid (unlike GDAL 3.13.3's `RasterIO`, which maps the window to any
+/// level by the ratio of sizes, and so reads a placed level off by its offset): the floating-point window mapped through it (it may start
+/// before the level's first pixel or end past its last by up to a level pixel, the level's
+/// offset, where the samples are taken from the level's edge pixels), and the integer window
+/// rounded from it, as `overview_request` rounds it, clamped to the level. `None`, the level
+/// declined, when the window reaches further past the level than a level pixel (the kernels
+/// read no farther than that past the window the level is read in), and when the level's pixels
+/// run the other way from the level they are mapped from (a scale `ax` or `ay` not positive).
+fn placed_overview_request(
+    base: Request,
+    level: usize,
+    (ow, oh): (usize, usize),
+    window_sampling: WindowSampling,
+    placed: Option<[f64; 4]>,
+) -> Option<Request> {
+    let Some([ax, bx, ay, by]) = placed else { return Some(overview_request(base, level, (ow, oh), window_sampling)) };
+    if ax <= 0.0 || ay <= 0.0 {
+        return None;
+    }
+    let within = |off: f64, len: f64, a: f64, b: f64, n: usize| {
+        let (start, end) = (a * off + b, a * (off + len) + b);
+        start.min(end) >= -1.0 && start.max(end) <= n as f64 + 1.0
+    };
+    let (wx, wy, wxs, wys) = match window_sampling {
+        WindowSampling::Fractional => base.fwindow,
+        WindowSampling::Integer => {
+            let (x, y, xs, ys) = base.window;
+            (x as f64, y as f64, xs as f64, ys as f64)
+        }
+    };
+    if !within(wx, wxs, ax, bx, ow) || !within(wy, wys, ay, by, oh) {
+        return None;
+    }
+    let axis = |off: f64, len: f64, a: f64, b: f64, n: usize| {
+        let (off, len) = (a * off + b, a * len);
+        let start = ((off + 0.5).max(0.0) as usize).min(n - 1);
+        let size = ((len + 0.5) as usize).max(1).min(n - start);
+        (off, len, start, size)
+    };
+    let (x, y, xs, ys) = base.window;
+    let (_, _, ox, oxs) = axis(x as f64, xs as f64, ax, bx, ow);
+    let (_, _, oy, oys) = axis(y as f64, ys as f64, ay, by, oh);
+    let fwindow = match window_sampling {
+        WindowSampling::Fractional => {
+            let (fx, fy, fxs, fys) = base.fwindow;
+            let (fx, fxs, _, _) = axis(fx, fxs, ax, bx, ow);
+            let (fy, fys, _, _) = axis(fy, fys, ay, by, oh);
+            (fx, fy, fxs, fys)
+        }
+        WindowSampling::Integer => (ox as f64, oy as f64, oxs as f64, oys as f64),
+    };
+    Some(Request { level: Some(level), size: (ow, oh), window: (ox, oy, oxs, oys), fwindow })
+}
+
 /// The level `gdal_translate -ovr` reads alone, `Some(None)` for full resolution; `None` when
 /// `RasterIO` chooses (`AUTO`, and `AUTO-n` past full resolution). `AUTO-n` is `n` levels finer
 /// than the first overview no wider than the output (`buf_width`), or the last.
@@ -1430,11 +1766,15 @@ fn sample_by_blocks(
     cols: &[usize],
     rows: &[usize],
     block: (usize, usize),
+    cancel: Option<&Cancellation>,
     read: &mut dyn FnMut(Window) -> Result<RasterData>,
 ) -> Result<RasterData> {
     let (bw, bh) = (cols.len(), rows.len());
     let mut out: Option<RasterData> = None;
     for (window, col_span, row_span) in sampled_windows(cols, rows, block) {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let part = read(window)?;
         let n = window.width * window.height;
         let bands = part.len() / n.max(1);
@@ -1445,17 +1785,20 @@ fn sample_by_blocks(
 }
 
 /// The pixels of some bands over a window, band after band, and each band's weights there (see
-/// [`ResampledRead::read`]).
+/// [`ResampledRead::read_rows_cancellable`]).
 type Weighted = (RasterData, Vec<Option<Vec<u8>>>);
 
 /// Resamples with `resampled`, reading the source through `read` a strip of rows of blocks at a
 /// time: `(bands, rows, cols)`. Bands read band by band take their own nodata value from
-/// `nodata`; materialized sources also supply each band's declared sample maximum.
+/// `nodata` and their palette from `palettes` (empty when not paletted); materialized sources
+/// also supply each band's declared sample maximum.
 fn resample(
     resampled: &ResampledRead,
     nodata: &[Option<f64>],
     maxima: Option<&[Option<f64>]>,
+    palettes: &[Arc<[[u8; 4]]>],
     sample_bytes: usize,
+    cancel: Option<&Cancellation>,
     read: &mut dyn FnMut(Window) -> Result<Weighted>,
 ) -> Result<RasterData> {
     let bands = nodata.len();
@@ -1465,6 +1808,9 @@ fn resample(
     let mut out: Option<RasterData> = None;
     let mut i = 0;
     while i < blocks.len() {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         // Rows of blocks reading a strip of the source of at most STRIP_BYTES, at least one.
         let (y, mut end) = (blocks[i].1.0, blocks[i].1.0 + blocks[i].1.1);
         let mut j = i + 1;
@@ -1480,19 +1826,26 @@ fn resample(
         let window = Window::new(x, y, w, end - y);
         let region = (x, y, w, end - y);
         let (src, masks) = read(window)?;
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let part = if resampled.dataset {
-            resampled.read_rows(&src, region, bands, &masks, None, rows.clone())
+            resampled.read_rows_cancellable(&src, region, bands, &masks, BandResampling::default(), rows.clone(), cancel)?
         } else {
             let n = w * (end - y);
-            let parts: Vec<RasterData> = (0..bands)
-                .map(|b| {
-                    let mut request = resampled.clone();
-                    if let Some(maxima) = maxima {
-                        request.max = maxima[b];
-                    }
-                    request.read_rows(&band_of(&src, b, n), region, 1, &masks[b..b + 1], nodata[b], rows.clone())
-                })
-                .collect();
+            let mut parts: Vec<RasterData> = Vec::with_capacity(bands);
+            for b in 0..bands {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let mut request = resampled.clone();
+                if let Some(maxima) = maxima {
+                    request.max = maxima[b];
+                }
+                let palette = palettes.get(b).map_or(&[][..], |colors| &colors[..]);
+                let band = BandResampling { nodata: nodata[b], palette };
+                parts.push(request.read_rows_cancellable(&band_of(&src, b, n), region, 1, &masks[b..b + 1], band, rows.clone(), cancel)?);
+            }
             concat(parts)
         };
         let out = out.get_or_insert_with(|| RasterData::new_filled(part.data_type(), bands * bw * bh, 0.0));
@@ -1507,17 +1860,39 @@ fn resample(
 }
 
 /// Fill selected bands directly in the output type, preserving the empty-window nodata
-/// policy without a full Float64 temporary. Casts match RasterData::from_f64_vec.
+/// policy without a full Float64 temporary. Casts match RasterData::from_f64_vec; see
+/// `filled_bands_with_native` for exact Int64/UInt64 sentinels.
 /// Reference: GDAL 3.13.3 RasterIO empty-window nodata fills.
-fn filled_bands(data_type: DataType, n: usize, nodata: &[Option<f64>]) -> Result<RasterData> {
+pub(crate) fn filled_bands(data_type: DataType, n: usize, nodata: &[Option<f64>]) -> Result<RasterData> {
+    filled_bands_with_native(data_type, n, nodata, |_| None)
+}
+
+/// Fills each band with its exact native sentinel when one is available.
+/// `native(k)` is used only where [`exact_nodata`] finds it refines `nodata[k]`; a native value
+/// the type cannot hold falls back to the float cast, as `filled_bands` does.
+fn filled_bands_with_native(
+    data_type: DataType,
+    n: usize,
+    nodata: &[Option<f64>],
+    mut native: impl FnMut(usize) -> Option<i128>,
+) -> Result<RasterData> {
     let what = "an empty resampled window";
     let len = fallible::len(&[n, nodata.len()], what)?;
     macro_rules! fill {
-        ($variant:ident, $sample:ty) => {{
+        ($variant:ident, $sample:ty, exact) => {
+            fill!($variant, $sample, |k, nd: Option<f64>| {
+                exact_nodata(native(k), nd).and_then(|v| <$sample>::try_from(v).ok()).unwrap_or(nd.unwrap_or(0.0) as $sample)
+            })
+        };
+        ($variant:ident, $sample:ty) => {
+            fill!($variant, $sample, |_, nd: Option<f64>| nd.unwrap_or(0.0) as $sample)
+        };
+        ($variant:ident, $sample:ty, $value:expr) => {{
             let mut values = Vec::new();
             fallible::reserve(&mut values, len, what)?;
-            for nd in nodata {
-                values.extend(std::iter::repeat_n(nd.unwrap_or(0.0) as $sample, n));
+            for (k, &nd) in nodata.iter().enumerate() {
+                let value = ($value)(k, nd);
+                values.extend(std::iter::repeat_n(value, n));
             }
             Ok(RasterData::$variant(values))
         }};
@@ -1529,8 +1904,8 @@ fn filled_bands(data_type: DataType, n: usize, nodata: &[Option<f64>]) -> Result
         DataType::I16 => fill!(I16, i16),
         DataType::U32 => fill!(U32, u32),
         DataType::I32 => fill!(I32, i32),
-        DataType::U64 => fill!(U64, u64),
-        DataType::I64 => fill!(I64, i64),
+        DataType::U64 => fill!(U64, u64, exact),
+        DataType::I64 => fill!(I64, i64, exact),
         DataType::F32 => fill!(F32, f32),
         DataType::F64 => fill!(F64, f64),
     }
@@ -1624,14 +1999,37 @@ fn concat(parts: Vec<RasterData>) -> RasterData {
     out
 }
 
+/// The exact Int64/UInt64 nodata `native` when it is the value the float `nodata` was rounded
+/// from, else `None`. A GeoTIFF's float nodata is its integer tag as `f64`, so they agree when
+/// both come from one tag; a float value inherited from elsewhere (a `.ovr` level of a non-TIFF
+/// base takes the base's per-band nodata) keeps the float comparison.
+fn exact_nodata(native: Option<i128>, nodata: Option<f64>) -> Option<i128> {
+    native.filter(|&v| nodata == Some(v as f64))
+}
+
 /// The mask GDAL's `GDALNoDataMaskBand` gives band `band` (of `n` values) of a buffer: 0 where
 /// the value is the nodata value, else 255; `None` when the nodata value is not one of the
-/// type's values (the band is then all valid).
-fn nodata_mask(data: &RasterData, band: usize, n: usize, nodata: f64) -> Option<Vec<u8>> {
+/// type's values (the band is then all valid). Only 64-bit integer buffers can use `native`.
+fn nodata_mask(data: &RasterData, band: usize, n: usize, nodata: f64, native: impl FnOnce() -> Option<i128>) -> Option<Vec<u8>> {
     fn mask<T: Sample>(v: &[T], nd: f64) -> Option<Vec<u8>> {
-        T::nodata_in_range(nd).then(|| v.iter().map(|x| if x.is_nodata(nd) { 0 } else { 255 }).collect())
+        T::nodata_in_range(nd).then(|| v.iter().map(move |x| if x.is_nodata(nd) { 0 } else { 255 }).collect())
     }
-    crate::pixel::with_data!(data, v => mask(&v[band * n..(band + 1) * n], nodata))
+    fn int64_mask<T: Sample + TryFrom<i128>>(v: &[T], nd: f64, native: Option<i128>) -> Option<Vec<u8>> {
+        // A native value the type cannot hold is out of range, as `nodata_in_range` finds of
+        // the float value it equals: no pixel is nodata.
+        if let Some(native) = exact_nodata(native, Some(nd)) {
+            let native = T::try_from(native).ok()?;
+            Some(v.iter().map(move |&x| if x == native { 0 } else { 255 }).collect())
+        } else {
+            mask(v, nd)
+        }
+    }
+    let span = band * n..(band + 1) * n;
+    match data {
+        RasterData::I64(v) => int64_mask(&v[span], nodata, native()),
+        RasterData::U64(v) => int64_mask(&v[span], nodata, native()),
+        _ => crate::pixel::with_data!(data, v => mask(&v[span], nodata)),
+    }
 }
 
 /// An alpha band's values as the mask band GDAL makes of it: a Byte band's as they are, a UInt16
@@ -1652,7 +2050,7 @@ mod tests {
 
     /// A raster in memory of `bands` bands of `cols` x `rows` pixels holding `data`.
     fn raster(data: RasterData, cols: usize, rows: usize, bands: usize, nodata: Option<f64>) -> LazyRaster {
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands,
@@ -1848,9 +2246,135 @@ mod tests {
         assert_eq!(masks, expected);
         let mut r = raster(RasterData::U8(vec![7, 1, 7, 2]), 2, 2, 1, Some(-1.0));
         assert!(r.read_resampled_masks(&o).unwrap().iter().all(|&m| m == 255));
+        assert_eq!(r.read_band_mask(1, Window::full(2, 2), None).unwrap(), [255; 4]);
+        let mut r = raster(RasterData::U8(vec![7, 1, 7, 2]), 2, 2, 1, Some(7.5));
+        assert_eq!(r.read_band_mask(1, Window::full(2, 2), None).unwrap(), [0, 255, 0, 255]);
+        let mut r = raster(RasterData::F32(vec![-9999.1, -9999.0]), 2, 1, 1, Some(-9999.1));
+        assert_eq!(r.read_band_mask(1, Window::full(2, 1), None).unwrap(), [0, 255]);
         let mut r = raster(RasterData::F32(vec![f32::NAN, 1.0, 2.0, 3.0]), 2, 2, 1, Some(f64::NAN));
         let masks = r.read_resampled_masks(&ResampledReadOptions { size: (2, 2), ..Default::default() }).unwrap();
         assert_eq!(masks, [0, 255, 255, 255]);
+        assert_eq!(r.read_band_mask(1, Window::full(2, 2), None).unwrap(), masks);
+    }
+
+    /// GDAL 3.10.3 and 3.12.1 compare TIFF Int64/UInt64 nodata before rounding to double.
+    #[test]
+    fn native_integer_nodata_masks_distinguish_adjacent_values() {
+        use std::io::Cursor;
+        use tiff::encoder::{TiffEncoder, colortype};
+        use tiff::tags::Tag;
+
+        fn check<C: colortype::ColorType>(nodata: &str, values: &[C::Inner])
+        where
+            [C::Inner]: tiff::encoder::TiffValue,
+        {
+            let mut bytes = Cursor::new(Vec::new());
+            let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
+            let mut base = encoder.new_image::<C>(4, 1).unwrap();
+            base.encoder().write_tag(Tag::Unknown(42113), nodata).unwrap();
+            base.write_data(values).unwrap();
+            let mut overview = encoder.new_image::<C>(2, 1).unwrap();
+            overview.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+            overview.encoder().write_tag(Tag::Unknown(42113), nodata).unwrap();
+            overview.write_data(&values[1..3]).unwrap();
+
+            let mut source = LazyRaster::from_tiff_bytes(bytes.into_inner()).unwrap().unwrap();
+            assert_eq!(source.read_band_mask(1, Window::full(4, 1), None).unwrap(), [0, 255, 0, 255]);
+            assert_eq!(source.read_band_mask(1, Window::new(1, 0, 2, 1), None).unwrap(), [255, 0]);
+            assert_eq!(source.read_band_mask(1, Window::full(2, 1), Some(0)).unwrap(), [255, 0]);
+
+            for overview in [OverviewSelection::None, OverviewSelection::Level(0)] {
+                let window = (overview == OverviewSelection::None).then_some((1.0, 0.0, 2.0, 1.0));
+                let options = ResampledReadOptions { size: (4, 1), window, overview, ..Default::default() };
+                let expected = [255, 255, 0, 0];
+                assert_eq!(source.read_resampled_masks(&options).unwrap(), expected);
+                assert_eq!(source.read_resampled_with_masks(&options).unwrap().1, expected);
+            }
+
+            let average = ResampledReadOptions {
+                window: Some((2.0, 0.0, 2.0, 1.0)),
+                size: (1, 1),
+                resampling: Resampling::Average,
+                overview: OverviewSelection::None,
+                ..Default::default()
+            };
+            let (pixels, masks) = source.read_resampled_with_masks(&average).unwrap();
+            crate::pixel::with_data!(&pixels.raster.data, samples => assert_eq!(samples[0].to_f64(), 10.0));
+            assert_eq!(masks, [255]);
+
+            let empty = ResampledReadOptions {
+                window: Some((3.9999, 0.0, 0.0001, 1.0)),
+                size: (2, 1),
+                overview: OverviewSelection::None,
+                ..Default::default()
+            };
+            assert_eq!(source.read_resampled_with_masks(&empty).unwrap().1, [0, 0]);
+        }
+
+        for (nodata, adjacent) in [(u64::MAX - 1, u64::MAX), ((1 << 53) + 1, 1 << 53)] {
+            check::<colortype::Gray64>(&nodata.to_string(), &[nodata, adjacent, nodata, 10]);
+        }
+        for (nodata, adjacent) in [(9_007_199_254_740_993i64, 9_007_199_254_740_992), (-9_007_199_254_740_993, -9_007_199_254_740_992)] {
+            check::<colortype::GrayI64>(&nodata.to_string(), &[nodata, adjacent, nodata, 10]);
+        }
+    }
+
+    /// A native value that is not the one the float nodata was rounded from (a `.ovr` tag under
+    /// a base's inherited nodata) is ignored, in masks and in empty-window fills.
+    #[test]
+    fn native_integer_nodata_applies_only_when_it_refines_the_float_value() {
+        let nodata = (1u64 << 53) as f64;
+        let data = RasterData::U64(vec![(1 << 53) + 1, 1 << 53, 7]);
+        let refines = || Some((1i128 << 53) + 1);
+        let other = || Some(7i128);
+        assert_eq!(nodata_mask(&data, 0, 3, nodata, refines), Some(vec![0, 255, 255]));
+        assert_eq!(nodata_mask(&data, 0, 3, nodata, other), Some(vec![255, 0, 255]));
+        assert_eq!(nodata_mask(&data, 0, 3, nodata, || None), Some(vec![255, 0, 255]));
+
+        let filled = |native: Option<i128>, nodata: Option<f64>| match filled_bands_with_native(DataType::I64, 1, &[nodata], |_| native) {
+            Ok(RasterData::I64(v)) => v,
+            other => panic!("expected Int64 values, got {other:?}"),
+        };
+        assert_eq!(filled(Some(-(1 << 53) - 1), Some(-(2f64.powi(53)))), [-(1 << 53) - 1]);
+        assert_eq!(filled(Some(7), Some(-1.0)), [-1]);
+        assert_eq!(filled(Some(7), None), [0]);
+        let unsigned = filled_bands_with_native(DataType::U64, 1, &[Some(u64::MAX as f64)], |_| Some(u64::MAX as i128 - 1));
+        assert!(matches!(unsigned, Ok(RasterData::U64(v)) if v == [u64::MAX - 1]));
+    }
+
+    /// Per-band PAM nodata overrides and explicit mask precedence also apply to native TIFF nodata.
+    #[test]
+    fn native_integer_nodata_masks_respect_sidecars() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        use tiff::tags::Tag;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("integer.tif");
+        let path = path.to_str().unwrap();
+        let mut encoder = TiffEncoder::new(std::fs::File::create(path).unwrap()).unwrap();
+        let mut image = encoder.new_image::<colortype::Gray64>(4, 1).unwrap();
+        image.encoder().write_tag(Tag::Unknown(42113), "18446744073709551614").unwrap();
+        image.write_data(&[u64::MAX - 1, 10, u64::MAX, 10]).unwrap();
+        std::fs::write(
+            format!("{path}.aux.xml"),
+            "<PAMDataset><PAMRasterBand band=\"1\"><NoDataValue>10</NoDataValue></PAMRasterBand></PAMDataset>",
+        )
+        .unwrap();
+        let window = Window::full(4, 1);
+        let options = ResampledReadOptions { size: (4, 1), ..Default::default() };
+        let mut source = LazyRaster::open(path).unwrap();
+        assert_eq!(source.read_band_mask(1, window, None).unwrap(), [255, 0, 255, 0]);
+        assert_eq!(source.read_resampled_masks(&options).unwrap(), [255, 0, 255, 0]);
+
+        let mut encoder = TiffEncoder::new(std::fs::File::create(format!("{path}.msk")).unwrap()).unwrap();
+        let mut mask = encoder.new_image::<colortype::Gray8>(4, 1).unwrap();
+        mask.encoder()
+            .write_tag(Tag::Unknown(42112), "<GDALMetadata><Item name=\"INTERNAL_MASK_FLAGS_1\">2</Item></GDALMetadata>")
+            .unwrap();
+        mask.write_data(&[255, 255, 0, 255]).unwrap();
+        let mut source = LazyRaster::open(path).unwrap();
+        assert_eq!(source.read_band_mask(1, window, None).unwrap(), [255, 255, 0, 255]);
+        assert_eq!(source.read_resampled_masks(&options).unwrap(), [255, 255, 0, 255]);
     }
 
     fn read_values_u8(data: &RasterData) -> Vec<u8> {
@@ -1877,20 +2401,163 @@ mod tests {
         assert!(r.read_resampled(&ResampledReadOptions { window: Some((0.0, 0.0, 7.5, 4.0)), ..o.clone() }).is_ok());
         assert!(r.read_resampled(&ResampledReadOptions { window: Some((-0.5, 0.0, 2.0, 2.0)), ..o.clone() }).is_ok());
         assert!(read(&mut r, ResampledReadOptions { window: Some((0.0, 0.0, 8.0, 4.0)), ..o.clone() }).contains("not within"));
-        // GDAL averages the colors of a paletted band at full resolution.
+    }
+
+    /// Overview indices must retain their own palette, including through GDAL-style translation.
+    #[test]
+    fn overview_resampling_retains_the_selected_palette() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("palette.tif");
         let mut ds = RasterDataset::new(
             crate::pixel::raster_from_data(
-                wbraster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U8, ..Default::default() },
-                RasterData::U8(vec![0; 16]),
+                crate::raster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U8, ..Default::default() },
+                RasterData::U8(vec![1; 16]),
             )
             .unwrap(),
             false,
         );
-        ds.color_table = vec![[0, 0, 0, 255], [255, 255, 255, 255]];
+        ds.color_table = vec![[0, 0, 0, 255], [255, 0, 0, 255]];
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
+        {
+            let mut output = std::fs::File::create(dir.path().join("palette.tif.ovr")).unwrap();
+            let mut encoder = tiff::encoder::TiffEncoder::new(&mut output).unwrap();
+            let mut image = encoder.new_image::<tiff::encoder::colortype::Gray8>(2, 2).unwrap();
+            image.encoder().write_tag(tiff::tags::Tag::NewSubfileType, 1u32).unwrap();
+            image.encoder().write_tag(tiff::tags::Tag::PhotometricInterpretation, 3u16).unwrap();
+            let mut colors = vec![0u16; 768];
+            colors[257] = u16::MAX; // Index 1 is green in the overview, red in the base.
+            image.encoder().write_tag(tiff::tags::Tag::ColorMap, colors.as_slice()).unwrap();
+            image.write_data(&[1u8; 4]).unwrap();
+        }
+        let mut source = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(source.overviews(), [(2, 2)]);
+        for overview in [OverviewSelection::Auto, OverviewSelection::Level(0)] {
+            for resampling in [Resampling::Average, Resampling::Rms] {
+                let result = source
+                    .read_resampled(&ResampledReadOptions { bands: vec![1], size: (1, 1), overview, resampling, ..Default::default() })
+                    .unwrap();
+                assert_eq!(read_values_u8(&result.raster.data), [1]);
+                assert_eq!(result.color_table[1], [0, 255, 0, 255]);
+            }
+        }
+        let result = crate::ops::translate::translate_path(
+            path.to_str().unwrap(),
+            &crate::ops::translate::TranslateOptions {
+                out_size: Some((crate::ops::translate::Size::Pixels(1), crate::ops::translate::Size::Pixels(1))),
+                resampling: Some(Resampling::Average),
+                ..Default::default()
+            },
+            OverviewSelection::Auto,
+        )
+        .unwrap();
+        assert_eq!(result.color_table[1], [0, 255, 0, 255]);
+        for options in [
+            crate::ops::translate::TranslateOptions { output_type: Some(DataType::F32), ..Default::default() },
+            crate::ops::translate::TranslateOptions { scale: Some(Default::default()), ..Default::default() },
+            crate::ops::translate::TranslateOptions { exponent: Some(1.0), ..Default::default() },
+            crate::ops::translate::TranslateOptions { src_win: Some((-1.0, 0.0, 4.0, 4.0)), ..Default::default() },
+        ] {
+            let error = crate::ops::translate::translate_path(
+                path.to_str().unwrap(),
+                &crate::ops::translate::TranslateOptions {
+                    out_size: Some((crate::ops::translate::Size::Pixels(1), crate::ops::translate::Size::Pixels(1))),
+                    resampling: Some(Resampling::Average),
+                    ..options
+                },
+                OverviewSelection::Auto,
+            )
+            .unwrap_err();
+            assert!(matches!(error, Error::Unsupported(_)), "{error}");
+        }
+    }
+
+    /// GDAL 3.13.3's palette branch matches RGB distances in index order and ignores alpha zero.
+    #[test]
+    fn resampled_palette_colors_return_palette_indices() {
+        let mut ds = RasterDataset::new(
+            crate::pixel::raster_from_data(
+                crate::raster::RasterConfig { cols: 12, rows: 1, bands: 2, data_type: DataType::U8, ..Default::default() },
+                RasterData::U8([vec![1, 7, 4, 4, 0, 2, 0, 1, 2, 7, 9, 9], [10, 20].repeat(6)].concat()),
+            )
+            .unwrap(),
+            false,
+        );
+        ds.color_table = vec![
+            [240, 240, 240, 0],
+            [20, 20, 20, 127],
+            [100, 100, 100, 255],
+            [60, 60, 60, 255],
+            [60, 60, 60, 255],
+            [72, 72, 72, 255],
+            [0, 0, 0, 255],
+            [100, 100, 100, 255],
+        ];
+        ds.band_nodata = vec![Some(2.0), None];
+        // GDAL 3.13.3 casts out-of-range nodata through undefined C++ conversions.
+        // Refuse those integer-palette requests rather than return platform-dependent indices.
+        for nodata in [-9999.0, 300.0] {
+            for resampling in [Resampling::Average, Resampling::Rms] {
+                let mut invalid = ds.clone();
+                invalid.band_nodata[0] = Some(nodata);
+                let error = LazyRaster::from(invalid)
+                    .read_resampled(&ResampledReadOptions { bands: vec![1], size: (6, 1), resampling, ..Default::default() })
+                    .unwrap_err();
+                assert!(matches!(error, Error::Unsupported(_)), "{error}");
+            }
+        }
+        let mut transparent = ds.clone();
+        transparent.band_nodata.clear();
+        transparent.color_table[6][3] = 0;
+        let mut transparent_fill = LazyRaster::from(transparent);
         let mut paletted = LazyRaster::from(ds);
-        let err = read(&mut paletted, ResampledReadOptions { resampling: Resampling::Average, ..o.clone() });
-        assert!(err.contains("paletted"), "{err}");
-        // Interpolating kernels read a paletted band by nearest neighbour.
-        assert!(paletted.read_resampled(&ResampledReadOptions { resampling: Resampling::Cubic, ..o }).is_ok());
+        for (resampling, numeric, indices) in [(Resampling::Average, 15, [3, 3, 2, 1, 7, 2]), (Resampling::Rms, 16, [5, 3, 2, 1, 7, 2])] {
+            let options = ResampledReadOptions { bands: vec![2, 1, 1], size: (6, 1), resampling, ..Default::default() };
+            let (out, masks) = paletted.read_resampled_with_masks(&options).unwrap();
+            assert_eq!(read_values_u8(&out.raster.data), [[numeric; 6], indices, indices].concat());
+            assert_eq!(masks, [[255; 6], [255, 255, 0, 255, 255, 0], [255, 255, 0, 255, 255, 0]].concat());
+        }
+        let options = ResampledReadOptions { bands: vec![1], size: (6, 1), ..Default::default() };
+        let nearest = paletted.read_resampled(&options).unwrap();
+        for resampling in [Resampling::Bilinear, Resampling::Cubic, Resampling::CubicSpline, Resampling::Lanczos] {
+            let out = paletted.read_resampled(&ResampledReadOptions { resampling, ..options.clone() }).unwrap();
+            assert_eq!(read_values_u8(&out.raster.data), read_values_u8(&nearest.raster.data));
+        }
+
+        // A transparent palette fill never adds a nodata declaration to the output.
+        let options =
+            ResampledReadOptions { window: Some((10.0, 0.0, 2.0, 1.0)), size: (1, 1), resampling: Resampling::Average, ..options };
+        let (out, mask) = transparent_fill.read_resampled_with_masks(&options).unwrap();
+        assert_eq!(read_values_u8(&out.raster.data), [0]);
+        assert_eq!(out.nodata(), None);
+        assert_eq!(mask, [255]);
+    }
+
+    #[test]
+    fn resampled_reads_respect_cancellation() {
+        use crate::cancel::{CancelToken, Cancellation};
+        let ds = crate::ops::build_raster_data(
+            crate::ops::Grid { width: 32, height: 32, geo_transform: [0.0, 1.0, 0.0, 32.0, 0.0, -1.0] },
+            RasterData::U8((0..1024).map(|i| (i % 251) as u8).collect()),
+            1,
+            None,
+            &crate::crs::SpatialRef::parse("EPSG:3857").unwrap(),
+        )
+        .unwrap();
+        let mut lazy = LazyRaster::from(ds);
+        let token = CancelToken::new();
+        token.cancel();
+        let cancelled = Cancellation::from_token(token);
+
+        for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic, Resampling::Average] {
+            let options = ResampledReadOptions { size: (8, 8), resampling, ..Default::default() };
+            assert!(matches!(lazy.read_resampled_with_cancel(&options, Some(&cancelled)), Err(Error::Cancelled)));
+            assert!(matches!(lazy.read_resampled_masks_with_cancel(&options, Some(&cancelled)), Err(Error::Cancelled)));
+            assert!(matches!(lazy.read_resampled_with_masks_and_cancel(&options, Some(&cancelled)), Err(Error::Cancelled)));
+
+            let active = Cancellation::from_token(CancelToken::new());
+            let (out, masks) = lazy.read_resampled_with_masks_and_cancel(&options, Some(&active)).unwrap();
+            assert_eq!((out.raster.cols, out.raster.rows), (8, 8));
+            assert_eq!(masks.len(), 64);
+        }
     }
 }

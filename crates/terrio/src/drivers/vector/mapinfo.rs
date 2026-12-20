@@ -16,10 +16,10 @@
 //! Lambert Azimuthal Equal Area) on the common datums. Writing produces UTF-8 MIF/MID files.
 
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 use crate::{Error, Result};
 use std::fmt::Write as _;
 use std::path::Path;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 /// Reads a MIF file and the MID file next to it.
 pub fn read(path: &str) -> Result<Layer> {
@@ -219,10 +219,10 @@ pub fn parse(mif: &[u8], mid: Option<&[u8]>, name: &str) -> Result<Layer> {
     // Attributes.
     let mid_text = mid.map(|m| decode(m, utf8)).unwrap_or_default();
     let mut rows = mid_text.lines().filter(|l| !l.trim().is_empty() || !fields.is_empty());
-    for (fid, geometry) in geometries.into_iter().enumerate() {
+    for (index, geometry) in geometries.into_iter().enumerate() {
         let values = rows.next().map(|r| split_mid(r, delimiter)).unwrap_or_default();
         let attributes = fields.iter().enumerate().map(|(k, (_, t))| values.get(k).map_or(FieldValue::Null, |v| value(v, *t))).collect();
-        layer.push(Feature { fid: fid as u64, geometry, attributes });
+        layer.push(Feature { fid: index as u64 + 1, geometry, attributes });
     }
     Ok(layer)
 }
@@ -654,6 +654,9 @@ fn write_coords(s: &mut String, cs: &[Coord], close: bool) {
 }
 
 fn write_geometry(s: &mut String, g: &Geometry) {
+    if g.is_curved() {
+        return write_geometry(s, &g.to_linear());
+    }
     match g {
         Geometry::Point(c) => {
             let _ = writeln!(s, "Point {} {}", c.x, c.y);
@@ -694,6 +697,11 @@ fn write_geometry(s: &mut String, g: &Geometry) {
                 write_geometry(s, g);
             }
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 
@@ -740,7 +748,7 @@ mod tests {
         let mid = b"\"Gu\xe9rin \"\"A\"\"\",4,20200102\n\"b\",,\n\"c\",1,\n\"d\",2,\n";
         let l = parse(mif, Some(mid), "t").unwrap();
         assert_eq!(l.crs_epsg(), Some(32618));
-        assert_eq!(l.len(), 4);
+        assert_eq!(l.features.iter().map(|f| f.fid).collect::<Vec<_>>(), [1, 2, 3, 4]);
         let Some(Geometry::Polygon { interiors, .. }) = &l.features[0].geometry else { panic!("no polygon") };
         assert_eq!(interiors.len(), 1);
         assert_eq!(l.features[1].geometry, Some(Geometry::point(1.0, 2.0)));

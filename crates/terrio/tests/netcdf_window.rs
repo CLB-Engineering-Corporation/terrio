@@ -23,7 +23,10 @@ fn check(file: &str) {
     let path = name(file);
     let whole = open_raster(&path).unwrap();
     let mut lazy = LazyRaster::open(&path).unwrap();
-    assert!(lazy.reads_by_window(), "{file}: not read by window");
+    // Upstream's windowed netCDF source (which the CLB fork's PR #76 duplicated, and which replaced
+    // it) reads each window from the chunks it covers but reports `reads_by_window` false, as its
+    // HDF5 source does, so that `LazyRaster::write` keeps writing it whole (`keeps_whole_write`).
+    assert!(!lazy.reads_by_window(), "{file}: netCDF keeps its whole writes");
     let (w, h, b) = (lazy.width(), lazy.height(), lazy.band_count());
     assert_eq!((w, h, b), (whole.raster.cols, whole.raster.rows, whole.raster.bands), "{file}");
     assert_eq!(lazy.geo_transform(), whole.geo_transform(), "{file}: geotransform");

@@ -63,6 +63,10 @@ pub(super) struct ZoneIndex {
 
 /// Builds the zones of `layer` on `grid`, transforming boundaries from the layer's CRS.
 pub(super) fn build(layer: &Layer, grid: &GridKey, all_touched: bool, fractional: bool) -> Result<ZoneIndex> {
+    #[cfg(not(feature = "vector-ops"))]
+    if fractional {
+        return Err(Error::disabled("vector-ops"));
+    }
     let src = SpatialRef::from_layer(layer);
     let needs_transform = match (src.is_unknown(), grid.crs.is_unknown()) {
         (true, true) => false,
@@ -118,6 +122,7 @@ fn zone(
         c.y = -row;
         Ok(())
     })?;
+    #[cfg(feature = "vector-ops")]
     if fractional {
         super::super::topology::require_valid(&geometry, f.fid)?;
     }
@@ -152,7 +157,10 @@ fn zone_spans(
     // its bounding box.
     let mut spans = Spans::default();
     if fractional {
+        #[cfg(feature = "vector-ops")]
         super::fractional::coverage(geometry, col, row, cols, rows, |r, c, len, v| spans.push(r, c, len, v));
+        #[cfg(not(feature = "vector-ops"))]
+        return Err(Error::disabled("vector-ops"));
     } else {
         let gt = [col as f64, 1.0, 0.0, -(row as f64), 0.0, -1.0];
         let mut runs = super::super::rasterize::burned_runs(geometry, gt, (cols, rows), all_touched)?;
@@ -191,7 +199,8 @@ impl Spans {
     }
 }
 
-#[cfg(test)]
+// The scanline-versus-dense comparisons check fractional spans too, so they need `vector-ops`.
+#[cfg(all(test, feature = "vector-ops"))]
 #[path = "zonal_index_tests.rs"]
 mod index_tests;
 

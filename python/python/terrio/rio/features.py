@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -126,10 +126,27 @@ def _pixel_geometry(geom: dict[str, Any], inv: Affine) -> dict[str, Any]:
             "type": "GeometryCollection",
             "geometries": [_pixel_geometry(g, inv) for g in geom["geometries"]],
         }
-    out = {"type": geom["type"], "coordinates": tr(geom["coordinates"])}
-    if out["type"] == "LinearRing":
-        out["type"] = "LineString"
-    return out
+    return {"type": geom["type"], "coordinates": tr(geom["coordinates"])}
+
+
+def _geojson_geometry(geom: dict[str, Any]) -> dict[str, Any]:
+    """Normalize non-GeoJSON geometry types accepted by rasterio (`LinearRing`).
+
+    Args:
+        geom: A geometry mapping, possibly containing nested geometry collections.
+
+    Returns:
+        dict: The mapping with LinearRing geometries represented as LineString.
+    """
+    kind = geom["type"]
+    if kind == "GeometryCollection":
+        return {
+            "type": "GeometryCollection",
+            "geometries": [_geojson_geometry(g) for g in geom["geometries"]],
+        }
+    if kind == "LinearRing":
+        return {"type": "LineString", "coordinates": geom["coordinates"]}
+    return geom
 
 
 def _north_up(transform: Affine) -> bool:
@@ -161,6 +178,7 @@ def _burn(
         numpy.ndarray: The burnt values, float64 (for `add`) or of type `ot`.
     """
     h, w = shape
+    geoms = [_geojson_geometry(g) for g in geoms]
     if _north_up(transform):
         # Map coordinates on the exact grid of the transform.
         grid = transform.to_gdal()
@@ -410,7 +428,8 @@ def shapes(
     """The polygons of connected pixels of equal value.
 
     Args:
-        source: A 2-D array (int16, int32, uint8, uint16 or float32), or a masked array.
+        source: A 2-D array (int16, int32, uint8, uint16 or float32), a masked array,
+            or a rasterio band object (`ds`/`bidx`).
         mask: Pixels to include (True or non-zero); by default all (or the masked array's
             unmasked pixels).
         connectivity: 4 or 8.
@@ -428,7 +447,10 @@ def shapes(
     transform = guard_transform(transform)
     if connectivity not in (4, 8):
         raise ValueError("Connectivity Option must be 4 or 8")
-    arr = np.asarray(source)
+    if hasattr(source, "ds") and hasattr(source, "bidx"):
+        arr = np.asarray(source.ds.read(source.bidx))
+    else:
+        arr = np.asarray(source)
     if arr.ndim == 3 and arr.shape[0] == 1:
         arr = arr[0]
     if arr.dtype.name not in (
@@ -498,7 +520,7 @@ def sieve(
     """Removes connected regions smaller than a size, merging them into their largest neighbour.
 
     Args:
-        source: A 2-D array.
+        source: A 2-D array or a rasterio band object (`ds`/`bidx`).
         size: The minimum region size in pixels.
         out: An array to write into.
         mask: Pixels to consider (True or non-zero).
@@ -507,7 +529,10 @@ def sieve(
     Returns:
         numpy.ndarray: The sieved array.
     """
-    arr = np.asarray(source)
+    if hasattr(source, "ds") and hasattr(source, "bidx"):
+        arr = np.asarray(source.ds.read(source.bidx))
+    else:
+        arr = np.asarray(source)
     src = _terrio.Raster.from_array(np.ascontiguousarray(arr), _PIXELS)
     m = None
     if mask is not None:
@@ -522,7 +547,7 @@ def sieve(
     return res
 
 
-def _coords(geom: dict[str, Any]) -> Iterator[tuple[float, float]]:
+def _coords(geom: Mapping[str, Any] | None) -> Iterator[tuple[float, float]]:
     """Every coordinate of a GeoJSON geometry, feature or collection.
 
     Args:
@@ -531,6 +556,8 @@ def _coords(geom: dict[str, Any]) -> Iterator[tuple[float, float]]:
     Yields:
         tuple: `(x, y)`.
     """
+    if geom is None:
+        return
     if "features" in geom:
         for feat in geom["features"]:
             yield from _coords(feat["geometry"] if "geometry" in feat else feat)
@@ -572,7 +599,11 @@ def bounds(
     geometry = _geo_interface(geometry)
     if "bbox" in geometry and north_up and not transform:
         b = geometry["bbox"]
-        return (b[0], b[1], b[2], b[3])
+        if isinstance(b, (list, tuple)):
+            if len(b) == 4:
+                return (b[0], b[1], b[2], b[3])
+            if len(b) == 6:
+                return (b[0], b[1], b[3], b[4])
     geom = geometry.get("geometry") or geometry
     if not ("coordinates" in geom or "geometries" in geom or "features" in geom):
         raise ValueError(

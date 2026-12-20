@@ -16,10 +16,11 @@ mapping of projection methods to CF grid mappings (pyproj: MIT license).
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from typing import Any
 
-import numpy as np
-
+from terrio._crs import names_init_file
 from terrio.rio.crs import CRS, _child, _parse_wkt
 
 # Datum names as PROJ reads them from WKT1 (GDAL's names, with underscores).
@@ -48,8 +49,6 @@ def crs_from_user_input(crs_input: Any) -> CRS:
     """
     if isinstance(crs_input, CRS):
         return crs_input
-    if isinstance(crs_input, np.integer):  # an EPSG code as netCDF attributes decode it
-        crs_input = int(crs_input)
     if not isinstance(crs_input, (str, int, dict)) and hasattr(crs_input, "to_wkt"):
         crs_input = crs_input.to_wkt()
     return CRS.from_user_input(crs_input)
@@ -226,6 +225,26 @@ def _cf_projection(attrs: Any) -> tuple[str, list[tuple[str, float]]] | None:
     return None
 
 
+def _cf_names_init_file(value: Any) -> bool:
+    """Whether pyproj would read a CF attribute's value as a definition whose `init` names a file.
+
+    Args:
+        value: Text, a mapping (PROJ parameters or PROJJSON), or a pair, which pyproj joins into
+            `auth:code`.
+
+    Returns:
+        bool: True when the definition pyproj builds from it has an `init` that names a file.
+    """
+    if isinstance(value, Mapping):
+        try:
+            value = json.dumps(dict(value), default=str)
+        except (TypeError, ValueError):
+            value = str(value)
+    elif isinstance(value, (list, tuple)):
+        value = ":".join(str(item) for item in value)
+    return names_init_file(str(value))
+
+
 def crs_from_cf(attrs: Any) -> CRS | None:
     """The CRS of CF grid mapping attributes, as rioxarray reads it.
 
@@ -234,7 +253,8 @@ def crs_from_cf(attrs: Any) -> CRS | None:
     mappings rendered here (latitude_longitude, Lambert conformal conic with one or two
     parallels, transverse Mercator, Albers, Lambert azimuthal equal area, polar
     stereographic A and B, Mercator 2SP) the CRS is that WKT1, text for text. Others are
-    read through pyproj when it is installed, else not at all.
+    read through pyproj when it is installed, else not at all, and never when a value's `init`
+    names a file (see `terrio._crs.names_init_file`), which PROJ would open.
 
     Args:
         attrs: The grid mapping coordinate's attributes.
@@ -267,6 +287,14 @@ def crs_from_cf(attrs: Any) -> CRS | None:
     try:
         import pyproj
     except ImportError:
+        return None
+    # pyproj parses only these CF attributes as CRS or datum definitions, from text, PROJ
+    # parameters or an `auth:code` pair: one whose `init` names a file would make PROJ open it,
+    # while unrelated metadata such as `comment` is ignored.
+    if any(
+        key in attrs and _cf_names_init_file(attrs[key])
+        for key in ("crs_wkt", "spatial_ref", "geographic_crs_name", "geopotential_datum_name")
+    ):
         return None
     try:
         return CRS.from_wkt(pyproj.CRS.from_cf(dict(attrs)).to_wkt("WKT1_GDAL"))

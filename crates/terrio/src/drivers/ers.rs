@@ -7,9 +7,9 @@
 
 use super::common::{self, Interleave, Layout, RawRaster};
 use crate::formats::RasterDriver;
+use crate::raster::{CrsInfo, DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use std::path::{Path, PathBuf};
-use wbraster::{CrsInfo, DataType, Raster};
 
 /// Parses an `.ers` header into dotted keys (`RasterInfo.CellInfo.Xdimension`), without the
 /// outer `DatasetHeader` block, and unquoted values.
@@ -117,6 +117,7 @@ pub(crate) fn open(path: &Path) -> Result<RawRaster> {
             }
         },
     };
+    let has_gt = origin.is_some();
     let gt = match origin {
         Some((x, y)) => {
             let (cx, cy) = (f("rasterinfo.registrationcellx").unwrap_or(0.0), f("rasterinfo.registrationcelly").unwrap_or(0.0));
@@ -128,7 +129,9 @@ pub(crate) fn open(path: &Path) -> Result<RawRaster> {
         .unwrap_or_default();
     let nodata = f("rasterinfo.nullcellvalue");
     let raster = common::raster_header(layout.cols, layout.rows, layout.bands, data_type, gt, crs, nodata)?;
-    RawRaster::open(RasterDataset::with_driver(raster, RasterDriver::ERS, nodata.is_some()), &data_file, layout, &[path])
+    let mut ds = RasterDataset::with_driver(raster, RasterDriver::ERS, nodata.is_some());
+    ds.geotransform_present = Some(has_gt);
+    RawRaster::open(ds, &data_file, layout, &[path])
 }
 
 /// The data file of a header: the header's path without its extension.
@@ -137,7 +140,13 @@ fn data_path(header: &Path) -> PathBuf {
 }
 
 /// Writes an ER Mapper raster: the header at `path` (`.ers`) and the data file next to it.
-pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> {
+pub(crate) fn write(
+    r: &Raster,
+    nodata: Option<f64>,
+    path: &Path,
+    band_metadata: &[crate::BandMetadata],
+    color_table: &[[u8; 4]],
+) -> Result<()> {
     let cell_type = match r.data_type {
         DataType::U8 => "Unsigned8BitInteger",
         DataType::I8 => "Signed8BitInteger",
@@ -191,9 +200,7 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> 
     h.push_str("\tRasterInfo End\nDatasetHeader End\n");
     common::write_replacing(&header, h)?;
     // A CRS that ER Mapper cannot name goes to a GDAL sidecar, as GDAL does.
-    if projection == "RAW" {
-        common::write_pam(&header, &r.crs)?;
-    }
+    common::write_pam_with_bands(&header, (projection == "RAW").then_some(&r.crs), None, r.bands, &r.metadata, band_metadata, color_table)?;
     Ok(())
 }
 

@@ -22,11 +22,11 @@
 use crate::crs::SpatialRef;
 use crate::ops::sql::{Expression, field_index};
 use crate::pixel::Pixel;
+use crate::raster::RasterData;
+use crate::raster::{DataType, RasterConfig};
+use crate::vector::{Feature, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, RasterDataset, Result};
-use std::collections::HashSet;
-use wbraster::raster::RasterData;
-use wbraster::{DataType, RasterConfig};
-use wbvector::{Feature, FieldValue, Geometry, GeometryType, Layer};
+use std::collections::{HashSet, TryReserveError};
 
 /// How burned values combine with what is already in the raster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -87,7 +87,7 @@ const PAR_MIN_POLYGONS: usize = 64;
 /// with `init`.
 ///
 /// Uses the same GDAL 3.13.3 (`alg/llrasterize.cpp`) scanline polygon fill and `all_touched` edge
-/// walker as [`rasterize`] in [`MergeAlg::Replace`] mode, without allocating `wbvector::Layer`,
+/// walker as [`rasterize`] in [`MergeAlg::Replace`] mode, without allocating `Layer`,
 /// `Feature`, `Geometry` or WKB buffers. Polygons are burned in input order (last polygon wins on
 /// overlapping pixels) using deterministic horizontal row-band parallelism via `crate::par`.
 ///
@@ -281,6 +281,9 @@ fn rasterize_new(layers: &[Layer], options: &RasterizeOptions) -> Result<RasterD
             if !g.geo_transform.iter().all(|v| v.is_finite()) {
                 return Err(Error::InvalidArgument("the output grid geotransform must be finite".into()));
             }
+            if g.geo_transform[1] == 0.0 || g.geo_transform[5] == 0.0 {
+                return Err(Error::InvalidArgument("the output grid pixel size must be nonzero".into()));
+            }
             g.clone()
         }
         None => compute_grid(layers, options)?,
@@ -332,25 +335,38 @@ fn rasterize_new(layers: &[Layer], options: &RasterizeOptions) -> Result<RasterD
     Ok(RasterDataset::new(raster, true))
 }
 
+fn validate_grid_dimensions(grid: &Grid) -> Result<()> {
+    if i32::try_from(grid.cols).is_err() || i32::try_from(grid.rows).is_err() {
+        return Err(Error::InvalidArgument("the output grid dimensions exceed the rasterizer limit".into()));
+    }
+    Ok(())
+}
+
 /// Burns the layers' geometries into band buffers of type `T` (the output data type `dtype`),
 /// band-major.
 fn burn<T: Pixel>(layers: &[Layer], options: &RasterizeOptions, grid: &Grid, bands: usize, dtype: DataType) -> Result<Vec<T>> {
-    let n = grid.cols * grid.rows;
+    validate_grid_dimensions(grid)?;
+    let n = crate::dataset::fallible::len(&[grid.cols, grid.rows], "the rasterized output")?;
+    crate::dataset::fallible::len(&[n, bands], "the rasterized output")?;
     let mut bufs: Vec<Vec<T>> = (0..bands)
         .map(|b| {
             let init = options.init.get(b).or(options.init.last()).copied().or(options.nodata).unwrap_or(0.0);
-            vec![T::from_f64(cast(init, dtype)); n]
+            crate::dataset::fallible::filled(n, T::from_f64(cast(init, dtype)), "the rasterized output")
         })
-        .collect();
+        .collect::<std::io::Result<Vec<_>>>()?;
     burn_into(layers, options, grid, dtype, &mut bufs)?;
     Ok(if bands == 1 { bufs.pop().unwrap_or_default() } else { bufs.concat() })
 }
 
 fn burn_into<T: Pixel>(layers: &[Layer], options: &RasterizeOptions, grid: &Grid, dtype: DataType, bufs: &mut [Vec<T>]) -> Result<()> {
     let bands = bufs.len();
+    validate_grid_dimensions(grid)?;
     let [g0, g1, g2, g3, g4, g5] = grid.geo_transform;
     if g2 != 0.0 || g4 != 0.0 {
         return Err(Error::Unsupported("rotated grids are not supported".into()));
+    }
+    if g1 == 0.0 || g5 == 0.0 || !g1.is_finite() || !g5.is_finite() {
+        return Err(Error::InvalidArgument("the output grid pixel size must be finite and nonzero".into()));
     }
     // As GDAL's `GDALInvGeoTransform`, for north-up grids.
     let inv = [-g0 / g1, 1.0 / g1, -g3 / g5, 1.0 / g5];
@@ -436,7 +452,6 @@ pub(crate) fn burned_runs(
         let row0 = i * band_rows;
         let nrows = band_rows.min(rows - row0);
         let mut sink = RunSink { row0, rows: nrows, cols, runs: Vec::new() };
-        let mut scratch = ScanlineScratch::default();
         for (_, s) in shapes.iter().filter(|(_, s)| s.touches(row0, nrows)) {
             let p = &s.parts;
             match s.geom_type {
@@ -449,7 +464,7 @@ pub(crate) fn burned_runs(
                     if all_touched {
                         image_line_all_touched(&mut sink, nx, ny, p, false, true);
                     }
-                    filled_polygon(&mut sink, nx, ny, p, false, &mut scratch);
+                    filled_polygon(&mut sink, nx, ny, p, false);
                 }
             }
         }
@@ -655,7 +670,6 @@ fn burn_polygons_u32_impl(
         out.fill(init);
         let mut burner = U32BandBurner { buf: out, row0: 0, rows, cols, value: 0 };
         let mut parts = Parts::default();
-        let mut scratch = ScanlineScratch::default();
         for poly in polygons {
             let (y_min, y_max) = polygon_y_range(poly, &inv);
             let touches = if all_touched {
@@ -675,7 +689,7 @@ fn burn_polygons_u32_impl(
             if all_touched {
                 image_line_all_touched(&mut burner, nx, ny, &parts, false, true);
             }
-            filled_polygon(&mut burner, nx, ny, &parts, false, &mut scratch);
+            filled_polygon(&mut burner, nx, ny, &parts, false);
         }
         return;
     }
@@ -706,7 +720,6 @@ fn burn_polygons_u32_impl(
         let nrows = band_buf.len() / cols;
         let mut burner = U32BandBurner { buf: band_buf, row0, rows: nrows, cols, value: 0 };
         let mut parts = Parts::default();
-        let mut scratch = ScanlineScratch::default();
         for &idx in indices {
             let poly = &polygons[idx];
             parts.clear();
@@ -718,7 +731,7 @@ fn burn_polygons_u32_impl(
             if all_touched {
                 image_line_all_touched(&mut burner, nx, ny, &parts, false, true);
             }
-            filled_polygon(&mut burner, nx, ny, &parts, false, &mut scratch);
+            filled_polygon(&mut burner, nx, ny, &parts, false);
         }
     });
 }
@@ -764,11 +777,10 @@ fn draw_shapes<T: Pixel>(
             let row0 = i * band_rows;
             let nrows = parts.first().map_or(0, |p| p.len() / cols);
             let mut b = Burner { bufs: parts, row0, rows: nrows, values: &[], cols, dtype, merge, visited: None, fill_visited: false };
-            let mut scratch = ScanlineScratch::default();
             for &idx in indices {
                 let (v, shape) = &shapes[idx];
                 b.values = &values[*v];
-                draw_shape(&mut b, shape, cols as i32, rows as i32, all_touched, &mut scratch);
+                draw_shape(&mut b, shape, cols as i32, rows as i32, all_touched);
             }
         });
         return;
@@ -785,11 +797,10 @@ fn draw_shapes<T: Pixel>(
         let row0 = i * stripe_rows;
         let nrows = parts.first().map_or(0, |p| p.len() / cols.max(1));
         let mut b = Burner { bufs: parts, row0, rows: nrows, values: &[], cols, dtype, merge, visited: None, fill_visited: false };
-        let mut scratch = ScanlineScratch::default();
         for (v, shape) in shapes {
             if shape.touches(row0, nrows) {
                 b.values = &values[*v];
-                draw_shape(&mut b, shape, cols as i32, rows as i32, all_touched, &mut scratch);
+                draw_shape(&mut b, shape, cols as i32, rows as i32, all_touched);
             }
         }
     });
@@ -878,14 +889,6 @@ fn compute_grid(layers: &[Layer], o: &RasterizeOptions) -> Result<Grid> {
 /// integers are rounded half away from zero and clamped, NaN becomes 0.
 fn cast(v: f64, dtype: DataType) -> f64 {
     super::convert_value(v, dtype)
-}
-
-/// Reusable scanline intersection buffers for [`filled_polygon`], avoiding per-polygon
-/// heap allocations across a row band.
-#[derive(Default)]
-struct ScanlineScratch {
-    ints: Vec<i32>,
-    ints2: Vec<i32>,
 }
 
 /// Sink receiving rasterized points and horizontal scanlines within rows `[row0..row0 + rows)`.
@@ -1063,7 +1066,7 @@ impl Parts {
     }
 
     /// Adds a ring clockwise and closed, as GDAL has them (drivers may drop the closing point).
-    fn push_ring(&mut self, r: &[wbvector::Coord]) {
+    fn push_ring(&mut self, r: &[crate::vector::Coord]) {
         if r.is_empty() {
             return;
         }
@@ -1117,6 +1120,9 @@ impl Parts {
 /// Collects the geometry's coordinates as GDAL's `GDALCollectRingsFromGeometry` does: lines in
 /// reverse order, rings clockwise.
 fn collect(g: &Geometry, p: &mut Parts) {
+    if g.is_curved() {
+        return collect(&g.to_linear(), p);
+    }
     match g {
         Geometry::Point(c) => p.push(std::iter::once((c.x, c.y))),
         Geometry::MultiPoint(cs) => cs.iter().for_each(|c| p.push(std::iter::once((c.x, c.y)))),
@@ -1133,11 +1139,16 @@ fn collect(g: &Geometry, p: &mut Parts) {
             }
         }
         Geometry::GeometryCollection(gs) => gs.iter().for_each(|g| collect(g, p)),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 
 /// Whether a ring turns clockwise, by its signed area.
-fn is_clockwise(r: &[wbvector::Coord]) -> bool {
+fn is_clockwise(r: &[crate::vector::Coord]) -> bool {
     let n = r.len();
     if n < 3 {
         return false;
@@ -1188,6 +1199,8 @@ fn prepare_shape(g: &Geometry, merge: MergeAlg, inv: &[f64; 4], values: usize, o
     if g.is_empty() {
         return;
     }
+    let lin = g.as_linear();
+    let g = lin.as_ref();
     let t = g.geom_type();
     if merge == MergeAlg::Replace
         && matches!(t, GeometryType::MultiLineString | GeometryType::MultiPolygon | GeometryType::GeometryCollection)
@@ -1220,7 +1233,7 @@ fn prepare_shape(g: &Geometry, merge: MergeAlg, inv: &[f64; 4], values: usize, o
 }
 
 /// Burns a shape.
-fn draw_shape<T: Pixel>(b: &mut Burner<T>, s: &Shape, nx: i32, ny: i32, all_touched: bool, scratch: &mut ScanlineScratch) {
+fn draw_shape<T: Pixel>(b: &mut Burner<T>, s: &Shape, nx: i32, ny: i32, all_touched: bool) {
     let p = &s.parts;
     let add = b.merge == MergeAlg::Add;
     match s.geom_type {
@@ -1245,7 +1258,7 @@ fn draw_shape<T: Pixel>(b: &mut Burner<T>, s: &Shape, nx: i32, ny: i32, all_touc
                 image_line_all_touched(b, nx, ny, p, add, true);
             }
             b.fill_visited = false;
-            filled_polygon(b, nx, ny, p, add, scratch);
+            filled_polygon(b, nx, ny, p, add);
         }
     }
     b.visited = None;
@@ -1488,34 +1501,7 @@ fn image_line_all_touched<B: ScanlineSink>(b: &mut B, nx: i32, ny: i32, p: &Part
             }
             // General case: left to right, sloped.
             let slope = (y_end - y) / (x_end - x);
-            if x_end > nxf {
-                y_end -= (x_end - nxf) * slope;
-                x_end = nxf;
-            }
-            if x < 0.0 {
-                y += (0.0 - x) * slope;
-                x = 0.0;
-            }
-            if y_end > y {
-                if y < 0.0 {
-                    x += (0.0 - y) / slope;
-                    y = 0.0;
-                }
-                if y_end >= nyf {
-                    x_end += (y_end - nyf) / slope;
-                    if x_end > nxf {
-                        x_end = nxf;
-                    }
-                }
-            } else {
-                if y >= nyf {
-                    x += (nyf - y) / slope;
-                    y = nyf;
-                }
-                if y_end < 0.0 {
-                    x_end -= (y_end - 0.0) / slope;
-                }
-            }
+            (x, y, x_end) = clip_all_touched_segment(x, y, x_end, y_end, nxf, nyf, slope);
             while x >= 0.0 && x < x_end {
                 let ix = x.floor() as i32;
                 let iy = y.floor() as i32;
@@ -1550,13 +1536,58 @@ fn image_line_all_touched<B: ScanlineSink>(b: &mut B, nx: i32, ny: i32, p: &Part
     }
 }
 
+/// Clips a left-to-right sloped segment to the raster bounds `[0, nxf] x [0, nyf]`,
+/// matching GDAL 3.13.3's `GDALdllImageLineAllTouched`.
+fn clip_all_touched_segment(mut x: f64, mut y: f64, mut x_end: f64, mut y_end: f64, nxf: f64, nyf: f64, slope: f64) -> (f64, f64, f64) {
+    if x_end > nxf {
+        y_end -= (x_end - nxf) * slope;
+        x_end = nxf;
+    }
+    if x < 0.0 {
+        y += (0.0 - x) * slope;
+        x = 0.0;
+    }
+    if y_end > y {
+        if y < 0.0 {
+            x += (0.0 - y) / slope;
+            y = 0.0;
+        }
+        if y_end >= nyf {
+            x_end = x + (nyf - y) / slope;
+            if x_end > nxf {
+                x_end = nxf;
+            }
+        }
+    } else {
+        if y >= nyf {
+            x += (nyf - y) / slope;
+            y = nyf;
+        }
+        if y_end < 0.0 {
+            x_end -= (y_end - 0.0) / slope;
+        }
+    }
+    (x, y, x_end)
+}
+
 /// GDAL's `GDALdllImageFilledPolygon`: even-odd scanline filling, pixel centres inside.
-fn filled_polygon(b: &mut impl ScanlineSink, nx: i32, ny: i32, p: &Parts, avoid_same: bool, scratch: &mut ScanlineScratch) {
-    let n = p.x.len();
-    if n == 0 {
+fn filled_polygon<B: ScanlineSink>(b: &mut B, nx: i32, ny: i32, p: &Parts, avoid_same: bool) {
+    let Some((miny, maxy)) = polygon_rows(b, ny, p) else { return };
+    // For small polygons or short stripes, scanning the points directly costs less than
+    // building and sorting edge events. The scalar loop also retains its handling of nonfinite y.
+    if p.x.len() >= 32
+        && maxy - miny >= 8
+        && p.y.iter().all(|y| y.is_finite())
+        && filled_polygon_active(b, nx, p, avoid_same, miny, maxy).is_ok()
+    {
         return;
     }
-    let (mut dminy, mut dmaxy) = (p.y[0], p.y[0]);
+    filled_polygon_scalar(b, nx, p, avoid_same, miny, maxy);
+}
+
+fn polygon_rows<B: ScanlineSink>(b: &B, ny: i32, p: &Parts) -> Option<(i32, i32)> {
+    let &first = p.y.first()?;
+    let (mut dminy, mut dmaxy) = (first, first);
     for &y in &p.y[1..] {
         if y < dminy {
             dminy = y;
@@ -1566,71 +1597,67 @@ fn filled_polygon(b: &mut impl ScanlineSink, nx: i32, ny: i32, p: &Parts, avoid_
     }
     let miny = dminy.max(0.0) as i32;
     let maxy = dmaxy.min((ny - 1) as f64) as i32;
-    // Rows outside the burner's are not burned.
-    let (miny, maxy) = (miny.max(b.row0() as i32), maxy.min((b.row0() + b.rows()) as i32 - 1));
-    if miny > maxy {
-        return;
-    }
-    let (minx, maxx) = (0, nx - 1);
-    let ints = &mut scratch.ints;
-    let ints2 = &mut scratch.ints2;
-    for y in miny..=maxy {
-        ints.clear();
-        ints2.clear();
-        let dy = y as f64 + 0.5;
-        let (mut part, mut part_offset) = (0, 0);
-        for i in 0..n {
-            if i == part_offset + p.sizes[part] {
-                part_offset += p.sizes[part];
-                part += 1;
+    let miny = miny.max(b.row0() as i32);
+    let maxy = maxy.min((b.row0() + b.rows()) as i32 - 1);
+    (miny <= maxy).then_some((miny, maxy))
+}
+
+/// The edges in ring order, including the edge from the last point to the first.
+fn polygon_edges(p: &Parts) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let (mut part, mut offset) = (0, 0);
+    (0..p.x.len()).map(move |i| {
+        if i == offset + p.sizes[part] {
+            offset += p.sizes[part];
+            part += 1;
+        }
+        (if i == offset { offset + p.sizes[part] - 1 } else { i - 1 }, i)
+    })
+}
+
+fn polygon_intersection(p: &Parts, dy: f64, lower: usize, upper: usize) -> i32 {
+    let (dy1, dy2) = (p.y[lower], p.y[upper]);
+    let (dx1, dx2) = (p.x[lower], p.x[upper]);
+    let intersect = ((dy - dy1) * (dx2 - dx1) / (dy2 - dy1) + dx1).clamp(i32::MIN as f64, i32::MAX as f64);
+    (intersect + 0.5).floor() as i32
+}
+
+#[derive(Default)]
+struct PolygonScanline {
+    crossings: Vec<i32>,
+    horizontal: Vec<i32>,
+}
+
+impl PolygonScanline {
+    fn horizontal<B: ScanlineSink>(&mut self, b: &mut B, y: i32, nx: i32, x1: f64, x2: f64, avoid_same: bool) {
+        // Horizontal segments at the bottom of the polygon are filled on their own.
+        if x1 > x2 {
+            let h1 = (x2 + 0.5).floor();
+            let h2 = (x1 + 0.5).floor();
+            if h1 > (nx - 1) as f64 || h2 <= 0.0 {
+                return;
             }
-            let (ind1, ind2) = if i == part_offset { (part_offset + p.sizes[part] - 1, part_offset) } else { (i - 1, i) };
-            let (mut dy1, mut dy2) = (p.y[ind1], p.y[ind2]);
-            if (dy1 < dy && dy2 < dy) || (dy1 > dy && dy2 > dy) {
-                continue;
-            }
-            let (dx1, dx2);
-            if dy1 < dy2 {
-                dx1 = p.x[ind1];
-                dx2 = p.x[ind2];
-            } else if dy1 > dy2 {
-                std::mem::swap(&mut dy1, &mut dy2);
-                dx2 = p.x[ind1];
-                dx1 = p.x[ind2];
+            let h1 = h1.max(0.0) as i32;
+            let h2 = h2.min(nx as f64) as i32;
+            if avoid_same {
+                self.horizontal.extend([h1, h2]);
             } else {
-                // Horizontal segments at the bottom of the polygon are filled on their own.
-                if p.x[ind1] > p.x[ind2] {
-                    let h1 = (p.x[ind2] + 0.5).floor();
-                    let h2 = (p.x[ind1] + 0.5).floor();
-                    if h1 > maxx as f64 || h2 <= 0.0 {
-                        continue;
-                    }
-                    let h1 = h1.max(0.0) as i32;
-                    let h2 = h2.min(nx as f64) as i32;
-                    if avoid_same {
-                        ints2.push(h1);
-                        ints2.push(h2);
-                    } else {
-                        b.scanline(y, h1, h2 - 1);
-                    }
-                }
-                continue;
-            }
-            if dy < dy2 && dy >= dy1 {
-                let intersect = ((dy - dy1) * (dx2 - dx1) / (dy2 - dy1) + dx1).clamp(i32::MIN as f64, i32::MAX as f64);
-                ints.push((intersect + 0.5).floor() as i32);
+                b.scanline(y, h1, h2 - 1);
             }
         }
+    }
+
+    fn fill<B: ScanlineSink>(&mut self, b: &mut B, y: i32, nx: i32) {
+        let ints = &mut self.crossings;
         ints.sort_unstable();
-        ints2.sort_unstable();
+        self.horizontal.sort_unstable();
         for pair in ints.as_chunks::<2>().0 {
-            if pair[0] <= maxx && pair[1] > minx {
+            if pair[0] < nx && pair[1] > 0 {
                 b.scanline(y, pair[0], pair[1] - 1);
             }
         }
         let mut i = 0;
-        for pair in ints2.as_chunks::<2>().0 {
-            if pair[0] <= maxx && pair[1] > minx {
+        for pair in self.horizontal.as_chunks::<2>().0 {
+            if pair[0] < nx && pair[1] > 0 {
                 while i + 1 < ints.len() && ints[i] < pair[0] {
                     i += 2;
                 }
@@ -1639,13 +1666,113 @@ fn filled_polygon(b: &mut impl ScanlineSink, nx: i32, ny: i32, p: &Parts, avoid_
                 }
             }
         }
+        ints.clear();
+        self.horizontal.clear();
     }
+}
+
+fn filled_polygon_scalar<B: ScanlineSink>(b: &mut B, nx: i32, p: &Parts, avoid_same: bool, miny: i32, maxy: i32) {
+    let mut scanline = PolygonScanline { crossings: Vec::with_capacity(p.x.len()), horizontal: Vec::new() };
+    for y in miny..=maxy {
+        let dy = y as f64 + 0.5;
+        for (from, to) in polygon_edges(p) {
+            let (y1, y2) = (p.y[from], p.y[to]);
+            if (y1 < dy && y2 < dy) || (y1 > dy && y2 > dy) {
+                continue;
+            }
+            let (lower, upper) = if y1 < y2 {
+                (from, to)
+            } else if y1 > y2 {
+                (to, from)
+            } else {
+                scanline.horizontal(b, y, nx, p.x[from], p.x[to], avoid_same);
+                continue;
+            };
+            if dy < p.y[upper] && dy >= p.y[lower] {
+                scanline.crossings.push(polygon_intersection(p, dy, lower, upper));
+            }
+        }
+        scanline.fill(b, y, nx);
+    }
+}
+
+struct PolygonEdge {
+    first_row: i32,
+    /// Exclusive for crossings. Equal to `first_row` for a horizontal segment.
+    end_row: i32,
+    from: usize,
+    to: usize,
+}
+
+fn filled_polygon_active<B: ScanlineSink>(
+    b: &mut B,
+    nx: i32,
+    p: &Parts,
+    avoid_same: bool,
+    miny: i32,
+    maxy: i32,
+) -> std::result::Result<(), TryReserveError> {
+    // A crossing is visible at absolute centers in [lower_y, upper_y). Subtracting 0.5
+    // before taking the ceiling is exact around each representable raster row center.
+    let center_row = |y: f64| ((y - 0.5).ceil() as i32).clamp(miny, maxy + 1);
+    let mut edges = Vec::new();
+    let mut horizontal_count = 0;
+    for (from, to) in polygon_edges(p) {
+        let (y1, y2) = (p.y[from], p.y[to]);
+        if y1 == y2 {
+            let row = center_row(y1);
+            if row <= maxy && row as f64 + 0.5 == y1 && p.x[from] > p.x[to] {
+                edges.try_reserve(1)?;
+                horizontal_count += 1;
+                edges.push(PolygonEdge { first_row: row, end_row: row, from, to });
+            }
+            continue;
+        }
+        let (from, to) = if y1 < y2 { (from, to) } else { (to, from) };
+        let (first_row, end_row) = (center_row(p.y[from]), center_row(p.y[to]));
+        if first_row < end_row {
+            edges.try_reserve(1)?;
+            edges.push(PolygonEdge { first_row, end_row, from, to });
+        }
+    }
+    // For shared rows, horizontal segments are emitted in their original ring order.
+    edges.sort_unstable_by_key(|edge| (edge.first_row, edge.to));
+    let mut pending = edges.iter().peekable();
+    let mut active = Vec::new();
+    let mut scanline = PolygonScanline::default();
+    // Reserve all required scratch before touching any pixels, so allocation failure can
+    // fall back to scanning the polygon directly without repeating earlier burns.
+    let crossing_count = edges.len() - horizontal_count;
+    active.try_reserve(crossing_count)?;
+    scanline.crossings.try_reserve(crossing_count)?;
+    if avoid_same {
+        scanline.horizontal.try_reserve(horizontal_count.saturating_mul(2))?;
+    }
+    for y in miny..=maxy {
+        while let Some(edge) = pending.next_if(|edge| edge.first_row == y) {
+            if edge.first_row == edge.end_row {
+                scanline.horizontal(b, y, nx, p.x[edge.from], p.x[edge.to], avoid_same);
+            } else {
+                active.push(edge);
+            }
+        }
+        let dy = y as f64 + 0.5;
+        active.retain(|edge| {
+            if y >= edge.end_row {
+                return false;
+            }
+            scanline.crossings.push(polygon_intersection(p, dy, edge.from, edge.to));
+            true
+        });
+        scanline.fill(b, y, nx);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::{Coord, FieldDef, FieldType};
+    use crate::vector::{Coord, FieldDef, FieldType};
 
     fn layer(geoms: Vec<Geometry>) -> Layer {
         let mut l = Layer::new("t");
@@ -1826,6 +1953,129 @@ mod tests {
         let o = RasterizeOptions { all_touched: true, ..o };
         let r = rasterize(&[layer(vec![poly])], &o).unwrap();
         assert_eq!(pixels(&r).iter().filter(|&&v| v == 1.0).count(), 36 - 4);
+    }
+
+    type FillPolygon = fn(&mut Burner<i16>, i32, i32, &Parts, bool);
+
+    fn draw_polygon_stripes(
+        parts: &Parts,
+        row0: usize,
+        stripe_rows: usize,
+        merge: MergeAlg,
+        all_touched: bool,
+        fill: FillPolygon,
+    ) -> [Vec<i16>; 2] {
+        let (cols, rows) = (24, 48);
+        let ny = (row0 + rows) as i32;
+        let mut bands = [vec![-3; cols * rows], vec![10; cols * rows]];
+        let [first, second] = &mut bands;
+        for (stripe, (a, c)) in first.chunks_mut(cols * stripe_rows).zip(second.chunks_mut(cols * stripe_rows)).enumerate() {
+            let add = merge == MergeAlg::Add;
+            let mut b = Burner {
+                rows: a.len() / cols,
+                bufs: vec![a, c],
+                row0: row0 + stripe * stripe_rows,
+                values: &[3.5, -10.25],
+                cols,
+                dtype: DataType::I16,
+                merge,
+                visited: add.then(HashSet::new),
+                fill_visited: add,
+            };
+            if all_touched {
+                image_line_all_touched(&mut b, cols as i32, ny, parts, add, true);
+            }
+            b.fill_visited = false;
+            fill(&mut b, cols as i32, ny, parts, add);
+        }
+        bands
+    }
+
+    fn draw_polygon_scalar(b: &mut Burner<i16>, nx: i32, ny: i32, p: &Parts, add: bool) {
+        if let Some((miny, maxy)) = polygon_rows(b, ny, p) {
+            filled_polygon_scalar(b, nx, p, add, miny, maxy);
+        }
+    }
+
+    fn draw_polygon_active(b: &mut Burner<i16>, nx: i32, ny: i32, p: &Parts, add: bool) {
+        if let Some((miny, maxy)) = polygon_rows(b, ny, p) {
+            filled_polygon_active(b, nx, p, add, miny, maxy).unwrap();
+        }
+    }
+
+    fn compare_polygon_fill(parts: &Parts, row0: usize, fill: FillPolygon) {
+        // At large origins, test polygon filling in isolation from the all-touched line walker.
+        let all_touched_options: &[bool] = if row0 == 0 { &[false, true] } else { &[false] };
+        for merge in [MergeAlg::Replace, MergeAlg::Add] {
+            for &all_touched in all_touched_options {
+                let expected = draw_polygon_stripes(parts, row0, 48, merge, all_touched, draw_polygon_scalar);
+                for stripe_rows in [48, 11, 4] {
+                    assert_eq!(
+                        draw_polygon_stripes(parts, row0, stripe_rows, merge, all_touched, fill),
+                        expected,
+                        "row origin {row0}, stripe height {stripe_rows}, {merge:?}, all touched {all_touched}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn active_edges_match_scalar_at_pixel_centers_and_stripe_boundaries() {
+        for row0 in [0, 1 << 30] {
+            let y = row0 as f64;
+            let left = 6.5_f64;
+            let right = 18.5_f64;
+            let mut parts = Parts::default();
+            // Rings share horizontal spans at row centers. The outer ring is clipped on both sides.
+            parts.push([(-4.0, y - 1.0), (26.0, y - 1.0), (right.next_up(), y + 37.5), (-6.0, y + 37.5)].into_iter());
+            for (low, high) in [(y + 3.5, y + 10.5), (y + 10.5, y + 20.5), (y + 20.5, y + 24.5)] {
+                for (a, c) in [(low.next_down(), high.next_down()), (low, high), (low.next_up(), high.next_up())] {
+                    parts.push([(left.next_down(), a), (right, a), (left, c), (2.5, c)].into_iter());
+                    parts.push([(right, a), (21.5, a), (21.5, c), (left, c)].into_iter().rev());
+                }
+            }
+            parts.push([(left, y + 10.5)].into_iter());
+            parts.push([(left, y + 14.5), (right, y + 14.5), (left, y + 14.5)].into_iter());
+            parts.push([(f64::NEG_INFINITY, y + 17.5), (f64::NAN, y + 33.5), (right, y + 33.5)].into_iter());
+            compare_polygon_fill(&parts, row0, draw_polygon_active);
+        }
+    }
+
+    #[test]
+    fn active_edges_match_scalar_on_randomized_rings() {
+        // A fixed generator exercises varying edge start/end rows and intersection order.
+        let mut state = 17_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as u32
+        };
+        for n in 32..96 {
+            let mut parts = Parts::default();
+            for (cx, cy, rx, ry) in [(12.0, 24.0, 15.0, 30.0), (12.0, 24.0, 5.0, 8.0), (23.0, 36.0, 8.0, 19.0)] {
+                let mut ring: Vec<_> = (0..n)
+                    .map(|i| {
+                        let angle = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+                        let radius = 0.60 + f64::from(next() % 41) / 100.0;
+                        let (x, y) = (cx + rx * radius * angle.cos(), cy + ry * radius * angle.sin());
+                        (x.floor() + 0.5, y.floor() + 0.5)
+                    })
+                    .collect();
+                if next().is_multiple_of(2) {
+                    ring.reverse();
+                }
+                parts.push(ring.into_iter());
+            }
+            compare_polygon_fill(&parts, 0, draw_polygon_active);
+        }
+    }
+
+    #[test]
+    fn nonfinite_polygon_rows_retain_scalar_behavior() {
+        let mut parts = Parts::default();
+        parts.push([(3.0, 2.5)].into_iter().chain((0..40).map(|i| (17.0, f64::from(i) + 0.5))));
+        parts.push([(6.0, f64::NAN), (14.0, 28.5), (16.0, f64::INFINITY), (2.0, 4.5)].into_iter());
+        compare_polygon_fill(&parts, 0, |b, nx, ny, p, add| filled_polygon(b, nx, ny, p, add));
     }
 
     #[test]
@@ -2228,6 +2478,41 @@ mod tests {
         ];
         assert_direct_matches_reference_and_bands(&edge_polys, &g, 0, false);
         assert_direct_matches_reference_and_bands(&edge_polys, &g, 0, true);
+    }
+
+    #[test]
+    fn all_touched_clips_steep_line_exiting_bottom_edge() {
+        // Clipping a steep segment exiting y >= nyf must shorten x_end back to y == nyf.
+        let (x, y, x_end) = clip_all_touched_segment(0.0, 0.0, 5.0, 50.0, 10.0, 10.0, 10.0);
+        assert_eq!((x, y), (0.0, 0.0));
+        assert!((x_end - 1.0).abs() < 1e-12, "expected x_end=1.0, got {x_end}");
+        // Short visible interval near bottom edge stays positive even with huge y_end.
+        let slope = (2_000_000_000.0 - 9.999999999) / 1.0;
+        let (x, _, x_end) = clip_all_touched_segment(0.0, 9.999999999, 1.0, 2_000_000_000.0, 10.0, 10.0, slope);
+        assert!(x_end > x, "expected positive clipped interval, got x={x}, x_end={x_end}");
+
+        // End-to-end rasterization of a steep line exiting y >= ny on a 10 x 10 grid.
+        // Pixel coords for grid(10, 10): x_px = x, y_px = 10 - y. With the old sign bug,
+        // x_end grew past nx and looped ~2e9 times over out-of-bounds rows; with the fix,
+        // clipping stops at y == ny in 10 steps.
+        let line = Geometry::line_string(vec![Coord::xy(0.0, 10.0), Coord::xy(1.0, 10.0 - 2_000_000_000.0)]);
+        let o = RasterizeOptions { burn_values: vec![1.0], grid: Some(grid(10, 10)), all_touched: true, ..Default::default() };
+        let r = rasterize(&[layer(vec![line])], &o).unwrap();
+        let px = pixels(&r);
+        // Every row in column 0 is touched; column 1 is never reached before y >= 10.
+        for row in 0..10 {
+            assert_eq!(px[row * 10], 1.0, "row {row} col 0");
+            assert_eq!(px[row * 10 + 1], 0.0, "row {row} col 1");
+        }
+    }
+
+    #[test]
+    fn rejects_zero_pixel_size_grid() {
+        let mut g = grid(4, 4);
+        g.geo_transform[1] = 0.0;
+        let l = layer(vec![Geometry::point(1.0, 1.0)]);
+        let o = RasterizeOptions { burn_values: vec![1.0], grid: Some(g), ..Default::default() };
+        assert!(matches!(rasterize(&[l], &o), Err(Error::InvalidArgument(_))));
     }
 
     /// `burned_runs` against the dense mask `rasterize` burns, for every kind of geometry, both

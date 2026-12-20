@@ -8,16 +8,23 @@
 //!
 //! Layers are the tables `gpkg_contents` lists as `features` (in `gpkg_geometry_columns` order),
 //! then those it lists as `attributes`. Fields have the declared column types, as GDAL maps them
-//! (`MEDIUMINT`, `INTEGER`, `BOOLEAN`, `REAL`, `TEXT(n)`, `DATE`, `DATETIME`, `BLOB`); the
+//! (`MEDIUMINT`, `INTEGER`, `BOOLEAN`, `REAL`, `TEXT(n)`, `DATE`, `DATETIME`, `BLOB`), with the
+//! JSON subtype for text declared as `application/json` in `gpkg_data_columns`. The
 //! `INTEGER PRIMARY KEY` column gives the feature ids. CRSs come from `gpkg_spatial_ref_sys`:
 //! EPSG codes when the organization is EPSG, otherwise the stored definition. The database is
 //! backed by a consistent mapped file when possible, or by an owned byte input. Feature
 //! ranges bound record decoding; spatially filtered ranges count matching features.
 
-use super::wkb::from_wkb;
+pub(crate) mod cursor;
+
+use std::collections::{HashMap, HashSet};
+
+use super::{geopackage::JSON_MIME_TYPE, wkb::from_wkb};
 use crate::drivers::sqlite::{self, Db, Value};
+use crate::ops::sql::BoundExpression;
+use crate::ops::vector_filter::bbox_intersects;
+use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, Result};
-use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 fn bad(msg: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("GeoPackage: {msg}"))
@@ -46,6 +53,13 @@ pub(crate) trait Tables {
     }
     /// The payload of the row `rowid` of the table b-tree rooted at `root`.
     fn lookup(&self, root: u32, rowid: i64) -> Result<Option<Vec<u8>>>;
+    /// Fetches together the pages that lookups of `ids` (ascending rowids) in the table b-tree
+    /// rooted at `root` read, for a database read over the network. Returns how many of the
+    /// first ids it fetched the pages of: all of them for a database in memory or in a local
+    /// file, which is not prefetched. Lookups of the others fetch their own pages.
+    fn prefetch_rows(&self, _root: u32, ids: &[i64]) -> Result<usize> {
+        Ok(ids.len())
+    }
     /// The `CREATE TABLE` statement of a table.
     fn table_sql(&self, name: &str) -> Option<String> {
         self.schema().ok()?.into_iter().find(|(t, n, ..)| t == "table" && n.eq_ignore_ascii_case(name)).map(|r| r.4)
@@ -135,7 +149,39 @@ pub(crate) fn read_db_named(db: &Db, options: &crate::VectorOpenOptions, path: O
     let (layers, _) = contents(db)?;
     let names: Vec<&str> = layers.iter().map(|c| c.name.as_str()).collect();
     let selected = crate::dataset::layer_selection(&options.layers, &names, path, true)?;
-    layers.iter().zip(selected).filter_map(|(c, keep)| keep.then_some(c)).map(|c| read_layer(db, c, options)).collect()
+    let json_columns = JsonColumns::read(db)?;
+    layers.iter().zip(selected).filter_map(|(c, keep)| keep.then_some(c)).map(|c| read_layer(db, c, options, &json_columns)).collect()
+}
+
+/// JSON column declarations from the optional GeoPackage schema extension.
+#[derive(Default)]
+pub(crate) struct JsonColumns(HashMap<String, HashSet<String>>);
+
+impl JsonColumns {
+    /// GDAL 3.13.3 matches table names exactly and compares MIME types and column names case-insensitively.
+    pub(crate) fn read(db: &impl Tables) -> Result<Self> {
+        let mut columns = HashMap::<String, HashSet<String>>::new();
+        if let Some(metadata) = db.optional_table("gpkg_data_columns")? {
+            for row in &metadata.rows {
+                let text = |name| metadata.get(row, name).and_then(Value::as_str);
+                if let (Some(table), Some(column), Some(mime_type)) = (text("table_name"), text("column_name"), text("mime_type"))
+                    && mime_type.eq_ignore_ascii_case(JSON_MIME_TYPE)
+                {
+                    columns.entry(table.into()).or_default().insert(column.to_ascii_lowercase());
+                }
+            }
+        }
+        Ok(Self(columns))
+    }
+
+    fn field_type(&self, table: &str, column: &str, decl: &str) -> (FieldType, usize) {
+        let (t, width) = field_type(decl);
+        if t == FieldType::Text && self.0.get(table).is_some_and(|columns| columns.contains(&column.to_ascii_lowercase())) {
+            (FieldType::Json, width)
+        } else {
+            (t, width)
+        }
+    }
 }
 
 /// The terrio field type of a declared column type.
@@ -199,6 +245,7 @@ pub(crate) fn declared_layers(path: &str, wanted: &[String]) -> Result<Vec<Decla
     let (layers, _) = contents(&db)?;
     let names: Vec<&str> = layers.iter().map(|c| c.name.as_str()).collect();
     let selected = crate::dataset::layer_selection(wanted, &names, Some(path), true)?;
+    let json_columns = JsonColumns::read(&db)?;
     let mut out = Vec::new();
     for c in layers.iter().zip(selected).filter_map(|(c, keep)| keep.then_some(c)) {
         let sql = db.table_sql(&c.name).ok_or_else(|| bad(format!("no table '{}'", c.name)))?;
@@ -236,7 +283,7 @@ pub(crate) fn declared_layers(path: &str, wanted: &[String]) -> Result<Vec<Decla
                 Value::Real(f) => Some(f.to_string()),
                 _ => None,
             });
-            let (t, width) = field_type(decl);
+            let (t, width) = json_columns.field_type(&c.name, name, decl);
             let mut f = FieldDef::new(name.clone(), t);
             f.width = width;
             f.nullable = !not_null;
@@ -263,7 +310,7 @@ fn set_crs(db: &impl Tables, layer: &mut Layer, srs_id: i64) -> Result<()> {
     let def = t.get(row, "definition").and_then(Value::as_str).unwrap_or_default().trim();
     if org.eq_ignore_ascii_case("EPSG")
         && let Some(code) = t.get(row, "organization_coordsys_id").and_then(Value::as_i64).filter(|c| *c > 0)
-        && wbprojection::to_ogc_wkt(code as u32).is_ok()
+        && crate::crs_fallback::knows_epsg(code as u32)
     {
         layer.set_crs_epsg(Some(code as u32));
         return Ok(());
@@ -317,6 +364,11 @@ fn geometry_type(name: &str) -> Option<GeometryType> {
         "MULTILINESTRING" => GeometryType::MultiLineString,
         "MULTIPOLYGON" => GeometryType::MultiPolygon,
         "GEOMETRYCOLLECTION" => GeometryType::GeometryCollection,
+        "CIRCULARSTRING" => GeometryType::CircularString,
+        "COMPOUNDCURVE" | "CURVE" => GeometryType::CompoundCurve,
+        "CURVEPOLYGON" | "SURFACE" => GeometryType::CurvePolygon,
+        "MULTICURVE" => GeometryType::MultiCurve,
+        "MULTISURFACE" => GeometryType::MultiSurface,
         _ => return None,
     })
 }
@@ -347,38 +399,54 @@ pub(crate) fn rtree_candidates(db: &impl Tables, rtree: &str, bbox: Rect) -> Res
         return Err(bad(format!("R-tree '{rtree}' depth {depth} exceeds limit")));
     }
     let mut visited = std::collections::HashSet::from([1i64]);
-    let mut stack: Vec<(Vec<u8>, usize)> = vec![(root_node, 0)];
-    while let Some((data, level)) = stack.pop() {
-        let count = data.get(2..4).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize).ok_or_else(|| bad("truncated R-tree node"))?;
-        for i in 0..count {
-            let c = 4 + i * 24;
-            let cell = data.get(c..c + 24).ok_or_else(|| bad("truncated R-tree node cells"))?;
-            let id = i64::from_be_bytes(cell[..8].try_into().unwrap_or_default());
-            let f = |k: usize| f64::from(f32::from_be_bytes(cell[8 + 4 * k..12 + 4 * k].try_into().unwrap_or_default()));
-            let (minx, maxx, miny, maxy) = (f(0), f(1), f(2), f(3));
-            if minx > x1 || maxx < x0 || miny > y1 || maxy < y0 {
-                continue;
-            }
-            if level == depth {
-                out.push(id);
-            } else {
-                if !visited.insert(id) {
-                    return Err(bad(format!("R-tree '{rtree}' contains a cycle or duplicate interior node {id}")));
+    // A level at a time from the root, so that a remote file's nodes of a level are fetched
+    // together: the nodes of the level, then the ids of the next.
+    let mut nodes = vec![root_node];
+    let mut ids: Vec<i64> = Vec::new();
+    for level in 0..=depth {
+        let mut next = Vec::new();
+        let mut rest = ids.as_slice();
+        loop {
+            for data in nodes.drain(..) {
+                let count =
+                    data.get(2..4).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize).ok_or_else(|| bad("truncated R-tree node"))?;
+                for i in 0..count {
+                    let c = 4 + i * 24;
+                    let cell = data.get(c..c + 24).ok_or_else(|| bad("truncated R-tree node cells"))?;
+                    let id = i64::from_be_bytes(cell[..8].try_into().unwrap_or_default());
+                    let f = |k: usize| f64::from(f32::from_be_bytes(cell[8 + 4 * k..12 + 4 * k].try_into().unwrap_or_default()));
+                    let (minx, maxx, miny, maxy) = (f(0), f(1), f(2), f(3));
+                    if minx > x1 || maxx < x0 || miny > y1 || maxy < y0 {
+                        continue;
+                    }
+                    if level == depth {
+                        out.push(id);
+                    } else {
+                        if !visited.insert(id) {
+                            return Err(bad(format!("R-tree '{rtree}' contains a cycle or duplicate interior node {id}")));
+                        }
+                        next.push(id);
+                    }
                 }
-                let child = node(id)?.ok_or_else(|| bad("missing R-tree child node"))?;
-                stack.push((child, level + 1));
             }
+            if rest.is_empty() {
+                break;
+            }
+            // The level's nodes a batch at a time (4096 nodes: 4.8 MiB of the 1,228-byte nodes
+            // of a two-dimensional SQLite R-tree), each batch's pages fetched together.
+            let batch = &rest[..rest.len().min(4096)];
+            let n = db.prefetch_rows(root, batch)?.clamp(1, batch.len());
+            for &id in &rest[..n] {
+                nodes.push(node(id)?.ok_or_else(|| bad("missing R-tree child node"))?);
+            }
+            rest = &rest[n..];
         }
+        next.sort_unstable();
+        ids = next;
     }
     out.sort_unstable();
     out.dedup();
     Ok(Some(out))
-}
-
-/// Whether a geometry's bounding box intersects a rectangle.
-pub(crate) fn bbox_intersects(g: &Geometry, rect: Rect) -> bool {
-    let (x0, y0, x1, y1) = super::corners_extent(rect);
-    g.bbox().is_some_and(|b| b.min_x <= x1 && b.max_x >= x0 && b.min_y <= y1 && b.max_y >= y0)
 }
 
 /// How the rows of a table make the features of a layer.
@@ -396,7 +464,7 @@ pub(crate) struct LayerDef {
 }
 
 /// How the rows of the table `c` make the features of a layer.
-pub(crate) fn layer_def(db: &impl Tables, c: &Content) -> Result<LayerDef> {
+pub(crate) fn layer_def(db: &impl Tables, c: &Content, json_columns: &JsonColumns) -> Result<LayerDef> {
     let sql = db.table_sql(&c.name).ok_or_else(|| bad(format!("no table '{}'", c.name)))?;
     let columns = sqlite::column_types(&sql);
 
@@ -421,7 +489,7 @@ pub(crate) fn layer_def(db: &impl Tables, c: &Content) -> Result<LayerDef> {
         if Some(i) == geom_col || Some(i) == fid_col {
             continue;
         }
-        let (t, width) = field_type(decl);
+        let (t, width) = json_columns.field_type(&c.name, name, decl);
         let mut f = FieldDef::new(name.clone(), t);
         f.width = width;
         layer.add_field(f);
@@ -432,48 +500,61 @@ pub(crate) fn layer_def(db: &impl Tables, c: &Content) -> Result<LayerDef> {
 
 impl LayerDef {
     /// The feature of a row (the `n`-th, from 0, numbering a table without a rowid alias), or
-    /// `None` when `bbox` is given and the geometry's bounding box does not intersect it.
-    pub(crate) fn feature(&self, row: &[Value], n: i64, bbox: Option<Rect>) -> Option<Feature> {
+    /// `None` when `bbox` is given and the geometry's bounding box does not intersect it, or
+    /// `filter` is given and the row's feature ID and attributes do not satisfy it (tested before
+    /// the geometry is decoded).
+    pub(crate) fn feature(&self, row: &[Value], n: i64, bbox: Option<Rect>, filter: Option<&BoundExpression>) -> Option<Feature> {
         let fid = self.fid_col.and_then(|i| row.get(i)?.as_i64()).unwrap_or(n + 1);
-        let geometry = self.geom_col.and_then(|i| match row.get(i) {
+        let attributes = || -> Vec<FieldValue> {
+            self.kept
+                .iter()
+                .map(|&(i, t)| {
+                    let v = row.get(i).unwrap_or(&Value::Null);
+                    match (t, v) {
+                        (_, Value::Null) => FieldValue::Null,
+                        (FieldType::Integer, Value::Int(x)) => FieldValue::Integer(*x),
+                        (FieldType::Integer, Value::Real(x)) => FieldValue::Integer(*x as i64),
+                        (FieldType::Integer, Value::Text(s)) => s.trim().parse().map_or(FieldValue::Null, FieldValue::Integer),
+                        (FieldType::Boolean, v) => v.as_i64().map_or(FieldValue::Null, |x| FieldValue::Boolean(x != 0)),
+                        (FieldType::Float, v) => v.as_f64().map_or(FieldValue::Null, FieldValue::Float),
+                        (FieldType::Date, Value::Text(s)) => FieldValue::Date(s.clone()),
+                        (FieldType::DateTime, Value::Text(s)) => FieldValue::DateTime(s.clone()),
+                        (FieldType::Blob, Value::Blob(b)) => FieldValue::Blob(b.clone()),
+                        (FieldType::Blob, Value::Text(s)) => FieldValue::Blob(s.as_bytes().to_vec()),
+                        (_, Value::Text(s)) => FieldValue::Text(s.clone()),
+                        (_, Value::Int(x)) => FieldValue::Text(x.to_string()),
+                        (_, Value::Real(x)) => FieldValue::Text(x.to_string()),
+                        (_, Value::Blob(b)) => FieldValue::Text(String::from_utf8_lossy(b).into_owned()),
+                    }
+                })
+                .collect()
+        };
+        let mut feature = Feature { fid: fid as u64, geometry: None, attributes: Vec::new() };
+        if let Some(filter) = filter {
+            feature.attributes = attributes();
+            if !filter.matches(&feature) {
+                return None;
+            }
+        }
+        feature.geometry = self.geom_col.and_then(|i| match row.get(i) {
             Some(Value::Blob(b)) => decode_geometry(b),
             _ => None,
         });
         // The exact test of the boxes the R-tree (in single precision) or the scan found.
         if let (Some(rect), Some(_)) = (bbox, self.geom_col)
-            && !geometry.as_ref().is_some_and(|g| bbox_intersects(g, rect))
+            && !feature.geometry.as_ref().is_some_and(|g| bbox_intersects(g, rect))
         {
             return None;
         }
-        let attributes = self
-            .kept
-            .iter()
-            .map(|&(i, t)| {
-                let v = row.get(i).unwrap_or(&Value::Null);
-                match (t, v) {
-                    (_, Value::Null) => FieldValue::Null,
-                    (FieldType::Integer, Value::Int(x)) => FieldValue::Integer(*x),
-                    (FieldType::Integer, Value::Real(x)) => FieldValue::Integer(*x as i64),
-                    (FieldType::Integer, Value::Text(s)) => s.trim().parse().map_or(FieldValue::Null, FieldValue::Integer),
-                    (FieldType::Boolean, v) => v.as_i64().map_or(FieldValue::Null, |x| FieldValue::Boolean(x != 0)),
-                    (FieldType::Float, v) => v.as_f64().map_or(FieldValue::Null, FieldValue::Float),
-                    (FieldType::Date, Value::Text(s)) => FieldValue::Date(s.clone()),
-                    (FieldType::DateTime, Value::Text(s)) => FieldValue::DateTime(s.clone()),
-                    (FieldType::Blob, Value::Blob(b)) => FieldValue::Blob(b.clone()),
-                    (FieldType::Blob, Value::Text(s)) => FieldValue::Blob(s.as_bytes().to_vec()),
-                    (_, Value::Text(s)) => FieldValue::Text(s.clone()),
-                    (_, Value::Int(x)) => FieldValue::Text(x.to_string()),
-                    (_, Value::Real(x)) => FieldValue::Text(x.to_string()),
-                    (_, Value::Blob(b)) => FieldValue::Text(String::from_utf8_lossy(b).into_owned()),
-                }
-            })
-            .collect();
-        Some(Feature { fid: fid as u64, geometry, attributes })
+        if filter.is_none() {
+            feature.attributes = attributes();
+        }
+        Some(feature)
     }
 }
 
-fn read_layer(db: &Db, c: &Content, options: &crate::VectorOpenOptions) -> Result<Layer> {
-    let def = layer_def(db, c)?;
+fn read_layer(db: &Db, c: &Content, options: &crate::VectorOpenOptions, json_columns: &JsonColumns) -> Result<Layer> {
+    let def = layer_def(db, c, json_columns)?;
     let bbox = options.spatial_filter;
     // The rows: with a filter on a spatial table, those its R-tree finds (by lookups of their
     // feature ids, the rowid alias), otherwise all of them.
@@ -499,7 +580,7 @@ fn read_layer(db: &Db, c: &Content, options: &crate::VectorOpenOptions) -> Resul
                     return Ok(true);
                 }
             }
-            if let Some(feature) = def.feature(&row.values()?, ordinal as i64, None) {
+            if let Some(feature) = def.feature(&row.values()?, ordinal as i64, None, None) {
                 layer.push(feature);
             }
             Ok(options.max_features.is_none_or(|m| layer.len() < m))
@@ -514,7 +595,7 @@ fn read_layer(db: &Db, c: &Content, options: &crate::VectorOpenOptions) -> Resul
     };
     let mut layer = def.layer.clone();
     // Rows are decoded in parallel, and kept in order.
-    let features = crate::par::map_range(table.rows.len(), |n| def.feature(&table.rows[n], n as i64, bbox));
+    let features = crate::par::map_range(table.rows.len(), |n| def.feature(&table.rows[n], n as i64, bbox, None));
     for f in features.into_iter().flatten() {
         layer.push(f);
     }
@@ -541,7 +622,8 @@ pub(crate) fn summarize(path: &str) -> Result<Option<(Vec<LayerSummary>, Vec<Con
     if layers.is_empty() {
         return Ok(None);
     }
-    let layers = layers.iter().map(|c| summarize_layer(&db, c, path)).collect::<Result<Vec<_>>>()?;
+    let json_columns = JsonColumns::read(&db)?;
+    let layers = layers.iter().map(|c| summarize_layer(&db, c, path, &json_columns)).collect::<Result<Vec<_>>>()?;
     Ok(Some((layers, rasters)))
 }
 
@@ -565,17 +647,18 @@ fn stored_extent(db: &Db, table: &str) -> Result<Option<(f64, f64, f64, f64)>> {
     Ok(extent())
 }
 
-/// What a layer summary needs of a geometry: its type, whether it has Z coordinates, its bounds.
-type GeometrySummary = (GeometryType, bool, Option<(f64, f64, f64, f64)>);
+/// What a layer summary needs of a geometry: its type, whether it has Z or M coordinates, its bounds.
+type GeometrySummary = (GeometryType, bool, bool, Option<(f64, f64, f64, f64)>);
 
-fn summarize_layer(db: &Db, c: &Content, path: &str) -> Result<LayerSummary> {
+fn summarize_layer(db: &Db, c: &Content, path: &str, json_columns: &JsonColumns) -> Result<LayerSummary> {
     let sql = db.table_sql(&c.name).ok_or_else(|| bad(format!("no table '{}'", c.name)))?;
     let columns = sqlite::column_types(&sql);
 
     // The geometry column, its type and SRS, and the fields, as `read_layer` reads them.
     let mut geom_col = None;
-    // The `z` flag of the geometry column: 0 prohibited, 1 mandatory, 2 optional.
+    // The `z` and `m` flags of the geometry column: 0 prohibited, 1 mandatory, 2 optional.
     let mut z_flag = None;
+    let mut m_flag = None;
     let mut layer = Layer::new(c.name.clone());
     if let Some(g) = db.optional_table("gpkg_geometry_columns")?
         && let Some(r) =
@@ -585,6 +668,7 @@ fn summarize_layer(db: &Db, c: &Content, path: &str) -> Result<LayerSummary> {
         geom_col = columns.iter().position(|(n, _)| n.eq_ignore_ascii_case(col));
         layer.geom_type = g.get(r, "geometry_type_name").and_then(Value::as_str).and_then(geometry_type);
         z_flag = g.get(r, "z").and_then(Value::as_i64);
+        m_flag = g.get(r, "m").and_then(Value::as_i64);
         if let Some(srs_id) = g.get(r, "srs_id").and_then(Value::as_i64) {
             set_crs(db, &mut layer, srs_id)?;
         }
@@ -594,7 +678,7 @@ fn summarize_layer(db: &Db, c: &Content, path: &str) -> Result<LayerSummary> {
         if Some(i) == geom_col || Some(i) == fid_col {
             continue;
         }
-        let (t, width) = field_type(decl);
+        let (t, width) = json_columns.field_type(&c.name, name, decl);
         let mut f = FieldDef::new(name.clone(), t);
         f.width = width;
         layer.add_field(f);
@@ -602,20 +686,49 @@ fn summarize_layer(db: &Db, c: &Content, path: &str) -> Result<LayerSummary> {
     let layer = crate::dataset::fix_layer(layer, path, crate::formats::VectorDriver::GPKG);
 
     // As `ogrinfo -so` does: the feature count GDAL keeps in `gpkg_ogr_contents`, the extent of
-    // `gpkg_contents` and the declared geometry type, without reading the features. Each falls
-    // back to the features when the file doesn't have it.
+    // `gpkg_contents` and the declared geometry type, without reading the whole table. Optional Z
+    // or M flags (`2` or absent) sample at most the first 100 present geometries via
+    // `visit_table_rows`, keeping the stored count and extent. Like the stored-metadata fast path,
+    // this avoids scanning or validating records beyond the sampled window; full validation runs
+    // on the fallback scan below or when reading features.
     let stored_count = stored_feature_count(db, &c.name)?;
     let stored_extent = stored_extent(db, &c.name)?;
-    let declared = layer.geom_type.filter(|_| matches!(z_flag, Some(0 | 1)));
-    if let (Some(feature_count), Some(t)) = (stored_count, declared)
+    if let (Some(feature_count), Some(t)) = (stored_count, layer.geom_type)
         && (stored_extent.is_some() || feature_count == 0)
     {
-        let geometry_type = crate::vector::geometry_type_name_of(Some(t), std::iter::empty(), z_flag == Some(1));
+        let (mut has_z, mut has_m) = (z_flag == Some(1), m_flag == Some(1));
+        let need_z = !matches!(z_flag, Some(0 | 1));
+        let need_m = !matches!(m_flag, Some(0 | 1));
+        if (need_z || need_m)
+            && feature_count > 0
+            && let Some(geom_col) = geom_col
+        {
+            let mut sampled = 0usize;
+            db.visit_table_rows(&c.name, None, 0, None, &mut |_, row| {
+                if let Some(b) = row.blob(geom_col)?
+                    && let Some(g) = decode_geometry(b)
+                {
+                    let (z, m) = crate::vector::geometry_dims(&g);
+                    if need_z {
+                        has_z |= z;
+                    }
+                    if need_m {
+                        has_m |= m;
+                    }
+                    sampled += 1;
+                    if sampled >= 100 || ((!need_z || has_z) && (!need_m || has_m)) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })?;
+        }
+        let geometry_type = crate::vector::geometry_type_name_of(Some(t), std::iter::empty(), has_z, has_m);
         return Ok(LayerSummary { layer, feature_count, geometry_type, extent: stored_extent });
     }
     let rows = db.raw_rows(&c.name)?;
 
-    // Each geometry's type, Z flag and bounds.
+    // Each geometry's type, Z/M flags and bounds.
     // A record whose header is incomplete or whose values run past its end is an error: every
     // record's layout is checked, with or without a geometry column. Bytes after the last value
     // are not checked here, though reading the layer reports them.
@@ -624,13 +737,16 @@ fn summarize_layer(db: &Db, c: &Content, path: &str) -> Result<LayerSummary> {
         let Value::Blob(b) = Db::record_column(&rows[i].1, geom_col)? else { return Ok(None) };
         Ok(decode_geometry(&b).map(|g| {
             let bbox = g.bbox().map(|b| (b.min_x, b.min_y, b.max_x, b.max_y));
-            (g.geom_type(), crate::vector::geometry_has_z(&g), bbox)
+            let (has_z, has_m) = crate::vector::geometry_dims(&g);
+            (g.geom_type(), has_z, has_m, bbox)
         }))
     });
     let geometries = geometries.into_iter().collect::<Result<Vec<_>>>()?;
     let present = || geometries.iter().flatten();
-    let geometry_type = crate::vector::geometry_type_name_of(layer.geom_type, present().map(|g| g.0), present().take(100).any(|g| g.1));
-    let extent = crate::vector::extent_of(present().filter_map(|g| g.2));
+    let has_z = present().take(100).any(|g| g.1);
+    let has_m = present().take(100).any(|g| g.2);
+    let geometry_type = crate::vector::geometry_type_name_of(layer.geom_type, present().map(|g| g.0), has_z, has_m);
+    let extent = crate::vector::extent_of(present().filter_map(|g| g.3));
     Ok(LayerSummary { layer, feature_count: rows.len(), geometry_type, extent })
 }
 
@@ -653,7 +769,7 @@ impl IndexedLayer {
             .ok_or_else(|| bad("index table is missing"))?;
         let root = entry.3;
         let columns = sqlite::column_types(&entry.4).len();
-        let def = layer_def(&db, content)?;
+        let def = layer_def(&db, content, &JsonColumns::read(&db)?)?;
         let rtree = def.geom_name.as_ref().map(|g| format!("rtree_{}_{g}", content.name));
         Ok(Self { db, schema, def, root, columns, rtree })
     }
@@ -667,7 +783,7 @@ impl IndexedLayer {
         {
             row[column] = Value::Int(rowid);
         }
-        self.def.feature(&row, rowid.saturating_sub(1), bbox)
+        self.def.feature(&row, rowid.saturating_sub(1), bbox, None)
     }
     pub(crate) fn first(&self) -> Result<Layer> {
         let mut layer = self.def.layer.clone();
@@ -718,7 +834,7 @@ impl Tables for IndexedLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::Ring;
+    use crate::vector::Ring;
 
     /// GDAL 3.13.3 feature order, schema and CRS remain unchanged by native paging.
     #[test]
@@ -1057,8 +1173,8 @@ mod tests {
                     for error in [
                         contents(&db).err().unwrap(),
                         declared_layers(path, &[]).err().unwrap(),
-                        layer_def(&db, &content).err().unwrap(),
-                        summarize_layer(&db, &content, path).err().unwrap(),
+                        layer_def(&db, &content, &JsonColumns::default()).err().unwrap(),
+                        summarize_layer(&db, &content, path, &JsonColumns::default()).err().unwrap(),
                     ] {
                         assert!(error.to_string().contains("truncated record"), "{error}");
                     }
@@ -1125,27 +1241,31 @@ mod tests {
         assert_eq!(projected.features[0].geometry, layers[0].features[0].geometry);
         assert_eq!(projected.features[1].geometry, layers[0].features[1].geometry);
         assert!(projected.features[2].geometry.is_none());
-        let buffered =
-            crate::ops::topology::buffer(&layers[0], &crate::ops::topology::BufferOptions { distance: 1.0, ..Default::default() }).unwrap();
-        assert_eq!(buffered.features.len(), 3);
-        for feature in &buffered.features[..2] {
-            assert!(matches!(&feature.geometry, Some(Geometry::MultiPolygon(parts)) if parts.is_empty()));
+        #[cfg(feature = "vector-ops")]
+        {
+            let buffered =
+                crate::ops::topology::buffer(&layers[0], &crate::ops::topology::BufferOptions { distance: 1.0, ..Default::default() })
+                    .unwrap();
+            assert_eq!(buffered.features.len(), 3);
+            for feature in &buffered.features[..2] {
+                assert!(matches!(&feature.geometry, Some(Geometry::MultiPolygon(parts)) if parts.is_empty()));
+            }
+            assert!(buffered.features[2].geometry.is_none());
+            use crate::ops::topology;
+            let dissolved = topology::dissolve(&layers[0], &[]).unwrap();
+            assert_eq!(dissolved.features.len(), 1);
+            assert!(matches!(&dissolved.features[0].geometry, Some(Geometry::MultiPolygon(parts)) if parts.is_empty()));
+            let overlay = topology::overlay(&layers[0], &layers[0], topology::OverlayOperation::Intersection).unwrap();
+            assert!(overlay.features.is_empty());
+            let repaired = topology::make_valid(&layers[0]).unwrap();
+            assert_eq!(repaired.features.len(), 3);
+            for (a, b) in repaired.features.iter().zip(&layers[0].features) {
+                assert_eq!(a.geometry, b.geometry);
+            }
+            let cleaned = topology::clean(&layers[0], &Default::default()).unwrap();
+            assert_eq!(cleaned.features.len(), 3);
+            assert!(cleaned.features.iter().all(|f| f.geometry.is_none()));
         }
-        assert!(buffered.features[2].geometry.is_none());
-        use crate::ops::topology;
-        let dissolved = topology::dissolve(&layers[0], &[]).unwrap();
-        assert_eq!(dissolved.features.len(), 1);
-        assert!(matches!(&dissolved.features[0].geometry, Some(Geometry::MultiPolygon(parts)) if parts.is_empty()));
-        let overlay = topology::overlay(&layers[0], &layers[0], topology::OverlayOperation::Intersection).unwrap();
-        assert!(overlay.features.is_empty());
-        let repaired = topology::make_valid(&layers[0]).unwrap();
-        assert_eq!(repaired.features.len(), 3);
-        for (a, b) in repaired.features.iter().zip(&layers[0].features) {
-            assert_eq!(a.geometry, b.geometry);
-        }
-        let cleaned = topology::clean(&layers[0], &Default::default()).unwrap();
-        assert_eq!(cleaned.features.len(), 3);
-        assert!(cleaned.features.iter().all(|f| f.geometry.is_none()));
         let (summaries, _) = summarize(path).unwrap().unwrap();
         assert_eq!(summaries[0].feature_count, 3);
         assert_eq!(summaries[0].geometry_type, "MultiPolygon");
@@ -1161,7 +1281,7 @@ mod tests {
 
     #[test]
     fn summarizes_as_reading_does() {
-        use wbvector::Coord;
+        use crate::vector::Coord;
         let mut l = Layer::new("mixed").with_epsg(4326);
         l.add_field(FieldDef::new("name", FieldType::Text));
         for i in 0..500u64 {
@@ -1192,6 +1312,37 @@ mod tests {
             assert_eq!(s.layer.crs_wkt(), l.crs_wkt());
             assert_eq!(format!("{:?}", s.layer.schema.fields()), format!("{:?}", l.schema.fields()));
         }
+
+        // Measured layers (mandatory M, mandatory ZM, and optional M) match `geometry_type_name`.
+        let mut pts_m = Layer::new("pts_m").with_epsg(4326);
+        pts_m.add_feature(Some(Geometry::Point(Coord { x: 1.0, y: 2.0, z: None, m: Some(7.0) })), &[]).unwrap();
+        let mut pts_zm = Layer::new("pts_zm").with_epsg(4326);
+        pts_zm.add_feature(Some(Geometry::Point(Coord { x: 1.0, y: 2.0, z: Some(3.0), m: Some(7.0) })), &[]).unwrap();
+        let mut pts_opt_m = Layer::new("pts_opt_m").with_epsg(4326);
+        // Leading null geometries do not count toward the 100-geometry dimension sample.
+        for _ in 0..105 {
+            pts_opt_m.add_feature(None, &[]).unwrap();
+        }
+        pts_opt_m.add_feature(Some(Geometry::Point(Coord { x: 1.0, y: 2.0, z: None, m: Some(7.0) })), &[]).unwrap();
+        pts_opt_m.add_feature(Some(Geometry::point(3.0, 4.0)), &[]).unwrap();
+        let mut pts_late_m = Layer::new("pts_late_m").with_epsg(4326);
+        for i in 0..105 {
+            pts_late_m.add_feature(Some(Geometry::point(i as f64, 0.0)), &[]).unwrap();
+        }
+        pts_late_m.add_feature(Some(Geometry::Point(Coord { x: 105.0, y: 0.0, z: None, m: Some(9.0) })), &[]).unwrap();
+        let m_path = dir.path().join("measured.gpkg");
+        std::fs::write(&m_path, super::super::geopackage::to_bytes(&[pts_m, pts_zm, pts_opt_m, pts_late_m]).unwrap()).unwrap();
+        let m_path = m_path.to_str().unwrap();
+        let m_read =
+            crate::dataset::finish_vector(super::read(m_path, &Default::default()).unwrap(), m_path, crate::formats::VectorDriver::GPKG);
+        let (m_summaries, _) = summarize(m_path).unwrap().unwrap();
+        let got: Vec<&str> = m_summaries.iter().map(|s| s.geometry_type.as_str()).collect();
+        assert_eq!(got, ["Point M", "Point ZM", "Point M", "Point"]);
+        for (s, l) in m_summaries.iter().zip(&m_read.layers) {
+            assert_eq!(s.feature_count, l.len());
+            assert_eq!(s.extent, crate::vector::layer_extent(l));
+            assert_eq!(s.geometry_type, crate::vector::geometry_type_name(l));
+        }
     }
 
     /// A feature record whose geometry runs past the record is an error for the summary, as
@@ -1205,7 +1356,7 @@ mod tests {
         l.push(Feature { fid: 1, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Text(marker.into())] });
         l.push(Feature {
             fid: 2,
-            geometry: Some(Geometry::line_string(vec![wbvector::Coord::xy(0.0, 0.0), wbvector::Coord::xy(1.0, 1.0)])),
+            geometry: Some(Geometry::line_string(vec![crate::vector::Coord::xy(0.0, 0.0), crate::vector::Coord::xy(1.0, 1.0)])),
             attributes: vec![FieldValue::Text("b".into())],
         });
         let mut bytes = super::super::geopackage::to_bytes(&[l]).unwrap();
@@ -1237,7 +1388,7 @@ mod tests {
 
     #[test]
     fn reads_what_terrio_writes() {
-        use wbvector::Coord;
+        use crate::vector::Coord;
         let mut l = Layer::new("my \"layer\"").with_epsg(32633);
         l.add_field(FieldDef::new("name", FieldType::Text));
         l.add_field(FieldDef::new("n", FieldType::Integer));

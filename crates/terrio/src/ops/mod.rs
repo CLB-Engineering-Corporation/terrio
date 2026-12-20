@@ -43,8 +43,14 @@ pub mod calc;
 pub mod compare;
 pub mod concat;
 pub mod contour;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod coverage;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod coverage_clean;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod coverage_simplify;
 pub mod create;
 pub mod dem;
@@ -55,8 +61,12 @@ pub mod footprint;
 pub mod gcp;
 pub mod geolocation;
 pub mod geometry;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod hull;
+#[cfg(feature = "vector-ops")]
 pub(crate) mod jts_cdt;
+#[cfg(feature = "vector-ops")]
 pub(crate) mod jts_delaunay;
 pub mod lineref;
 pub mod make_point;
@@ -75,6 +85,7 @@ pub mod pixel;
 pub mod pixel_info;
 pub mod polygonize;
 pub mod proximity;
+pub mod raster_clip;
 pub mod raster_publication;
 pub mod raster_retile;
 pub mod raster_tile;
@@ -91,13 +102,19 @@ pub mod sql;
 pub(crate) mod strips;
 pub(crate) mod strtree;
 pub mod tile_index;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod topology;
 pub mod translate;
 pub mod update;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod vector_clip;
 pub mod vector_edit;
 pub mod vector_filter;
 pub mod vector_geom;
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod vector_grid;
 pub mod vector_schema;
 pub mod viewshed;
@@ -109,9 +126,9 @@ pub mod zonal;
 pub mod zonal_cube;
 
 use crate::crs::SpatialRef;
+use crate::raster::RasterData;
+use crate::raster::{CrsInfo, DataType, Raster, RasterConfig};
 use crate::{Error, RasterDataset, Result};
-use wbraster::raster::RasterData;
-use wbraster::{CrsInfo, DataType, Raster, RasterConfig};
 
 /// A resampling method, named as GDAL names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -370,6 +387,48 @@ pub(crate) fn convert_value(v: f64, dt: DataType) -> f64 {
     }
 }
 
+/// Above or at 2^52 every IEEE-754 `f64` is already an integer.
+pub(crate) const TWO_52: f64 = 4_503_599_627_370_496.0;
+
+/// `x.floor() as i64` for finite `x` within `i64` range, avoiding an out-of-line libm `floor`
+/// call on baseline x86-64 builds.
+#[inline]
+pub(crate) fn floor_to_i64(x: f64) -> i64 {
+    let t = x as i64;
+    if (t as f64) > x { t - 1 } else { t }
+}
+
+/// `x.floor()` via [`floor_to_i64`]. Exact for every finite `x` and preserves NaN/infinities.
+#[inline]
+fn fast_floor(x: f64) -> f64 {
+    if x.is_nan() || x.abs() >= TWO_52 {
+        return x;
+    }
+    floor_to_i64(x) as f64
+}
+
+/// Rounds `v` half-up and clamps to `[0, hi]` (with NaN → 0), returning the integer directly for
+/// `U8`, `U16`, and `U32` (`hi < 2^32`).
+#[inline]
+pub(crate) fn warp_round_unsigned(v: f64, hi: f64) -> i64 {
+    if v >= 0.0 { if v >= hi { hi as i64 } else { (v + 0.5) as i64 } } else { 0 }
+}
+
+/// Rounds `v` half-up and clamps to `[lo, hi]` (with NaN → 0), returning the integer directly for
+/// `I8`, `I16`, and `I32`.
+#[inline]
+pub(crate) fn warp_round_signed(v: f64, lo: f64, hi: f64) -> i64 {
+    if v.is_nan() {
+        0
+    } else if v <= lo {
+        lo as i64
+    } else if v >= hi {
+        hi as i64
+    } else {
+        floor_to_i64(v + 0.5)
+    }
+}
+
 /// Converts a value as GDAL's warp kernel does: integers are rounded half up (`floor(v + 0.5)`) and
 /// clamped.
 #[inline]
@@ -377,7 +436,19 @@ pub(crate) fn warp_round(v: f64, dt: DataType) -> f64 {
     match dt {
         DataType::F64 => v,
         DataType::F32 => v as f32 as f64,
-        _ => {
+        DataType::U8 | DataType::U16 | DataType::U32 => {
+            let hi = match dt {
+                DataType::U8 => 255.0,
+                DataType::U16 => 65535.0,
+                _ => 4294967295.0,
+            };
+            warp_round_unsigned(v, hi) as f64
+        }
+        DataType::I8 | DataType::I16 | DataType::I32 => {
+            let (lo, hi) = type_range(dt);
+            warp_round_signed(v, lo, hi) as f64
+        }
+        DataType::U64 | DataType::I64 => {
             if v.is_nan() {
                 return 0.0;
             }
@@ -387,7 +458,7 @@ pub(crate) fn warp_round(v: f64, dt: DataType) -> f64 {
             } else if v > hi {
                 hi
             } else {
-                (v + 0.5).floor()
+                fast_floor(v + 0.5)
             }
         }
     }
@@ -2061,18 +2132,21 @@ impl<'a> BandView<'a> {
     /// Band `band` (from 0) of a raster.
     pub(crate) fn of(r: &'a Raster, band: usize) -> Self {
         let n = r.rows * r.cols;
-        let s = band * n..(band + 1) * n;
-        match &r.data {
-            wbraster::raster::RasterData::U8(v) => Self::U8(&v[s]),
-            wbraster::raster::RasterData::I8(v) => Self::I8(&v[s]),
-            wbraster::raster::RasterData::U16(v) => Self::U16(&v[s]),
-            wbraster::raster::RasterData::I16(v) => Self::I16(&v[s]),
-            wbraster::raster::RasterData::U32(v) => Self::U32(&v[s]),
-            wbraster::raster::RasterData::I32(v) => Self::I32(&v[s]),
-            wbraster::raster::RasterData::U64(v) => Self::U64(&v[s]),
-            wbraster::raster::RasterData::I64(v) => Self::I64(&v[s]),
-            wbraster::raster::RasterData::F32(v) => Self::F32(&v[s]),
-            wbraster::raster::RasterData::F64(v) => Self::F64(&v[s]),
+        Self::of_samples(&r.data, band * n..(band + 1) * n)
+    }
+
+    pub(crate) fn of_samples(data: &'a RasterData, s: std::ops::Range<usize>) -> Self {
+        match data {
+            crate::raster::RasterData::U8(v) => Self::U8(&v[s]),
+            crate::raster::RasterData::I8(v) => Self::I8(&v[s]),
+            crate::raster::RasterData::U16(v) => Self::U16(&v[s]),
+            crate::raster::RasterData::I16(v) => Self::I16(&v[s]),
+            crate::raster::RasterData::U32(v) => Self::U32(&v[s]),
+            crate::raster::RasterData::I32(v) => Self::I32(&v[s]),
+            crate::raster::RasterData::U64(v) => Self::U64(&v[s]),
+            crate::raster::RasterData::I64(v) => Self::I64(&v[s]),
+            crate::raster::RasterData::F32(v) => Self::F32(&v[s]),
+            crate::raster::RasterData::F64(v) => Self::F64(&v[s]),
         }
     }
 
@@ -2096,120 +2170,29 @@ impl<'a> BandView<'a> {
 
     /// Which values are not `nodata` (see [`is_nodata`]).
     pub(crate) fn valid(self, nodata: f64) -> Vec<bool> {
-        self.valid_mask(nodata)
-    }
-
-    /// Which values are not `nodata`, matching the band's storage type once per slice instead of
-    /// dispatching `BandView::get` per pixel.
-    pub(crate) fn valid_mask(self, nodata: f64) -> Vec<bool> {
-        let n = self.len();
-        if n == 0 {
-            return Vec::new();
-        }
-        let chunk = crate::par::chunk_len(n, 1 << 16);
-        macro_rules! int_mask {
-            ($s:expr, $dt:expr, $t:ty) => {{
-                if nodata.is_nan() || nodata.fract() != 0.0 {
-                    return vec![true; n];
+        // One typed loop per piece, over a zeroed buffer each thread fills: a call per value, through
+        // `get`, took four times as long.
+        fn of<T: crate::pixel::Pixel + Sync>(v: &[T], nodata: f64) -> Vec<bool> {
+            let mut out = vec![false; v.len()];
+            let len = crate::par::chunk_len(v.len(), 1 << 16);
+            crate::par::chunks_mut(&mut out, len, |i, o| {
+                for (o, x) in o.iter_mut().zip(&v[i * len..]) {
+                    *o = !is_nodata(x.to_f64(), nodata);
                 }
-                let (lo, hi) = type_range($dt);
-                if nodata < lo || nodata > hi {
-                    return vec![true; n];
-                }
-                let nd = nodata as $t;
-                let mut out = vec![false; n];
-                crate::par::chunks_mut(&mut out, chunk, |ci, o| {
-                    let base = ci * chunk;
-                    let m = o.len();
-                    for (dst, &x) in o.iter_mut().zip(&$s[base..base + m]) {
-                        *dst = x != nd;
-                    }
-                });
-                out
-            }};
+            });
+            out
         }
         match self {
-            Self::U8(s) => int_mask!(s, DataType::U8, u8),
-            Self::I8(s) => int_mask!(s, DataType::I8, i8),
-            Self::U16(s) => int_mask!(s, DataType::U16, u16),
-            Self::I16(s) => int_mask!(s, DataType::I16, i16),
-            Self::U32(s) => int_mask!(s, DataType::U32, u32),
-            Self::I32(s) => int_mask!(s, DataType::I32, i32),
-            Self::U64(s) => {
-                if nodata.is_nan() || nodata.fract() != 0.0 || !(0.0..=18446744073709551616.0).contains(&nodata) {
-                    return vec![true; n];
-                }
-                let mut out = vec![false; n];
-                crate::par::chunks_mut(&mut out, chunk, |ci, o| {
-                    let base = ci * chunk;
-                    let m = o.len();
-                    for (dst, &x) in o.iter_mut().zip(&s[base..base + m]) {
-                        *dst = (x as f64) != nodata;
-                    }
-                });
-                out
-            }
-            Self::I64(s) => {
-                if nodata.is_nan() || nodata.fract() != 0.0 || !(-9223372036854775808.0..=9223372036854775808.0).contains(&nodata) {
-                    return vec![true; n];
-                }
-                let mut out = vec![false; n];
-                crate::par::chunks_mut(&mut out, chunk, |ci, o| {
-                    let base = ci * chunk;
-                    let m = o.len();
-                    for (dst, &x) in o.iter_mut().zip(&s[base..base + m]) {
-                        *dst = (x as f64) != nodata;
-                    }
-                });
-                out
-            }
-            Self::F32(s) => {
-                if nodata.is_nan() {
-                    let mut out = vec![false; n];
-                    crate::par::chunks_mut(&mut out, chunk, |ci, o| {
-                        let base = ci * chunk;
-                        let m = o.len();
-                        for (dst, &x) in o.iter_mut().zip(&s[base..base + m]) {
-                            *dst = !x.is_nan();
-                        }
-                    });
-                    return out;
-                }
-                let nd = nodata as f32;
-                if (nd as f64) != nodata {
-                    return vec![true; n];
-                }
-                let mut out = vec![false; n];
-                crate::par::chunks_mut(&mut out, chunk, |ci, o| {
-                    let base = ci * chunk;
-                    let m = o.len();
-                    for (dst, &x) in o.iter_mut().zip(&s[base..base + m]) {
-                        *dst = x != nd;
-                    }
-                });
-                out
-            }
-            Self::F64(s) => {
-                let mut out = vec![false; n];
-                if nodata.is_nan() {
-                    crate::par::chunks_mut(&mut out, chunk, |ci, o| {
-                        let base = ci * chunk;
-                        let m = o.len();
-                        for (dst, &x) in o.iter_mut().zip(&s[base..base + m]) {
-                            *dst = !x.is_nan();
-                        }
-                    });
-                } else {
-                    crate::par::chunks_mut(&mut out, chunk, |ci, o| {
-                        let base = ci * chunk;
-                        let m = o.len();
-                        for (dst, &x) in o.iter_mut().zip(&s[base..base + m]) {
-                            *dst = x != nodata;
-                        }
-                    });
-                }
-                out
-            }
+            Self::U8(v) => of(v, nodata),
+            Self::I8(v) => of(v, nodata),
+            Self::U16(v) => of(v, nodata),
+            Self::I16(v) => of(v, nodata),
+            Self::U32(v) => of(v, nodata),
+            Self::I32(v) => of(v, nodata),
+            Self::U64(v) => of(v, nodata),
+            Self::I64(v) => of(v, nodata),
+            Self::F32(v) => of(v, nodata),
+            Self::F64(v) => of(v, nodata),
         }
     }
 
@@ -2522,7 +2505,7 @@ fn north_up(grid: &Grid) -> Result<()> {
 }
 
 /// The nodata value stored in rasters that declare none (rasters always carry one).
-fn default_nodata(dt: DataType) -> f64 {
+pub(crate) fn default_nodata(dt: DataType) -> f64 {
     match dt {
         DataType::U8 | DataType::U16 | DataType::U32 | DataType::U64 => 0.0,
         _ => -9999.0,
@@ -2541,6 +2524,20 @@ pub(crate) fn transform_bounds(t: &Ct, b: (f64, f64, f64, f64), densify: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The values `valid` marks are those that are not nodata, whatever the type, for a number and for NaN, over
+    /// several threads' pieces.
+    #[test]
+    fn valid_marks_the_values_that_are_not_nodata() {
+        let n = (1 << 18) + 12_345;
+        let u: Vec<u16> = (0..n).map(|i| (i % 7) as u16).collect();
+        let f: Vec<f32> = (0..n).map(|i| if i % 5 == 0 { f32::NAN } else { (i % 3) as f32 }).collect();
+        let want = |nodata: f64, get: &dyn Fn(usize) -> f64| (0..n).map(|i| !is_nodata(get(i), nodata)).collect::<Vec<_>>();
+        assert_eq!(BandView::U16(&u).valid(3.0), want(3.0, &|i| u[i] as f64));
+        assert_eq!(BandView::U16(&u).valid(-1.0), vec![true; n]);
+        assert_eq!(BandView::F32(&f).valid(f64::NAN), want(f64::NAN, &|i| f[i] as f64));
+        assert_eq!(BandView::F32(&f).valid(1.0), want(1.0, &|i| f[i] as f64));
+    }
 
     #[test]
     fn transform_bounds_includes_polar_caps() {
@@ -2561,6 +2558,86 @@ mod tests {
     }
 
     #[test]
+    fn warp_round_matches_floor_half_up_across_all_types() {
+        let reference = |v: f64, dt: DataType| match dt {
+            DataType::F64 => v,
+            DataType::F32 => v as f32 as f64,
+            _ => {
+                if v.is_nan() {
+                    return 0.0;
+                }
+                let (lo, hi) = type_range(dt);
+                if v < lo {
+                    lo
+                } else if v > hi {
+                    hi
+                } else {
+                    (v + 0.5).floor()
+                }
+            }
+        };
+        let two_52 = (1u64 << 52) as f64;
+        let all_types = [
+            DataType::U8,
+            DataType::I8,
+            DataType::U16,
+            DataType::I16,
+            DataType::U32,
+            DataType::I32,
+            DataType::U64,
+            DataType::I64,
+            DataType::F32,
+            DataType::F64,
+        ];
+        for dt in all_types {
+            let (lo, hi) = type_range(dt);
+            let mut values = vec![
+                f64::NAN,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                -0.0,
+                0.0,
+                -2.6,
+                -2.5,
+                -2.4,
+                -1.5,
+                -0.500001,
+                -0.5,
+                -0.499999,
+                f64::from_bits(0.5f64.to_bits() - 1),
+                0.5,
+                f64::from_bits(0.5f64.to_bits() + 1),
+                1.5,
+                2.5,
+                two_52 - 1.5,
+                two_52 - 1.0,
+                two_52 - 0.5,
+                two_52,
+                two_52 + 1.0,
+                -(two_52 - 1.5),
+                -(two_52 - 1.0),
+                -two_52,
+                -two_52 - 1.0,
+            ];
+            if lo.is_finite() {
+                values.extend([lo - 1.0, lo, lo + 0.4, lo + 0.5, lo + 0.6]);
+            }
+            if hi.is_finite() {
+                values.extend([hi - 1.0, hi - 0.6, hi - 0.5, hi - 0.4, hi, hi + 1.0]);
+            }
+            for v in values {
+                let got = warp_round(v, dt);
+                let want = reference(v, dt);
+                if want.is_nan() {
+                    assert!(got.is_nan(), "{dt:?} {v}: got {got}, want NaN");
+                } else {
+                    assert_eq!(got.to_bits(), want.to_bits(), "{dt:?} {v}: got {got}, want {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn kernels_are_normalizable() {
         for r in [Resampling::Bilinear, Resampling::Cubic, Resampling::CubicSpline, Resampling::Lanczos] {
             assert!((r.weight(0.0) - if r == Resampling::CubicSpline { 4.0 } else { 1.0 }).abs() < 1e-12, "{r:?}");
@@ -2578,9 +2655,205 @@ mod tests {
         let (c, r) = apply_gt(&inv, x, y);
         assert!((c - 3.0).abs() < 1e-12 && (r - 4.0).abs() < 1e-12);
     }
+
+    /// The writers that stage their output beside it or create its directory refuse an output that
+    /// is not a local file before creating anything, and name it without its credentials: an
+    /// `s3://`, `gs://` or `https://` name is not written under the working directory, which would
+    /// read it as `s3:/bucket/...`, `gs:/...` or `https:/...`.
+    #[cfg(all(feature = "netcdf-hdf5", feature = "zarr"))]
+    #[test]
+    fn writers_refuse_remote_outputs_before_creating_anything() {
+        use std::path::Path;
+        const ROOTS: [&str; 4] = ["s3:", "gs:", "az:", "https:"];
+        for root in ROOTS {
+            assert!(!Path::new(root).exists(), "'{root}' exists in the working directory");
+        }
+        // Removes what a writer that reads such a name as a local path creates.
+        struct RemoveRoots;
+        impl Drop for RemoveRoots {
+            fn drop(&mut self) {
+                for root in ROOTS {
+                    let _ = std::fs::remove_dir_all(root);
+                }
+            }
+        }
+        let _remove = RemoveRoots;
+        let dir = tempfile::tempdir().unwrap();
+        let tif = dir.path().join("in.tif");
+        let tif = tif.to_str().unwrap();
+        let raster = crate::raster::Raster::from_data_native(
+            crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U8, ..Default::default() },
+            crate::raster::RasterData::U8(vec![1; 4]),
+        )
+        .unwrap();
+        crate::write_raster(&raster, tif, &Default::default()).unwrap();
+        // A dataset with values, which `main` writes as a Zarr store under the working directory.
+        let x = crate::multidim::Dimension { name: "x".into(), path: "/x".into(), size: 2, unlimited: false, indexing_variable: None };
+        let info = crate::multidim::ArrayInfo {
+            name: "value".into(),
+            path: "/value".into(),
+            data_type: DataType::U8,
+            dimensions: vec![x.clone()],
+            chunks: None,
+            attributes: serde_json::json!({}),
+            coordinates: Vec::new(),
+        };
+        let mut root = crate::multidim::Group::new("/");
+        root.dimensions.push(x);
+        root.arrays.push(crate::multidim::Array::from_bytes(info, vec![1, 2]).unwrap());
+        let cube = crate::multidim::Dataset { driver: "Memory".into(), root };
+        let mut lazy = crate::open_raster_lazy(tif).unwrap();
+        let index = tile_index::raster_index(&[tile_index::RasterIndexSource::open_path(tif, tif).unwrap()], &Default::default()).unwrap();
+        let geojson = crate::VectorWriteOptions { driver: Some(crate::formats::VectorDriver::GeoJSON), ..Default::default() };
+        let parts = partition::PartitionOptions { feature_limit: Some(10), ..Default::default() };
+        let zarr = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::Zarr), ..Default::default() };
+        // The snapshot and index names end with their extension, which a query would hide, so that
+        // the writers reach their Zarr, netCDF and GeoPackage branches.
+        let https_zarr = "https://user:FAKE-TOKEN@example.com/dir/out.zarr";
+        let https_nc = "https://user:FAKE-TOKEN@example.com/dir/out.nc";
+        let https_new = "https://example.com/dir/new.nc?sig=FAKE-TOKEN";
+        let vsis3_xyz = "/vsis3/bucket/dir/out.xyz?X-Amz-Signature=FAKE-TOKEN";
+        let gs_index = "gs://bucket/dir/index.gpkg";
+        let https_tiles = "https://user:FAKE-TOKEN@example.com/dir/tiles";
+        let s3_parts = "s3://bucket/dir/parts?X-Amz-Signature=FAKE-TOKEN";
+        // A member of an archive or a byte range of a file, which these writers would take as a
+        // literal path (an `out.zip!store.zarr` directory, a `/vsizip/out.zip` one).
+        let zip_member = format!("{}/out.zip!store.zarr", dir.path().display());
+        let parts_member = format!("{}/parts.zip!parts", dir.path().display());
+        let (vsizip_nc, vsisubfile_xyz) = ("/vsizip/out.zip/new.nc", "/vsisubfile/0_100,in.xyz");
+        // Locations whose bucket or account is not valid, which `Location::parse` reads as local
+        // paths (`s3:/user:FAKE-TOKEN@bucket/...` under the working directory), and GDAL `/vsi*`
+        // network prefixes or subdataset wrappers outside `Location::parse`.
+        let s3_userinfo_tif = "s3://user:FAKE-TOKEN@bucket/dir/out.tif";
+        let az_userinfo_zarr = "az://user:FAKE-TOKEN@account/container/out.zarr";
+        let s3_userinfo_zip = "s3://user:FAKE-TOKEN@bucket/dir/parts.zip";
+        let vsis3_streaming_tif = "/vsis3_streaming/bucket/dir/out.tif?X-Amz-Signature=FAKE-TOKEN";
+        let subdataset_https_nc = "NETCDF:\"https://user:FAKE-TOKEN@example.com/x.nc\":var";
+        let upper_https_zarr = "HTTPS://user:FAKE-TOKEN@example.com/dir/out.zarr";
+        // A remote destination with options a plan refuses: the destination is refused first.
+        let no_tiles = raster_tile::TileOptions { max_tiles: 0, ..Default::default() };
+        let https_retiled = "https://user:FAKE-TOKEN@example.com/dir/retiled";
+        let errors = [
+            ("Dataset::write(.zarr)", "https://example.com/dir/out.zarr", cube.write(https_zarr).err()),
+            ("Dataset::write(.nc)", "https://example.com/dir/out.nc", cube.write(https_nc).err()),
+            (
+                "NetcdfWriter::create",
+                "https://example.com/dir/new.nc?<redacted>",
+                crate::multidim::NetcdfWriter::create(https_new, &cube).err(),
+            ),
+            (
+                "write_xyz_file",
+                "/vsis3/bucket/dir/out.xyz?<redacted>",
+                xyz::write_xyz_file(&mut lazy, Path::new(vsis3_xyz), &Default::default()).err(),
+            ),
+            ("DatasetIndex::write", "gs://bucket/dir/index.gpkg", index.write(gs_index, &Default::default(), false).err()),
+            (
+                "DirectorySink::new",
+                "https://example.com/dir/tiles",
+                raster_tile::folder::DirectorySink::new(Path::new(https_tiles), false).err(),
+            ),
+            (
+                "partition_to_dir",
+                "s3://bucket/dir/parts?<redacted>",
+                partition::partition_to_dir(&[], s3_parts, &parts, &geojson, Default::default()).err(),
+            ),
+            ("Dataset::write(zip member)", zip_member.as_str(), cube.write(&zip_member).err()),
+            ("NetcdfWriter::create(/vsizip/)", vsizip_nc, crate::multidim::NetcdfWriter::create(vsizip_nc, &cube).err()),
+            (
+                "write_xyz_file(/vsisubfile/)",
+                vsisubfile_xyz,
+                xyz::write_xyz_file(&mut lazy, Path::new(vsisubfile_xyz), &Default::default()).err(),
+            ),
+            (
+                "partition_to_dir(zip member)",
+                parts_member.as_str(),
+                partition::partition_to_dir(&[], &parts_member, &parts, &geojson, Default::default()).err(),
+            ),
+            (
+                "raster_tile::to_directory",
+                "https://example.com/dir/tiles",
+                raster_tile::to_directory(&mut lazy, &no_tiles, Path::new(https_tiles), false).err(),
+            ),
+            (
+                "raster_retile::to_directory",
+                "https://example.com/dir/retiled",
+                raster_retile::to_directory(&mut [], &Default::default(), Path::new(https_retiled), false).err(),
+            ),
+            (
+                "write_raster(s3 userinfo)",
+                "s3://bucket/dir/out.tif",
+                crate::write_raster(&raster, s3_userinfo_tif, &Default::default()).err(),
+            ),
+            // Zarr stores are written to S3 and Azure, not to a location terrio only reads nor under a signed name.
+            ("write_raster(gs .zarr)", "gs://bucket/dir/out.zarr", crate::write_raster(&raster, "gs://bucket/dir/out.zarr", &zarr).err()),
+            ("write_raster(https .zarr)", "https://example.com/dir/out.zarr", crate::write_raster(&raster, https_zarr, &zarr).err()),
+            (
+                "ZarrWriter::create(signed s3)",
+                "s3://bucket/dir/parts?<redacted>",
+                crate::ZarrWriter::create(s3_parts, &crate::RasterDataset::new(raster.clone(), false), &zarr).err(),
+            ),
+            (
+                "write_raster(s3 .zip .zarr)",
+                "s3://bucket/a.zip!out.zarr",
+                crate::write_raster(&raster, "s3://bucket/a.zip!out.zarr", &zarr).err(),
+            ),
+            ("Dataset::write(s3 .zarr)", "s3://bucket/out.zarr", cube.write("s3://bucket/out.zarr").err()),
+            ("Dataset::write(az userinfo)", "az://account/container/out.zarr", cube.write(az_userinfo_zarr).err()),
+            (
+                "partition_to_dir(/vsizip/ archive)",
+                "/vsizip/parts.zip",
+                partition::partition_to_dir(&[], "/vsizip/parts.zip", &parts, &geojson, Default::default()).err(),
+            ),
+            (
+                "partition_to_dir(s3 userinfo .zip)",
+                "s3://bucket/dir/parts.zip",
+                partition::partition_to_dir(&[], s3_userinfo_zip, &parts, &geojson, Default::default()).err(),
+            ),
+            (
+                "write_raster(/vsis3_streaming/)",
+                "/vsis3_streaming/bucket/dir/out.tif?<redacted>",
+                crate::write_raster(&raster, vsis3_streaming_tif, &Default::default()).err(),
+            ),
+            ("Dataset::write(subdataset https)", "NETCDF:\"https://example.com/x.nc\":var", cube.write(subdataset_https_nc).err()),
+            ("Dataset::write(uppercase HTTPS)", "HTTPS://example.com/dir/out.zarr", cube.write(upper_https_zarr).err()),
+        ];
+        for (writer, shown, error) in errors {
+            let error = error.unwrap_or_else(|| panic!("{writer} wrote an output that is not local"));
+            assert!(matches!(error, crate::Error::Unsupported(_)), "{writer}: {error}");
+            assert_eq!(error.to_string(), format!("cannot write to '{shown}': only local outputs are supported"), "{writer}");
+        }
+        for root in ROOTS {
+            assert!(!Path::new(root).exists(), "a writer created '{root}' in the working directory");
+        }
+        // A name that is not UTF-8 keeps its prefix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = Path::new(std::ffi::OsStr::from_bytes(b"s3://bucket/dir/\xffout.zarr"));
+            assert!(matches!(crate::dataset::ensure_local_output_path(name), Err(crate::Error::Unsupported(_))));
+        }
+        // A scheme terrio does not read names a local path, as before; `/vsimem/` stays writable.
+        assert!(crate::dataset::ensure_writable_location("ftp://user:FAKE-TOKEN@example.com/out.tif").is_ok());
+        assert!(crate::dataset::ensure_local_output("/vsimem/out.zarr").is_ok());
+        // A local output named as an archive is written.
+        let mut layer = crate::Layer::new("points");
+        layer.push(crate::Feature { fid: 0, geometry: Some(crate::Geometry::point(0.0, 0.0)), attributes: vec![] });
+        let local = dir.path().join("parts.zip");
+        partition::partition_to_dir(&[layer], local.to_str().unwrap(), &parts, &geojson, Default::default()).unwrap();
+        assert!(local.join(".terrio-partition").is_file());
+    }
+}
+
+/// The number at the start of a string, as C's `atof`; 0 when there is none.
+pub(crate) fn leading_number(s: &str) -> f64 {
+    let s = s.trim_start();
+    let ends: Vec<usize> = s.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(s.len())).collect();
+    ends.into_iter().rev().find_map(|end| s[..end].parse::<f64>().ok()).unwrap_or(0.0)
 }
 
 /// Attribute-preserving polygon, line and point layer algebra.
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod layer_algebra;
 
 /// In-memory raster/vector pipelines and GDALG saved definitions.

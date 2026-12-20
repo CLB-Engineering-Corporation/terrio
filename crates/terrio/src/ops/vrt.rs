@@ -28,16 +28,19 @@
 
 mod virtual_raster;
 pub use virtual_raster::{SUPPLIED_VRT_DEPTH, SuppliedSource, VirtualRaster, open_virtual_raster};
-pub(crate) use virtual_raster::{SourceInventoryScope, resolve_reference, source_input_paths, subdataset_parts};
+pub(crate) use virtual_raster::{
+    SourceInventoryScope, open_virtual_raster_with_eager_budget, resolve_reference, source_input_paths, subdataset_parts,
+};
+pub(crate) use virtual_raster::{declared_band_metadata, declared_dataset_metadata};
 
 use super::{Grid, Resampling, common_type, convert_value, data_type_name, parse_data_type};
 use crate::crs::SpatialRef;
 use crate::formats::RasterDriver;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// GDAL sourced bands use an integer flag; raw bands use CPLTestBool.
 pub(crate) fn relative_reference_flag(value: Option<&str>, raw: bool) -> bool {
@@ -74,6 +77,8 @@ pub struct VrtBand {
     pub data_type: DataType,
     /// The nodata value.
     pub nodata: Option<f64>,
+    /// The band description, when declared.
+    pub description: Option<String>,
     /// The color interpretation (`Red`, `Green`, `Blue`, `Alpha`...), when declared.
     pub color_interp: Option<String>,
     /// The sources, drawn in order (later ones on top).
@@ -219,8 +224,9 @@ impl VrtDataset {
                     properties,
                 });
             }
+            let description = b.child("Description").map(|d| d.text.as_str()).filter(|t| !t.is_empty()).map(str::to_string);
             let color_interp = b.child("ColorInterp").map(|c| c.text.trim().to_string());
-            bands.push(VrtBand { data_type, nodata, color_interp, sources });
+            bands.push(VrtBand { data_type, nodata, description, color_interp, sources });
         }
         if bands.is_empty() {
             return Err(Error::InvalidData("VRT: no bands".into()));
@@ -242,6 +248,9 @@ impl VrtDataset {
         }
         for (i, b) in self.bands.iter().enumerate() {
             s += &format!("  <VRTRasterBand dataType=\"{}\" band=\"{}\">\n", data_type_name(b.data_type), i + 1);
+            if let Some(desc) = b.description.as_deref().filter(|d| !d.is_empty()) {
+                s += &format!("    <Description>{}</Description>\n", xml::escape_filename(desc));
+            }
             if let Some(nd) = b.nodata {
                 s += &format!("    <NoDataValue>{}</NoDataValue>\n", fmt_number(nd));
             }
@@ -378,6 +387,8 @@ impl VrtDataset {
                     width: r.cols,
                     height: r.rows,
                     row0: 0,
+                    col0: 0,
+                    stride: r.cols,
                     src_type: r.data_type,
                     src_rect,
                     dst_rect: src.dst_rect,
@@ -424,6 +435,313 @@ impl VrtDataset {
         ds.driver = RasterDriver::VRT;
         ds.geotransform_present = Some(self.geo_transform.is_some());
         Ok(ds)
+    }
+}
+
+/// Whether a source reference is remote or uses a GDAL VSI prefix rather than a plain local path.
+pub(super) fn is_non_local_reference(path: &str) -> bool {
+    (path.contains("://") && !path.starts_with("file://")) || path.starts_with("/vsi")
+}
+
+/// Rejects characters illegal in XML 1.0 (control characters below 0x20 except tab, LF and CR,
+/// as well as U+FFFE and U+FFFF).
+fn check_xml_text(s: &str, field: &str) -> Result<()> {
+    if s.chars().any(|c| (c < '\x20' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{FFFE}' | '\u{FFFF}')) {
+        return Err(Error::InvalidArgument(format!("VRT {field} contains an illegal XML 1.0 character")));
+    }
+    Ok(())
+}
+
+/// Escapes an XML double-quoted attribute value, preserving tab, LF and CR against XML attribute
+/// value normalization.
+fn escape_attr(s: &str) -> String {
+    xml::escape(s).replace('\t', "&#9;").replace('\n', "&#10;").replace('\r', "&#13;")
+}
+
+/// Resolves a local path against `source_base_dir` when it is relative, then relative to `vrt_dir`
+/// when inside it.
+fn resolve_local_copy_path(local_path: &str, source_base_dir: Option<&Path>, vrt_dir: Option<&Path>) -> (String, bool) {
+    let joined = match source_base_dir {
+        Some(base) if Path::new(local_path).is_relative() => base.join(local_path).to_string_lossy().into_owned(),
+        _ => local_path.to_string(),
+    };
+    super::mosaic::source_path(&joined, vrt_dir)
+}
+
+/// Resolves `(SourceFilename, relativeToVRT)` for a single-source copy VRT.
+/// Local paths (including inside GDAL subdataset selectors such as `NETCDF:"data/x.nc":var`) are
+/// resolved against `source_base_dir` when relative, then made relative to `vrt_dir` when inside
+/// it and absolute otherwise, so moving the VRT or changing the working directory does not break
+/// relative references.
+pub(crate) fn copy_source_reference(source: &str, source_base_dir: Option<&Path>, vrt_dir: Option<&Path>) -> Result<(String, bool)> {
+    check_xml_text(source, "source filename")?;
+    if source.is_empty() {
+        return Err(Error::InvalidArgument("VRT source filename is empty".into()));
+    }
+    match subdataset_parts(source) {
+        Ok(Some((prefix, file, suffix))) => {
+            if is_non_local_reference(file) {
+                return Ok((source.to_string(), false));
+            }
+            let local_file = file.strip_prefix("file://").unwrap_or(file);
+            let (resolved, relative) = resolve_local_copy_path(local_file, source_base_dir, vrt_dir);
+            return Ok((format!("{prefix}\"{resolved}\"{suffix}"), relative));
+        }
+        Ok(None) => {}
+        Err(Error::Unsupported(_)) => return Ok((source.to_string(), false)),
+        Err(err) => return Err(err),
+    }
+    if source.starts_with("/vsizip/") {
+        if let crate::vfs::Location::Zip { archive, inner } = crate::vfs::Location::parse(source)
+            && let crate::vfs::Location::Local(archive_path) = *archive
+        {
+            let (abs_archive, _) = resolve_local_copy_path(&archive_path.to_string_lossy(), source_base_dir, None);
+            let resolved = match inner {
+                Some(member) => format!("/vsizip/{{{abs_archive}}}/{member}"),
+                None => format!("/vsizip/{{{abs_archive}}}"),
+            };
+            return Ok((resolved, false));
+        }
+        return Ok((source.to_string(), false));
+    }
+    if is_non_local_reference(source) {
+        return Ok((source.to_string(), false));
+    }
+    let local_src = source.strip_prefix("file://").unwrap_or(source);
+    Ok(resolve_local_copy_path(local_src, source_base_dir, vrt_dir))
+}
+
+/// A ground control point serialized into a copy VRT's `<GCPList>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VrtCopyGcp {
+    /// GCP identifier.
+    pub id: String,
+    /// Column in source pixels.
+    pub pixel: f64,
+    /// Row in source pixels.
+    pub line: f64,
+    /// Georeferenced X coordinate.
+    pub x: f64,
+    /// Georeferenced Y coordinate.
+    pub y: f64,
+    /// Optional elevation.
+    pub z: Option<f64>,
+    /// Optional descriptive info string.
+    pub info: Option<String>,
+}
+
+/// Per-band specification for [`VrtCopySpec`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct VrtCopyBand {
+    /// GDAL data type name (`Byte`, `Float32`, `CInt16`, ...).
+    pub data_type: String,
+    /// Source block dimensions `(block_x, block_y)`.
+    pub block_size: (usize, usize),
+    /// Optional band description.
+    pub description: Option<String>,
+    /// Optional nodata value.
+    pub nodata: Option<f64>,
+    /// Optional unit type.
+    pub unit: Option<String>,
+    /// Optional value offset (omitted when `None` or `0.0`).
+    pub offset: Option<f64>,
+    /// Optional value scale (omitted when `None` or `1.0`).
+    pub scale: Option<f64>,
+    /// Optional GDAL color interpretation name (omitted when `None` or `"Undefined"`).
+    pub color_interp: Option<String>,
+    /// Optional RGBA palette entries indexed from 0.
+    pub color_table: Vec<[u8; 4]>,
+    /// Default-domain metadata items.
+    pub metadata: Vec<(String, String)>,
+    /// Named metadata domains `(domain, items)`.
+    pub metadata_domains: Vec<(String, Vec<(String, String)>)>,
+}
+
+/// Specification for writing a GDAL-compatible VRT that references a single source dataset
+/// without copying its pixels (as `GDALDriver::CreateCopy` to VRT does).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VrtCopySpec {
+    /// Source path, URL, VSI path or subdataset selector.
+    pub source: String,
+    /// Optional working directory recorded when `source` was opened, used to resolve relative
+    /// local paths even if the process working directory changed before writing the VRT.
+    pub source_base_dir: Option<PathBuf>,
+    /// Raster width in pixels.
+    pub width: usize,
+    /// Raster height in pixels.
+    pub height: usize,
+    /// Optional CRS definition (WKT or authority code).
+    pub srs: Option<String>,
+    /// Optional 6-element GDAL geotransform (omitted for unreferenced rasters).
+    pub geo_transform: Option<[f64; 6]>,
+    /// Default-domain dataset metadata items.
+    pub metadata: Vec<(String, String)>,
+    /// Named dataset metadata domains `(domain, items)`.
+    pub metadata_domains: Vec<(String, Vec<(String, String)>)>,
+    /// Ground control points (written when non-empty and `geo_transform` is `None`).
+    pub gcps: Vec<VrtCopyGcp>,
+    /// Optional CRS definition for `gcps`.
+    pub gcp_srs: Option<String>,
+    /// Band specifications, in 1-based band order.
+    pub bands: Vec<VrtCopyBand>,
+    /// Whether to emit a dataset-level `<MaskBand>` referencing `mask,1`.
+    pub has_mask: bool,
+    /// Block size `(block_x, block_y)` written into the mask band's `SourceProperties`.
+    pub mask_block_size: (usize, usize),
+}
+
+fn append_vrt_metadata(out: &mut String, indent: &str, domain: Option<&str>, items: &[(String, String)]) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    if let Some(d) = domain {
+        check_xml_text(d, "metadata domain")?;
+        out.push_str(&format!("{indent}<Metadata domain=\"{}\">\n", escape_attr(d)));
+    } else {
+        out.push_str(&format!("{indent}<Metadata>\n"));
+    }
+    for (k, v) in items {
+        check_xml_text(k, "metadata key")?;
+        check_xml_text(v, "metadata value")?;
+        out.push_str(&format!("{indent}  <MDI key=\"{}\">{}</MDI>\n", escape_attr(k), xml::escape(v)));
+    }
+    out.push_str(&format!("{indent}</Metadata>\n"));
+    Ok(())
+}
+
+impl VrtCopySpec {
+    /// Serializes this copy specification to GDAL-compatible VRT XML.
+    pub fn to_xml(&self, vrt_dir: Option<&Path>) -> Result<String> {
+        if self.width == 0 || self.height == 0 {
+            return Err(Error::InvalidArgument("VRT dimensions must be non-zero".into()));
+        }
+        if self.bands.is_empty() {
+            return Err(Error::InvalidArgument("VRT must have at least one band".into()));
+        }
+        let (reference, relative) = copy_source_reference(&self.source, self.source_base_dir.as_deref(), vrt_dir)?;
+        let rel_flag = u8::from(relative);
+        let escaped_ref = xml::escape_filename(&reference);
+
+        let mut out = format!("<VRTDataset rasterXSize=\"{}\" rasterYSize=\"{}\">\n", self.width, self.height);
+        if let Some(srs) = self.srs.as_deref().filter(|s| !s.is_empty()) {
+            check_xml_text(srs, "SRS")?;
+            out.push_str(&format!("  <SRS>{}</SRS>\n", xml::escape(srs)));
+        }
+        if let Some(gt) = self.geo_transform {
+            let vals: Vec<String> = gt.iter().map(|x| format!("{x:.16e}")).collect();
+            out.push_str(&format!("  <GeoTransform>{}</GeoTransform>\n", vals.join(", ")));
+        }
+        append_vrt_metadata(&mut out, "  ", None, &self.metadata)?;
+        for (domain, items) in &self.metadata_domains {
+            append_vrt_metadata(&mut out, "  ", Some(domain), items)?;
+        }
+        if !self.gcps.is_empty() && self.geo_transform.is_none() {
+            if let Some(proj) = self.gcp_srs.as_deref().filter(|s| !s.is_empty()) {
+                check_xml_text(proj, "GCP projection")?;
+                out.push_str(&format!("  <GCPList Projection=\"{}\">\n", escape_attr(proj)));
+            } else {
+                out.push_str("  <GCPList>\n");
+            }
+            for (idx, gcp) in self.gcps.iter().enumerate() {
+                let id = if gcp.id.is_empty() { (idx + 1).to_string() } else { gcp.id.clone() };
+                check_xml_text(&id, "GCP Id")?;
+                out.push_str(&format!(
+                    "    <GCP Id=\"{}\" Pixel=\"{}\" Line=\"{}\" X=\"{}\" Y=\"{}\"",
+                    escape_attr(&id),
+                    fmt_number(gcp.pixel),
+                    fmt_number(gcp.line),
+                    fmt_number(gcp.x),
+                    fmt_number(gcp.y),
+                ));
+                if let Some(z) = gcp.z.filter(|&v| v != 0.0) {
+                    out.push_str(&format!(" Z=\"{}\"", fmt_number(z)));
+                }
+                if let Some(info) = gcp.info.as_deref().filter(|s| !s.is_empty()) {
+                    check_xml_text(info, "GCP Info")?;
+                    out.push_str(&format!(" Info=\"{}\"", escape_attr(info)));
+                }
+                out.push_str(" />\n");
+            }
+            out.push_str("  </GCPList>\n");
+        }
+        for (idx, band) in self.bands.iter().enumerate() {
+            let b = idx + 1;
+            check_xml_text(&band.data_type, "band dataType")?;
+            out.push_str(&format!("  <VRTRasterBand dataType=\"{}\" band=\"{b}\">\n", escape_attr(&band.data_type)));
+            append_vrt_metadata(&mut out, "    ", None, &band.metadata)?;
+            for (domain, items) in &band.metadata_domains {
+                append_vrt_metadata(&mut out, "    ", Some(domain), items)?;
+            }
+            if let Some(desc) = band.description.as_deref().filter(|s| !s.is_empty()) {
+                check_xml_text(desc, "band description")?;
+                out.push_str(&format!("    <Description>{}</Description>\n", xml::escape_filename(desc)));
+            }
+            if let Some(nd) = band.nodata {
+                out.push_str(&format!("    <NoDataValue>{}</NoDataValue>\n", fmt_number(nd)));
+            }
+            if let Some(unit) = band.unit.as_deref().filter(|s| !s.is_empty()) {
+                check_xml_text(unit, "band unit")?;
+                out.push_str(&format!("    <UnitType>{}</UnitType>\n", xml::escape(unit)));
+            }
+            if let Some(offset) = band.offset.filter(|&v| v != 0.0) {
+                out.push_str(&format!("    <Offset>{}</Offset>\n", fmt_number(offset)));
+            }
+            if let Some(scale) = band.scale.filter(|&v| v != 1.0) {
+                out.push_str(&format!("    <Scale>{}</Scale>\n", fmt_number(scale)));
+            }
+            if let Some(ci) = band.color_interp.as_deref().filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Undefined")) {
+                check_xml_text(ci, "band color interpretation")?;
+                out.push_str(&format!("    <ColorInterp>{}</ColorInterp>\n", xml::escape(ci)));
+            }
+            if !band.color_table.is_empty() {
+                out.push_str("    <ColorTable>\n");
+                for [r, g, bl, a] in &band.color_table {
+                    out.push_str(&format!("      <Entry c1=\"{r}\" c2=\"{g}\" c3=\"{bl}\" c4=\"{a}\" />\n"));
+                }
+                out.push_str("    </ColorTable>\n");
+            }
+            let (bw, bh) = band.block_size;
+            out.push_str("    <SimpleSource>\n");
+            out.push_str(&format!("      <SourceFilename relativeToVRT=\"{rel_flag}\">{escaped_ref}</SourceFilename>\n"));
+            out.push_str(&format!("      <SourceBand>{b}</SourceBand>\n"));
+            out.push_str(&format!(
+                "      <SourceProperties RasterXSize=\"{}\" RasterYSize=\"{}\" DataType=\"{}\" BlockXSize=\"{bw}\" BlockYSize=\"{bh}\" />\n",
+                self.width,
+                self.height,
+                escape_attr(&band.data_type),
+            ));
+            out.push_str(&format!("      <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{}\" ySize=\"{}\" />\n", self.width, self.height));
+            out.push_str(&format!("      <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{}\" ySize=\"{}\" />\n", self.width, self.height));
+            out.push_str("    </SimpleSource>\n");
+            out.push_str("  </VRTRasterBand>\n");
+        }
+        if self.has_mask {
+            let (bw, bh) = self.mask_block_size;
+            out.push_str("  <MaskBand>\n");
+            out.push_str("    <VRTRasterBand dataType=\"Byte\">\n");
+            out.push_str("      <SimpleSource>\n");
+            out.push_str(&format!("        <SourceFilename relativeToVRT=\"{rel_flag}\">{escaped_ref}</SourceFilename>\n"));
+            out.push_str("        <SourceBand>mask,1</SourceBand>\n");
+            out.push_str(&format!(
+                "        <SourceProperties RasterXSize=\"{}\" RasterYSize=\"{}\" DataType=\"Byte\" BlockXSize=\"{bw}\" BlockYSize=\"{bh}\" />\n",
+                self.width, self.height
+            ));
+            out.push_str(&format!("        <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{}\" ySize=\"{}\" />\n", self.width, self.height));
+            out.push_str(&format!("        <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{}\" ySize=\"{}\" />\n", self.width, self.height));
+            out.push_str("      </SimpleSource>\n");
+            out.push_str("    </VRTRasterBand>\n");
+            out.push_str("  </MaskBand>\n");
+        }
+        out.push_str("</VRTDataset>\n");
+        Ok(out)
+    }
+
+    /// Writes the serialized VRT XML to `dst_path`, resolving relative paths against its parent directory.
+    #[cfg(fs)]
+    pub fn write(&self, dst_path: &str) -> Result<()> {
+        let vrt_dir = Path::new(dst_path).parent().filter(|p| !p.as_os_str().is_empty()).or(Some(Path::new(".")));
+        let xml = self.to_xml(vrt_dir)?;
+        Ok(std::fs::write(dst_path, xml)?)
     }
 }
 
@@ -528,9 +846,15 @@ pub(crate) struct SourceRead<'a> {
     pub width: usize,
     /// The source's height.
     pub height: usize,
-    /// The source row `values` (and `valid`) start at: they hold rows `row0..`, the source's
-    /// whole width each ([`SourceRead::source_rows`] tells which rows a read needs).
+    /// The source row `values` (and `valid`) start at: they hold rows `row0..`
+    /// ([`SourceRead::source_rows`] tells which rows a read needs).
     pub row0: usize,
+    /// The source column `values` (and `valid`) start at: each of their rows holds the columns
+    /// `col0..col0 + stride`. A read uses the source's pixels where they are in the source
+    /// (`width` and `height` place its edges), so `values` may hold only the part it uses.
+    pub col0: usize,
+    /// The pixels of each row of `values`: `width` when they hold whole rows.
+    pub stride: usize,
     /// The source's data type (resampled values are rounded to it, as GDAL does).
     /// A `sum` is not: its value goes to the output's type as it is.
     pub src_type: DataType,
@@ -571,21 +895,53 @@ impl SourceRead<'_> {
         retained: usize,
         f: impl Fn(f64) -> T + Sync + Send,
     ) -> Result<()> {
-        self.read_rows(dw, dh, 0..dh, out, retained, f)
+        self.read_rows_with_retained(dw, dh, 0..dh, out, retained, f)
     }
 
     /// The source pixel `(x, y)`'s index in `values`.
     #[inline]
     fn at(&self, x: usize, y: usize) -> usize {
-        (y - self.row0) * self.width + x
+        debug_assert!(x >= self.col0 && x - self.col0 < self.stride && y >= self.row0, "({x}, {y}) is outside the values read");
+        (y - self.row0) * self.stride + x - self.col0
+    }
+
+    /// Refuses a read of the source columns `cols` and rows `rows` that `values` (and `valid`)
+    /// do not hold: [`Self::at`] checks each pixel only in debug builds, and a pixel outside
+    /// would be another one. Each read path checks its reach once, before its loop.
+    fn check_reach(&self, cols: std::ops::Range<usize>, rows: std::ops::Range<usize>) -> Result<()> {
+        if cols.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        let held = self.values.len().min(self.valid.map_or(usize::MAX, <[bool]>::len)) / self.stride.max(1);
+        if cols.start >= self.col0 && cols.end <= self.col0 + self.stride && rows.start >= self.row0 && rows.end <= self.row0 + held {
+            return Ok(());
+        }
+        Err(Error::InvalidData(format!(
+            "a read needs source columns {cols:?} and rows {rows:?}, but holds columns {}..{} and rows {}..{}",
+            self.col0,
+            self.col0 + self.stride,
+            self.row0,
+            self.row0 + held
+        )))
     }
 
     /// The rows `rows` of a read of the whole destination of `dw × dh` pixels ([`Self::read`])
     /// into `out`, `rows.len()` rows of `dw` pixels: each pixel is computed as the whole read
     /// computes it, so that reads of consecutive row ranges give the whole read, whatever the
     /// ranges. `values` need only hold the source rows [`Self::source_rows`] gives for `rows`.
-    /// `retained` is as for [`Self::read_with_retained`].
     pub fn read_rows<T: Send>(
+        &self,
+        dw: usize,
+        dh: usize,
+        rows: std::ops::Range<usize>,
+        out: &mut [T],
+        f: impl Fn(f64) -> T + Sync + Send,
+    ) -> Result<()> {
+        self.read_rows_with_retained(dw, dh, rows, out, 0, f)
+    }
+
+    /// [`Self::read_rows`], accounting for buffers retained by a caller.
+    fn read_rows_with_retained<T: Send>(
         &self,
         dw: usize,
         dh: usize,
@@ -594,28 +950,35 @@ impl SourceRead<'_> {
         retained: usize,
         f: impl Fn(f64) -> T + Sync + Send,
     ) -> Result<()> {
-        // The window's output rows `a..b` among those read.
-        let Some((w, a, b)) = self.rows_window(dw, dh, &rows) else { return Ok(()) };
-        let (ow, oh) = w.out_size;
+        // Rows past `out` are not read.
+        let rows = rows.start..rows.end.min(rows.start + out.len() / dw.max(1));
+        let Some((w, ra, rb)) = self.rows_window(dw, dh, &rows) else { return Ok(()) };
+        let ow = w.out_size.0;
         let is_valid = |i: usize| self.valid.is_none_or(|m| m[i]);
         let output_bytes = std::mem::size_of_val(out);
-        // The destination rows the source covers, among those read.
-        let first = w.out_off.1 + a - rows.start;
-        let start = (first * dw).min(out.len());
-        let end = ((first + b - a) * dw).min(out.len());
-        let rows = &mut out[start..end];
+        // The destination rows the source covers, among those read: window rows `ra..rb`.
+        let first = w.out_off.1 + ra - rows.start;
+        let lines = &mut out[first * dw..(first + rb - ra) * dw];
         let x0 = w.out_off.0;
         if self.copies(&w) {
             let [c0, r0, c1, r1] = self.copy_span(&w);
-            crate::par::chunks_mut(rows, dw, |k, line| {
-                let r = a + k;
+            let (a, b) = (ra.max(r0), rb.min(r1));
+            if c0 >= c1 || a >= b {
+                return Ok(());
+            }
+            let (sx, sy) = w.req_off;
+            self.check_reach(sx + c0..sx + c1, sy + a..sy + b)?;
+            crate::par::chunks_mut(lines, dw, |k, line| {
+                let r = ra + k;
                 if !(r0..r1).contains(&r) {
                     return;
                 }
-                let row = self.at(w.req_off.0, w.req_off.1 + r);
+                // The row's first pixel copied, which the part holds when its left edge is there.
+                let row = self.at(sx + c0, sy + r);
                 for c in c0..c1 {
-                    if is_valid(row + c) {
-                        line[x0 + c] = f(self.values.get(row + c));
+                    let i = row + c - c0;
+                    if is_valid(i) {
+                        line[x0 + c] = f(self.values.get(i));
                     }
                 }
             });
@@ -629,21 +992,30 @@ impl SourceRead<'_> {
         }
         let (fx, fy, fw, fh) = (w.dreq_off.0, w.dreq_off.1, w.dreq_size.0, w.dreq_size.1);
         if self.resampling == Resampling::Nearest {
+            let (a, b) = (ra.max(r0), rb.min(r1));
+            if c0 >= c1 || a >= b {
+                return Ok(());
+            }
+            // The source column of each destination column, stepped as GDAL steps it.
             let incx = fw / ow as f64;
-            let incy = fh / oh as f64;
-            crate::par::chunks_mut(rows, dw, |k, line| {
-                let r = a + k;
+            let mut sxf = 0.5 * incx + fx + NEAREST_EPS;
+            let xs: Vec<usize> = (0..ow)
+                .map(|_| {
+                    let sx = sxf.max(sx0 as f64).min((sx1 - 1) as f64) as usize;
+                    sxf += incx;
+                    sx
+                })
+                .collect();
+            let written = &xs[c0..c1];
+            let cols = written.iter().min().copied().unwrap_or(0)..written.iter().max().map_or(0, |&x| x + 1);
+            self.check_reach(cols, self.nearest_row(&w, a)..self.nearest_row(&w, b - 1) + 1)?;
+            crate::par::chunks_mut(lines, dw, |k, line| {
+                let r = ra + k;
                 if !(r0..r1).contains(&r) {
                     return;
                 }
-                let sy = nearest_row(r, fy, incy, sy0, sy1);
-                let mut sxf = 0.5 * incx + fx + NEAREST_EPS;
-                for c in 0..ow {
-                    let sx = sxf.max(sx0 as f64).min((sx1 - 1) as f64) as usize;
-                    sxf += incx;
-                    if !(c0..c1).contains(&c) {
-                        continue;
-                    }
+                let sy = self.nearest_row(&w, r);
+                for (c, &sx) in xs.iter().enumerate().take(c1).skip(c0) {
                     let i = self.at(sx, sy);
                     if is_valid(i) {
                         line[x0 + c] = f(self.values.get(i));
@@ -655,20 +1027,16 @@ impl SourceRead<'_> {
         let retained = retained
             .checked_add(output_bytes)
             .ok_or_else(|| Error::ResourceLimit("a resampling working set is too large to allocate".into()))?;
-        let res = if self.resampling == Resampling::Average {
-            gdal_average_with_origin(self, w.req_off, (fx, fy, fw, fh), (ow, oh), None, retained, a..b)
-        } else {
-            resample_window(self, (fx, fy, fw, fh), (ow, oh), retained, a..b)
-        }?;
+        let oh = w.out_size.1;
         // A `sum` adds shares of source pixels, which neither the source type's precision nor its
         // range holds: it is passed on as it is, for `f` to store in the output's type.
         let keep = self.working_float || self.resampling == Resampling::Sum;
-        crate::par::chunks_mut(rows, dw, |k, line| {
-            if !(r0..r1).contains(&(a + k)) {
+        let write = |k: usize, values: &[Option<f64>], line: &mut [T]| {
+            if !(r0..r1).contains(&(ra + k)) {
                 return;
             }
             for c in c0..c1 {
-                match res[k * ow + c] {
+                match values[c] {
                     Some(v) => line[x0 + c] = f(if keep { v } else { convert_value(v, self.src_type) }),
                     None => {
                         if let Some(v) = self.invalid_value {
@@ -677,11 +1045,17 @@ impl SourceRead<'_> {
                     }
                 }
             }
-        });
+        };
+        if self.resampling == Resampling::Average {
+            check_resampling_bytes(self, average_scratch_bytes(ow, rb - ra), retained)?;
+            return gdal_average_rows_into(self, w.req_off, (fx, fy, fw, fh), (ow, oh), None, ra..rb, (lines, dw), write);
+        }
+        let res = resample_window(self, (fx, fy, fw, fh), (ow, oh), ra..rb, retained)?;
+        crate::par::chunks_mut(lines, dw, |k, line| write(k, &res[k * ow..(k + 1) * ow], line));
         Ok(())
     }
 
-    /// The window of a whole read of `dw × dh` pixels, and the rows `a..b` of its output block
+    /// The window of a whole read of `dw × dh` pixels, and the rows `ra..rb` of its output block
     /// (from `out_off.1`) among the destination rows `rows`; `None` when it draws none of them.
     fn rows_window(&self, dw: usize, dh: usize, rows: &std::ops::Range<usize>) -> Option<(Window, usize, usize)> {
         let w = self.window(dw as f64, dh as f64, dw, dh)?;
@@ -698,37 +1072,61 @@ impl SourceRead<'_> {
         Some((w, first - off, last - off))
     }
 
+    /// The source row a nearest-neighbour read through `w` samples for its output row `r`, as
+    /// GDAL rounds it, among the source rows the read uses.
+    fn nearest_row(&self, w: &Window, r: usize) -> usize {
+        let [_, sy0, _, sy1] = self.cover();
+        let incy = w.dreq_size.1 / w.out_size.1 as f64;
+        ((r as f64 + 0.5) * incy + w.dreq_off.1 + NEAREST_EPS).max(sy0 as f64).min((sy1 - 1) as f64) as usize
+    }
+
+    /// The height, in destination rows, of the chunks an averaging read of the whole destination of
+    /// `dw × dh` is computed in (GDAL's, at most about 1024 × 1024 source pixels): the rows
+    /// [`Self::source_rows`] gives for a range of rows are those of the chunks it touches, so a caller
+    /// that reads whole chunk rows does not read their other source rows again (adjacent chunk rows
+    /// share one row). `None` for another method, a plain copy, or a destination that does not start
+    /// at its origin.
+    pub fn chunk_rows(&self, dw: usize, dh: usize) -> Option<usize> {
+        if self.resampling != Resampling::Average {
+            return None;
+        }
+        let (w, _, _) = self.rows_window(dw, dh, &(0..dh))?;
+        if self.copies(&w) || w.out_off != (0, 0) {
+            return None;
+        }
+        let (ow, oh) = w.out_size;
+        let ratio = (w.dreq_size.0 / ow as f64, w.dreq_size.1 / oh as f64);
+        gdal_chunks(self, w.req_off, ratio, (ow, oh), 0).first().map(|(dst, _)| dst[3])
+    }
+
     /// The source rows a read of the destination rows `rows` of a whole read of `dw × dh`
-    /// pixels ([`Self::read_rows`]) uses: `None` when it uses none. Only the window's
-    /// geometry is used, not `values`.
+    /// pixels ([`Self::read_rows`]) uses: `None` when it uses none. Only the read's geometry is
+    /// used, not `values`. For GDAL's average, these are the rows of the whole read's chunks
+    /// (of about 1024 × 1024 source pixels), whose validity decides how each of their pixels is
+    /// averaged.
     pub fn source_rows(&self, dw: usize, dh: usize, rows: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
-        let (w, a, b) = self.rows_window(dw, dh, &rows)?;
+        let (w, ra, rb) = self.rows_window(dw, dh, &rows)?;
         let (ow, oh) = w.out_size;
         let range = if self.copies(&w) {
             let [_, r0, _, r1] = self.copy_span(&w);
-            let (a, b) = (a.max(r0), b.min(r1));
-            if a >= b {
-                return None;
-            }
-            w.req_off.1 + a..w.req_off.1 + b
+            w.req_off.1 + ra.max(r0)..w.req_off.1 + rb.min(r1)
         } else {
             let [_, r0, _, r1] = self.written(&w);
             let [sx0, sy0, sx1, sy1] = self.cover();
             if sx1 <= sx0 || sy1 <= sy0 {
                 return None;
             }
-            let win = (w.dreq_off.0, w.dreq_off.1, w.dreq_size.0, w.dreq_size.1);
+            let (fx, fy, fw, fh) = (w.dreq_off.0, w.dreq_off.1, w.dreq_size.0, w.dreq_size.1);
             match self.resampling {
                 Resampling::Nearest => {
-                    let (a, b) = (a.max(r0), b.min(r1));
+                    let (a, b) = (ra.max(r0), rb.min(r1));
                     if a >= b {
                         return None;
                     }
-                    let incy = win.3 / oh as f64;
-                    nearest_row(a, win.1, incy, sy0, sy1)..nearest_row(b - 1, win.1, incy, sy0, sy1) + 1
+                    self.nearest_row(&w, a)..self.nearest_row(&w, b - 1) + 1
                 }
-                Resampling::Average => gdal_average_rows(self, w.req_off, win, (ow, oh), a..b),
-                _ => resample_rows(self, win, (ow, oh), a..b),
+                Resampling::Average => gdal_average_rows(self, w.req_off, (fw / ow as f64, fh / oh as f64), (ow, oh), ra..rb),
+                _ => resample_rows(self, (fx, fy, fw, fh), (ow, oh), ra..rb),
             }
         };
         (range.start < range.end).then_some(range)
@@ -857,16 +1255,6 @@ impl SourceRead<'_> {
     }
 }
 
-/// The epsilon of GDAL's nearest-neighbour source positions.
-const NEAREST_EPS: f64 = 1e-10;
-
-/// The source row of output row `r` (from the window's output offset) of a nearest-neighbour
-/// read at source rows `fy + incy * (r + 0.5)`, as GDAL rounds it, among the source rows
-/// `sy0..sy1` the read uses.
-fn nearest_row(r: usize, fy: f64, incy: f64, sy0: usize, sy1: usize) -> usize {
-    ((r as f64 + 0.5) * incy + fy + NEAREST_EPS).max(sy0 as f64).min((sy1 - 1) as f64) as usize
-}
-
 /// `VRTSimpleSource::GetSrcDstWindow()`: the window of a source of `size` (`(width, height)`)
 /// placed by `src_rect` and `dst_rect` that a request `(xoff, yoff, xsize, ysize)` of the
 /// destination read into a buffer of `buf` pixels covers, and where it goes in the buffer; `None`
@@ -928,6 +1316,9 @@ pub(crate) fn src_dst_window(
         fyo = 0.0;
         mod_y = true;
     }
+    if fxo >= size.0 as f64 || fyo >= size.1 as f64 {
+        return None;
+    }
     const EPSILON: f64 = 1e-10;
     let fractional = [sxo, syo, dxo, dyo].iter().any(|v| (v - v.round()).abs() > EPSILON);
     let (mut ixo, mut iyo) =
@@ -943,7 +1334,7 @@ pub(crate) fn src_dst_window(
     let mut ixs = ((fxs + 0.5).floor() as i64).max(1);
     let mut iys = ((fys + 0.5).floor() as i64).max(1);
     let (w, h) = (size.0 as i64, size.1 as i64);
-    if ixo + ixs > w {
+    if ixo.saturating_add(ixs) > w {
         ixs = w - ixo;
         mod_x = true;
     }
@@ -951,7 +1342,7 @@ pub(crate) fn src_dst_window(
         fxs = w as f64 - fxo;
         mod_x = true;
     }
-    if iyo + iys > h {
+    if iyo.saturating_add(iys) > h {
         iys = h - iyo;
         mod_y = true;
     }
@@ -1009,6 +1400,9 @@ pub(crate) fn src_dst_window(
         out_size: (oxs as usize, oys as usize),
     })
 }
+
+/// The epsilon of GDAL's nearest-neighbour source positions.
+const NEAREST_EPS: f64 = 1e-10;
 
 /// A read of source pixels one for one ([`SourceRead::plain_copy`]): source pixel
 /// `(src.0 + c, src.1 + r)` goes to destination pixel `(dst_x + c, dst_rows.start + r)`, for `c`
@@ -1137,6 +1531,19 @@ fn gdal_chunks(
     chunks
 }
 
+/// Refuses a source resampling that allocates `bytes` when they do not fit in memory with what its caller
+/// holds (`retained`: the destination, other bands) and the borrowed source and mask buffers.
+fn check_resampling_bytes(s: &SourceRead, bytes: Option<usize>, retained: usize) -> Result<()> {
+    let bytes = bytes
+        .filter(|&n| n <= isize::MAX as usize)
+        .and_then(|n| n.checked_add(retained))
+        .and_then(|n| n.checked_add(s.values.byte_len()))
+        .and_then(|n| n.checked_add(s.valid.map_or(0, |v| v.len())));
+    crate::dataset::fallible::check_usable(bytes, || "a source resampling working set is too large to allocate".into())
+        .map(|_| ())
+        .map_err(Error::ResourceLimit)
+}
+
 /// Reserve optional Float64 source-resampling samples (reference: GDAL 3.13.3).
 /// They coexist with the destination and borrowed source/mask buffers.
 fn resampling_values(s: &SourceRead, width: usize, height: usize, retained: usize) -> Result<Vec<Option<f64>>> {
@@ -1145,50 +1552,21 @@ fn resampling_values(s: &SourceRead, width: usize, height: usize, retained: usiz
     if n == 0 {
         return Ok(Vec::new());
     }
-    let bytes = n
-        .checked_mul(std::mem::size_of::<Option<f64>>())
-        .filter(|&n| n <= isize::MAX as usize)
-        .and_then(|n| n.checked_add(retained))
-        .and_then(|n| n.checked_add(s.values.byte_len()))
-        .and_then(|n| n.checked_add(s.valid.map_or(0, |v| v.len())));
-    crate::dataset::fallible::check_usable(bytes, || format!("{what} is too large to allocate")).map_err(Error::ResourceLimit)?;
-    Ok(crate::dataset::fallible::filled(n, None, what)?)
+    check_resampling_bytes(s, n.checked_mul(std::mem::size_of::<Option<f64>>()), retained)?;
+    Ok(crate::dataset::fallible::filled_now(n, None, what)?)
 }
 
-/// The chunks [`gdal_average_with_origin`] averages a request in ([`gdal_chunks`]): within its
-/// rectangles (`clip`), each reads only the source pixels the read uses.
-fn average_chunks(
+/// The source rows [`gdal_average_with_origin`] reads for the output rows `rows`: those of the
+/// chunks the rows are in, whose validity decides how all their pixels are averaged.
+fn gdal_average_rows(
     s: &SourceRead,
     req_off: (usize, usize),
     ratio: (f64, f64),
     out: (usize, usize),
-    clip: bool,
-) -> Vec<([usize; 4], [usize; 4])> {
-    let mut chunks = gdal_chunks(s, req_off, ratio, out, 0);
-    if clip {
-        let cover = s.cover();
-        for (_, src) in &mut chunks {
-            let [cx0, cy0, cx1, cy1] = *src;
-            let (cx0, cy0) = (cx0.max(cover[0]), cy0.max(cover[1]));
-            *src = [cx0, cy0, cx1.min(cover[2]).max(cx0), cy1.min(cover[3]).max(cy0)];
-        }
-    }
-    chunks
-}
-
-/// The source rows [`gdal_average_with_origin`] (without an `origin`) reads for the output rows
-/// `rows`: those of the chunks the rows are in, whose validity decides how all their pixels are
-/// averaged.
-fn gdal_average_rows(
-    s: &SourceRead,
-    req_off: (usize, usize),
-    win: (f64, f64, f64, f64),
-    out: (usize, usize),
     rows: std::ops::Range<usize>,
 ) -> std::ops::Range<usize> {
-    let ratio = (win.2 / out.0 as f64, win.3 / out.1 as f64);
     let (mut y0, mut y1) = (usize::MAX, 0);
-    for (dst, src) in average_chunks(s, req_off, ratio, out, s.within_rects) {
+    for (dst, src) in gdal_chunks(s, req_off, ratio, out, 0) {
         if dst[1] < rows.end && rows.start < dst[1] + dst[3] {
             y0 = y0.min(src[1]);
             y1 = y1.max(src[3]);
@@ -1211,14 +1589,60 @@ pub(crate) fn gdal_average_with_origin(
     win: (f64, f64, f64, f64),
     out: (usize, usize),
     origin: Option<[f64; 8]>,
-    retained: usize,
     rows: std::ops::Range<usize>,
+    retained: usize,
 ) -> Result<Vec<Option<f64>>> {
+    let scratch = average_scratch_bytes(out.0, rows.len()).unwrap_or(usize::MAX);
+    let mut res = resampling_values(s, out.0, rows.len(), retained.saturating_add(scratch))?;
+    gdal_average_rows_into(s, req_off, win, out, origin, rows, (&mut res, out.0), |_, values, line| line.copy_from_slice(values))?;
+    Ok(res)
+}
+
+/// The source columns averaged for a column of the output, with the weights of the outer two
+/// ([`gdal_average_rows_into`]).
+struct SrcX {
+    x0: i64,
+    x1: i64,
+    left: f64,
+    right: f64,
+    full: f64,
+    empty: bool,
+}
+
+/// The bytes an average of `rows` rows of `width` pixels holds besides its output: the source columns
+/// of each pixel of a row, and a row of averages per thread.
+fn average_scratch_bytes(width: usize, rows: usize) -> Option<usize> {
+    // One row does not start the thread pool.
+    let workers = if rows <= 1 { rows } else { rows.min(crate::par::threads()) };
+    workers.checked_mul(std::mem::size_of::<Option<f64>>())?.checked_add(std::mem::size_of::<SrcX>())?.checked_mul(width)
+}
+
+thread_local! {
+    /// This thread's row of averages, reused from row to row ([`gdal_average_rows_into`]).
+    static AVERAGES: std::cell::Cell<Vec<Option<f64>>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// The longest row of averages a thread keeps for its next row: 1 MiB.
+const AVERAGES_KEPT: usize = (1 << 20) / std::mem::size_of::<Option<f64>>();
+
+/// [`gdal_average_with_origin`], each row handed to `write(k, averages, line)` as soon as it is
+/// computed, `k` being its place among `rows` and `line` the `k`-th line of `width` values of
+/// `lines`: the averages of one row per thread are held, not those of every row.
+#[allow(clippy::too_many_arguments)]
+fn gdal_average_rows_into<T: Send>(
+    s: &SourceRead,
+    req_off: (usize, usize),
+    win: (f64, f64, f64, f64),
+    out: (usize, usize),
+    origin: Option<[f64; 8]>,
+    rows: std::ops::Range<usize>,
+    (lines, width): (&mut [T], usize),
+    write: impl Fn(usize, &[Option<f64>], &mut [T]) + Sync + Send,
+) -> Result<()> {
     let (fx, fy, fw, fh) = win;
     let (ow, oh) = out;
-    let mut res = resampling_values(s, ow, rows.len(), retained)?;
     if ow == 0 || oh == 0 {
-        return Ok(res);
+        return Ok(());
     }
     let ratio = (fw / ow as f64, fh / oh as f64);
     // Offsets are relative to the request's integer origin, as in GDAL.
@@ -1252,39 +1676,41 @@ pub(crate) fn gdal_average_with_origin(
         let (ox, oy) = (req_off.0 as f64, req_off.1 as f64);
         [x0 - ox, y0 - oy, x1 - ox, y1 - oy]
     });
-    for (dst, src) in average_chunks(s, req_off, ratio, out, clip.is_some()) {
-        let [dx0, dy0, nx, ny] = dst;
-        // Chunks outside the rows read: the whole output's chunks, so that each pixel is computed
-        // as for the whole output (the chunk's validity decides how it is averaged).
-        if dy0 >= rows.end || dy0 + ny <= rows.start {
-            continue;
+    let cover = s.cover();
+    /// The source columns of a column of chunks, the same for each of its chunks.
+    struct Columns {
+        spacing_two: bool,
+        xs: Vec<SrcX>,
+    }
+    /// A chunk of the output, and what its rows are averaged with.
+    struct Chunk {
+        /// Its destination window.
+        dst: [usize; 4],
+        masked: bool,
+        /// Its source rows, request-relative.
+        ry: (i64, i64),
+        /// The index of its [`Columns`].
+        column: usize,
+    }
+    // The whole output's chunks that hold rows read, so that each pixel is computed as for the
+    // whole output (the chunk's validity decides how it is averaged).
+    let mut chunks = gdal_chunks(s, req_off, ratio, out, 0);
+    chunks.retain(|(dst, _)| dst[1] < rows.end && dst[1] + dst[3] > rows.start);
+    // A chunk's source window within the rectangles read.
+    let within = |[x0, y0, x1, y1]: [usize; 4]| {
+        if clip.is_none() {
+            return [x0, y0, x1, y1];
         }
-        let [cx0, cy0, cx1, cy1] = src;
-        // GDAL reads the chunk's mask: all valid, it averages without one; none valid, nodata.
-        let mut any_valid = false;
-        let mut all_valid = true;
-        for y in cy0..cy1 {
-            for x in cx0..cx1 {
-                let v = valid(x, y);
-                any_valid |= v;
-                all_valid &= v;
-            }
-        }
-        if !any_valid {
-            continue;
-        }
-        let masked = !all_valid;
+        let (x0, y0) = (x0.max(cover[0]), y0.max(cover[1]));
+        [x0, y0, x1.min(cover[2]).max(x0), y1.min(cover[3]).max(y0)]
+    };
+    // Chunks come row by row, each row cut at the same columns.
+    let across = chunks.iter().take_while(|(dst, _)| dst[1] == chunks[0].0[1]).count();
+    let columns = crate::par::map_range(across, |k| {
+        let ([dx0, _, nx, _], src) = chunks[k];
+        let [cx0, _, cx1, _] = within(src);
         // Request-relative chunk bounds.
         let (rx0, rx1) = (cx0 as i64 + source_origin.0, cx1 as i64 + source_origin.0);
-        let (ry0, ry1) = (cy0 as i64 + source_origin.1, cy1 as i64 + source_origin.1);
-        struct SrcX {
-            x0: i64,
-            x1: i64,
-            left: f64,
-            right: f64,
-            full: f64,
-            empty: bool,
-        }
         let mut spacing_two = true;
         let mut last_x1 = -1i64;
         let xs: Vec<SrcX> = (dx0..dx0 + nx)
@@ -1317,26 +1743,91 @@ pub(crate) fn gdal_average_with_origin(
                 SrcX { x0, x1, left, right, full, empty: clipped && b <= a }
             })
             .collect();
-        // Absolute source coordinates of request-relative ones.
-        let ax = |x: i64| (x - source_origin.0) as usize;
-        let ay = |y: i64| (y - source_origin.1) as usize;
-        for j in dy0.max(rows.start)..(dy0 + ny).min(rows.end) {
-            let a = delta.1 + (j as f64 + o[1]) * ratio.1;
-            let b = delta.1 + (j as f64 + o[1] + 1.) * ratio.1;
-            let (a, b, clipped) = match clip {
-                Some(c) if a < c[1] || b > c[3] => (a.max(c[1]), b.min(c[3]), true),
-                _ => (a, b, false),
-            };
-            if clipped && b <= a {
+        Columns { spacing_two, xs }
+    });
+    // The rows output row `j` averages in a chunk of the request-relative rows `ry0..ry1`:
+    // its footprint `[a, b)`, whether it is clipped, and its rows `[y0, y1)`; `None` when
+    // clipped away.
+    let row_span = |j: usize, (ry0, ry1): (i64, i64)| {
+        let a = delta.1 + (j as f64 + o[1]) * ratio.1;
+        let b = delta.1 + (j as f64 + o[1] + 1.) * ratio.1;
+        let (a, b, clipped) = match clip {
+            Some(c) if a < c[1] || b > c[3] => (a.max(c[1]), b.min(c[3]), true),
+            _ => (a, b, false),
+        };
+        if clipped && b <= a {
+            return None;
+        }
+        let y0 = ((a + 1e-8) as i64).max(ry0);
+        let mut y1 = (b - 1e-8).ceil() as i64;
+        if y1 == y0 {
+            y1 += 1;
+        }
+        Some((a, b, clipped, y0, y1.min(ry1)))
+    };
+    // Absolute source coordinates of request-relative ones: never negative, as each column and
+    // row starts at its chunk's or after.
+    let ax = |x: i64| (x - source_origin.0) as usize;
+    let ay = |y: i64| (y - source_origin.1) as usize;
+    // The source pixels read, `[x0, x1) x [y0, y1)`: the chunks' masks, and the columns and rows
+    // each output pixel averages.
+    let mut reach = [usize::MAX, usize::MAX, 0, 0];
+    let mut add = |x0: usize, y0: usize, x1: usize, y1: usize| {
+        if x0 < x1 && y0 < y1 {
+            reach = [reach[0].min(x0), reach[1].min(y0), reach[2].max(x1), reach[3].max(y1)];
+        }
+    };
+    for (k, &([_, dy0, _, ny], src)) in chunks.iter().enumerate() {
+        let [cx0, cy0, cx1, cy1] = within(src);
+        if s.valid.is_some() {
+            add(cx0, cy0, cx1, cy1);
+        }
+        // Each row of the chunk reads every column of it: the union of each is its reach.
+        let ry = (cy0 as i64 + source_origin.1, cy1 as i64 + source_origin.1);
+        let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);
+        for sx in columns[k % across].xs.iter().filter(|sx| !sx.empty) {
+            (x0, x1) = (x0.min(ax(sx.x0)), x1.max(ax(sx.x1.max(sx.x0 + 1))));
+        }
+        for j in rows.start.max(dy0)..rows.end.min(dy0 + ny) {
+            if let Some((_, _, _, a, b)) = row_span(j, ry).filter(|r| r.3 < r.4) {
+                (y0, y1) = (y0.min(ay(a)), y1.max(ay(b)));
+            }
+        }
+        add(x0, y0, x1, y1);
+    }
+    s.check_reach(reach[0]..reach[2], reach[1]..reach[3])?;
+    let chunks = crate::par::map_range(chunks.len(), |k| {
+        let (dst, src) = chunks[k];
+        let [cx0, cy0, cx1, cy1] = within(src);
+        // GDAL reads the chunk's mask: all valid, it averages without one; none valid, nodata.
+        let mut any_valid = false;
+        let mut all_valid = true;
+        for y in cy0..cy1 {
+            for x in cx0..cx1 {
+                let v = valid(x, y);
+                any_valid |= v;
+                all_valid &= v;
+            }
+        }
+        any_valid.then(|| Chunk {
+            dst,
+            masked: !all_valid,
+            ry: (cy0 as i64 + source_origin.1, cy1 as i64 + source_origin.1),
+            column: k % across,
+        })
+    });
+    crate::par::chunks_mut(lines, width, |k, to| {
+        let j = rows.start + k;
+        let mut averages = AVERAGES.take();
+        averages.clear();
+        averages.resize(ow, None);
+        let line = &mut averages[..];
+        for &Chunk { dst: [dx0, dy0, nx, ny], masked, ry: (ry0, ry1), column } in chunks.iter().flatten() {
+            if !(dy0..dy0 + ny).contains(&j) {
                 continue;
             }
-            let y0 = ((a + 1e-8) as i64).max(ry0);
-            let mut y1 = (b - 1e-8).ceil() as i64;
-            if y1 == y0 {
-                y1 += 1;
-            }
-            y1 = y1.min(ry1);
-            let line = &mut res[(j - rows.start) * ow..(j - rows.start + 1) * ow];
+            let &Columns { spacing_two, ref xs } = &columns[column];
+            let Some((a, b, clipped, y0, y1)) = row_span(j, (ry0, ry1)) else { continue };
             if spacing_two && !clipped && y1 == y0 + 2 && !masked {
                 // A factor of two without nodata.
                 let (r0, r1) = (ay(y0), ay(y0 + 1));
@@ -1344,7 +1835,30 @@ pub(crate) fn gdal_average_with_origin(
                     let x = ax(xs[c].x0);
                     (val(x, r0), val(x + 1, r0), val(x, r1), val(x + 1, r1))
                 };
+                // The columns are consecutive pairs (`spacing_two`): two rows of `2 * nx` samples, summed
+                // as integers (the sums are whole numbers below 2^18, as exact in `f64` as here).
+                macro_rules! halves {
+                    ($v:expr) => {{
+                        let (i0, i1) = (s.at(ax(xs[0].x0), r0), s.at(ax(xs[0].x0), r1));
+                        match ($v.get(i0..i0 + 2 * nx), $v.get(i1..i1 + 2 * nx)) {
+                            (Some(a), Some(b)) => {
+                                let out = &mut line[dx0..dx0 + nx];
+                                for ((o, a), b) in out.iter_mut().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)) {
+                                    *o = Some(((u32::from(a[0]) + u32::from(a[1]) + u32::from(b[0]) + u32::from(b[1]) + 2) >> 2) as f64);
+                                }
+                                true
+                            }
+                            _ => false,
+                        }
+                    }};
+                }
+                let typed = match (wt, s.values) {
+                    (WorkType::U16, super::BandView::U16(v)) => halves!(v),
+                    (WorkType::U8, super::BandView::U8(v)) => halves!(v),
+                    _ => false,
+                };
                 match wt {
+                    _ if typed => {}
                     WorkType::U8 | WorkType::U16 => {
                         for c in 0..nx {
                             let (p, q, r, t) = quad(c);
@@ -1465,8 +1979,12 @@ pub(crate) fn gdal_average_with_origin(
                 line[dx0 + c] = Some(replace(v));
             }
         }
-    }
-    Ok(res)
+        write(k, &averages, to);
+        if averages.capacity() <= AVERAGES_KEPT {
+            AVERAGES.set(averages);
+        }
+    });
+    Ok(())
 }
 
 /// Peak area/convolution scratch, including concurrent rows and vector growth.
@@ -1517,19 +2035,23 @@ fn resampling_scratch_bytes(s: &SourceRead, ratio: (f64, f64), out: (usize, usiz
     per_row.checked_mul(workers).filter(|&bytes| bytes <= isize::MAX as usize)
 }
 
-/// Output row `r` of an area method: its footprint `fy + r * ry .. + ry` clipped to the rows
-/// `bounds` of the source window, and the source rows `[start, stop)` it overlaps.
-fn area_rows(r: usize, fy: f64, ry: f64, bounds: (f64, f64), height: usize) -> (f64, f64, usize, usize) {
-    let y0 = fy + r as f64 * ry;
-    let y1 = y0 + ry;
-    let (y0, y1) = (y0.max(bounds.0), y1.min(bounds.1));
-    let iy0 = (y0 + 1e-8).floor().max(0.0) as usize;
-    let iy1 = ((y1 - 1e-8).ceil() as usize).min(height).max(iy0 + 1).min(height);
-    (y0, y1, iy0, iy1)
+/// The part `[a, b)` of output pixel `i`'s footprint `off + i * ratio .. + ratio` along an axis
+/// that an area method reads: within its rectangles, the part inside `bounds` (of `src_rect`).
+fn area_footprint(i: usize, off: f64, ratio: f64, (lo, hi): (f64, f64)) -> (f64, f64) {
+    let a = off + i as f64 * ratio;
+    (a.max(lo), (a + ratio).min(hi))
 }
 
-/// The kernel taps of output pixel `dst` along an axis, on the source pixels `[lo, hi)` the read
-/// uses: the first source pixel, the one past the last, and the kernel's scale and centre.
+/// The source pixels `[start, stop)` along an axis of `n` an area method reads for the
+/// footprint `[a, b)`.
+fn area_pixels(a: f64, b: f64, n: usize) -> (usize, usize) {
+    let start = (a + 1e-8).floor().max(0.0) as usize;
+    let stop = ((b - 1e-8).ceil() as usize).min(n).max(start + 1).min(n);
+    (start, stop)
+}
+
+/// A kernel's taps for output pixel `dst` along an axis, on the source pixels `[lo, hi)`: the
+/// first and past-the-last source pixels, and the kernel's scale and centre.
 fn kernel_taps(method: Resampling, dst: usize, ratio: f64, off: f64, lo: usize, hi: usize) -> (usize, usize, f64, f64) {
     let radius = method.radius().max(1) as f64;
     let center = (dst as f64 + 0.5) * ratio + off;
@@ -1542,24 +2064,40 @@ fn kernel_taps(method: Resampling, dst: usize, ratio: f64, off: f64, lo: usize, 
 
 /// The source rows [`resample_window`] reads for the output rows `rows` (of `out.1`).
 fn resample_rows(s: &SourceRead, win: (f64, f64, f64, f64), out: (usize, usize), rows: std::ops::Range<usize>) -> std::ops::Range<usize> {
-    let (_, fy, _, fh) = win;
-    let ry = fh / out.1 as f64;
     let [_, by0, _, by1] = s.src_bounds();
     let [_, sy0, _, sy1] = s.cover();
-    let (mut y0, mut y1) = (usize::MAX, 0);
-    // The rows read grow with the output row: the first and last rows give them all.
-    for r in [rows.start, rows.end - 1] {
+    resample_span(s, (win.1, win.3 / out.1 as f64), rows, (by0, by1), (sy0, sy1), s.height)
+}
+
+/// The source pixels along an axis of `n` that [`resample_window`] reads for the output pixels
+/// `dst` along it, of footprints `off + i * ratio .. + ratio`: an area method's footprints within
+/// `bounds`, or a kernel's taps on the source pixels `cover` the read uses.
+fn resample_span(
+    s: &SourceRead,
+    (off, ratio): (f64, f64),
+    dst: std::ops::Range<usize>,
+    bounds: (f64, f64),
+    (lo, hi): (usize, usize),
+    n: usize,
+) -> std::ops::Range<usize> {
+    let (mut first, mut last) = (usize::MAX, 0);
+    for i in dst {
         let (a, b) = if s.resampling.is_area_based() {
-            let (_, _, iy0, iy1) = area_rows(r, fy, ry, (by0, by1), s.height);
-            (iy0, iy1)
+            let (a, b) = area_footprint(i, off, ratio, bounds);
+            if s.within_rects && b <= a {
+                continue;
+            }
+            area_pixels(a, b, n)
         } else {
-            let (start, stop, _, _) = kernel_taps(s.resampling, r, ry, fy, sy0, sy1);
+            let (start, stop, _, _) = kernel_taps(s.resampling, i, ratio, off, lo, hi);
             (start, stop)
         };
-        y0 = y0.min(a);
-        y1 = y1.max(b);
+        if a < b {
+            first = first.min(a);
+            last = last.max(b);
+        }
     }
-    if y0 >= y1 { 0..0 } else { y0..y1 }
+    if first >= last { 0..0 } else { first..last }
 }
 
 /// Resamples a floating-point source window to `out` pixels as GDAL's overview code does
@@ -1571,8 +2109,8 @@ fn resample_window(
     s: &SourceRead,
     win: (f64, f64, f64, f64),
     out: (usize, usize),
-    retained: usize,
     rows: std::ops::Range<usize>,
+    retained: usize,
 ) -> Result<Vec<Option<f64>>> {
     let (fx, fy, fw, fh) = win;
     let (ow, oh) = out;
@@ -1585,6 +2123,12 @@ fn resample_window(
     if ow == 0 || oh == 0 {
         return Ok(res);
     }
+    let [bx0, by0, bx1, by1] = s.src_bounds();
+    let [sx0, sy0, sx1, sy1] = s.cover();
+    s.check_reach(
+        resample_span(s, (fx, rx), 0..ow, (bx0, bx1), (sx0, sx1), s.width),
+        resample_span(s, (fy, ry), rows.clone(), (by0, by1), (sy0, sy1), s.height),
+    )?;
     match s.resampling {
         Resampling::Average
         | Resampling::Rms
@@ -1596,20 +2140,17 @@ fn resample_window(
         | Resampling::Q3
         | Resampling::Sum => {
             // Within its rectangles, a destination pixel takes the part of its area inside them.
-            let [bx0, by0, bx1, by1] = s.src_bounds();
             crate::par::chunks_mut(&mut res, ow, |k, line| {
                 let mut vals: Vec<(f64, f64)> = Vec::new();
-                let (y0, y1, iy0, iy1) = area_rows(rows.start + k, fy, ry, (by0, by1), s.height);
+                let (y0, y1) = area_footprint(rows.start + k, fy, ry, (by0, by1));
                 for (c, cell) in line.iter_mut().enumerate() {
-                    let x0 = fx + c as f64 * rx;
-                    let x1 = x0 + rx;
-                    let (x0, x1) = (x0.max(bx0), x1.min(bx1));
+                    let (x0, x1) = area_footprint(c, fx, rx, (bx0, bx1));
                     if s.within_rects && (x1 <= x0 || y1 <= y0) {
                         continue;
                     }
                     vals.clear();
-                    let ix0 = (x0 + 1e-8).floor().max(0.0) as usize;
-                    let ix1 = ((x1 - 1e-8).ceil() as usize).min(s.width).max(ix0 + 1).min(s.width);
+                    let (iy0, iy1) = area_pixels(y0, y1, s.height);
+                    let (ix0, ix1) = area_pixels(x0, x1, s.width);
                     for y in iy0..iy1 {
                         let wy = (y1.min(y as f64 + 1.0) - y0.max(y as f64)).max(0.0);
                         for x in ix0..ix1 {
@@ -1636,7 +2177,6 @@ fn resample_window(
                 let w = (start..stop).map(|p| method.weight(scale * (p as f64 - center + 0.5))).collect();
                 (start, w)
             };
-            let [sx0, sy0, sx1, sy1] = s.cover();
             let xt: Vec<(usize, Vec<f64>)> = (0..ow).map(|c| taps(c, rx, fx, sx0, sx1)).collect();
             let negative_weights = matches!(method, Resampling::Cubic | Resampling::Lanczos);
             // GDAL's work type is `float` for these types (`GDALGetOvrWorkDataType`), `double` else:
@@ -1657,14 +2197,15 @@ fn resample_window(
                     let (x0, wxs) = &xt[c];
                     rows.clear();
                     for j in 0..wys.len() {
-                        let row = s.at(0, y0 + j);
+                        // The index of the row's first tap (none for a row without taps).
+                        let row = if wxs.is_empty() { 0 } else { s.at(*x0, y0 + j) };
                         let (mut acc, mut wsum) = (0.0, 0.0);
                         // An infinite nodata value (weight 0) makes the row NaN, as GDAL adds
                         // `value * weight * mask` for every pixel.
                         let mut infinite = false;
                         let (mut run, mut longest) = (0, 0);
                         for (i, wx) in wxs.iter().enumerate() {
-                            let idx = row + x0 + i;
+                            let idx = row + i;
                             if is_valid(idx) {
                                 acc += s.values.get(idx) * wx;
                                 wsum += wx;
@@ -1837,6 +2378,8 @@ pub(crate) mod xml {
                         } else if top.text.is_empty() {
                             value = value.trim_start_matches([' ', '\t', '\r', '\n']);
                         }
+                    } else if top.name == "Description" && top.text.is_empty() {
+                        value = value.trim_start_matches([' ', '\t', '\r', '\n']);
                     }
                     top.text.push_str(&unescape(value));
                 }
@@ -1955,6 +2498,118 @@ mod tests {
         assert_eq!(again.geo_transform, v.geo_transform);
     }
 
+    /// A read from a part of the source gives the read of the whole source, or refuses the part
+    /// when it lacks a pixel the read uses: never another pixel. Each read path (a copy, nearest,
+    /// kernels, area methods, GDAL's average), within the rectangles and not, with and without a
+    /// mask, at three scales, each side of the part cut one pixel at a time. Reads by strips of
+    /// rows whose parts hold only [`SourceRead::source_rows`], as callers load them, are not
+    /// refused.
+    #[test]
+    fn a_read_refuses_a_part_too_short_instead_of_reading_another_pixel() {
+        use crate::ops::BandView;
+        let (w, h) = (30usize, 24usize);
+        // Distinct values, so that any other pixel read changes the result.
+        let values: Vec<f64> = (0..w * h).map(|i| i as f64 * 1.37 + 0.5).collect();
+        let mask: Vec<bool> = (0..w * h).map(|i| i % 11 != 3).collect();
+        let part = |[c0, r0, c1, r1]: [usize; 4]| {
+            let v: Vec<f64> = (r0..r1).flat_map(|y| values[y * w + c0..y * w + c1].iter().copied()).collect();
+            let m: Vec<bool> = (r0..r1).flat_map(|y| mask[y * w + c0..y * w + c1].iter().copied()).collect();
+            (v, m)
+        };
+        // (source window, destination window, destination size): a copy, down by 2, down by
+        // about 1.7 at fractional offsets, and up by about 2.
+        let scales = [
+            ([6.0, 5.0, 12.0, 10.0], [0.0, 0.0, 12.0, 10.0], (12, 10)),
+            ([6.0, 5.0, 12.0, 10.0], [0.0, 0.0, 6.0, 5.0], (6, 5)),
+            ([6.3, 5.2, 11.9, 10.2], [0.0, 0.0, 7.0, 6.0], (7, 6)),
+            ([6.0, 5.0, 6.0, 5.0], [0.0, 0.0, 13.0, 11.0], (13, 11)),
+        ];
+        let methods = [
+            Resampling::Nearest,
+            Resampling::Bilinear,
+            Resampling::Cubic,
+            Resampling::Lanczos,
+            Resampling::Average,
+            Resampling::Mode,
+            Resampling::Min,
+            Resampling::Sum,
+        ];
+        for (src_rect, dst_rect, (dw, dh)) in scales {
+            for resampling in methods {
+                for within_rects in [true, false] {
+                    for masked in [false, true] {
+                        let case = format!("{resampling:?} {src_rect:?} within {within_rects} masked {masked}");
+                        let read_part = |[c0, r0, c1, r1]: [usize; 4], rows: std::ops::Range<usize>| {
+                            let (v, m) = part([c0, r0, c1, r1]);
+                            let read = SourceRead {
+                                values: BandView::F64(&v),
+                                valid: masked.then_some(&m[..]),
+                                width: w,
+                                height: h,
+                                row0: r0,
+                                col0: c0,
+                                stride: c1 - c0,
+                                src_type: DataType::F64,
+                                src_rect,
+                                dst_rect,
+                                resampling,
+                                working_float: false,
+                                invalid_value: Some(-9.0),
+                                within_rects,
+                            };
+                            let mut out = vec![-1.0; dw * rows.len()];
+                            read.read_rows(dw, dh, rows, &mut out, |v| v).map(|()| out)
+                        };
+                        let whole = read_part([0, 0, w, h], 0..dh).unwrap_or_else(|e| panic!("{case}: {e}"));
+                        // Each side is cut until none of the source window is left, as every
+                        // window starts at (6, 5) or after and ends by (19, 16): the last cut
+                        // must be refused.
+                        let sides = [(20, [1, 0, 0, 0]), (17, [0, 1, 0, 0]), (24, [0, 0, 1, 0]), (19, [0, 0, 0, 1])];
+                        for (last, [l, t, r, b]) in sides {
+                            for cut in 0..=last {
+                                let p = [l * cut, t * cut, w - r * cut, h - b * cut];
+                                match read_part(p, 0..dh) {
+                                    Ok(out) => assert_eq!(out, whole, "{case}: part {p:?}"),
+                                    Err(Error::InvalidData(_)) => {}
+                                    Err(e) => panic!("{case}: part {p:?}: {e}"),
+                                }
+                            }
+                            let p = [l * last, t * last, w - r * last, h - b * last];
+                            assert!(read_part(p, 0..dh).is_err(), "{case}: a part {p:?} without the pixels the read uses is read");
+                        }
+                        // By strips, each from the rows it uses only.
+                        let probe = SourceRead {
+                            values: BandView::F64(&values),
+                            valid: masked.then_some(&mask[..]),
+                            width: w,
+                            height: h,
+                            row0: 0,
+                            col0: 0,
+                            stride: w,
+                            src_type: DataType::F64,
+                            src_rect,
+                            dst_rect,
+                            resampling,
+                            working_float: false,
+                            invalid_value: Some(-9.0),
+                            within_rects,
+                        };
+                        let mut strips = Vec::new();
+                        for rows in [0..dh / 3, dh / 3..dh / 2, dh / 2..dh] {
+                            match probe.source_rows(dw, dh, rows.clone()) {
+                                Some(used) => {
+                                    strips.extend(read_part([0, used.start, w, used.end], rows).unwrap_or_else(|e| panic!("{case}: {e}")))
+                                }
+                                None => strips.extend(vec![-1.0; dw * rows.len()]),
+                            }
+                        }
+                        assert_eq!(strips, whole, "{case}: by strips");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn reads_windows() {
         // A 4×4 source placed at (2, 1) in a 8×6 destination.
@@ -1965,6 +2620,8 @@ mod tests {
             width: 4,
             height: 4,
             row0: 0,
+            col0: 0,
+            stride: 4,
             src_type: DataType::F32,
             src_rect: [0.0, 0.0, 4.0, 4.0],
             dst_rect: [2.0, 1.0, 4.0, 4.0],
@@ -1985,6 +2642,67 @@ mod tests {
         assert_eq!(out, vec![2.5, 4.5, 10.5, 12.5]);
     }
 
+    /// An average over several of GDAL's chunks, with and without nodata among them, is the same on
+    /// several threads as on one, whole and by ranges of rows: at a factor of two and at others, in
+    /// each working type, and within rectangles that cut pixels.
+    #[test]
+    fn an_average_on_several_threads_is_the_average_on_one() {
+        use crate::ops::BandView;
+        let (w, h) = (2100usize, 1300usize);
+        // Nodata over a whole chunk, over part of another, and none elsewhere.
+        let values: Vec<u16> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let holed = (x < 1100 && y < 1100) || (x > 2000 && i % 3 == 0);
+                if holed { 0 } else { ((i * 7919) % 60_000) as u16 + 1 }
+            })
+            .collect();
+        let valid: Vec<bool> = values.iter().map(|&v| v != 0).collect();
+        let f32s: Vec<f32> = values.iter().map(|&v| f32::from(v) / 7.0).collect();
+        let f64s: Vec<f64> = values.iter().map(|&v| f64::from(v) / 7.0).collect();
+        let types = [(BandView::U16(&values), DataType::U16), (BandView::F32(&f32s), DataType::F32), (BandView::F64(&f64s), DataType::F64)];
+        let whole = [0.0, 0.0, w as f64, h as f64];
+        for (dw, dh, src_rect, within_rects) in [
+            (w / 2, h / 2, whole, false),
+            (700, 500, whole, false),
+            (333, 217, whole, false),
+            (w / 2, h / 2, [10.3, 7.6, 2050.5, 1250.2], true),
+        ] {
+            for ((view, src_type), valid) in types.iter().flat_map(|t| [(t, None), (t, Some(&valid[..]))]) {
+                let dst_rect = if within_rects { [3.4, 2.7, 1000.5, 600.1] } else { [0.0, 0.0, dw as f64, dh as f64] };
+                let read = SourceRead {
+                    values: *view,
+                    valid,
+                    width: w,
+                    height: h,
+                    row0: 0,
+                    col0: 0,
+                    stride: w,
+                    src_type: *src_type,
+                    src_rect,
+                    dst_rect,
+                    resampling: Resampling::Average,
+                    working_float: false,
+                    invalid_value: valid.map(|_| 0.0),
+                    within_rects,
+                };
+                let rows = |rows: std::ops::Range<usize>| {
+                    let mut out = vec![-1.0; dw * rows.len()];
+                    read.read_rows(dw, dh, rows, &mut out, |v| v).unwrap();
+                    out
+                };
+                let what = format!("{dw}x{dh} {src_type:?} nodata {} within {within_rects}", valid.is_some());
+                let one = crate::par::with_thread_limit(1, || rows(0..dh));
+                // The rectangles leave the pixels around them unwritten, and only those.
+                assert_eq!(one.contains(&-1.0), within_rects, "{what}");
+                assert!(one.iter().any(|v| *v > 0.0), "{what}");
+                assert!(one == rows(0..dh), "{what}");
+                let cut = dh / 3;
+                assert!(one == [rows(0..cut), rows(cut..dh)].concat(), "{what}, by rows");
+            }
+        }
+    }
+
     /// Interpolating kernels weigh nodata pixels as GDAL does: each source row is averaged over
     /// its valid pixels by their horizontal weights, then the rows over the valid ones by their
     /// vertical weights, rather than all valid weights at once. The expected values are those of
@@ -2002,6 +2720,8 @@ mod tests {
                 width: 20,
                 height: 20,
                 row0: 0,
+                col0: 0,
+                stride: 20,
                 src_type: DataType::F32,
                 src_rect: [0.0, 0.0, 20.0, 20.0],
                 dst_rect: [0.0, 0.0, 40.0, 40.0],
@@ -2048,6 +2768,8 @@ mod tests {
             width: 2,
             height: 2,
             row0: 0,
+            col0: 0,
+            stride: 2,
             src_type: DataType::F32,
             src_rect: [0.0, 0.0, 2.0, 2.0],
             dst_rect: [0.0, 0.0, 4.0, 4.0],
@@ -2066,6 +2788,9 @@ mod tests {
             values: crate::ops::BandView::F64(&values),
             width: 3,
             height: 3,
+            row0: 0,
+            col0: 0,
+            stride: 3,
             src_rect: [0.0, 0.0, 3.0, 3.0],
             dst_rect: [0.0, 0.0, 2.0, 2.0],
             ..r
@@ -2096,6 +2821,8 @@ mod tests {
             width: 3,
             height: 3,
             row0: 0,
+            col0: 0,
+            stride: 3,
             src_type: DataType::F64,
             src_rect: [0.0, 0.0, 2.0, 2.0],
             dst_rect: [0.0, 0.0, 2.0, 2.0],
@@ -2141,6 +2868,8 @@ mod tests {
             width: 1,
             height: 1,
             row0: 0,
+            col0: 0,
+            stride: 1,
             src_type: DataType::U8,
             src_rect: [0.0, 0.0, 1.0, 1.0],
             dst_rect: [0.0, 0.0, 2.0, 2.0],
@@ -2156,6 +2885,9 @@ mod tests {
             values: crate::ops::BandView::F64(&two_hundreds),
             width: 2,
             height: 2,
+            row0: 0,
+            col0: 0,
+            stride: 2,
             src_rect: [0.0, 0.0, 2.0, 2.0],
             dst_rect: [0.0, 0.0, 1.0, 1.0],
             ..r
@@ -2199,6 +2931,8 @@ mod tests {
                     width,
                     height,
                     row0: 0,
+                    col0: 0,
+                    stride: width,
                     src_type: DataType::F64,
                     src_rect,
                     dst_rect,
@@ -2229,6 +2963,8 @@ mod tests {
             width: 3,
             height: 1,
             row0: 0,
+            col0: 0,
+            stride: 3,
             src_type: DataType::F64,
             src_rect: [0.0, 0.0, 1.0, 1.0],
             dst_rect: [0.0, 0.0, 2.5 + 1.5e-10, 1.0],

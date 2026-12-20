@@ -23,11 +23,11 @@ use super::area_matched::{self, AreaMatched, IntoRasterData};
 use super::common::{Rewrite, create_replacing};
 use super::gdal_overview::{self, Method};
 use crate::pixel::{Pixel, RasterElement, map_data, with_data};
+use crate::raster::RasterData;
+use crate::raster::{DataType, Raster};
 use crate::{BigTiffPolicy, Error, Result};
 use std::collections::HashMap;
 use std::io::Write;
-use wbraster::raster::RasterData;
-use wbraster::{DataType, Raster};
 
 /// TIFF compressions the writer supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,9 +41,10 @@ pub(crate) enum Compression {
     Lerc,
     LercDeflate,
     LercZstd,
-    /// Lossless JPEG XL (GDAL's code 50002), for Byte and UInt16 data of 1 to 4 bands.
+    /// Lossless JPEG XL (GDAL's code 50002), for Byte and UInt16 data: gray or RGB, and the other
+    /// samples of a pixel as extra channels.
     Jxl,
-    /// Baseline JPEG, for Byte data of 1 band, or 3 bands in YCbCr.
+    /// Baseline JPEG, for Byte data of 1 to 4 pixel-interleaved bands (3 in YCbCr or RGB).
     Jpeg,
     /// Pure Rust lossy/lossless WebP.
     WebP,
@@ -59,14 +60,25 @@ pub(crate) struct CodecParams {
     pub lerc_compact: bool,
     /// JPEG: the quality, 1 to 100.
     pub jpeg_quality: u8,
-    /// JPEG: three bands in YCbCr (`PHOTOMETRIC=YCBCR`), subsampled.
+    /// JPEG: three bands in YCbCr, subsampled; [`Level::sparse_image`] sets it from the layout's
+    /// photometric.
     pub jpeg_ycbcr: bool,
+    /// JPEG XL: the first three samples of a pixel of 3 or more are RGB colour channels (else the
+    /// first is gray and the others extra channels), as libtiff's JPEG XL codec writes
+    /// `PHOTOMETRIC=RGB` for GDAL 3.13.3, which writes 3 `MINISBLACK` samples as gray and 2
+    /// extra channels; [`Level::sparse_image`] sets it from the layout.
+    pub jxl_rgb: bool,
+    /// JPEG XL: the extra channels (by bit, from the first after the colour channels) that are
+    /// alpha, as the layout's `ExtraSamples` say; the others are optional channels.
+    pub jxl_alpha: u64,
     pub webp_quality: u8,
     pub webp_lossless: bool,
     /// Deflate and LERC_DEFLATE: the level (`ZLEVEL`, 1 to 9, default 6).
     pub deflate_level: crate::deflate_compress::Level,
     /// ZSTD and LERC_ZSTD: the level (`ZSTD_LEVEL`, 1 to 22, default 9). Without the
-    /// `libzstd-geotiff` feature, `zrip` writes levels above 4 at level 3.
+    /// `libzstd-geotiff` feature, `zrip` writes levels above 4 (the default 9 among them) at level 3
+    /// (a CLB fork decision, commit `430f7c39`: `zrip`'s level 4 is slower and larger on
+    /// continuous rasters than its level 3).
     pub zstd_level: i32,
 }
 
@@ -77,6 +89,8 @@ impl Default for CodecParams {
             lerc_compact: false,
             jpeg_quality: 75,
             jpeg_ycbcr: false,
+            jxl_rgb: false,
+            jxl_alpha: 0,
             webp_quality: 75,
             webp_lossless: false,
             deflate_level: crate::deflate_compress::Level::DEFAULT,
@@ -193,7 +207,7 @@ impl Compression {
             Self::Lerc => lerc_encode(data, c, p)?,
             Self::LercDeflate => deflate(&lerc_encode(data, c, p)?, p.deflate_level)?,
             Self::LercZstd => zstd_compress(&lerc_encode(data, c, p)?, p.zstd_level)?,
-            Self::Jxl => jxl_encode(data.to_vec(), c)?,
+            Self::Jxl => jxl_encode(data.to_vec(), c, p)?,
             Self::Jpeg => jpeg_encode(data, c, p.jpeg_quality, p.jpeg_ycbcr)?,
             Self::WebP => webp_encode(data.to_vec(), c, p)?,
         })
@@ -202,7 +216,7 @@ impl Compression {
     fn compress(self, data: Vec<u8>, c: &ChunkInfo, p: &CodecParams) -> Result<Vec<u8>> {
         match self {
             Self::None => Ok(data),
-            Self::Jxl => jxl_encode(data, c),
+            Self::Jxl => jxl_encode(data, c, p),
             Self::WebP => webp_encode(data, c, p),
             _ => self.compress_slice(&data, c, p, &mut None),
         }
@@ -291,6 +305,12 @@ fn strip_rows(asked: Option<u32>, rows: usize, row_bytes: usize, compression: Co
     if compression == Compression::Jpeg && per < rows { (per / 16 * 16).max(16).min(rows) } else { per }
 }
 
+#[cfg(not(feature = "webp"))]
+fn webp_encode(_data: Vec<u8>, _chunk: &ChunkInfo, _options: &CodecParams) -> Result<Vec<u8>> {
+    Err(Error::disabled("webp"))
+}
+
+#[cfg(feature = "webp")]
 fn webp_encode(data: Vec<u8>, chunk: &ChunkInfo, options: &CodecParams) -> Result<Vec<u8>> {
     let maximum = if options.webp_lossless { 16384 } else { 16383 };
     if chunk.w == 0 || chunk.h == 0 || chunk.w > maximum || chunk.h > maximum {
@@ -312,9 +332,11 @@ fn webp_encode(data: Vec<u8>, chunk: &ChunkInfo, options: &CodecParams) -> Resul
         .map_err(|error| Error::InvalidData(format!("WebP: {error}")))
 }
 
-/// Encodes a chunk as a lossless JPEG XL codestream: 1 to 4 channels (gray, gray and alpha, RGB,
-/// RGBA) of 8 or 16 bits.
-fn jxl_encode(mut data: Vec<u8>, c: &ChunkInfo) -> Result<Vec<u8>> {
+/// Encodes a chunk as a lossless JPEG XL codestream of 8 or 16 bits: gray or RGB colour channels,
+/// then the other samples of a pixel as extra channels (alpha, or optional), as libtiff's JPEG XL
+/// codec writes them for GDAL 3.13.3.
+fn jxl_encode(mut data: Vec<u8>, c: &ChunkInfo, p: &CodecParams) -> Result<Vec<u8>> {
+    use super::jxl_encoder::{ExtraChannel, MAX_EXTRA_CHANNELS};
     use zune_core::bit_depth::BitDepth;
     use zune_core::colorspace::ColorSpace;
     let depth = match c.t {
@@ -328,56 +350,110 @@ fn jxl_encode(mut data: Vec<u8>, c: &ChunkInfo) -> Result<Vec<u8>> {
         }
         t => return Err(Error::Unsupported(format!("JPEG XL is written for Byte and UInt16 data, not {t:?}"))),
     };
-    let colorspace = match c.spp {
-        1 => ColorSpace::Luma,
-        2 => ColorSpace::LumaA,
-        3 => ColorSpace::RGB,
-        4 => ColorSpace::RGBA,
-        n => return Err(Error::Unsupported(format!("JPEG XL is written for 1 to 4 bands per chunk, not {n}"))),
-    };
+    let color = if c.spp >= 3 && p.jxl_rgb { 3 } else { 1 };
+    if c.spp.saturating_sub(color) > MAX_EXTRA_CHANNELS {
+        return Err(Error::Unsupported(format!(
+            "JPEG XL holds at most {MAX_EXTRA_CHANNELS} extra channels, so {} bands with {color} colour channel(s) are not written",
+            c.spp
+        )));
+    }
+    let extra = (0..c.spp.saturating_sub(color))
+        .map(|i| if i < 64 && p.jxl_alpha >> i & 1 == 1 { ExtraChannel::Alpha } else { ExtraChannel::Optional })
+        .collect();
+    let colorspace = if color == 3 { ColorSpace::RGB } else { ColorSpace::Luma };
     let options = zune_core::options::EncoderOptions::new(c.w, c.h, colorspace, depth).set_num_threads(1);
     let mut out = Vec::new();
-    zune_jpegxl::JxlSimpleEncoder::new(&data, options).encode(&mut out).map_err(|e| Error::InvalidData(format!("JPEG XL: {e:?}")))?;
+    super::jxl_encoder::JxlSimpleEncoder::new(&data, options)
+        .with_channels(color, extra)
+        .encode(&mut out)
+        .map_err(|e| Error::InvalidData(format!("JPEG XL: {e}")))?;
     Ok(out)
+}
+
+/// The JPEG Annex K luminance quantization table scaled by `quality` as libjpeg scales it
+/// (`jpeg_quality_scaling`, baseline values), in natural order.
+#[cfg(test)]
+fn libjpeg_luma_table(quality: u8) -> [u16; 64] {
+    const ANNEX_K_LUMA: [u16; 64] = [
+        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18,
+        22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103,
+        99,
+    ];
+    crate::jpeg::encode::scale_quant_table(&ANNEX_K_LUMA, quality)
 }
 
 /// Encodes a chunk of Byte samples as a baseline JPEG: gray; RGB components as they are, all
 /// with the luminance quantization table, as libjpeg encodes `JCS_RGB` for GDAL's default
-/// `PHOTOMETRIC=RGB`; or YCbCr with 4:2:0 subsampling (`PHOTOMETRIC=YCBCR`).
+/// `PHOTOMETRIC=RGB`; or YCbCr with 4:2:0 subsampling (`PHOTOMETRIC=YCBCR`). Two or four
+/// components are written as libjpeg writes `JCS_UNKNOWN` (see [`jpeg_encode_components`]).
 fn jpeg_encode(data: &[u8], c: &ChunkInfo, quality: u8, ycbcr: bool) -> Result<Vec<u8>> {
-    let color = match (c.t, c.spp) {
-        (DataType::U8, 1) => jpeg_encoder::ColorType::Luma,
-        // RGB input, converted to YCbCr by the encoder.
-        (DataType::U8, 3) if ycbcr => jpeg_encoder::ColorType::Rgb,
-        // Components written as given: no color transform.
-        (DataType::U8, 3) => jpeg_encoder::ColorType::Ycbcr,
-        (t, n) => return Err(Error::Unsupported(format!("JPEG is written for 1 or 3 Byte bands, not {n} {t:?} bands"))),
-    };
-    let (w, h) = (u16::try_from(c.w), u16::try_from(c.h));
-    let (Ok(w), Ok(h)) = (w, h) else { return Err(Error::Unsupported("JPEG chunks are at most 65535 pixels wide and high".into())) };
-    let mut out = Vec::new();
-    let mut enc = jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100));
-    if c.spp == 3 && ycbcr {
-        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
-    } else if c.spp == 3 {
-        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
-        const ANNEX_K_LUMA: [u16; 64] = [
-            16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
-            18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112,
-            100, 103, 99,
-        ];
-        // The luminance table for every component, scaled by the quality as libjpeg scales it
-        // (`jpeg_quality_scaling`, baseline values).
-        let q = quality.clamp(1, 100) as u32;
-        let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
-        let table = ANNEX_K_LUMA.map(|v| ((v as u32 * scale + 50) / 100).clamp(1, 255) as u16);
-        enc.set_quantization_tables(
-            jpeg_encoder::QuantizationTableType::Custom(Box::new(table)),
-            jpeg_encoder::QuantizationTableType::Custom(Box::new(table)),
-        );
+    use crate::jpeg::encode::{EncodeInput, EncodeOptions, QuantTables, Subsampling};
+    if c.t == DataType::U8 && matches!(c.spp, 2 | 4) {
+        return jpeg_encode_components(data, c, quality);
     }
-    enc.encode(data, w, h, color).map_err(|e| Error::InvalidData(format!("JPEG: {e}")))?;
-    Ok(out)
+    let (Ok(w), Ok(h)) = (u16::try_from(c.w), u16::try_from(c.h)) else {
+        return Err(Error::Unsupported("JPEG chunks are at most 65535 pixels wide and high".into()));
+    };
+    let q = quality.clamp(1, 100);
+    let (input, options) = match (c.t, c.spp) {
+        (DataType::U8, 1) => (
+            EncodeInput::Gray(data),
+            EncodeOptions {
+                quality: q,
+                subsampling: Subsampling::S444,
+                quant_tables: QuantTables::Standard,
+                optimize_huffman: false,
+                write_jfif: true,
+            },
+        ),
+        // RGB input, converted to YCbCr by the encoder with 4:2:0 averaged chroma.
+        (DataType::U8, 3) if ycbcr => (
+            EncodeInput::RgbInterleaved(data),
+            EncodeOptions {
+                quality: q,
+                subsampling: Subsampling::S420,
+                quant_tables: QuantTables::Standard,
+                optimize_huffman: false,
+                write_jfif: true,
+            },
+        ),
+        // Components written as given: no color transform, luminance quantization table.
+        (DataType::U8, 3) => (
+            EncodeInput::RawInterleaved { data, components: 3 },
+            EncodeOptions {
+                quality: q,
+                subsampling: Subsampling::S444,
+                quant_tables: QuantTables::LumaOnly,
+                optimize_huffman: false,
+                write_jfif: false,
+            },
+        ),
+        (t, n) => return Err(Error::Unsupported(format!("JPEG is written for 1 to 4 Byte bands, not {n} {t:?} bands"))),
+    };
+    crate::jpeg::encode::encode(input, w, h, options).map_err(|e| e.into_error("JPEG"))
+}
+
+/// Encodes a chunk of 2 or 4 pixel-interleaved Byte samples as a baseline JPEG of as many
+/// components, unsampled, each with the luminance quantization and Huffman tables, as libjpeg
+/// encodes `JCS_UNKNOWN` for libtiff (GDAL 3.13.3: `PHOTOMETRIC=MINISBLACK` or `RGB` and extra
+/// samples).
+fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec<u8>> {
+    use crate::jpeg::encode::{EncodeInput, EncodeOptions, QuantTables, Subsampling};
+    let n = c.spp;
+    if data.len() != c.w * c.h * n {
+        return Err(Error::InvalidData(format!("JPEG: {} samples for a {}x{} chunk of {n} bands", data.len(), c.w, c.h)));
+    }
+    let (Ok(w), Ok(h)) = (u16::try_from(c.w), u16::try_from(c.h)) else {
+        return Err(Error::Unsupported("JPEG chunks are at most 65535 pixels wide and high".into()));
+    };
+    let options = EncodeOptions {
+        quality: quality.clamp(1, 100),
+        subsampling: Subsampling::S444,
+        quant_tables: QuantTables::LumaOnly,
+        optimize_huffman: false,
+        write_jfif: false,
+    };
+    crate::jpeg::encode::encode(EncodeInput::RawInterleaved { data, components: n as u8 }, w, h, options).map_err(|e| e.into_error("JPEG"))
 }
 
 /// A Zstandard chunk at `level` (with the `libzstd-geotiff` feature; without it, `zrip`, which
@@ -465,6 +541,8 @@ pub(crate) struct TiffOptions {
     pub cog: bool,
     /// The nodata value to declare.
     pub nodata: Option<f64>,
+    /// Per-band nodata values when bands do not share [`Self::nodata`] (used for band statistics).
+    pub band_nodata: Vec<Option<f64>>,
     /// The resampling of a COG's overviews (`OVERVIEW_RESAMPLING`, `RESAMPLING`); by default
     /// GDAL's: cubic, or nearest neighbour for paletted and complex rasters.
     pub cog_resampling: Option<Method>,
@@ -479,6 +557,15 @@ pub(crate) struct TiffOptions {
     pub source_overviews: Option<String>,
     /// Source overview opened as the copy's base image; only its later levels are copied.
     pub source_overview_level: Option<usize>,
+    /// The sizes of a source's overviews a COG writer given rows copies instead of computing its
+    /// own ([`CogWriter::write_level_rows`] takes their rows); empty to compute them.
+    pub copied_levels: Vec<(usize, usize)>,
+    /// The `RESAMPLING` the copied overviews carry, which the COG records as its own.
+    pub copied_resampling: Option<String>,
+    /// The supplied overviews are a source's, copied whole (`@COPIED_OVERVIEW_DATA`): written as
+    /// [`CogWriter::write_level_rows`] writes copied levels, at the sizes they have and clipped to
+    /// an explicit `NBITS`, rather than checked as overviews a caller supplies.
+    pub copied_overview_data: bool,
     /// The number of a COG's overviews (`OVERVIEW_COUNT`); by default, until one fits in a tile.
     pub overview_count: Option<usize>,
     /// The block size of the raster written, which sets the blocks GDAL computes overviews in.
@@ -566,6 +653,92 @@ pub(crate) struct TiffOptions {
     /// Optional cooperative cancellation flag checked before/between tile rows, overviews, and COG
     /// spool finalization.
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Whether a COG computes, keeps or omits `STATISTICS_*` band metadata (`STATISTICS`).
+    pub statistics: CogStatistics,
+}
+
+/// Whether a COG writes band statistics (`STATISTICS_*` items in `GDAL_METADATA`), matching
+/// GDAL 3.12.1's COG driver `STATISTICS` creation option (`AUTO`, `YES`, `NO`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CogStatistics {
+    /// Keep any `STATISTICS_*` items the source band metadata carries; compute none (the default).
+    #[default]
+    Auto,
+    /// Compute exact statistics over each band's valid pixels and write the five `STATISTICS_*`
+    /// items (or only `STATISTICS_VALID_PERCENT=0` when every pixel is invalid), replacing any
+    /// pre-existing `STATISTICS_*` items.
+    Yes,
+    /// Compute no statistics and omit any pre-existing `STATISTICS_*` band metadata items.
+    No,
+}
+
+impl CogStatistics {
+    fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "AUTO" => Ok(Self::Auto),
+            "YES" => Ok(Self::Yes),
+            "NO" => Ok(Self::No),
+            _ => Err(Error::InvalidArgument(format!("invalid STATISTICS '{value}' (AUTO, YES or NO)"))),
+        }
+    }
+}
+
+/// Whether `key` is a creation option recognized by terrio's GeoTIFF or COG writer (reference:
+/// GDAL 3.12.1 GTiff and COG creation options), with the CLB fork's own: `COG_OVERVIEW_POLICY`,
+/// `LERC_ENCODER`, and the COG options accepted at the image's values or defaults only.
+fn is_known_creation_option(key: &str, cog: bool) -> bool {
+    const COMMON: &[&str] = &[
+        "COMPRESS",
+        "BIGTIFF",
+        "NBITS",
+        "INTERLEAVE",
+        "PHOTOMETRIC",
+        "ALPHA",
+        "GEOREFERENCED",
+        "COPY_SRC_MDD",
+        "SRC_MDD",
+        "PREDICTOR",
+        "ZLEVEL",
+        "ZSTD_LEVEL",
+        "MAX_Z_ERROR",
+        "JPEG_QUALITY",
+        "QUALITY",
+        "WEBP_LOSSLESS",
+        "WEBP_LEVEL",
+        "JXL_LOSSLESS",
+        "SPARSE_OK",
+        "@METADATA_DOMAINS",
+        "@FINAL_PATH",
+        // The CLB fork's.
+        "COG_OVERVIEW_POLICY",
+        "LERC_ENCODER",
+    ];
+    const COG_ONLY: &[&str] = &[
+        "BLOCKSIZE",
+        "OVERVIEW_RESAMPLING",
+        "RESAMPLING",
+        "OVERVIEW_COUNT",
+        "OVERVIEWS",
+        "LEVEL",
+        "STATISTICS",
+        "@COPY_SRC_OVERVIEWS",
+        "@COPY_OVERVIEW_RESAMPLING",
+        "@COPIED_OVERVIEW_DATA",
+        "@COPY_SRC_OVERVIEW_LEVEL",
+        "@MASK_WITHOUT_DATASET",
+        // The CLB fork accepts these at the image's values or their defaults (see
+        // `TiffOptions::from_write_options`), and GDAL's parallelism option, which changes no byte.
+        "OVERVIEW_COMPRESS",
+        "OVERVIEW_PREDICTOR",
+        "OVERVIEW_QUALITY",
+        "MAX_Z_ERROR_OVERVIEW",
+        "TILING_SCHEME",
+        "GEOTIFF_VERSION",
+        "NUM_THREADS",
+    ];
+    const GTIFF_ONLY: &[&str] = &["TILED", "BLOCKXSIZE", "BLOCKYSIZE"];
+    let matches = |list: &[&str]| list.iter().any(|k| key.eq_ignore_ascii_case(k));
+    matches(COMMON) || if cog { matches(COG_ONLY) } else { matches(GTIFF_ONLY) }
 }
 
 /// A metadata domain of the dataset (`band` 0) or of a band (from 1), its items in order.
@@ -638,11 +811,15 @@ impl Default for TiffOptions {
             bigtiff: BigTiffPolicy::IfNeeded,
             cog: false,
             nodata: None,
+            band_nodata: Vec::new(),
             cog_resampling: None,
             cog_resampling_name: None,
             cog_area_matched: None,
             source_overviews: None,
             source_overview_level: None,
+            copied_levels: Vec::new(),
+            copied_resampling: None,
+            copied_overview_data: false,
             overview_count: None,
             source_block: None,
             block: None,
@@ -677,6 +854,7 @@ impl Default for TiffOptions {
             spool_dir: None,
             max_threads: None,
             cancel: None,
+            statistics: CogStatistics::Auto,
         }
     }
 }
@@ -835,67 +1013,6 @@ pub(crate) fn yes(v: &str) -> bool {
     matches!(v.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1")
 }
 
-/// The COG creation options the writer acts on: GDAL's COG driver's, and terrio's
-/// `COG_OVERVIEW_POLICY`, `GEOREFERENCED`, `LERC_ENCODER`, `PHOTOMETRIC`, `ALPHA`, `ZLEVEL` and
-/// `ZSTD_LEVEL` (the GTiff driver's names of `LEVEL`). `NUM_THREADS` only sets
-/// GDAL's parallelism, and `SPARSE_OK` only allows empty tiles to be left out, so both are
-/// accepted; `TILING_SCHEME` and `GEOTIFF_VERSION` at their defaults only.
-const COG_CREATION_OPTIONS: &[&str] = &[
-    "OVERVIEW_COUNT",
-    "@COPY_SRC_OVERVIEWS",
-    "@COPY_SRC_OVERVIEW_LEVEL",
-    "@MASK_WITHOUT_DATASET",
-    "@METADATA_DOMAINS",
-    "COPY_SRC_MDD",
-    "SRC_MDD",
-    "ALPHA",
-    "BIGTIFF",
-    "BLOCKSIZE",
-    "COG_OVERVIEW_POLICY",
-    "COMPRESS",
-    "GEOREFERENCED",
-    "GEOTIFF_VERSION",
-    "INTERLEAVE",
-    "JPEG_QUALITY",
-    "JXL_LOSSLESS",
-    "LERC_ENCODER",
-    "LEVEL",
-    "MAX_Z_ERROR",
-    "MAX_Z_ERROR_OVERVIEW",
-    "NBITS",
-    "NUM_THREADS",
-    "OVERVIEWS",
-    "OVERVIEW_COMPRESS",
-    "OVERVIEW_PREDICTOR",
-    "OVERVIEW_QUALITY",
-    "OVERVIEW_RESAMPLING",
-    "PHOTOMETRIC",
-    "PREDICTOR",
-    "QUALITY",
-    "RESAMPLING",
-    "SPARSE_OK",
-    "TILING_SCHEME",
-    "WEBP_LEVEL",
-    "WEBP_LOSSLESS",
-    "ZLEVEL",
-    "ZSTD_LEVEL",
-];
-
-/// Refuses COG creation options the writer would not act on: an option ignored silently is how
-/// an `OVERVIEWS=` typo, or one meant for another driver, goes unnoticed.
-fn check_cog_creation_options(options: &[(String, String)]) -> Result<()> {
-    for (key, _) in options {
-        // `@` options are terrio's private ones, which its own layers pass (`@FINAL_PATH`, ...).
-        if !key.starts_with('@') && !COG_CREATION_OPTIONS.iter().any(|k| k.eq_ignore_ascii_case(key)) {
-            return Err(Error::InvalidArgument(format!(
-                "the COG writer does not support the creation option '{key}' (supported: {})",
-                COG_CREATION_OPTIONS.join(", ")
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// The [`TiffOptions::predictor`] of a COG's `PREDICTOR=YES`, which [`plan`] resolves from the
 /// data type.
 const PREDICTOR_BY_TYPE: u16 = 0;
@@ -922,6 +1039,68 @@ fn parse_predictor(key: &str, value: &str, cog: bool) -> Result<u16> {
     })
 }
 
+/// Parses the effective `NBITS` creation option (last-option precedence, trimmed),
+/// matching [`TiffOptions::from_write_options`].
+pub(crate) fn parse_nbits(options: &crate::RasterWriteOptions) -> Result<Option<u16>> {
+    options
+        .creation_options
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("NBITS"))
+        .map(|(_, v)| {
+            let bits = v.trim().parse::<u32>().map_err(|_| Error::InvalidArgument(format!("invalid NBITS '{v}'")))?;
+            u16::try_from(bits).map_err(|_| Error::InvalidArgument(format!("invalid NBITS '{bits}'")))
+        })
+        .transpose()
+}
+
+/// Parses the effective `ALPHA` creation option (last-option precedence, trimmed),
+/// matching [`TiffOptions::from_write_options`].
+pub(crate) fn parse_alpha(options: &crate::RasterWriteOptions) -> bool {
+    options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("ALPHA")).is_some_and(|(_, v)| {
+        let v = v.trim();
+        yes(v) || v.eq_ignore_ascii_case("NON-PREMULTIPLIED")
+    })
+}
+
+/// What a COG does with the overviews its source has: GDAL's COG driver `OVERVIEWS` option
+/// (3.13.3, `GDALCOGCreator::Create`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverviewsMode {
+    /// The source's overviews when it has some, else computed ones (the default).
+    Auto,
+    /// Computed overviews, whatever the source has.
+    IgnoreExisting,
+    /// The source's overviews only: none when it has none.
+    ForceUseExisting,
+    /// No overviews.
+    None,
+}
+
+impl OverviewsMode {
+    /// The `OVERVIEWS` creation option (the last of a repeated one), `AUTO` when absent.
+    pub(crate) fn from_options(options: &crate::RasterWriteOptions) -> Result<Self> {
+        let value = options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("OVERVIEWS")).map(|(_, v)| v.trim());
+        Ok(match value.map(str::to_ascii_uppercase).as_deref() {
+            None | Some("AUTO") => Self::Auto,
+            Some("IGNORE_EXISTING") => Self::IgnoreExisting,
+            Some("FORCE_USE_EXISTING") => Self::ForceUseExisting,
+            Some("NONE") => Self::None,
+            Some(_) => {
+                return Err(Error::InvalidArgument(format!(
+                    "invalid OVERVIEWS '{}' (AUTO, IGNORE_EXISTING, FORCE_USE_EXISTING or NONE)",
+                    value.unwrap_or_default()
+                )));
+            }
+        })
+    }
+
+    /// Whether the source's overviews are written (when it has some).
+    pub(crate) fn uses_existing(self) -> bool {
+        matches!(self, Self::Auto | Self::ForceUseExisting)
+    }
+}
+
 impl TiffOptions {
     /// The options for writing a GeoTIFF (or a COG) with `options`, its creation options read as
     /// GDAL's. `None` when the compression is one this writer does not handle (a lossy one).
@@ -936,6 +1115,10 @@ impl TiffOptions {
         if matches!(compression, Compression::Lerc | Compression::LercDeflate | Compression::LercZstd) {
             return Err(Error::disabled("lerc"));
         }
+        #[cfg(not(feature = "webp"))]
+        if compression == Compression::WebP {
+            return Err(Error::disabled("webp"));
+        }
         let size = |key: &str| -> Result<Option<u32>> {
             co(key).map(|v| v.trim().parse::<u32>().map_err(|_| Error::InvalidArgument(format!("invalid {key} '{v}'")))).transpose()
         };
@@ -949,9 +1132,6 @@ impl TiffOptions {
                 return Err(Error::InvalidArgument(format!("invalid COG_OVERVIEW_POLICY '{value}' (SOURCE or GDAL_3_13 for COG)")));
             }
         };
-        if cog {
-            check_cog_creation_options(&options.creation_options)?;
-        }
         // COGs take their overview method from `OVERVIEW_RESAMPLING`, else `RESAMPLING`, as GDAL's
         // COG driver does; a GeoTIFF's overviews have no creation option.
         let method =
@@ -1033,9 +1213,7 @@ impl TiffOptions {
             cancel: options.cancel.clone(),
             ..Default::default()
         };
-        if let Some(bits) = size("NBITS")? {
-            o.nbits = Some(u16::try_from(bits).map_err(|_| Error::InvalidArgument(format!("invalid NBITS '{bits}'")))?);
-        }
+        o.nbits = parse_nbits(options)?;
         if cog {
             if let Some(b) = size("BLOCKSIZE")? {
                 o.tile_size = Some(b);
@@ -1050,6 +1228,9 @@ impl TiffOptions {
                 o.cog_resampling_name = Some(r.to_ascii_uppercase());
             }
             o.source_overviews = co("@COPY_SRC_OVERVIEWS").map(str::to_string);
+            // The resampling of overviews copied as supplied ones, which a COG records as its own.
+            o.copied_resampling = co("@COPY_OVERVIEW_RESAMPLING").map(str::to_string);
+            o.copied_overview_data = co("@COPIED_OVERVIEW_DATA").is_some_and(yes);
             o.source_overview_level = co("@COPY_SRC_OVERVIEW_LEVEL")
                 .map(|value| value.parse().map_err(|_| Error::InvalidArgument(format!("invalid source overview level '{value}'"))))
                 .transpose()?;
@@ -1069,19 +1250,15 @@ impl TiffOptions {
             // that would discard them are contradictions.
             // The CLB fork's overview factors stand for existing overviews too.
             let supplied = !options.overview_data.is_empty() || factors;
-            match co("OVERVIEWS").map(|v| v.trim().to_ascii_uppercase()).as_deref() {
-                Some(v @ ("NONE" | "IGNORE_EXISTING")) if supplied => {
+            match OverviewsMode::from_options(options)? {
+                mode @ (OverviewsMode::None | OverviewsMode::IgnoreExisting) if supplied => {
+                    let name = if mode == OverviewsMode::None { "NONE" } else { "IGNORE_EXISTING" };
                     return Err(Error::InvalidArgument(format!(
-                        "OVERVIEWS={v} contradicts the overviews supplied (or their factors), which are written as they are"
+                        "OVERVIEWS={name} contradicts the overviews supplied (or their factors), which are written as they are"
                     )));
                 }
-                Some("NONE") => o.overview_count = Some(0),
-                Some(other) if !matches!(other, "AUTO" | "IGNORE_EXISTING" | "FORCE_USE_EXISTING") => {
-                    return Err(Error::InvalidArgument(format!(
-                        "invalid OVERVIEWS '{other}' (AUTO, IGNORE_EXISTING, FORCE_USE_EXISTING, NONE)"
-                    )));
-                }
-                Some("FORCE_USE_EXISTING") if !supplied && o.source_overviews.is_none() => {
+                OverviewsMode::None => o.overview_count = Some(0),
+                OverviewsMode::ForceUseExisting if !supplied && o.source_overviews.is_none() => {
                     crate::warnings::warn(
                         "OVERVIEWS=FORCE_USE_EXISTING with no existing overviews (none supplied, none copied from a source): the COG has \
                          none, as GDAL's COG driver writes none"
@@ -1092,6 +1269,9 @@ impl TiffOptions {
                 _ => {}
             }
             o.source_block = options.source_block_size;
+            if let Some(s) = co("STATISTICS") {
+                o.statistics = CogStatistics::parse(s)?;
+            }
             if co("SPARSE_OK").is_some_and(yes) {
                 crate::warnings::warn(SPARSE_COG_WARNING.into());
             }
@@ -1176,22 +1356,30 @@ impl TiffOptions {
                 }
             }
         }
-        // The levels are checked whatever the compression, as the qualities are.
-        if let Some(v) = co("ZLEVEL") {
+        // The levels are checked whatever the compression, as the qualities are. GDAL's COG
+        // driver takes LEVEL as ZLEVEL for Deflate and as ZSTD_LEVEL for Zstandard, in their
+        // place (GDAL 3.13.3 `GDALCOGCreator::Create`); other codecs ignore it. LEVEL, read last,
+        // wins.
+        let compression = o.compression;
+        let levels = |key: &'static str, codecs: [Compression; 2]| {
+            let level = co("LEVEL").filter(|_| cog && codecs.contains(&compression));
+            co(key).map(|v| (key, v)).into_iter().chain(level.map(|v| ("LEVEL", v)))
+        };
+        for (key, v) in levels("ZLEVEL", [Compression::Deflate, Compression::LercDeflate]) {
             o.codec.deflate_level = v
                 .trim()
                 .parse::<u32>()
                 .ok()
                 .and_then(crate::deflate_compress::Level::new)
-                .ok_or_else(|| Error::InvalidArgument(format!("invalid ZLEVEL '{v}' (1 to 9)")))?;
+                .ok_or_else(|| Error::InvalidArgument(format!("invalid {key} '{v}' (1 to 9)")))?;
         }
-        if let Some(v) = co("ZSTD_LEVEL") {
+        for (key, v) in levels("ZSTD_LEVEL", [Compression::Zstd, Compression::LercZstd]) {
             o.codec.zstd_level = v
                 .trim()
                 .parse::<i32>()
                 .ok()
                 .filter(|l| (1..=22).contains(l))
-                .ok_or_else(|| Error::InvalidArgument(format!("invalid ZSTD_LEVEL '{v}' (1 to 22)")))?;
+                .ok_or_else(|| Error::InvalidArgument(format!("invalid {key} '{v}' (1 to 22)")))?;
         }
         if let Some(v) = co("MAX_Z_ERROR") {
             o.codec.max_z_error = v
@@ -1207,26 +1395,6 @@ impl TiffOptions {
                 "COMPACT" => true,
                 other => return Err(Error::InvalidArgument(format!("invalid LERC_ENCODER '{other}' (GDAL, COMPACT)"))),
             };
-        }
-        if let Some(v) = co("LEVEL") {
-            let range = match o.compression {
-                Compression::Deflate | Compression::LercDeflate => 1..=9,
-                Compression::Zstd | Compression::LercZstd => 1..=22,
-                _ => return Err(Error::InvalidArgument("LEVEL applies to DEFLATE, ZSTD, LERC_DEFLATE and LERC_ZSTD only".into())),
-            };
-            let level = v
-                .trim()
-                .parse::<u8>()
-                .ok()
-                .filter(|l| range.contains(l))
-                .ok_or_else(|| Error::InvalidArgument(format!("invalid LEVEL '{v}' ({} to {})", range.start(), range.end())))?;
-            // GDAL's COG driver names both levels `LEVEL`; `ZLEVEL` and `ZSTD_LEVEL` are GTiff's.
-            match o.compression {
-                Compression::Deflate | Compression::LercDeflate => {
-                    o.codec.deflate_level = crate::deflate_compress::Level::new(u32::from(level)).expect("1 to 9")
-                }
-                _ => o.codec.zstd_level = i32::from(level),
-            }
         }
         // The overviews of a COG are written as its full-resolution image: options asking for
         // anything else are refused rather than ignored.
@@ -1300,8 +1468,7 @@ impl TiffOptions {
         if o.compression == Compression::Jxl && co("JXL_LOSSLESS").is_some_and(|v| !yes(v)) {
             return Err(Error::Unsupported("lossy JPEG XL is not written: JXL_LOSSLESS=YES only".into()));
         }
-        o.codec.jpeg_ycbcr = o.photometric == Some(6);
-        o.alpha = co("ALPHA").is_some_and(|v| yes(v) || v.eq_ignore_ascii_case("NON-PREMULTIPLIED"));
+        o.alpha = parse_alpha(options);
         if !o.color_table.is_empty() && o.photometric.is_none() {
             o.photometric = Some(3);
         }
@@ -1317,7 +1484,20 @@ impl TiffOptions {
             crate::warnings::warn("SPARSE_OK is ignored with a lossy compression: every block is written".into());
             o.sparse = false;
         }
+        let driver_name = if cog { "COG" } else { "GTiff" };
+        for (key, _) in &options.creation_options {
+            if !is_known_creation_option(key, cog) {
+                crate::warnings::warn(format!("driver {driver_name} does not support creation option {key}"));
+            }
+        }
         Ok(Some(o))
+    }
+
+    /// The nodata value for 0-based band `band`, preferring per-band nodata when present and
+    /// falling back to the shared dataset nodata when `band` has no per-band entry (matching
+    /// `RasterDataset::band_nodata`).
+    pub(crate) fn band_nodata_for(&self, band: usize) -> Option<f64> {
+        self.band_nodata.get(band).copied().unwrap_or(self.nodata)
     }
 
     /// The nodata tag written for samples of type `t` as readers parse it, which the blocks left
@@ -1401,6 +1581,17 @@ impl Value {
             }
         }
     }
+    /// Out-of-line payload length (even-padded) in a classic TIFF directory, without allocating.
+    pub(crate) fn classic_out_of_line_len(&self) -> u64 {
+        let len: u64 = match self {
+            Value::Shorts(v) => (v.len() as u64).saturating_mul(2),
+            Value::Longs(v) => (v.len() as u64).saturating_mul(4),
+            Value::Offsets(v) => (v.len() as u64).saturating_mul(4),
+            Value::Doubles(v) => (v.len() as u64).saturating_mul(8),
+            Value::Ascii(s) => (s.len() as u64).saturating_add(1),
+        };
+        if len > 4 { len.saturating_add(1) & !1 } else { 0 }
+    }
 }
 
 /// One image (full resolution or overview) ready to be written: its tags without the chunk
@@ -1466,6 +1657,168 @@ impl Prepared {
     }
 }
 
+/// Inputs to [`gdal_metadata_xml`], retained so [`prepare`] and [`CogWriter::finish`] can merge
+/// computed band metadata items (such as `STATISTICS_*` or area-matched overview reports) into tag
+/// `42112` without recomputing the other GeoTIFF tags.
+#[derive(Clone)]
+struct GdalMetadataSpec {
+    dataset_items: Vec<(String, String)>,
+    bands: Vec<crate::BandMetadata>,
+    domains: Vec<MetadataDomain>,
+    image_structure: Vec<(String, String)>,
+}
+
+impl GdalMetadataSpec {
+    fn xml(&self) -> Option<String> {
+        gdal_metadata_xml(&self.dataset_items, &self.bands, &self.domains, (false, false), &self.image_structure)
+    }
+
+    fn apply_statistics(&mut self, band_stats: &[Vec<(String, String)>]) {
+        if band_stats.is_empty() {
+            return;
+        }
+        self.bands.resize(band_stats.len().max(self.bands.len()), crate::BandMetadata::default());
+        for (band, items) in self.bands.iter_mut().zip(band_stats) {
+            band.items.retain(|(k, _)| !k.starts_with("STATISTICS_"));
+            band.items.extend(items.iter().cloned());
+        }
+    }
+}
+
+/// Replaces or inserts the `GDAL_METADATA` tag (`42112`) in `geo`.
+fn set_gdal_metadata_tag(geo: &mut Vec<(u16, Value)>, xml: Option<String>) {
+    geo.retain(|(tag, _)| *tag != 42112);
+    if let Some(xml) = xml {
+        geo.push((42112, Value::Ascii(xml)));
+    }
+}
+
+/// Formats `v` as C `printf("%.*g", sig, v)`, matching GDAL 3.12.1
+/// (`GDALRasterBand::ComputeStatistics` / `SetStatistics`: `%.14g` for minimum, maximum, mean and
+/// standard deviation, and `%.4g` for valid percent).
+fn format_gdal_g(v: f64, sig: usize) -> String {
+    if v.is_nan() {
+        return if v.is_sign_negative() { "-nan".into() } else { "nan".into() };
+    }
+    if v.is_infinite() {
+        return if v.is_sign_negative() { "-inf".into() } else { "inf".into() };
+    }
+    let sig = sig.max(1);
+    let sci = format!("{v:.*e}", sig - 1);
+    let (mantissa, exp_str) = sci.split_once('e').expect("scientific notation has 'e'");
+    let exp: i32 = exp_str.parse().expect("valid exponent");
+    let (sign, digits_with_dot) = match mantissa.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", mantissa),
+    };
+    if exp < -4 || exp >= sig as i32 {
+        let trimmed = match digits_with_dot.split_once('.') {
+            Some((int, frac)) => {
+                let frac = frac.trim_end_matches('0');
+                if frac.is_empty() { int.to_string() } else { format!("{int}.{frac}") }
+            }
+            None => digits_with_dot.to_string(),
+        };
+        let exp_sign = if exp < 0 { '-' } else { '+' };
+        format!("{sign}{trimmed}e{exp_sign}{:02}", exp.unsigned_abs())
+    } else {
+        let digits: String = digits_with_dot.chars().filter(|&c| c != '.').collect();
+        let fixed = if exp < 0 {
+            let zeros = (-exp - 1) as usize;
+            let frac = format!("{}{digits}", "0".repeat(zeros));
+            let frac = frac.trim_end_matches('0');
+            if frac.is_empty() { "0".to_string() } else { format!("0.{frac}") }
+        } else {
+            let split = (exp + 1) as usize;
+            let (int, frac) = digits.split_at(split);
+            let frac = frac.trim_end_matches('0');
+            if frac.is_empty() { int.to_string() } else { format!("{int}.{frac}") }
+        };
+        format!("{sign}{fixed}")
+    }
+}
+
+/// Formats a band's computed statistics as GDAL 3.12.1 writes them to `GDAL_METADATA`:
+/// `STATISTICS_MAXIMUM`, `STATISTICS_MEAN`, `STATISTICS_MINIMUM`, `STATISTICS_STDDEV` (`%.14g`)
+/// and `STATISTICS_VALID_PERCENT` (`%.4g`), or only `STATISTICS_VALID_PERCENT=0` when every pixel
+/// is invalid.
+fn format_band_statistics(stats: Option<crate::info::Statistics>, total: u64) -> Vec<(String, String)> {
+    match stats {
+        Some(s) if total > 0 => {
+            let valid_percent = (s.valid_count as f64 / total as f64) * 100.0;
+            vec![
+                ("STATISTICS_MAXIMUM".into(), format_gdal_g(s.max, 14)),
+                ("STATISTICS_MEAN".into(), format_gdal_g(s.mean, 14)),
+                ("STATISTICS_MINIMUM".into(), format_gdal_g(s.min, 14)),
+                ("STATISTICS_STDDEV".into(), format_gdal_g(s.std_dev, 14)),
+                ("STATISTICS_VALID_PERCENT".into(), format_gdal_g(valid_percent, 4)),
+            ]
+        }
+        _ => vec![("STATISTICS_VALID_PERCENT".into(), "0".into())],
+    }
+}
+
+/// Feeds one band's pixels from a band-major slab into `acc`, skipping masked pixels (`mask == 0`)
+/// and alpha-transparent pixels (`alpha == 0`).
+fn accumulate_band(
+    acc: &mut crate::info::StatsAcc,
+    data: &RasterData,
+    band: usize,
+    plane: usize,
+    mask: Option<&[u8]>,
+    alpha: Option<usize>,
+) {
+    let start = band * plane;
+    let end = start + plane;
+    let alpha_start = alpha.map(|a| a * plane);
+    macro_rules! feed {
+        ($slice:expr) => {{
+            let vals = &$slice[start..end];
+            let alpha_vals = alpha_start.map(|s| &$slice[s..s + plane]);
+            match (mask, alpha_vals) {
+                (None, None) => {
+                    for &v in vals {
+                        acc.push(v as f64);
+                    }
+                }
+                (Some(m), None) => {
+                    for (&v, &mv) in vals.iter().zip(m) {
+                        if mv != 0 {
+                            acc.push(v as f64);
+                        }
+                    }
+                }
+                (None, Some(a)) => {
+                    for (&v, &av) in vals.iter().zip(a) {
+                        if av as f64 != 0.0 {
+                            acc.push(v as f64);
+                        }
+                    }
+                }
+                (Some(m), Some(a)) => {
+                    for ((&v, &mv), &av) in vals.iter().zip(m).zip(a) {
+                        if mv != 0 && av as f64 != 0.0 {
+                            acc.push(v as f64);
+                        }
+                    }
+                }
+            }
+        }};
+    }
+    match data {
+        RasterData::U8(v) => feed!(v),
+        RasterData::I8(v) => feed!(v),
+        RasterData::U16(v) => feed!(v),
+        RasterData::I16(v) => feed!(v),
+        RasterData::U32(v) => feed!(v),
+        RasterData::I32(v) => feed!(v),
+        RasterData::U64(v) => feed!(v),
+        RasterData::I64(v) => feed!(v),
+        RasterData::F32(v) => feed!(v),
+        RasterData::F64(v) => feed!(v),
+    }
+}
+
 /// Splits a raster (and its overviews) into compressed chunks with their tags.
 /// What every image of a file shares: the tiling, the layout of the samples, and the tags of the
 /// full-resolution image (georeferencing, metadata, color map).
@@ -1474,6 +1827,7 @@ struct Plan {
     layout: Layout,
     geo: Vec<(u16, Value)>,
     color_map: Option<Value>,
+    meta: GdalMetadataSpec,
 }
 
 /// Checks the options against the raster (only its header is read) and plans the file.
@@ -1550,25 +1904,24 @@ fn plan_with(raster: &Raster, opts: &TiffOptions, report: Option<&OverviewReport
     let samples = raster.bands / parts;
     let jpeg = opts.compression == Compression::Jpeg;
     // One band is laid out the same, band- or pixel-interleaved.
+    // As libjpeg, which takes 4 components at most in a scan.
     if jpeg
-        && (raster.data_type != DataType::U8 || !matches!(samples, 1 | 3) || (opts.planar && samples > 1) || !opts.color_table.is_empty())
+        && (raster.data_type != DataType::U8 || !(1..=4).contains(&samples) || (opts.planar && samples > 1) || !opts.color_table.is_empty())
     {
-        return Err(Error::Unsupported("JPEG is written for 1 or 3 Byte bands, pixel-interleaved".into()));
+        return Err(Error::Unsupported("JPEG is written for 1 to 4 Byte bands, pixel-interleaved".into()));
     }
     if opts.compression == Compression::WebP
         && (raster.data_type != DataType::U8 || !matches!(samples, 3 | 4) || opts.planar || !opts.color_table.is_empty())
     {
         return Err(Error::Unsupported("WebP requires three or four pixel-interleaved Byte bands".into()));
     }
-    // Two or four interleaved bands would be gray and alpha or RGBA in JPEG XL, which GDAL reads
-    // as extra channels.
-    if opts.compression == Compression::Jxl && !opts.planar && !matches!(samples, 1 | 3) {
-        return Err(Error::Unsupported("JPEG XL is written for 1 or 3 interleaved bands (others with INTERLEAVE=BAND)".into()));
-    }
     let photometric = match opts.photometric {
         Some(6) if jpeg && samples == 3 => 6,
         Some(6) => return Err(Error::Unsupported("PHOTOMETRIC=YCBCR needs JPEG compression of 3 bands".into())),
         Some(p) => p,
+        // GDAL 3.13.3's COG driver writes three JPEG bands as YCbCr (`GDALCOGCreator::Create`);
+        // `dataset::color_options` keeps PHOTOMETRIC=RGB off such a copy to match.
+        None if opts.cog && jpeg && samples == 3 => 6,
         None if (samples == 3 || (samples == 4 && opts.compression == Compression::WebP)) && raster.data_type == DataType::U8 => 2,
         None => 1,
     };
@@ -1577,8 +1930,11 @@ fn plan_with(raster: &Raster, opts: &TiffOptions, report: Option<&OverviewReport
         return Err(Error::InvalidArgument(format!("PHOTOMETRIC=RGB needs 3 bands or more, not {samples}")));
     }
     if photometric == 3 {
-        if samples != 1 || !matches!(raster.data_type, DataType::U8 | DataType::U16) {
-            return Err(Error::InvalidArgument("a color table needs a single Byte or UInt16 band".into()));
+        let palette_with_alpha = samples == 2 && opts.alpha;
+        if !(samples == 1 || palette_with_alpha) || !matches!(raster.data_type, DataType::U8 | DataType::U16) {
+            return Err(Error::InvalidArgument(
+                "a color table needs a single Byte or UInt16 band, or a palette band with an alpha band".into(),
+            ));
         }
         if opts.color_table.is_empty() {
             return Err(Error::InvalidArgument("PHOTOMETRIC=PALETTE needs a color table".into()));
@@ -1604,6 +1960,27 @@ fn plan_with(raster: &Raster, opts: &TiffOptions, report: Option<&OverviewReport
     // The colour interpretations GDAL reads from the photometric and extra samples written
     // (`GTiffRasterBand`): GDAL_METADATA holds only the bands' others (see [`geo_tags`]).
     let implied: Vec<&str> = (0..samples).map(|i| implied_color_interp(photometric, &extra, base_samples, i)).collect();
+    // GDAL 3.13.3's `GTiffDataset::CreateCopy` ignores the first three bands' colour
+    // interpretations under PHOTOMETRIC=RGB given, and their Undefined ones in YCbCr: those read
+    // as red, green and blue. Others, such as Gray or Blue first, are kept in YCbCr. A gray first
+    // band given as Undefined (a source without colour interpretations, as a Zarr array) reads as
+    // Gray: GDAL 3.13.3's `SetColorInterpretation` takes Undefined for the photometric's own, but
+    // only while no other band needs a GDAL_METADATA entry of its own (one besides Undefined,
+    // Alpha or Gray, such as Green or NIR): `Undefined, Green, Blue` keeps its Undefined. Not on
+    // four Byte bands without PHOTOMETRIC, which GDAL writes as RGB samples whatever their
+    // interpretations: its Undefined ones are kept. Three are written as RGB here (their first
+    // band is Red, not Gray), so the rule does not reach them either.
+    let gdal_rgb_default = opts.photometric.is_none() && samples == 4 && raster.data_type == DataType::U8;
+    let others_listed = opts
+        .band_metadata
+        .iter()
+        .skip(1)
+        .any(|b| b.color_interp.as_deref().is_some_and(|c| !["Undefined", "Alpha", "Gray"].iter().any(|n| n.eq_ignore_ascii_case(c))));
+    let ignored = |i: usize, c: &str| {
+        implied.get(i).is_some_and(|m| m.eq_ignore_ascii_case(c))
+            || (i == 0 && c.eq_ignore_ascii_case("Undefined") && implied.first() == Some(&"Gray") && !gdal_rgb_default && !others_listed)
+            || (i < 3 && (opts.photometric == Some(2) || (photometric == 6 && c.eq_ignore_ascii_case("Undefined"))))
+    };
     let layout = Layout {
         tile,
         rows_per_strip: opts.rows_per_strip,
@@ -1616,13 +1993,17 @@ fn plan_with(raster: &Raster, opts: &TiffOptions, report: Option<&OverviewReport
     };
     // GDAL's COG driver records the resampling of the overviews it makes (`@OVERVIEW_RESAMPLING`,
     // an IMAGE_STRUCTURE item): the option as given, else `GetResampling`'s; for overviews it
-    // copies, the source's `RESAMPLING` item; none for overviews supplied as they are.
+    // copies (in rows, or supplied with the source's), the source's `RESAMPLING` item; none for
+    // overviews supplied as they are.
     let image_structure: Vec<(String, String)> = match (tile, &opts.source_overviews) {
-        _ if !opts.supplied_overviews.is_empty() => Vec::new(),
+        _ if !opts.supplied_overviews.is_empty() && opts.copied_resampling.is_none() => Vec::new(),
+        _ if !opts.copied_levels.is_empty() || opts.copied_resampling.is_some() => {
+            opts.copied_resampling.iter().map(|r| ("OVERVIEW_RESAMPLING".to_string(), r.clone())).collect()
+        }
         (Some(_), Some(path)) if opts.cog => crate::LazyRaster::open_tiff(path)
             .ok()
             .flatten()
-            .and_then(|mut s| s.overview_resampling())
+            .and_then(|mut s| s.copied_overview_resampling())
             .map(|r| vec![("OVERVIEW_RESAMPLING".to_string(), r)])
             .unwrap_or_default(),
         (Some((t, _)), None)
@@ -1681,7 +2062,7 @@ fn plan_with(raster: &Raster, opts: &TiffOptions, report: Option<&OverviewReport
             effective.domains.push(MetadataDomain { name: domain.to_string(), band: 0, items: vec![(key.to_string(), value)] });
         }
     }
-    let mut geo = geo_tags(raster, &effective, &image_structure, &implied)?;
+    let (mut geo, meta) = geo_tags(raster, &effective, &image_structure, ignored)?;
     if !opts.georeferenced || !opts.gcps.is_empty() || opts.geo_transform.is_some_and(|gt| !crate::is_north_up(&gt)) {
         geo.retain(|(tag, _)| !matches!(tag, 33550 | 33922));
     }
@@ -1732,7 +2113,7 @@ fn plan_with(raster: &Raster, opts: &TiffOptions, report: Option<&OverviewReport
         geo.push((50844, Value::Doubles(opts.rpc.clone())));
     }
     let color_map = (photometric == 3).then(|| color_map_tag(&opts.color_table, opts.nbits.unwrap_or(native_bits)));
-    Ok(Plan { tile, layout, geo, color_map })
+    Ok(Plan { tile, layout, geo, color_map, meta })
 }
 
 /// The georeferencing, nodata and metadata tags [`write`] gives the full-resolution image of
@@ -1747,11 +2128,27 @@ fn prepare(raster: &Raster, opts: &TiffOptions) -> Result<Prepared> {
     {
         return Err(Error::Unsupported("SOURCE min/max overview masks are not supported; use GDAL_3_13 with a supported filter".into()));
     }
-    let Plan { tile, layout, mut geo, color_map } = plan(raster, opts)?;
+    let Plan { tile, layout, mut geo, color_map, mut meta } = plan(raster, opts)?;
     if let Some(m) = &opts.mask
         && m.len() != raster.cols * raster.rows
     {
         return Err(Error::InvalidArgument(format!("the mask has {} values for {} pixels", m.len(), raster.cols * raster.rows)));
+    }
+    if opts.cog && opts.statistics == CogStatistics::Yes {
+        let samples = raster.bands / layout.parts;
+        let (alpha_band, alpha_masks) = alpha_weights(opts, raster.bands, raster.data_type);
+        let plane = raster.cols * raster.rows;
+        let band_stats: Vec<Vec<(String, String)>> = (0..samples)
+            .map(|b| {
+                let src_band = b * layout.parts;
+                let mut acc = crate::info::StatsAcc::new(opts.band_nodata_for(src_band));
+                let alpha = (alpha_masks && alpha_band != Some(src_band)).then_some(alpha_band).flatten();
+                accumulate_band(&mut acc, &raster.data, src_band, plane, opts.mask.as_deref(), alpha);
+                format_band_statistics(acc.finish(), plane as u64)
+            })
+            .collect();
+        meta.apply_statistics(&band_stats);
+        set_gdal_metadata_tag(&mut geo, meta.xml());
     }
 
     // The full-resolution image, then overviews: those supplied, or a COG's until one fits in a
@@ -1767,6 +2164,15 @@ fn prepare(raster: &Raster, opts: &TiffOptions) -> Result<Prepared> {
     let mut raw_masks: Vec<Vec<u8>> = Vec::new();
     // What the area-matched overviews keep, returned to the caller (CLB fork).
     let mut report = None;
+    // The tags of the full-resolution image re-planned with the CLB fork's report of the levels
+    // (in its own domain and, under the names of `report_metadata`, in the default one), keeping
+    // the bands' items computed so far (statistics, upstream's per-band reports).
+    let with_report = |m: &OverviewReport, meta: &GdalMetadataSpec| -> Result<(Vec<(u16, Value)>, GdalMetadataSpec)> {
+        let Plan { mut geo, meta: mut replanned, .. } = plan_with(raster, opts, Some(m))?;
+        replanned.bands = meta.bands.clone();
+        set_gdal_metadata_tag(&mut geo, replanned.xml());
+        Ok((geo, replanned))
+    };
     // The CLB fork's SOURCE area-matched overviews: ras2cng's own levels, ceil-sized.
     if let Some(categorical) = opts.area_matched.filter(|_| opts.supplied_overviews.is_empty()) {
         let count = match (opts.cog, tile) {
@@ -1789,7 +2195,7 @@ fn prepare(raster: &Raster, opts: &TiffOptions) -> Result<Prepared> {
         levels.extend(computed);
         if let Some(m) = measured {
             // The tags of the full-resolution image carry what the levels measured.
-            geo = plan_with(raster, opts, Some(&m))?.geo;
+            (geo, meta) = with_report(&m, &meta)?;
             report = Some(m);
         }
     }
@@ -1889,16 +2295,10 @@ fn prepare(raster: &Raster, opts: &TiffOptions) -> Result<Prepared> {
         copy_source_overviews(path, raster, opts, &mut levels, &mut masks)?;
     }
     if !reports.is_empty() {
-        // The full-resolution tags again, with each band's report in its metadata (replacing
-        // the items of an earlier report the source carried).
-        let mut with_reports = opts.clone();
-        if with_reports.drop_default_items.1 {
-            // Filter inherited items before adding reports produced by this write.
-            with_reports.band_metadata.iter_mut().for_each(|b| b.items.clear());
-            with_reports.drop_default_items.1 = false;
-        }
-        with_reports.band_metadata.resize(raster.bands.max(with_reports.band_metadata.len()), crate::BandMetadata::default());
-        for (b, report) in with_reports.band_metadata.iter_mut().zip(&reports) {
+        // Update GDAL_METADATA with each band's area-matched report (replacing an earlier report
+        // the source carried), preserving any computed statistics already added above.
+        meta.bands.resize(raster.bands.max(meta.bands.len()), crate::BandMetadata::default());
+        for (b, report) in meta.bands.iter_mut().zip(&reports) {
             let items = report.items();
             b.items.retain(|(k, _)| !items.iter().any(|(name, _)| k == name));
             b.items.extend(items);
@@ -1906,7 +2306,10 @@ fn prepare(raster: &Raster, opts: &TiffOptions) -> Result<Prepared> {
         // The CLB fork's report of the levels, returned and, under the names of
         // `report_metadata`, stored in the default domain too.
         let measured = report_of.map(|(method, factors)| OverviewReport::from_bands(raster, opts.nodata, method, factors, &reports));
-        geo = plan_with(raster, &with_reports, measured.as_ref())?.geo;
+        match &measured {
+            Some(m) => (geo, _) = with_report(m, &meta)?,
+            None => set_gdal_metadata_tag(&mut geo, meta.xml()),
+        }
         report = measured;
     }
     if let Some(method) = method {
@@ -2332,11 +2735,13 @@ fn copy_source_overviews(path: &str, raster: &Raster, opts: &TiffOptions, levels
         return Err(Error::InvalidArgument(format!("{path}: not the raster written")));
     }
     let first = opts.source_overview_level.map_or(0, |i| i + 1);
+    // OVERVIEW_COUNT keeps the first levels of the source's, as GDAL's COG driver does.
+    let last = opts.overview_count.map_or(sizes.len(), |n| first.saturating_add(n).min(sizes.len()));
     let has_base_mask = opts.source_overview_level.map_or_else(|| src.has_mask(), |i| src.level_has_own_mask(i));
     let tile = opts.tile_size.unwrap_or(512) as usize;
     // GDAL 3.13.3 generates a missing mask pyramid only beyond the output tile.
     // Smaller sources retain all-valid missing masks even when image overviews exist.
-    let has_overview_mask = (first..sizes.len()).any(|i| src.level_has_own_mask(i));
+    let has_overview_mask = (first..last).any(|i| src.level_has_own_mask(i));
     let destination_only_mask = opts.mask.is_some() && !has_base_mask;
     let preserve_level_masks = !destination_only_mask && (has_overview_mask || (has_base_mask && width <= tile && height <= tile));
     if masks.is_empty() && has_overview_mask {
@@ -2345,7 +2750,7 @@ fn copy_source_overviews(path: &str, raster: &Raster, opts: &TiffOptions, levels
         masks.push(Vec::new());
     }
     let block = gdal_overview::ovr_block(opts.source_block);
-    for (i, (w, h)) in sizes.into_iter().enumerate().skip(first) {
+    for (i, (w, h)) in sizes.into_iter().enumerate().take(last).skip(first) {
         let level = src.read_window(crate::Window::full(w, h), &crate::WindowOptions { bands: Vec::new(), overview: Some(i) })?;
         if let Some(bits) = opts.nbits {
             let max = (1u64 << bits) - 1;
@@ -2381,7 +2786,9 @@ fn copy_source_overviews(path: &str, raster: &Raster, opts: &TiffOptions, levels
 /// source's overviews at whatever sizes they have, so `gdaladdo`'s `ceil(n / factor)` sizes and
 /// the COG driver's halved, floored ones both qualify. A COG's per-dataset mask gets overviews
 /// generated from its full-resolution values, as GDAL 3.13.3 generates those of a mask given
-/// only to the destination; a GeoTIFF with supplied overviews and a mask is refused.
+/// only to the destination; a GeoTIFF with supplied overviews and a mask is refused. A source's
+/// overviews copied whole ([`TiffOptions::copied_overview_data`]) are written as the levels copied
+/// in rows are: at whatever sizes the source accepts, and clipped to an explicit `NBITS`.
 fn supplied_overviews<'a>(raster: &Raster, opts: &'a TiffOptions, levels: &mut Vec<Level<'a>>, masks: &mut Vec<Vec<u8>>) -> Result<()> {
     if !masks.is_empty() && !opts.cog {
         return Err(Error::Unsupported("a GeoTIFF mask with supplied overviews is not written: write a COG, or an alpha band".into()));
@@ -2395,7 +2802,8 @@ fn supplied_overviews<'a>(raster: &Raster, opts: &'a TiffOptions, levels: &mut V
                 ov.bands, ov.data_type, raster.bands, raster.data_type
             )));
         }
-        if ov.cols == 0 || ov.rows == 0 || ov.cols > cols || ov.rows > rows || (ov.cols, ov.rows) == (cols, rows) {
+        let smaller = ov.cols <= cols && ov.rows <= rows && (ov.cols, ov.rows) != (cols, rows);
+        if ov.cols == 0 || ov.rows == 0 || !(smaller || opts.copied_overview_data) {
             return Err(Error::InvalidArgument(format!(
                 "overview {i} is {} x {} pixels: each overview is smaller than the level before it ({cols} x {rows})",
                 ov.cols, ov.rows
@@ -2404,7 +2812,7 @@ fn supplied_overviews<'a>(raster: &Raster, opts: &'a TiffOptions, levels: &mut V
         if ov.data.len() != ov.cols * ov.rows * ov.bands {
             return Err(Error::InvalidArgument(format!("overview {i} has {} values for {} x {} pixels", ov.data.len(), ov.cols, ov.rows)));
         }
-        if let Some(bits) = opts.nbits {
+        if let Some(bits) = opts.nbits.filter(|_| !opts.copied_overview_data) {
             let max = (1u64 << bits) - 1;
             let fits = match &ov.data {
                 RasterData::U8(v) => v.iter().all(|&v| u64::from(v) <= max),
@@ -2469,11 +2877,15 @@ fn mask_levels(
 /// overviews weight by itself (`IsMaskBand`), and whether it is the other bands' mask band too
 /// (two or four bands, Byte or UInt16: `GDALRasterBand::GetMaskBand`).
 fn alpha_weights(opts: &TiffOptions, bands: usize, t: DataType) -> (Option<usize>, bool) {
-    let last_is_alpha = opts
-        .band_metadata
-        .get(bands.wrapping_sub(1))
-        .and_then(|b| b.color_interp.as_deref())
-        .is_some_and(|c| c.eq_ignore_ascii_case("alpha"));
+    // PHOTOMETRIC=RGB given makes the first three bands red, green and blue whatever their source
+    // interpretations (see `plan`), so a third band read as Alpha in the source is blue here.
+    let rgb_band = bands <= 3 && opts.photometric == Some(2);
+    let last_is_alpha = !rgb_band
+        && opts
+            .band_metadata
+            .get(bands.wrapping_sub(1))
+            .and_then(|b| b.color_interp.as_deref())
+            .is_some_and(|c| c.eq_ignore_ascii_case("alpha"));
     let alpha = (opts.alpha || last_is_alpha).then(|| bands - 1);
     (alpha, alpha.is_some() && matches!(bands, 2 | 4) && matches!(t, DataType::U8 | DataType::U16))
 }
@@ -2527,7 +2939,7 @@ pub(crate) fn mask_image(mask: &[u8], cols: usize, rows: usize, block: (usize, u
 }
 
 /// The `ColorMap` tag of a color table: every red value, then green, then blue, as 16 bits.
-fn color_map_tag(table: &[[u8; 4]], bits: u16) -> Value {
+pub(crate) fn color_map_tag(table: &[[u8; 4]], bits: u16) -> Value {
     let n = 1usize << bits;
     let mut v = vec![0u16; 3 * n];
     for (i, e) in table.iter().take(n).enumerate() {
@@ -2608,6 +3020,8 @@ impl<'a> Level<'a> {
         cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Image> {
         check_cancelled(cancel)?;
+        check_jxl_alpha(compression, layout)?;
+        let codec = &effective_codec(layout, codec);
         let parts = layout.parts;
         let size = t.size_bytes();
         // The TIFF samples per pixel.
@@ -2627,6 +3041,8 @@ impl<'a> Level<'a> {
         let per_plane = across * down;
         let encoder = ChunkEncoder::new(t, compression, codec, layout, (chunk_w, chunk_h), empty);
         let chunks = crate::par::map_range_init_coarse(planes * per_plane, ChunkScratch::default, |scratch, i| {
+            #[cfg(test)]
+            let _live = LiveCompression::enter();
             check_cancelled(cancel)?;
             let (plane, j) = (i / per_plane, i % per_plane);
             let (x0, y0) = ((j % across) * chunk_w, (j / across) * chunk_h);
@@ -2635,64 +3051,9 @@ impl<'a> Level<'a> {
 
         let chunks = chunks.into_iter().collect::<Result<Vec<_>>>()?;
         let clipped_bits = encoder.clipped_bits();
-        let tags = structural_tags(self.cols, self.rows, self.bands, t, compression, layout, (chunk_w, chunk_h));
+        let tags = structural_tags(self.cols, self.rows, self.bands, t, compression, layout, chunk_w, chunk_h);
         Ok(Image { tags, chunks, tiled, clipped_bits })
     }
-}
-
-/// The tags of an image's structure (its size, samples, compression, predictor and chunk size),
-/// without the chunk offsets and byte counts: an image of `cols` x `rows` pixels of `bands`
-/// bands of type `t`, cut into chunks of `chunk` (width, height) pixels, tiles when `layout` has
-/// tiles and strips of `chunk.1` rows otherwise.
-fn structural_tags(
-    cols: usize,
-    rows: usize,
-    bands: usize,
-    t: DataType,
-    compression: Compression,
-    layout: &Layout,
-    (chunk_w, chunk_h): (usize, usize),
-) -> Vec<(u16, Value)> {
-    let parts = layout.parts;
-    let spp = bands / parts;
-    let (bits, format) = sample_format(t);
-    let bits = layout.nbits.unwrap_or(bits);
-    // Complex samples: twice the bits, `SampleFormat` 5 (integers) or 6 (floats).
-    let (bits, format) = if parts == 2 { (bits * 2, format + 3) } else { (bits, format) };
-    let mut tags = vec![
-        (256, Value::Longs(vec![cols as u32])),
-        (257, Value::Longs(vec![rows as u32])),
-        (258, Value::Shorts(vec![bits; spp])),
-        (259, Value::Shorts(vec![compression.code()])),
-        (262, Value::Shorts(vec![layout.photometric])),
-        (277, Value::Shorts(vec![spp as u16])),
-        (284, Value::Shorts(vec![if layout.planar { 2 } else { 1 }])),
-        (339, Value::Shorts(vec![format; spp])),
-    ];
-    if !layout.extra.is_empty() {
-        tags.push((338, Value::Shorts(layout.extra.clone())));
-    }
-    if layout.predictor > 1 {
-        tags.push((317, Value::Shorts(vec![layout.predictor])));
-    }
-    if layout.photometric == 6 {
-        // YCbCrSubSampling: the JPEG streams' 4:2:0.
-        tags.push((530, Value::Shorts(vec![2, 2])));
-    }
-    // LercParameters: LERC 2.4, and the compression over its blobs (none, Deflate, Zstandard).
-    match compression {
-        Compression::Lerc => tags.push((50674, Value::Longs(vec![4, 0]))),
-        Compression::LercDeflate => tags.push((50674, Value::Longs(vec![4, 1]))),
-        Compression::LercZstd => tags.push((50674, Value::Longs(vec![4, 2]))),
-        _ => {}
-    }
-    if layout.tile.is_some() {
-        tags.push((322, Value::Longs(vec![chunk_w as u32])));
-        tags.push((323, Value::Longs(vec![chunk_h as u32])));
-    } else {
-        tags.push((278, Value::Longs(vec![chunk_h as u32])));
-    }
-    tags
 }
 
 /// Band-major samples of a region of an image, where they are: band `b`'s row `y` starts at
@@ -2743,7 +3104,8 @@ struct ChunkScratch {
 struct ChunkEncoder<'a> {
     t: DataType,
     compression: Compression,
-    codec: &'a CodecParams,
+    /// The codec parameters as the layout sets them ([`effective_codec`]).
+    codec: CodecParams,
     layout: &'a Layout,
     chunk_w: usize,
     chunk_h: usize,
@@ -2770,7 +3132,7 @@ impl<'a> ChunkEncoder<'a> {
         Self {
             t,
             compression,
-            codec,
+            codec: effective_codec(layout, codec),
             layout,
             chunk_w,
             chunk_h,
@@ -2814,58 +3176,125 @@ impl<'a> ChunkEncoder<'a> {
             if did_clip && bits > 1 {
                 self.clipped.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            return self.compression.compress_reusing(packed, &info, self.codec, &mut scratch.lzw);
+            return self.compression.compress_reusing(packed, &info, &self.codec, &mut scratch.lzw);
         }
         apply_predictor_with_tmp(&mut scratch.raw, layout.predictor, chunk_w * chunk_spp, chunk_spp, size, &mut scratch.pred_tmp);
         if matches!(self.compression, Compression::None | Compression::Jxl | Compression::WebP) {
             let owned = std::mem::take(&mut scratch.raw);
-            self.compression.compress(owned, &info, self.codec)
+            self.compression.compress(owned, &info, &self.codec)
         } else {
-            self.compression.compress_slice(&scratch.raw, &info, self.codec, &mut scratch.lzw)
+            self.compression.compress_slice(&scratch.raw, &info, &self.codec, &mut scratch.lzw)
         }
     }
+}
+
+/// Refuses pixel-interleaved JPEG XL with an alpha extra sample past the 64-bit mask.
+fn check_jxl_alpha(compression: Compression, layout: &Layout) -> Result<()> {
+    if compression == Compression::Jxl && !layout.planar && layout.extra.iter().skip(64).any(|e| matches!(e, 1 | 2)) {
+        return Err(Error::Unsupported("JPEG XL is written with alpha among the first 64 extra samples only".into()));
+    }
+    Ok(())
+}
+
+/// Codec parameters derived from a layout's photometric and extra-samples configuration.
+fn effective_codec(layout: &Layout, codec: &CodecParams) -> CodecParams {
+    let alpha = layout.extra.iter().take(64).enumerate().filter(|(_, e)| matches!(e, 1 | 2)).fold(0, |bits, (i, _)| bits | 1 << i);
+    CodecParams { jpeg_ycbcr: layout.photometric == 6, jxl_rgb: layout.photometric == 2, jxl_alpha: alpha, ..*codec }
+}
+
+/// Structural TIFF IFD tags for an image of `cols` x `rows` pixels (`bands` component bands of `t`).
+#[allow(clippy::too_many_arguments)]
+fn structural_tags(
+    cols: usize,
+    rows: usize,
+    bands: usize,
+    t: DataType,
+    compression: Compression,
+    layout: &Layout,
+    chunk_w: usize,
+    chunk_h: usize,
+) -> Vec<(u16, Value)> {
+    let parts = layout.parts;
+    let spp = bands / parts;
+    let tiled = layout.tile.is_some();
+    let (bits, format) = sample_format(t);
+    let bits = layout.nbits.unwrap_or(bits);
+    // Complex samples: twice the bits, `SampleFormat` 5 (integers) or 6 (floats).
+    let (bits, format) = if parts == 2 { (bits * 2, format + 3) } else { (bits, format) };
+    let mut tags = vec![
+        (256, Value::Longs(vec![cols as u32])),
+        (257, Value::Longs(vec![rows as u32])),
+        (258, Value::Shorts(vec![bits; spp])),
+        (259, Value::Shorts(vec![compression.code()])),
+        (262, Value::Shorts(vec![layout.photometric])),
+        (277, Value::Shorts(vec![spp as u16])),
+        (284, Value::Shorts(vec![if layout.planar { 2 } else { 1 }])),
+        (339, Value::Shorts(vec![format; spp])),
+    ];
+    if !layout.extra.is_empty() {
+        tags.push((338, Value::Shorts(layout.extra.clone())));
+    }
+    if layout.predictor > 1 {
+        tags.push((317, Value::Shorts(vec![layout.predictor])));
+    }
+    if layout.photometric == 6 {
+        // YCbCrSubSampling: the JPEG streams' 4:2:0.
+        tags.push((530, Value::Shorts(vec![2, 2])));
+    }
+    // LercParameters: LERC 2.4, and the compression over its blobs (none, Deflate, Zstandard).
+    match compression {
+        Compression::Lerc => tags.push((50674, Value::Longs(vec![4, 0]))),
+        Compression::LercDeflate => tags.push((50674, Value::Longs(vec![4, 1]))),
+        Compression::LercZstd => tags.push((50674, Value::Longs(vec![4, 2]))),
+        _ => {}
+    }
+    if tiled {
+        tags.push((322, Value::Longs(vec![chunk_w as u32])));
+        tags.push((323, Value::Longs(vec![chunk_h as u32])));
+    } else {
+        tags.push((278, Value::Longs(vec![chunk_h as u32])));
+    }
+    tags
 }
 
 /// Applies a TIFF predictor to the little-endian rows of a chunk, as libtiff does: 2 differences
 /// each sample with the previous pixel's (as unsigned integers of the sample size, wrapping); 3
 /// splits each row's samples into byte planes, most significant first, then differences each
 /// byte with the one `stride` bytes before.
+///
+/// `size` is the sample size in bytes: 1, 2, 4 or 8, as [`DataType::size_bytes`] gives for the
+/// types that take a predictor. Other sizes panic.
 fn apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: usize, size: usize) {
     let mut tmp = Vec::new();
     apply_predictor_with_tmp(buf, predictor, row_samples, stride, size, &mut tmp);
 }
 
+/// [`apply_predictor`], with the row buffer `tmp` kept by the caller between chunks (the CLB
+/// fork's [`ChunkScratch`] reuse): its contents on entry do not matter.
 fn apply_predictor_with_tmp(buf: &mut [u8], predictor: u16, row_samples: usize, stride: usize, size: usize, tmp: &mut Vec<u8>) {
     let row_len = row_samples * size;
     if predictor < 2 || row_len == 0 {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    if super::gdal_overview::avx2_enabled() && stride > 0 {
-        // SAFETY: `avx2_enabled()` verified AVX2 CPU support via `is_x86_feature_detected!("avx2")`.
-        unsafe { apply_predictor_avx2(buf, predictor, row_samples, stride, size, tmp) };
-        return;
-    }
-    apply_predictor_scalar(buf, predictor, row_samples, stride, size, tmp);
-}
-
-fn apply_predictor_scalar(buf: &mut [u8], predictor: u16, row_samples: usize, stride: usize, size: usize, tmp: &mut Vec<u8>) {
-    let row_len = row_samples * size;
-    if predictor < 2 || row_len == 0 {
-        return;
-    }
-    if predictor == 3 && tmp.len() < row_len {
+    // Each row is first copied (predictor 2) or split into byte planes (3) into `src`, then
+    // differenced forward from it: reading and writing separate buffers lets the loops vectorize.
+    // Every byte of `src` is written for each row before it is read.
+    if tmp.len() < row_len {
         tmp.resize(row_len, 0);
     }
+    let src = &mut tmp[..row_len];
     for row in buf.chunks_exact_mut(row_len) {
         if predictor == 2 {
+            src.copy_from_slice(row);
             macro_rules! diff {
                 ($t:ty) => {{
                     const N: usize = std::mem::size_of::<$t>();
-                    for i in (stride..row_samples).rev() {
-                        let cur = <$t>::from_le_bytes(row[i * N..(i + 1) * N].try_into().unwrap_or_default());
-                        let prev = <$t>::from_le_bytes(row[(i - stride) * N..(i - stride + 1) * N].try_into().unwrap_or_default());
-                        row[i * N..(i + 1) * N].copy_from_slice(&cur.wrapping_sub(prev).to_le_bytes());
+                    let at = stride.min(row_samples) * N;
+                    let cur = src[at..].chunks_exact(N);
+                    for (d, (c, p)) in row[at..].chunks_exact_mut(N).zip(cur.zip(src.chunks_exact(N))) {
+                        let c = <$t>::from_le_bytes(c.try_into().unwrap_or_default());
+                        let p = <$t>::from_le_bytes(p.try_into().unwrap_or_default());
+                        d.copy_from_slice(&c.wrapping_sub(p).to_le_bytes());
                     }
                 }};
             }
@@ -2873,166 +3302,35 @@ fn apply_predictor_scalar(buf: &mut [u8], predictor: u16, row_samples: usize, st
                 1 => diff!(u8),
                 2 => diff!(u16),
                 4 => diff!(u32),
-                _ => diff!(u64),
+                8 => diff!(u64),
+                _ => unreachable!("a sample of {size} bytes"),
             }
         } else {
-            let tmp_row = &mut tmp[..row_len];
-            tmp_row.copy_from_slice(row);
-            for i in 0..row_samples {
-                for b in 0..size {
-                    // Little-endian bytes: byte `b` is the (size - 1 - b)th most significant.
-                    row[(size - b - 1) * row_samples + i] = tmp_row[size * i + b];
-                }
-            }
-            for i in (stride..row_len).rev() {
-                row[i] = row[i].wrapping_sub(row[i - stride]);
-            }
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn apply_predictor_avx2(buf: &mut [u8], predictor: u16, row_samples: usize, stride: usize, size: usize, tmp: &mut Vec<u8>) {
-    use std::arch::x86_64::{
-        __m256i, _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_permutevar8x32_epi32, _mm256_setr_epi8, _mm256_setr_epi32,
-        _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_sub_epi16, _mm256_sub_epi32, _mm256_sub_epi64,
-        _mm256_unpackhi_epi64, _mm256_unpacklo_epi64,
-    };
-
-    let row_len = row_samples * size;
-    if predictor < 2 || row_len == 0 {
-        return;
-    }
-    if predictor == 2 {
-        if !matches!(size, 1 | 2 | 4 | 8) {
-            apply_predictor_scalar(buf, predictor, row_samples, stride, size, tmp);
-            return;
-        }
-        let bstride = stride.saturating_mul(size);
-        for row in buf.chunks_exact_mut(row_len) {
-            let ptr = row.as_mut_ptr();
-            let mut end = row_len;
-            // Reverse 32-byte blocks: both loads happen before the store, so overlapping
-            // `[cur_off - bstride .. +32]` and `[cur_off .. +32]` (when `bstride < 32`)
-            // always read unmodified input bytes for every `stride >= 1`.
-            while end >= bstride.saturating_add(32) {
-                let cur_off = end - 32;
-                let prev_off = cur_off - bstride;
-                // SAFETY: `prev_off + 32 <= cur_off + 32 == end <= row_len`, all in bounds of `row`.
-                unsafe {
-                    let cur = _mm256_loadu_si256(ptr.add(cur_off).cast::<__m256i>());
-                    let prev = _mm256_loadu_si256(ptr.add(prev_off).cast::<__m256i>());
-                    let diff = match size {
-                        1 => _mm256_sub_epi8(cur, prev),
-                        2 => _mm256_sub_epi16(cur, prev),
-                        4 => _mm256_sub_epi32(cur, prev),
-                        _ => _mm256_sub_epi64(cur, prev),
-                    };
-                    _mm256_storeu_si256(ptr.add(cur_off).cast::<__m256i>(), diff);
-                }
-                end = cur_off;
-            }
-            let tail_samples = end / size;
-            macro_rules! diff_tail {
+            // Little-endian bytes: byte `b` goes to plane `size - 1 - b`, most significant first.
+            // Whole samples shifted and narrowed vectorize, which reading every `size`th byte does not.
+            macro_rules! planes {
                 ($t:ty) => {{
                     const N: usize = std::mem::size_of::<$t>();
-                    for i in (stride..tail_samples).rev() {
-                        let cur = <$t>::from_le_bytes(row[i * N..(i + 1) * N].try_into().unwrap_or_default());
-                        let prev = <$t>::from_le_bytes(row[(i - stride) * N..(i - stride + 1) * N].try_into().unwrap_or_default());
-                        row[i * N..(i + 1) * N].copy_from_slice(&cur.wrapping_sub(prev).to_le_bytes());
+                    for (b, plane) in src.chunks_exact_mut(row_samples).rev().enumerate() {
+                        for (d, s) in plane.iter_mut().zip(row.as_chunks::<N>().0) {
+                            *d = (<$t>::from_le_bytes(*s) >> (8 * b)) as u8;
+                        }
                     }
                 }};
             }
             match size {
-                1 => diff_tail!(u8),
-                2 => diff_tail!(u16),
-                4 => diff_tail!(u32),
-                _ => diff_tail!(u64),
+                1 => src.copy_from_slice(row),
+                2 => planes!(u16),
+                4 => planes!(u32),
+                8 => planes!(u64),
+                _ => unreachable!("a sample of {size} bytes"),
             }
-        }
-        return;
-    }
-
-    // Predictor 3: transpose `row -> tmp` (MSB-first byte planes), then forward-diff `tmp -> row`.
-    if tmp.len() < row_len {
-        tmp.resize(row_len, 0);
-    }
-    let tmp_row = &mut tmp[..row_len];
-    let shuf4 =
-        _mm256_setr_epi8(3, 7, 11, 15, 2, 6, 10, 14, 1, 5, 9, 13, 0, 4, 8, 12, 3, 7, 11, 15, 2, 6, 10, 14, 1, 5, 9, 13, 0, 4, 8, 12);
-    let perm4 = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-
-    for row in buf.chunks_exact_mut(row_len) {
-        if size == 4 {
-            let rptr = row.as_ptr();
-            let tptr = tmp_row.as_mut_ptr();
-            let mut i = 0usize;
-            while i + 32 <= row_samples {
-                // SAFETY: `4 * (i + 32) <= 4 * row_samples == row_len`, and each plane
-                // `[p * row_samples + i .. +32]` is within `tmp_row[..row_len]`.
-                unsafe {
-                    let v0 = _mm256_loadu_si256(rptr.add(i * 4).cast::<__m256i>());
-                    let v1 = _mm256_loadu_si256(rptr.add(i * 4 + 32).cast::<__m256i>());
-                    let v2 = _mm256_loadu_si256(rptr.add(i * 4 + 64).cast::<__m256i>());
-                    let v3 = _mm256_loadu_si256(rptr.add(i * 4 + 96).cast::<__m256i>());
-
-                    let q0 = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v0, shuf4), perm4);
-                    let q1 = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v1, shuf4), perm4);
-                    let q2 = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v2, shuf4), perm4);
-                    let q3 = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v3, shuf4), perm4);
-
-                    let t0 = _mm256_unpacklo_epi64(q0, q1);
-                    let t1 = _mm256_unpackhi_epi64(q0, q1);
-                    let t2 = _mm256_unpacklo_epi64(q2, q3);
-                    let t3 = _mm256_unpackhi_epi64(q2, q3);
-
-                    let p0 = _mm256_permute2x128_si256::<0x20>(t0, t2);
-                    let p1 = _mm256_permute2x128_si256::<0x20>(t1, t3);
-                    let p2 = _mm256_permute2x128_si256::<0x31>(t0, t2);
-                    let p3 = _mm256_permute2x128_si256::<0x31>(t1, t3);
-
-                    _mm256_storeu_si256(tptr.add(i).cast::<__m256i>(), p0);
-                    _mm256_storeu_si256(tptr.add(row_samples + i).cast::<__m256i>(), p1);
-                    _mm256_storeu_si256(tptr.add(2 * row_samples + i).cast::<__m256i>(), p2);
-                    _mm256_storeu_si256(tptr.add(3 * row_samples + i).cast::<__m256i>(), p3);
-                }
-                i += 32;
+            // `src[at + k]` is paired with `src[k]`: `at` is `stride` whenever the loop runs.
+            let at = stride.min(row_len);
+            row[..at].copy_from_slice(&src[..at]);
+            for (d, (c, p)) in row[at..].iter_mut().zip(src[at..].iter().zip(src.iter())) {
+                *d = c.wrapping_sub(*p);
             }
-            while i < row_samples {
-                tmp_row[i] = row[4 * i + 3];
-                tmp_row[row_samples + i] = row[4 * i + 2];
-                tmp_row[2 * row_samples + i] = row[4 * i + 1];
-                tmp_row[3 * row_samples + i] = row[4 * i];
-                i += 1;
-            }
-        } else {
-            for i in 0..row_samples {
-                for b in 0..size {
-                    tmp_row[(size - b - 1) * row_samples + i] = row[size * i + b];
-                }
-            }
-        }
-
-        // Forward byte-differencing from disjoint `tmp_row` into `row` is mathematically
-        // identical to reverse in-place differencing and avoids an extra full-row copy.
-        let head = stride.min(row_len);
-        row[..head].copy_from_slice(&tmp_row[..head]);
-        let mut off = head;
-        let tptr = tmp_row.as_ptr();
-        let rptr = row.as_mut_ptr();
-        while off + 32 <= row_len {
-            // SAFETY: `off >= stride`, `off + 32 <= row_len`, and `tmp_row` / `row` are disjoint.
-            unsafe {
-                let cur = _mm256_loadu_si256(tptr.add(off).cast::<__m256i>());
-                let prev = _mm256_loadu_si256(tptr.add(off - stride).cast::<__m256i>());
-                _mm256_storeu_si256(rptr.add(off).cast::<__m256i>(), _mm256_sub_epi8(cur, prev));
-            }
-            off += 32;
-        }
-        while off < row_len {
-            row[off] = tmp_row[off].wrapping_sub(tmp_row[off - stride]);
-            off += 1;
         }
     }
 }
@@ -3154,6 +3452,41 @@ fn mode(values: &[f64]) -> f64 {
     seen[best].0
 }
 
+/// Chunks being compressed by [`Level::sparse_image`], and the most there were at once.
+#[cfg(test)]
+static LIVE_COMPRESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static PEAK_COMPRESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Jobs [`CogWriter`] started on the thread pool.
+#[cfg(test)]
+pub(crate) static POOL_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The overview block rows a [`CogWriter`] started on the thread pool (tests).
+#[cfg(test)]
+pub(crate) static BLOCK_ROW_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a chunk being compressed while it lives.
+#[cfg(test)]
+struct LiveCompression;
+
+#[cfg(test)]
+impl LiveCompression {
+    fn enter() -> Self {
+        use std::sync::atomic::Ordering::AcqRel;
+        let live = LIVE_COMPRESSIONS.fetch_add(1, AcqRel) + 1;
+        PEAK_COMPRESSIONS.fetch_max(live, AcqRel);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveCompression {
+    fn drop(&mut self) {
+        LIVE_COMPRESSIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Whether samples of type `t` hold `v` exactly: any value for floating-point samples (`F32`
 /// rounds it to single precision), an integer within the type's range otherwise.
 fn representable(t: DataType, v: f64) -> bool {
@@ -3174,17 +3507,41 @@ fn representable(t: DataType, v: f64) -> bool {
 /// Whether the first `samples` bands of `src` in the chunk of `chunk_w` x `h` pixels at
 /// `(x0, y0)`, within the region, are all `v`, bit for bit.
 fn all_samples_equal<T: Pixel>(src: Samples<'_, T>, samples: usize, x0: usize, y0: usize, chunk_w: usize, h: usize, v: f64) -> bool {
-    let (mut want, mut got) = ([0u8; 8], [0u8; 8]);
-    T::from_f64(v).put_le(&mut want[..T::SIZE]);
+    let want = T::from_f64(v);
     let n = chunk_w.min(src.cols - x0);
-    (0..samples).all(|b| {
-        (y0..src.rows.min(y0 + h)).all(|y| {
-            src.row(b, y, x0, n).iter().all(|s| {
-                s.put_le(&mut got[..T::SIZE]);
-                got == want
-            })
-        })
-    })
+    (0..samples).all(|b| (y0..src.rows.min(y0 + h)).all(|y| src.row(b, y, x0, n).iter().all(|&s| s.same_bits(want))))
+}
+
+/// Whether `a` and `b` convert to identical sample bits in data type `t` via [`Pixel::from_f64`].
+fn samples_equal_bits(t: DataType, a: f64, b: f64) -> bool {
+    match t {
+        DataType::U8 => u8::from_f64(a).same_bits(u8::from_f64(b)),
+        DataType::I8 => i8::from_f64(a).same_bits(i8::from_f64(b)),
+        DataType::U16 => u16::from_f64(a).same_bits(u16::from_f64(b)),
+        DataType::I16 => i16::from_f64(a).same_bits(i16::from_f64(b)),
+        DataType::U32 => u32::from_f64(a).same_bits(u32::from_f64(b)),
+        DataType::I32 => i32::from_f64(a).same_bits(i32::from_f64(b)),
+        DataType::U64 => u64::from_f64(a).same_bits(u64::from_f64(b)),
+        DataType::I64 => i64::from_f64(a).same_bits(i64::from_f64(b)),
+        DataType::F32 => f32::from_f64(a).same_bits(f32::from_f64(b)),
+        DataType::F64 => f64::from_f64(a).same_bits(f64::from_f64(b)),
+    }
+}
+
+/// Builds a `RasterData` of `len` samples of type `t`, each converted with [`Pixel::from_f64`].
+fn filled_raster_data(t: DataType, len: usize, v: f64) -> RasterData {
+    match t {
+        DataType::U8 => RasterData::U8(vec![u8::from_f64(v); len]),
+        DataType::I8 => RasterData::I8(vec![i8::from_f64(v); len]),
+        DataType::U16 => RasterData::U16(vec![u16::from_f64(v); len]),
+        DataType::I16 => RasterData::I16(vec![i16::from_f64(v); len]),
+        DataType::U32 => RasterData::U32(vec![u32::from_f64(v); len]),
+        DataType::I32 => RasterData::I32(vec![i32::from_f64(v); len]),
+        DataType::U64 => RasterData::U64(vec![u64::from_f64(v); len]),
+        DataType::I64 => RasterData::I64(vec![i64::from_f64(v); len]),
+        DataType::F32 => RasterData::F32(vec![f32::from_f64(v); len]),
+        DataType::F64 => RasterData::F64(vec![f64::from_f64(v); len]),
+    }
 }
 
 /// Writes the pixel-interleaved little-endian bytes of the first `spp` bands of `src` in a chunk
@@ -3608,12 +3965,21 @@ fn implied_color_interp(photometric: u16, extra: &[u16], base: usize, i: usize) 
     }
 }
 
-/// The GeoTIFF tags of a raster written with `opts`. `implied` holds the colour interpretations
-/// the written photometric and extra samples give the bands: as GDAL's
-/// `GTiffDataset::WriteMetadata`, only the bands' other colour interpretations go to
-/// GDAL_METADATA (GDAL 3.12.1 copies a gray or RGB file without it, and three gray Byte bands,
-/// written as RGB, with theirs).
-fn geo_tags(r: &Raster, opts: &TiffOptions, image_structure: &[(String, String)], implied: &[&str]) -> Result<Vec<(u16, Value)>> {
+/// The GeoTIFF tags of a raster written with `opts`. `ignored(band, interpretation)` says
+/// whether a band's colour interpretation is left out: one the written photometric and extra
+/// samples give the band, as GDAL's `GTiffDataset::WriteMetadata` writes only the bands' other
+/// colour interpretations to GDAL_METADATA (GDAL 3.12.1 copies a gray or RGB file without it, and
+/// three gray Byte bands, written as RGB, with theirs), one the photometric given overrides, or a
+/// gray band 1 given as Undefined, which GDAL 3.13.3 writes as Gray (`Create` and `CreateCopy`)
+/// unless another band besides Undefined, Alpha or Gray has an entry of its own; not on four Byte
+/// bands without PHOTOMETRIC, which GDAL writes as RGB samples, and not on three, whose first
+/// band the written RGB photometric makes Red.
+fn geo_tags(
+    r: &Raster,
+    opts: &TiffOptions,
+    image_structure: &[(String, String)],
+    ignored: impl Fn(usize, &str) -> bool,
+) -> Result<(Vec<(u16, Value)>, GdalMetadataSpec)> {
     let mut tags = vec![
         (33550, Value::Doubles(vec![r.cell_size_x, r.cell_size_y, 0.0])),
         (33922, Value::Doubles(vec![0.0, 0.0, 0.0, r.x_min, r.y_max(), 0.0])),
@@ -3651,8 +4017,15 @@ fn geo_tags(r: &Raster, opts: &TiffOptions, image_structure: &[(String, String)]
         .enumerate()
         .map(|(i, b)| {
             let mut b = b.clone();
-            if b.color_interp.as_deref().is_some_and(|c| implied.get(i).is_some_and(|m| m.eq_ignore_ascii_case(c))) {
+            if b.color_interp.as_deref().is_some_and(|c| ignored(i, c)) {
                 b.color_interp = None;
+            }
+            if opts.drop_default_items.1 {
+                // Drop inherited source band default-domain items up front so items computed by
+                // this write (such as `STATISTICS=YES` or overview reports) are still emitted.
+                b.items.clear();
+            } else if opts.cog && opts.statistics == CogStatistics::No {
+                b.items.retain(|(k, _)| !k.starts_with("STATISTICS_"));
             }
             b
         })
@@ -3669,17 +4042,18 @@ fn geo_tags(r: &Raster, opts: &TiffOptions, image_structure: &[(String, String)]
                 items.push((key.clone(), value.clone()));
             }
         }
-        std::borrow::Cow::Owned(items)
+        items
     } else {
-        dataset_items(r, opts)
+        dataset_items(r, opts).into_owned()
     };
-    if let Some(xml) = gdal_metadata_xml(&items, &bands, &opts.domains, (false, opts.drop_default_items.1), image_structure) {
+    let meta = GdalMetadataSpec { dataset_items: items, bands, domains: opts.domains.clone(), image_structure: image_structure.to_vec() };
+    if let Some(xml) = meta.xml() {
         tags.push((42112, Value::Ascii(xml)));
     }
     if let Some(nd) = opts.nodata {
         tags.push((42113, Value::Ascii(format_nodata_for(nd, r.data_type))));
     }
-    Ok(tags)
+    Ok((tags, meta))
 }
 
 /// The `GDAL_METADATA` document as GDAL writes it (`GTiffDataset::WriteMetadata`): the dataset's
@@ -3763,6 +4137,15 @@ fn gdal_metadata_xml(
     }
     for (k, v) in image_structure {
         item(k, v, None, None, Some("IMAGE_STRUCTURE"));
+    }
+    drop(item);
+    for (i, b) in bands.iter().enumerate() {
+        if let Some(rat) = b.rat.as_ref().filter(|r| !r.is_empty()) {
+            xml.push_str(&format!("  <Item name=\"DEFAULT_RASTER_ATTRIBUTE_TABLE\" sample=\"{i}\" role=\"rat\">\n"));
+            xml.push_str(&crate::rat::format_rat_xml(rat, 4));
+            xml.push_str("  </Item>\n");
+            any = true;
+        }
     }
     xml.push_str("</GDALMetadata>");
     any.then_some(xml)
@@ -3858,13 +4241,15 @@ pub(crate) use super::common::{xml_escape, xml_unescape};
 /// let header: RasterDataset = header(); // size, bands, data type, georeferencing, no pixels
 /// let options = RasterWriteOptions { compression: Some("DEFLATE".into()), tile_size: Some(256), ..Default::default() };
 /// let mut w = GeoTiffWriter::create("big.tif", &header, &options)?;
-/// # let (rows, data) = (0, wbraster::raster::RasterData::U8(vec![]));
+/// # let (rows, data) = (0, terrio::raster::RasterData::U8(vec![]));
 /// w.write_rows(&data, rows, None)?; // band after band, `rows` full rows, from the top
 /// w.finish()?;
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub struct GeoTiffWriter {
     inner: RowWriter,
+    /// The temporary file written in place of an object, which [`Self::finish`] sends.
+    remote: Option<crate::vsi::RemoteFile>,
 }
 
 /// How a [`GeoTiffWriter`] writes: a GeoTIFF's blocks as their rows come, or a COG's levels as
@@ -3874,6 +4259,14 @@ enum RowWriter {
     Tiff(Box<TiffRows>),
     Cog(Box<std::sync::Mutex<CogWriter>>),
 }
+
+/// The input bytes of the block rows [`TiffRows::write_rows`] compresses at once, so that strips of
+/// a row or two (GDAL 3.13.3's default for a raster 16384 or more pixels wide) are compressed in parallel.
+const FLUSH_BYTES: usize = 16 << 20;
+
+/// The most chunks one flush of [`TiffRows`] handed to the pool at once.
+#[cfg(test)]
+static MOST_CHUNKS_FLUSHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A GeoTIFF written block row by block row (see [`GeoTiffWriter`]).
 struct TiffRows {
@@ -3920,6 +4313,11 @@ struct TiffRows {
     max_threads: Option<usize>,
     /// Optional cooperative cancellation flag.
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Under a resident limit (a cgroup's, or `RLIMIT_RSS`), the bytes of output written to its
+    /// device at a time (see `flush_block_rows`).
+    write_back: Option<u64>,
+    /// The position up to which the output was last written to its device.
+    synced: u64,
 }
 
 /// The tiles of a tiled GeoTIFF ([`GeoTiffWriter::tile_grid`]): their size, how many there are
@@ -4083,6 +4481,7 @@ impl GeoTiffWriter {
     /// [`crate::write_raster_dataset`] for GeoTIFFs and COGs; for GeoTIFFs, `options.mask` asks
     /// for an internal mask, whose rows are given with the pixels'. A COG's overviews are
     /// computed as their rows come, the file the same, byte for byte, as `write_raster_dataset`'s.
+    /// For a `path` in S3 or Azure, the rows go to a temporary file, which [`Self::finish`] sends.
     ///
     /// # Errors
     /// For explicit overview factors, a source's overviews to copy, and compressions
@@ -4091,7 +4490,12 @@ impl GeoTiffWriter {
     /// the writer holds, a row of its blocks of every band (twice while rows are appended to
     /// it), cannot fit in the memory the process can use ([`crate::usable_memory`]).
     pub fn create(path: &str, header: &crate::RasterDataset, options: &crate::RasterWriteOptions) -> Result<Self> {
-        Self::create_with_sidecar(path, header, options, None)
+        let Some(remote) = crate::vsi::RemoteFile::create(path)? else {
+            crate::dataset::ensure_writable_location(path)?;
+            return Self::create_with_sidecar(path, header, options, None);
+        };
+        let writer = Self::create_with_sidecar(remote.path(), header, options, None)?;
+        Ok(Self { remote: Some(remote), ..writer })
     }
 
     /// [`GeoTiffWriter::create`], for a caller that writes the GeoTIFF's `.aux.xml` once the
@@ -4108,7 +4512,7 @@ impl GeoTiffWriter {
         } else {
             RowWriter::Tiff(Box::new(TiffRows::create(path, header, options, sidecar)?))
         };
-        Ok(Self { inner })
+        Ok(Self { inner, remote: None })
     }
 
     /// The number of rows given so far.
@@ -4116,6 +4520,74 @@ impl GeoTiffWriter {
         match &self.inner {
             RowWriter::Tiff(t) => t.rows_written(),
             RowWriter::Cog(c) => c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rows_written(),
+        }
+    }
+
+    /// The block dimensions `(block_rows, block_cols)`: tile height and width for tiled outputs,
+    /// or `(rows_per_strip, cols)` for striped GeoTIFFs.
+    pub fn block_shape(&self) -> (usize, usize) {
+        match &self.inner {
+            RowWriter::Tiff(t) => t.block_shape(),
+            RowWriter::Cog(c) => {
+                let w = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                (w.tile, w.tile)
+            }
+        }
+    }
+
+    /// The number of TIFF planes: `1` for pixel-interleaved or single-band outputs, or the number
+    /// of bands (`samples_per_pixel`) for band-interleaved (`INTERLEAVE=BAND`) outputs.
+    pub fn planes(&self) -> usize {
+        match &self.inner {
+            RowWriter::Tiff(t) => t.planes(),
+            RowWriter::Cog(c) => c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).levels[0].spools.len(),
+        }
+    }
+
+    /// Appends `rows` full rows filled with the raster's nodata value (or 0 when none is set),
+    /// and `mask` (0 for invalid pixels) when the file has an internal mask, without requiring
+    /// the caller to materialize pixel buffers. For complex rasters, both real and imaginary
+    /// components receive the fill value, matching how left-out (`SPARSE_OK`) complex blocks read
+    /// back.
+    ///
+    /// For GeoTIFFs under `SPARSE_OK`, complete fill block rows are omitted directly (offset and
+    /// byte count 0) without allocating or scanning pixels. Without `SPARSE_OK` (or when sparse
+    /// omission is disabled), each distinct fill block shape is encoded once and reused.
+    ///
+    /// # Errors
+    /// When a prior block row failed to be written, rows go past the raster's height, the mask
+    /// presence or length does not match, the working set exceeds [`crate::usable_memory`], or
+    /// the file cannot be written. On a GeoTIFF, a [`Error::ResourceLimit`] refusal commits no
+    /// rows; on a COG, tile-row slabs are written incrementally and [`Self::rows_written`]
+    /// reports any rows already committed if a later slab fails.
+    pub fn write_fill_rows(&mut self, rows: usize, mask: Option<&[u8]>) -> Result<()> {
+        match &mut self.inner {
+            RowWriter::Tiff(t) => t.write_fill_rows(rows, mask),
+            RowWriter::Cog(c) => {
+                let writer = c.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+                writer.write_fill_rows(rows, mask)
+            }
+        }
+    }
+
+    /// Writes a single complete block row (at the current block-row boundary, with no pending
+    /// rows) from only its populated blocks `(plane, block_col, data)`, treating every other block
+    /// in the row as fill (nodata, or 0; for complex rasters, both real and imaginary components
+    /// receive the fill value, matching how left-out `SPARSE_OK` complex blocks read back).
+    ///
+    /// Each `data` buffer is band-major with shape `(chunk_bands, valid_h, valid_w)` where
+    /// `chunk_bands` is `bands` for pixel-interleaved outputs or `parts` (1 for real, 2 for
+    /// complex) for band-interleaved outputs, `valid_h = block_rows.min(rows - rows_written)`,
+    /// and `valid_w = block_cols.min(cols - block_col * block_cols)`.
+    ///
+    /// # Errors
+    /// For COGs, when rows are pending (not block-row aligned), all rows are already written,
+    /// any block coordinate is out of range or duplicated, a buffer's type or length does not
+    /// match, the mask does not match, or writing fails.
+    pub fn write_block_row(&mut self, blocks: &[(usize, usize, RasterData)], mask: Option<&[u8]>) -> Result<()> {
+        match &mut self.inner {
+            RowWriter::Tiff(t) => t.write_block_row(blocks, mask),
+            RowWriter::Cog(_) => Err(Error::Unsupported("write_block_row is not supported for COGs".into())),
         }
     }
 
@@ -4297,7 +4769,8 @@ impl GeoTiffWriter {
         }
     }
 
-    /// Writes the directories (and the COG's levels) and closes the file.
+    /// Writes the directories (and the COG's levels) and closes the file, or sends it to the object
+    /// store `path` names.
     ///
     /// # Errors
     /// When rows are missing, a block row of a GeoTIFF or a COG's row of tiles or overview rows
@@ -4305,9 +4778,10 @@ impl GeoTiffWriter {
     /// file is then left empty.
     pub fn finish(self) -> Result<()> {
         match self.inner {
-            RowWriter::Tiff(t) => (*t).finish(),
-            RowWriter::Cog(c) => c.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).finish(),
+            RowWriter::Tiff(t) => (*t).finish()?,
+            RowWriter::Cog(c) => c.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).finish()?,
         }
+        self.remote.map_or(Ok(()), crate::vsi::RemoteFile::send)
     }
 }
 
@@ -4321,7 +4795,7 @@ fn cog_rows(path: &str, header: &crate::RasterDataset, options: &crate::RasterWr
     if !options.overview_data.is_empty() {
         return Err(Error::Unsupported("COGs with supplied overviews are written whole, not in rows".into()));
     }
-    let mut opts = TiffOptions::from_write_options(options, true, header.nodata())?.ok_or_else(|| {
+    let mut opts = TiffOptions::from_write_options(options, true, crate::dataset::tiff_nodata(header))?.ok_or_else(|| {
         let name = options.compression.as_deref().unwrap_or_default();
         Error::Unsupported(format!("{name} compression needs the whole raster"))
     })?;
@@ -4332,6 +4806,7 @@ fn cog_rows(path: &str, header: &crate::RasterDataset, options: &crate::RasterWr
         opts.geo_transform = header.affine;
     }
     opts.complex = header.complex;
+    opts.band_nodata = header.resolved_band_nodata();
     CogWriter::create(path, &header.raster, &opts)
 }
 
@@ -4400,29 +4875,37 @@ impl TiffRows {
         }
         let mut layout = plan.layout;
         layout.rows_per_strip = Some(block_rows as u32);
-        // The chunks are written as they come, so the file's size is estimated: uncompressed,
-        // its padded chunks and at most a quarter more for the mask (packed in bits, then
-        // compressed); compressed, a quarter more than its samples.
-        let image = uncompressed_size((cols, rows), bands, size, plan.tile, []);
-        let compressed = opts.compression != Compression::None;
-        let estimate = if compressed {
-            uncompressed_size((cols, rows), bands, size, None, []).and_then(|raw| raw.checked_add(raw / 4))
-        } else if with_mask {
-            image.and_then(|n| n.checked_add(uncompressed_size((cols, rows), 1, 1, plan.tile, [])? / 4))
-        } else {
-            image
-        };
-        let big = opts.bigtiff.bigtiff(image, compressed, FileSize::Estimated(estimate))?;
+        check_jxl_alpha(opts.compression, &layout)?;
         let mut tags = plan.geo;
         if let Some(cm) = plan.color_map {
             tags.push((320, cm));
         }
-        tags.extend(structural_tags(cols, rows, bands, r.data_type, opts.compression, &layout, (chunk_w, block_rows)));
+        tags.extend(structural_tags(cols, rows, bands, r.data_type, opts.compression, &layout, chunk_w, block_rows));
         let n = planes
             .checked_mul(across)
             .and_then(|n| n.checked_mul(down))
             .ok_or_else(|| Error::ResourceLimit("a GeoTIFF chunk index is too large to allocate".into()))?;
         let mask_chunks = if with_mask { across.checked_mul(down) } else { Some(0) };
+        // The chunks are written as they come, so the file's size is estimated: uncompressed,
+        // its padded chunks and at most a quarter more for the mask (packed in bits, then
+        // compressed); compressed, a quarter more than its samples (plus 1 byte/pixel when masked).
+        // Either way include the chunk tables (a classic TIFF's 4-byte offset and byte count per
+        // chunk) and known directory/tag payloads (such as large GDAL_METADATA strings).
+        let image = uncompressed_size((cols, rows), bands, size, plan.tile, []);
+        let compressed = opts.compression != Compression::None;
+        let tables = mask_chunks.and_then(|m| n.checked_add(m)).and_then(|c| (c as u64).checked_mul(8));
+        let tag_bytes: Option<u64> =
+            tags.iter().try_fold(8u64 + 2 + 4 + 24, |acc, (_, v)| acc.checked_add(12)?.checked_add(v.classic_out_of_line_len()));
+        let estimate = if compressed {
+            let base = uncompressed_size((cols, rows), bands, size, None, []).and_then(|raw| raw.checked_add(raw / 4));
+            if with_mask { base.zip(uncompressed_size((cols, rows), 1, 1, None, [])).and_then(|(b, m)| b.checked_add(m)) } else { base }
+        } else if with_mask {
+            image.and_then(|n| n.checked_add(uncompressed_size((cols, rows), 1, 1, plan.tile, [])? / 4))
+        } else {
+            image
+        };
+        let estimate = estimate.zip(tables).and_then(|(e, t)| e.checked_add(t)).zip(tag_bytes).and_then(|(e, tb)| e.checked_add(tb));
+        let big = opts.bigtiff.bigtiff(image, compressed, FileSize::Estimated(estimate))?;
         // Index arrays and serialized directories can coexist when finish writes the IFDs.
         let index_bytes = mask_chunks
             .and_then(|m| n.checked_add(m))
@@ -4464,17 +4947,52 @@ impl TiffRows {
             tags,
             mask: with_mask.then(|| (Vec::new(), Vec::new())),
             empty: opts.sparse.then(|| opts.nodata_as_read(r.data_type).unwrap_or(0.0)),
-            fill: opts.nodata_as_read(r.data_type).unwrap_or(0.0),
+            fill: opts.nodata.unwrap_or(0.0),
             id: NEXT_WRITER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tiles_done: Vec::new(),
             max_threads: opts.max_threads,
             cancel: opts.cancel,
+            // Every eighth of the limit.
+            write_back: crate::dataset::fallible::resident_limit().map(|limit| limit / 8),
+            synced: 0,
         })
     }
 
     /// The number of rows given so far.
     pub fn rows_written(&self) -> usize {
         self.rows_done + self.pending_rows
+    }
+
+    /// The block dimensions `(block_rows, block_cols)`.
+    pub fn block_shape(&self) -> (usize, usize) {
+        (self.block_rows, self.chunk_w)
+    }
+
+    /// The number of TIFF planes (`1` for pixel-interleaved or single-band; `spp` for planar).
+    pub fn planes(&self) -> usize {
+        self.planes
+    }
+
+    /// Whether a block filled with `self.fill` matches what a left-out block reads as under
+    /// `SPARSE_OK`.
+    fn can_omit_fill(&self) -> bool {
+        let Some(empty) = self.empty else {
+            return false;
+        };
+        representable(self.data_type, empty) && samples_equal_bits(self.data_type, self.fill, empty)
+    }
+
+    fn validate_mask<'a>(&self, rows: usize, mask: Option<&'a [u8]>) -> Result<Option<&'a [u8]>> {
+        let n = self.cols.checked_mul(rows).ok_or_else(|| Error::InvalidArgument("mask row size overflows".into()))?;
+        match (&self.mask, mask) {
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(Error::InvalidArgument("the file has no mask: give its rows without one".into())),
+            (Some(_), None) => Err(Error::InvalidArgument("the file has a mask: give its rows".into())),
+            (Some(_), Some(m)) if m.len() != n => {
+                Err(Error::InvalidArgument(format!("{} mask values for {rows} rows of {} columns", m.len(), self.cols)))
+            }
+            (Some(_), m) => Ok(m),
+        }
     }
 
     /// Appends `rows` full rows of every band (`data`: band after band, of the raster's data
@@ -4518,8 +5036,12 @@ impl TiffRows {
         if rows == 0 {
             return Ok(());
         }
-        if self.rows_written() + rows > self.rows {
-            return Err(Error::InvalidArgument(format!("{} rows past the raster's {}", self.rows_written() + rows, self.rows)));
+        if self.rows_written().checked_add(rows).is_none_or(|n| n > self.rows) {
+            return Err(Error::InvalidArgument(format!(
+                "{} rows past the raster's {}",
+                self.rows_written().saturating_add(rows),
+                self.rows
+            )));
         }
         let n = self.cols * rows;
         if data.len() != n * self.bands {
@@ -4530,18 +5052,685 @@ impl TiffRows {
                 self.cols
             )));
         }
-        let mask = match (&self.mask, mask) {
-            (None, None) => None,
-            (None, Some(_)) => return Err(Error::InvalidArgument("the file has no mask: give its rows without one".into())),
-            (Some(_), None) => return Err(Error::InvalidArgument("the file has a mask: give its rows".into())),
-            (Some(_), Some(m)) if m.len() != n => {
-                return Err(Error::InvalidArgument(format!("{} mask values for {rows} rows of {} columns", m.len(), self.cols)));
-            }
-            (Some(_), m) => m,
+        let mask = self.validate_mask(rows, mask)?;
+        // The block rows compressed together (upstream's flushes of several block rows), counted
+        // under the writer's thread bound.
+        let k = crate::par::with_max_threads(self.max_threads, || self.check_row_working_set(data.len(), rows, mask))?;
+        self.append_samples(Samples::whole(data, self.cols, rows, self.bands), mask, k * self.block_rows)
+    }
+
+    /// Appends `rows` full rows filled with `self.fill` (the raster's nodata, or 0), without
+    /// materializing samples for complete block rows.
+    pub fn write_fill_rows(&mut self, rows: usize, mask: Option<&[u8]>) -> Result<()> {
+        if self.failed {
+            return Err(Error::InvalidData("a block row of the GeoTIFF failed to be written".into()));
+        }
+        if !self.tiles_done.is_empty() {
+            return Err(Error::InvalidArgument("tiles were given: the GeoTIFF is written in tiles, not rows".into()));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        if self.rows_written().checked_add(rows).is_none_or(|n| n > self.rows) {
+            return Err(Error::InvalidArgument(format!(
+                "{} rows past the raster's {}",
+                self.rows_written().saturating_add(rows),
+                self.rows
+            )));
+        }
+        let mask = self.validate_mask(rows, mask)?;
+        // Plan prefix (`head`), aligned complete block rows (`flush`), and trailing remainder
+        // (`tail`) up front, and preflight their working sets before committing any rows so a
+        // retryable `ResourceLimit` refusal never leaves partial progress.
+        let head = if self.pending_rows > 0 { (self.block_rows - self.pending_rows).min(rows) } else { 0 };
+        let rem = rows - head;
+        let rows_done_after_head = self.rows_done
+            + if head > 0 && (self.pending_rows + head == self.block_rows || self.rows_written() + head == self.rows) {
+                self.pending_rows + head
+            } else {
+                0
+            };
+        let flush = if rem == 0 {
+            0
+        } else if rows_done_after_head + rem == self.rows {
+            rem
+        } else {
+            rem / self.block_rows * self.block_rows
         };
-        self.check_row_working_set(data.len(), rows, mask)?;
-        let src = Samples::whole(data, self.cols, rows, self.bands);
-        let cols = self.cols;
+        let tail = rem - flush;
+        self.check_fill_rows_working_set(head, flush, tail, mask)?;
+
+        let mut offset = 0usize;
+        if head > 0 {
+            let fill = filled_raster_data(self.data_type, head * self.cols * self.bands, self.fill);
+            let head_mask = mask.map(|m| &m[..head * self.cols]);
+            self.append_block_rows(&fill, head, head_mask)?;
+            offset = head;
+        }
+        if flush > 0 {
+            let flush_mask = mask.map(|m| &m[offset * self.cols..(offset + flush) * self.cols]);
+            if let Err(e) = self.flush_fill_block_rows(flush, flush_mask) {
+                self.failed = true;
+                return Err(e);
+            }
+            offset += flush;
+        }
+        if tail > 0 {
+            let fill = filled_raster_data(self.data_type, tail * self.cols * self.bands, self.fill);
+            let tail_mask = mask.map(|m| &m[offset * self.cols..rows * self.cols]);
+            self.append_block_rows(&fill, tail, tail_mask)?;
+        }
+        Ok(())
+    }
+
+    /// Preflights the peak working set for `write_fill_rows` across its optional unaligned head,
+    /// complete fill run, and trailing unaligned tail before any rows are committed.
+    fn check_fill_rows_working_set(&self, head: usize, flush: usize, tail: usize, mask: Option<&[u8]>) -> Result<()> {
+        let row_samples = self.cols.checked_mul(self.bands);
+        if head > 0 {
+            let data_len = row_samples
+                .and_then(|n| n.checked_mul(head))
+                .ok_or_else(|| Error::ResourceLimit("a GeoTIFF input slab and block-row working set are too large to allocate".into()))?;
+            let mask_len = mask.map_or(0, |_| head * self.cols);
+            self.check_row_working_set_parts(data_len, head, self.pending.len(), self.pending_rows, mask_len)?;
+        }
+        if flush > 0 && (!self.can_omit_fill() || mask.is_some()) {
+            let size = self.data_type.size_bytes();
+            let chunk_bands = if self.layout.planar { self.layout.parts } else { self.bands };
+            let chunk_h = if self.layout.tile.is_some() { self.block_rows } else { self.block_rows.min(flush) };
+            let tile_bytes = self.chunk_w.checked_mul(chunk_h).and_then(|n| n.checked_mul(chunk_bands)).and_then(|n| n.checked_mul(size));
+            let has_right_edge = self.cols - (self.across - 1) * self.chunk_w != self.chunk_w;
+            // Full and final partial caches never coexist: at most `1 + has_right_edge` encoded
+            // fill chunks plus one active raw encoding buffer are held simultaneously.
+            let fill_work = if self.can_omit_fill() {
+                Some(0)
+            } else {
+                let slots = 2usize + usize::from(has_right_edge);
+                tile_bytes.and_then(|b| b.checked_mul(slots))
+            };
+            let image_indices =
+                self.offsets.capacity().checked_add(self.counts.capacity()).and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
+            let mask_work = if let Some((offsets, counts)) = &self.mask {
+                let step = self.block_rows.min(flush);
+                let padded = self.chunk_w.checked_mul(self.across).and_then(|n| n.checked_mul(step));
+                let new_chunks = flush.div_ceil(self.block_rows).checked_mul(self.across);
+                let indices = offsets
+                    .capacity()
+                    .checked_add(counts.capacity())
+                    .and_then(|n| n.checked_mul(3))
+                    .and_then(|n| new_chunks.and_then(|m| m.checked_mul(2)).and_then(|m| n.checked_add(m)))
+                    .and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
+                padded
+                    .and_then(|n| n.checked_mul(3))
+                    .and_then(|n| n.checked_add(mask.map_or(0, <[u8]>::len)))
+                    .and_then(|n| indices.and_then(|m| n.checked_add(m)))
+            } else {
+                Some(0)
+            };
+            let lzw_scratch = if !self.can_omit_fill() && self.compression == Compression::Lzw {
+                Some(super::tiff_lzw::Encoder::SCRATCH_BYTES)
+            } else {
+                Some(0)
+            };
+            let bytes = [fill_work, image_indices, mask_work, lzw_scratch, Some(1 << 20)]
+                .into_iter()
+                .try_fold(0usize, |total, b| total.checked_add(b?));
+            crate::dataset::fallible::check_usable(bytes, || "a GeoTIFF fill-row working set is too large to allocate".into())
+                .map(|_| ())
+                .map_err(Error::ResourceLimit)?;
+        }
+        if tail > 0 {
+            let data_len = row_samples
+                .and_then(|n| n.checked_mul(tail))
+                .ok_or_else(|| Error::ResourceLimit("a GeoTIFF input slab and block-row working set are too large to allocate".into()))?;
+            let mask_len = mask.map_or(0, |_| tail * self.cols);
+            // After `head` and `flush`, `pending` is empty before `tail` is appended.
+            self.check_row_working_set_parts(data_len, tail, 0, 0, mask_len)?;
+        }
+        Ok(())
+    }
+
+    /// Writes `h` fill rows starting at a block-row boundary (`self.pending_rows == 0`), where `h`
+    /// is a multiple of `self.block_rows` or reaches `self.rows`.
+    fn flush_fill_block_rows(&mut self, h: usize, mask: Option<&[u8]>) -> Result<()> {
+        if self.can_omit_fill() {
+            // `self.offsets` and `self.counts` are already 0 for every unwritten chunk.
+            if let Some(m) = mask {
+                let mut y = 0;
+                while y < h {
+                    let step = self.block_rows.min(h - y);
+                    self.write_mask_rows(&m[y * self.cols..(y + step) * self.cols], step)?;
+                    self.maybe_write_back()?;
+                    y += step;
+                }
+            }
+            self.rows_done += h;
+            return Ok(());
+        }
+        let tiled = self.layout.tile.is_some();
+        let planes = self.planes();
+        let per_plane = self.across * self.rows.div_ceil(self.block_rows);
+        let mut clipped = false;
+        let mut full_cache = FillChunkCache::default();
+        let mut y = 0;
+        while y < h {
+            let row_h = self.block_rows.min(h - y);
+            let chunk_h = if tiled { self.block_rows } else { row_h };
+            let block_row = (self.rows_done + y) / self.block_rows;
+            let mut tail_cache = FillChunkCache::default();
+            let cache = if row_h == self.block_rows {
+                &mut full_cache
+            } else {
+                // Release full-row cached chunks before encoding the final partial row so full
+                // and partial fill buffers never coexist.
+                full_cache = FillChunkCache::default();
+                &mut tail_cache
+            };
+            for plane in 0..planes {
+                let base = plane * per_plane + block_row * self.across;
+                for col in 0..self.across {
+                    let bytes = cache.get(self, col, row_h, chunk_h, &mut clipped)?;
+                    self.write_chunk(base + col, bytes)?;
+                }
+            }
+            if let Some(m) = mask {
+                self.write_mask_rows(&m[y * self.cols..(y + row_h) * self.cols], row_h)?;
+            }
+            self.maybe_write_back()?;
+            y += row_h;
+        }
+        if clipped && let Some(bits) = self.packed_bits() {
+            crate::warnings::warn(format!("One or more pixels clipped to fit {bits} bit domain."));
+        }
+        self.rows_done += h;
+        Ok(())
+    }
+
+    /// Writes one block row at the current block-row boundary (`self.pending_rows == 0`) from only
+    /// its populated blocks `(plane, block_col, data)`, treating every other block as fill.
+    pub fn write_block_row(&mut self, blocks: &[(usize, usize, RasterData)], mask: Option<&[u8]>) -> Result<()> {
+        if self.failed {
+            return Err(Error::InvalidData("a block row of the GeoTIFF failed to be written".into()));
+        }
+        if !self.tiles_done.is_empty() {
+            return Err(Error::InvalidArgument("tiles were given: the GeoTIFF is written in tiles, not rows".into()));
+        }
+        if self.pending_rows != 0 {
+            return Err(Error::InvalidArgument("write_block_row requires block-row alignment (no pending rows)".into()));
+        }
+        if self.rows_done >= self.rows {
+            return Err(Error::InvalidArgument(format!("{} rows past the raster's {}", self.rows_done + 1, self.rows)));
+        }
+        let h = self.block_rows.min(self.rows - self.rows_done);
+        let mask = self.validate_mask(h, mask)?;
+        let planes = self.planes();
+        let parts = self.layout.parts;
+        let spp = self.bands / parts;
+        let chunk_spp = if self.layout.planar { 1 } else { spp };
+        let chunk_bands = if self.layout.planar { parts } else { self.bands };
+        let mut seen = std::collections::HashSet::with_capacity(blocks.len());
+        for (plane, col, data) in blocks {
+            if *plane >= planes {
+                return Err(Error::InvalidArgument(format!("plane {plane} out of range (expected < {planes})")));
+            }
+            if *col >= self.across {
+                return Err(Error::InvalidArgument(format!("block column {col} out of range (expected < {})", self.across)));
+            }
+            if !seen.insert((*plane, *col)) {
+                return Err(Error::InvalidArgument(format!("duplicate block (plane {plane}, col {col})")));
+            }
+            if data.data_type() != self.data_type {
+                return Err(Error::InvalidArgument("a block is not of the raster's data type".into()));
+            }
+            let valid_w = self.chunk_w.min(self.cols - col * self.chunk_w);
+            let expected = chunk_bands * h * valid_w;
+            if data.len() != expected {
+                return Err(Error::InvalidArgument(format!(
+                    "{} values for block (plane {plane}, col {col}) of {chunk_bands} bands of {h} x {valid_w} pixels",
+                    data.len()
+                )));
+            }
+        }
+        self.check_block_row_working_set(blocks, h, mask)?;
+        if blocks.is_empty() {
+            if let Err(e) = self.flush_fill_block_rows(h, mask) {
+                self.failed = true;
+                return Err(e);
+            }
+            return Ok(());
+        }
+        let tiled = self.layout.tile.is_some();
+        let chunk_h = if tiled { self.block_rows } else { h };
+        let size = self.data_type.size_bytes();
+        let packed_bits = self.packed_bits();
+        let empty = self.empty.filter(|&v| representable(self.data_type, v));
+        let codec = effective_codec(&self.layout, &self.codec);
+        let clipped = std::sync::atomic::AtomicBool::new(false);
+        let encoded = crate::par::map_range_init_coarse(
+            blocks.len(),
+            || None,
+            |scratch, i| {
+                let (_, col, data) = &blocks[i];
+                let valid_w = self.chunk_w.min(self.cols - col * self.chunk_w);
+                if let Some(v) = empty
+                    && with_data!(data, d => all_samples_equal(Samples::whole(d, valid_w, h, chunk_bands), chunk_bands, 0, 0, valid_w, h, v))
+                {
+                    return Ok(Vec::new());
+                }
+                let mut buf = Vec::new();
+                with_data!(data, d => chunk_bytes_into(Samples::whole(d, valid_w, h, chunk_bands), chunk_bands, 0, 0, self.chunk_w, chunk_h, &mut buf));
+                if let Some(bits) = packed_bits {
+                    let (packed, did_clip) = pack_unsigned_rows(&buf, self.chunk_w * chunk_spp, size, bits);
+                    buf = packed;
+                    if did_clip && bits > 1 {
+                        clipped.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else {
+                    apply_predictor(&mut buf, self.layout.predictor, self.chunk_w * chunk_spp, chunk_spp, size);
+                }
+                self.compression.compress_reusing(
+                    buf,
+                    &ChunkInfo { w: self.chunk_w, h: chunk_h, spp: chunk_spp, t: self.data_type, valid: (valid_w, h) },
+                    &codec,
+                    scratch,
+                )
+            },
+        );
+        let encoded = encoded.into_iter().collect::<Result<Vec<_>>>()?;
+        let mut fill_clipped = false;
+        if let Err(e) = self.write_populated_block_row(blocks, &encoded, h, chunk_h, mask, &mut fill_clipped) {
+            self.failed = true;
+            return Err(e);
+        }
+        if (clipped.load(std::sync::atomic::Ordering::Relaxed) || fill_clipped)
+            && let Some(bits) = packed_bits
+        {
+            crate::warnings::warn(format!("One or more pixels clipped to fit {bits} bit domain."));
+        }
+        self.rows_done += h;
+        Ok(())
+    }
+
+    /// Streams the encoded chunks (and any dense fill chunks / mask chunks) for one block row.
+    fn write_populated_block_row(
+        &mut self,
+        blocks: &[(usize, usize, RasterData)],
+        encoded: &[Vec<u8>],
+        h: usize,
+        chunk_h: usize,
+        mask: Option<&[u8]>,
+        fill_clipped: &mut bool,
+    ) -> Result<()> {
+        let block_row = self.rows_done / self.block_rows;
+        let per_plane = self.across * self.rows.div_ceil(self.block_rows);
+        if self.can_omit_fill() {
+            let mut order: Vec<usize> = (0..blocks.len()).collect();
+            order.sort_unstable_by_key(|&i| (blocks[i].0, blocks[i].1));
+            for i in order {
+                let chunk = &encoded[i];
+                if chunk.is_empty() {
+                    continue;
+                }
+                let (plane, col, _) = &blocks[i];
+                let idx = plane * per_plane + block_row * self.across + col;
+                self.write_chunk(idx, chunk)?;
+            }
+        } else {
+            let planes = self.planes();
+            let by_pos: std::collections::HashMap<(usize, usize), usize> =
+                blocks.iter().enumerate().map(|(i, (p, c, _))| ((*p, *c), i)).collect();
+            let mut cache = FillChunkCache::default();
+            for plane in 0..planes {
+                let base = plane * per_plane + block_row * self.across;
+                for col in 0..self.across {
+                    if let Some(&i) = by_pos.get(&(plane, col)) {
+                        let chunk = &encoded[i];
+                        if !chunk.is_empty() {
+                            self.write_chunk(base + col, chunk)?;
+                        }
+                    } else {
+                        let bytes = cache.get(self, col, h, chunk_h, fill_clipped)?;
+                        self.write_chunk(base + col, bytes)?;
+                    }
+                }
+            }
+        }
+        if let Some(m) = mask {
+            self.write_mask_rows(m, h)?;
+        }
+        self.maybe_write_back()
+    }
+
+    /// Admits the populated blocks, per-block encoding scratch, concurrent LZW encoders, mask
+    /// working set and index arrays for a [`Self::write_block_row`] call under `usable_memory`.
+    fn check_block_row_working_set(&self, blocks: &[(usize, usize, RasterData)], h: usize, mask: Option<&[u8]>) -> Result<()> {
+        let size = self.data_type.size_bytes();
+        let chunk_bands = if self.layout.planar { self.layout.parts } else { self.bands };
+        let input_bytes = blocks.iter().try_fold(0usize, |acc, (_, _, d)| acc.checked_add(d.len().checked_mul(size)?));
+        let chunk_h = if self.layout.tile.is_some() { self.block_rows } else { h };
+        let tile_bytes = self.chunk_w.checked_mul(chunk_h).and_then(|n| n.checked_mul(chunk_bands)).and_then(|n| n.checked_mul(size));
+        let fill_tiles = if self.can_omit_fill() { 0usize } else { 2usize };
+        let work_tiles = blocks.len().checked_add(fill_tiles);
+        let tile_work = tile_bytes.and_then(|b| work_tiles?.checked_mul(b)).and_then(|n| n.checked_mul(2));
+        let image_indices =
+            self.offsets.capacity().checked_add(self.counts.capacity()).and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
+        let mask_work = if let Some((offsets, counts)) = &self.mask {
+            let padded = self.chunk_w.checked_mul(self.across).and_then(|n| n.checked_mul(h));
+            let indices = offsets
+                .capacity()
+                .checked_add(counts.capacity())
+                .and_then(|n| n.checked_mul(3))
+                .and_then(|n| self.across.checked_mul(2).and_then(|m| n.checked_add(m)))
+                .and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
+            padded
+                .and_then(|n| n.checked_mul(3))
+                .and_then(|n| n.checked_add(mask.map_or(0, <[u8]>::len)))
+                .and_then(|n| indices.and_then(|m| n.checked_add(m)))
+        } else {
+            Some(0)
+        };
+        let lzw_scratch = if self.compression == Compression::Lzw {
+            blocks
+                .len()
+                .max(usize::from(!self.can_omit_fill()))
+                .min(crate::par::threads())
+                .checked_mul(super::tiff_lzw::Encoder::SCRATCH_BYTES)
+        } else {
+            Some(0)
+        };
+        let bytes = [input_bytes, tile_work, image_indices, mask_work, lzw_scratch, Some(1 << 20)]
+            .into_iter()
+            .try_fold(0usize, |total, b| total.checked_add(b?));
+        crate::dataset::fallible::check_usable(bytes, || "a GeoTIFF block-row working set is too large to allocate".into())
+            .map(|_| ())
+            .map_err(Error::ResourceLimit)
+    }
+
+    fn packed_bits(&self) -> Option<u16> {
+        let size = self.data_type.size_bytes();
+        self.layout.nbits.filter(|&bits| bits != (size * 8) as u16)
+    }
+
+    fn encode_fill_chunk(&self, valid_w: usize, valid_h: usize, chunk_h: usize, clipped: &mut bool) -> Result<Vec<u8>> {
+        let parts = self.layout.parts;
+        let spp = self.bands / parts;
+        let chunk_spp = if self.layout.planar { 1 } else { spp };
+        let chunk_bands = if self.layout.planar { parts } else { self.bands };
+        let size = self.data_type.size_bytes();
+        let row_len = self.chunk_w * chunk_bands * size;
+        let mut buf = vec![0u8; row_len * chunk_h];
+        let mut sample = [0u8; 8];
+        match self.data_type {
+            DataType::U8 => u8::from_f64(self.fill).put_le(&mut sample[..1]),
+            DataType::I8 => i8::from_f64(self.fill).put_le(&mut sample[..1]),
+            DataType::U16 => u16::from_f64(self.fill).put_le(&mut sample[..2]),
+            DataType::I16 => i16::from_f64(self.fill).put_le(&mut sample[..2]),
+            DataType::U32 => u32::from_f64(self.fill).put_le(&mut sample[..4]),
+            DataType::I32 => i32::from_f64(self.fill).put_le(&mut sample[..4]),
+            DataType::U64 => u64::from_f64(self.fill).put_le(&mut sample[..8]),
+            DataType::I64 => i64::from_f64(self.fill).put_le(&mut sample[..8]),
+            DataType::F32 => f32::from_f64(self.fill).put_le(&mut sample[..4]),
+            DataType::F64 => f64::from_f64(self.fill).put_le(&mut sample[..8]),
+        }
+        let sample_bytes = &sample[..size];
+        if valid_h > 0 && valid_w > 0 && sample_bytes.iter().any(|&b| b != 0) {
+            let valid_row = valid_w * chunk_bands * size;
+            for dst in buf[..valid_row].chunks_exact_mut(size) {
+                dst.copy_from_slice(sample_bytes);
+            }
+            for r in 1..valid_h {
+                buf.copy_within(0..valid_row, r * row_len);
+            }
+        }
+        if let Some(bits) = self.packed_bits() {
+            let (packed, did_clip) = pack_unsigned_rows(&buf, self.chunk_w * chunk_spp, size, bits);
+            buf = packed;
+            if did_clip && bits > 1 {
+                *clipped = true;
+            }
+        } else {
+            apply_predictor(&mut buf, self.layout.predictor, self.chunk_w * chunk_spp, chunk_spp, size);
+        }
+        let codec = effective_codec(&self.layout, &self.codec);
+        let mut scratch = None;
+        self.compression.compress_reusing(
+            buf,
+            &ChunkInfo { w: self.chunk_w, h: chunk_h, spp: chunk_spp, t: self.data_type, valid: (valid_w, valid_h) },
+            &codec,
+            &mut scratch,
+        )
+    }
+
+    fn write_chunk(&mut self, idx: usize, chunk: &[u8]) -> Result<()> {
+        self.offsets[idx] = self.pos;
+        self.counts[idx] = chunk.len() as u64;
+        self.file.write_all(chunk)?;
+        self.pos += chunk.len() as u64;
+        self.check_size()
+    }
+
+    fn write_mask_rows(&mut self, m: &[u8], h: usize) -> Result<()> {
+        let mi = mask_image(m, self.cols, h, (self.chunk_w, self.block_rows, self.layout.tile.is_some()))?;
+        self.write_mask_chunks(mi.chunks)
+    }
+
+    fn write_mask_chunks(&mut self, chunks: Vec<Vec<u8>>) -> Result<()> {
+        for chunk in chunks {
+            let offset = self.pos;
+            self.file.write_all(&chunk)?;
+            self.pos += chunk.len() as u64;
+            self.check_size()?;
+            if let Some((offsets, counts)) = &mut self.mask {
+                offsets.push(offset);
+                counts.push(chunk.len() as u64);
+            }
+        }
+        Ok(())
+    }
+
+    fn maybe_write_back(&mut self) -> Result<()> {
+        // Under a cgroup's limit (`RLIMIT_RSS` is taken as one), the output's dirty pages count
+        // against it and are written back slower than block rows come: a process killed under
+        // 512 MiB copying a 2 GiB raster held 185 MB of them. Written to the device as they
+        // accumulate, they stay reclaimable. A failed write-back (a file system without it)
+        // leaves the bytes written all the same.
+        if let Some(every) = self.write_back
+            && self.pos - self.synced > every
+        {
+            self.file.flush()?;
+            let _ = self.file.get_ref().sync_data();
+            self.synced = self.pos;
+        }
+        Ok(())
+    }
+
+    /// The rows [`Self::write_rows`] compresses at most at once, from a block row boundary: whole
+    /// block rows of about [`FLUSH_BYTES`] (a block row larger than that, such as a row of wide
+    /// tiles, alone; a block row at a time with one thread, which has no chunks to share).
+    fn flush_rows(&self) -> usize {
+        if crate::par::threads() <= 1 {
+            return self.block_rows;
+        }
+        let size = self.data_type.size_bytes();
+        let row = self.chunk_w.saturating_mul(self.across).saturating_mul(self.bands).saturating_mul(size).saturating_mul(self.block_rows);
+        self.block_rows * (FLUSH_BYTES / row.max(1)).max(1)
+    }
+
+    /// The block rows of the flushes of a call giving `rows` rows (`data_len` values, after
+    /// `pending_rows` pending ones): as many as [`Self::flush_rows`] allows, fewer while the working
+    /// set of the flush is more than the memory the process can use, down to one block row, whose
+    /// working set is what a flush needed before several were compressed together.
+    fn fitting_flush_rows(&self, data_len: usize, rows: usize, pending_len: usize, pending_rows: usize, mask_len: usize) -> usize {
+        let mut k = (self.flush_rows() / self.block_rows).min(rows.saturating_add(pending_rows).div_ceil(self.block_rows)).max(1);
+        while k > 1 {
+            let bytes = self.row_working_set_bytes(data_len, rows, pending_len, pending_rows, mask_len, k);
+            if crate::dataset::fallible::check_usable(bytes, String::new).is_ok() {
+                break;
+            }
+            k = (k / 2).max(1);
+        }
+        k
+    }
+
+    /// The scratch of the LZW encoders a flush of `k` block rows runs at once: one a thread, for the
+    /// chunks of the block rows it compresses together.
+    fn lzw_scratch_bytes(&self, k: usize) -> Option<usize> {
+        if self.compression != Compression::Lzw {
+            return Some(0);
+        }
+        self.flush_chunks(k).and_then(|chunks| chunks.min(crate::par::threads()).checked_mul(super::tiff_lzw::Encoder::SCRATCH_BYTES))
+    }
+
+    /// The chunks a flush of `k` block rows compresses together.
+    fn flush_chunks(&self, k: usize) -> Option<usize> {
+        let planes = if self.layout.planar { self.bands.checked_div(self.layout.parts) } else { Some(1) };
+        planes.and_then(|planes| self.across.checked_mul(planes)).and_then(|chunks| chunks.checked_mul(k))
+    }
+
+    /// The most bytes the compressed chunks of a flush of `k` block rows take, all held until it
+    /// ends: each in the buffer its encoder wrote it in ([`encoder_bytes`]), of its chunk's padded
+    /// samples.
+    fn flush_results_bytes(&self, k: usize) -> Option<usize> {
+        self.flush_chunks(k)?.checked_mul(encoder_bytes(self.compression, self.chunk_raw_bytes()?).0)
+    }
+
+    /// The padded samples of the chunks of a flush of `k` block rows being encoded at once: one a thread.
+    fn chunk_buffers_bytes(&self, k: usize) -> Option<usize> {
+        self.flush_chunks(k)?.min(crate::par::threads()).checked_mul(self.chunk_raw_bytes()?)
+    }
+
+    /// The bytes of the samples of one chunk, padded.
+    fn chunk_raw_bytes(&self) -> Option<usize> {
+        let padded = self.chunk_w.checked_mul(self.across)?.checked_mul(self.block_rows)?;
+        let block_row = padded.checked_mul(self.bands)?.checked_mul(self.data_type.size_bytes())?;
+        let planes = if self.layout.planar { self.bands.checked_div(self.layout.parts)? } else { 1 };
+        Some(block_row / self.across.checked_mul(planes)?.max(1))
+    }
+
+    /// Admit the retained input, one block row's scratch, concurrent LZW encoders and the index arrays (GDAL 3.13.3).
+    /// Returns the block rows of the call's flushes ([`Self::fitting_flush_rows`]).
+    fn check_row_working_set(&self, data_len: usize, rows: usize, mask: Option<&[u8]>) -> Result<usize> {
+        let (mask_len, pending_len) = (mask.map_or(0, <[u8]>::len), self.pending.len());
+        let k = self.fitting_flush_rows(data_len, rows, pending_len, self.pending_rows, mask_len);
+        let bytes = self.row_working_set_bytes(data_len, rows, pending_len, self.pending_rows, mask_len, k);
+        crate::dataset::fallible::check_usable(bytes, || "a GeoTIFF input slab and block-row working set are too large to allocate".into())
+            .map(|_| k)
+            .map_err(Error::ResourceLimit)
+    }
+
+    fn check_row_working_set_parts(
+        &self,
+        data_len: usize,
+        rows: usize,
+        pending_len: usize,
+        pending_rows: usize,
+        mask_len: usize,
+    ) -> Result<()> {
+        let bytes = self.row_working_set_bytes(data_len, rows, pending_len, pending_rows, mask_len, 1);
+        crate::dataset::fallible::check_usable(bytes, || "a GeoTIFF input slab and block-row working set are too large to allocate".into())
+            .map(|_| ())
+            .map_err(Error::ResourceLimit)
+    }
+
+    fn row_working_set_bytes(
+        &self,
+        data_len: usize,
+        rows: usize,
+        pending_len: usize,
+        pending_rows: usize,
+        mask_len: usize,
+        k: usize,
+    ) -> Option<usize> {
+        let size = self.data_type.size_bytes();
+        let pixels = self.cols.checked_mul(self.block_rows.min(self.rows));
+        let row = pixels.and_then(|n| n.checked_mul(self.bands)).and_then(|n| n.checked_mul(size));
+        // The `k` block rows compressed at once (one: as before they were).
+        let row = row.and_then(|r| r.checked_mul(k));
+        let padded = self.chunk_w.checked_mul(self.across).and_then(|n| n.checked_mul(self.block_rows));
+        let image = padded.and_then(|n| n.checked_mul(self.bands)).and_then(|n| n.checked_mul(size));
+        let image_indices =
+            self.offsets.capacity().checked_add(self.counts.capacity()).and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
+        let mask_work = if let Some((offsets, counts)) = &self.mask {
+            let new_chunks = rows.checked_add(pending_rows).map(|n| n.div_ceil(self.block_rows)).and_then(|n| n.checked_mul(self.across));
+            let indices = offsets
+                .capacity()
+                .checked_add(counts.capacity())
+                .and_then(|n| n.checked_mul(3))
+                .and_then(|n| new_chunks.and_then(|m| m.checked_mul(2)).and_then(|m| n.checked_add(m)))
+                .and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
+            // With several block rows in a flush: their padded mask, and the copy of the caller's
+            // mask the pending rows keep (one block row's flush is counted as before).
+            padded
+                .and_then(|n| n.checked_mul(3 * k))
+                .and_then(|n| n.checked_add(self.pending_mask.capacity()))
+                .and_then(|n| n.checked_add(mask_len))
+                .and_then(|n| n.checked_add(if k > 1 { mask_len } else { 0 }))
+                .and_then(|n| indices.and_then(|m| n.checked_add(m)))
+        } else {
+            Some(0)
+        };
+        let lzw_scratch = self.lzw_scratch_bytes(k);
+        // The match finder and sequences each thread that deflates keeps.
+        // The mask's tiles are always deflated, whatever the image's codec, after its chunks; work
+        // stealing may run the two phases on different threads, so both counts add up to the pool.
+        let deflaters =
+            if matches!(self.compression, Compression::Deflate | Compression::LercDeflate) { self.flush_chunks(k) } else { Some(0) };
+        let mask_deflaters = if self.mask.is_some() { self.across.checked_mul(k) } else { Some(0) };
+        let deflate_scratch = if k > 1 {
+            // Deflate scratch is thread-local on pool workers and persists after each task, so
+            // under a scoped thread limit any of `pool_threads()` workers may retain a copy.
+            let workers = if crate::par::threads() <= 1 { 1 } else { crate::par::pool_threads() };
+            deflaters
+                .zip(mask_deflaters)
+                .and_then(|(image, mask)| image.saturating_add(mask).min(workers).checked_mul(crate::deflate_compress::SCRATCH_BYTES))
+        } else {
+            Some(0)
+        };
+        // The padded samples of the chunk each thread encodes (`chunk_bytes` copies them): the `row`
+        // above is the rows' own, which a tile wider than the raster pads.
+        let chunk_buffers = if k > 1 { self.chunk_buffers_bytes(k) } else { Some(0) };
+        // What each thread's encoder holds besides its output, for the codecs whose scratch is not
+        // counted above ([`encoder_bytes`]: Zstandard's tables, for one).
+        let encoder_work = if k > 1 && !matches!(self.compression, Compression::None | Compression::Lzw | Compression::Deflate) {
+            self.flush_chunks(k)
+                .zip(self.chunk_raw_bytes())
+                .and_then(|(chunks, raw)| chunks.min(crate::par::threads()).checked_mul(encoder_bytes(self.compression, raw).1))
+        } else {
+            Some(0)
+        };
+        // The compressed chunks of one block row are counted with its `image`.
+        let results = if k > 1 { self.flush_results_bytes(k) } else { Some(0) };
+        [
+            data_len.checked_mul(size),
+            pending_len.checked_mul(size),
+            row.and_then(|n| n.checked_mul(2)),
+            image.and_then(|n| n.checked_mul(2)),
+            results,
+            image_indices,
+            mask_work,
+            lzw_scratch,
+            deflate_scratch,
+            chunk_buffers,
+            encoder_work,
+            Some(1 << 20),
+        ]
+        .into_iter()
+        .try_fold(0usize, |total, bytes| total.checked_add(bytes?))
+    }
+
+    /// Appends `rows` rows of band-major `data` (and of `mask`), as [`Self::append_samples`] does,
+    /// a block row at a time.
+    fn append_block_rows(&mut self, data: &RasterData, rows: usize, mask: Option<&[u8]>) -> Result<()> {
+        let (cols, bands, flush) = (self.cols, self.bands, self.block_rows);
+        with_data!(data, v => self.append_samples(Samples::whole(v, cols, rows, bands), mask, flush))
+    }
+
+    /// Appends the rows of `src` (and of `mask`) after those held: the rows completing the block
+    /// row held are copied into it and written with it, whole block rows are compressed where they
+    /// are, at most `flush` rows (whole block rows, see [`Self::flush_rows`]) at once, and rows
+    /// that do not complete a block row are copied, to be written with the next rows.
+    fn append_samples<T: RasterElement>(&mut self, src: Samples<'_, T>, mask: Option<&[u8]>, flush: usize) -> Result<()> {
+        let (rows, cols) = (src.rows, self.cols);
         let mask_rows = |r: std::ops::Range<usize>| mask.map(|m| &m[r.start * cols..r.end * cols]);
         let mut y = 0;
         // The rows completing the block row held, written with it.
@@ -4558,16 +5747,22 @@ impl TiffRows {
                 self.failed = true;
                 return Err(Error::Cancelled);
             }
-            let h = self.block_height();
-            if rows - y < h {
+            let (left, given) = (self.rows - self.rows_done, rows - y);
+            let h = if given == left && left <= flush { left } else { flush.min(given) / self.block_rows * self.block_rows };
+            if h == 0 {
                 return self.hold(src.rows(y..rows), mask_rows(y..rows));
             }
-            if let Err(e) = self.flush_block_row(src.rows(y..y + h), mask_rows(y..y + h)) {
-                // The rows of the block row are kept, as when they were held, and nothing more
-                // is written: the file may hold part of the block row.
+            if let Err(e) = self.flush_block_rows(src.rows(y..y + h), mask_rows(y..y + h)) {
+                // The rows of the failed flush are kept, as when they were held, and nothing more
+                // is written: the file may hold part of the block rows. The unconsumed tail of a
+                // larger slab is never copied.
                 self.failed = true;
                 if !matches!(e, Error::Cancelled) {
-                    self.hold(src.rows(y..y + h), mask_rows(y..y + h))?;
+                    if h <= self.block_rows.min(self.rows) {
+                        self.hold(src.rows(y..y + h), mask_rows(y..y + h))?;
+                    } else {
+                        self.hold_failed_flush(src.rows(y..y + h), mask_rows(y..y + h))?;
+                    }
                 }
                 return Err(e);
             }
@@ -4579,6 +5774,27 @@ impl TiffRows {
     /// The rows of the next block row: the block height, or the raster's rows left.
     fn block_height(&self) -> usize {
         self.block_rows.min(self.rows - self.rows_done)
+    }
+
+    /// Keeps the rows of a failed flush of several block rows (none held before it), band after
+    /// band, in a buffer of their own: the writer is failed, so the rows are only retained, never
+    /// written.
+    fn hold_failed_flush<T: RasterElement>(&mut self, src: Samples<'_, T>, mask: Option<&[u8]>) -> Result<()> {
+        debug_assert_eq!(self.pending_rows, 0);
+        let n = src.rows * self.cols;
+        let mut pending = crate::dataset::fallible::raster_data(self.data_type, n * self.bands, 0.0, "the rows of a GeoTIFF flush")?;
+        let dst = T::slice_mut(&mut pending).ok_or_else(|| Error::InvalidArgument("the rows are not of the raster's data type".into()))?;
+        if n > 0 {
+            for b in 0..self.bands {
+                dst[b * n..][..n].copy_from_slice(src.row(b, 0, 0, n));
+            }
+        }
+        self.pending = pending;
+        if let Some(m) = mask {
+            self.pending_mask.extend_from_slice(m);
+        }
+        self.pending_rows = src.rows;
+        Ok(())
     }
 
     /// Copies rows that do not complete a block row after those held, to be written with the
@@ -4612,7 +5828,7 @@ impl TiffRows {
         let held = self.block_rows.min(self.rows);
         let samples = T::slice(&pending).ok_or_else(|| Error::InvalidArgument("the rows are not of the raster's data type".into()))?;
         let src = Samples { data: samples, cols: self.cols, rows: self.pending_rows, bands: self.bands, band_stride: held * self.cols };
-        let written = self.flush_block_row(src, self.mask.is_some().then_some(mask.as_slice()));
+        let written = self.flush_block_rows(src, self.mask.is_some().then_some(mask.as_slice()));
         // Kept for the next block row; for a failed one, every row given stays held, and nothing
         // more is written: the file may hold part of the block row.
         self.pending = pending;
@@ -4625,93 +5841,49 @@ impl TiffRows {
         Ok(())
     }
 
-    /// Admit the retained input, one block row's scratch, concurrent LZW encoders and the index arrays (GDAL 3.13.3).
-    fn check_row_working_set(&self, input_len: usize, rows: usize, mask: Option<&[u8]>) -> Result<()> {
-        let size = self.data_type.size_bytes();
-        let pixels = self.cols.checked_mul(self.block_rows.min(self.rows));
-        let row = pixels.and_then(|n| n.checked_mul(self.bands)).and_then(|n| n.checked_mul(size));
-        let padded = self.chunk_w.checked_mul(self.across).and_then(|n| n.checked_mul(self.block_rows));
-        let image = padded.and_then(|n| n.checked_mul(self.bands)).and_then(|n| n.checked_mul(size));
-        let image_indices =
-            self.offsets.capacity().checked_add(self.counts.capacity()).and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
-        let mask_work = if let Some((offsets, counts)) = &self.mask {
-            let new_chunks =
-                rows.checked_add(self.pending_rows).map(|n| n.div_ceil(self.block_rows)).and_then(|n| n.checked_mul(self.across));
-            let indices = offsets
-                .capacity()
-                .checked_add(counts.capacity())
-                .and_then(|n| n.checked_mul(3))
-                .and_then(|n| new_chunks.and_then(|m| m.checked_mul(2)).and_then(|m| n.checked_add(m)))
-                .and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
-            padded
-                .and_then(|n| n.checked_mul(3))
-                .and_then(|n| n.checked_add(self.pending_mask.capacity()))
-                .and_then(|n| n.checked_add(mask.map_or(0, <[u8]>::len)))
-                .and_then(|n| indices.and_then(|m| n.checked_add(m)))
-        } else {
-            Some(0)
-        };
-        let lzw_scratch = if self.compression == Compression::Lzw {
-            let threads = crate::par::with_max_threads(self.max_threads, crate::par::threads);
-            self.across.checked_mul(self.planes).and_then(|chunks| chunks.min(threads).checked_mul(super::tiff_lzw::Encoder::SCRATCH_BYTES))
-        } else {
-            Some(0)
-        };
-        let bytes = [
-            input_len.checked_mul(size),
-            self.pending.len().checked_mul(size),
-            row.and_then(|n| n.checked_mul(2)),
-            image.and_then(|n| n.checked_mul(2)),
-            image_indices,
-            mask_work,
-            lzw_scratch,
-            Some(1 << 20),
-        ]
-        .into_iter()
-        .try_fold(0usize, |total, bytes| total.checked_add(bytes?));
-        crate::dataset::fallible::check_usable(bytes, || "a GeoTIFF input slab and block-row working set are too large to allocate".into())
-            .map(|_| ())
-            .map_err(Error::ResourceLimit)
-    }
-
-    /// Compresses (in parallel) and writes a block row (or the raster's last rows), `src`, and
-    /// its mask's rows.
-    fn flush_block_row<T: Pixel>(&mut self, src: Samples<'_, T>, mask: Option<&[u8]>) -> Result<()> {
+    /// Compresses (in parallel) and writes `src`, one or several whole block rows or the raster's
+    /// last rows, and its mask's rows: as a block row at a time wrote them, whatever the rows
+    /// compressed together, for each block row its chunks plane after plane, then its mask's.
+    fn flush_block_rows<T: Pixel>(&mut self, src: Samples<'_, T>, mask: Option<&[u8]>) -> Result<()> {
         check_cancelled(self.cancel.as_ref())?;
         let (cols, across, h) = (self.cols, self.across, src.rows);
-        let encoder =
-            ChunkEncoder::new(self.data_type, self.compression, &self.codec, &self.layout, (self.chunk_w, self.block_rows), self.empty);
+        let (chunk_w, block_rows) = (self.chunk_w, self.block_rows);
+        let blocks = h.div_ceil(block_rows);
+        let per_block = self.planes * across;
+        let encoder = ChunkEncoder::new(self.data_type, self.compression, &self.codec, &self.layout, (chunk_w, block_rows), self.empty);
         let cancel = self.cancel.as_ref();
         let chunks = crate::par::with_max_threads(self.max_threads, || {
-            crate::par::map_range_init_coarse(self.planes * across, ChunkScratch::default, |scratch, i| {
+            crate::par::map_range_init_coarse(blocks * per_block, ChunkScratch::default, |scratch, i| {
                 check_cancelled(cancel)?;
-                encoder.encode(src, i / across, (i % across) * self.chunk_w, 0, scratch)
+                let (b, k) = (i / per_block, i % per_block);
+                encoder.encode(src, k / across, (k % across) * chunk_w, b * block_rows, scratch)
             })
         });
         let clipped_bits = encoder.clipped_bits();
         let chunks = chunks.into_iter().collect::<Result<Vec<_>>>()?;
+        #[cfg(test)]
+        MOST_CHUNKS_FLUSHED.fetch_max(chunks.len(), std::sync::atomic::Ordering::Relaxed);
         if let Some(bits) = clipped_bits {
             crate::warnings::warn(format!("One or more pixels clipped to fit {bits} bit domain."));
         }
-        let block_row = self.rows_done / self.block_rows;
-        let per_plane = across * self.rows.div_ceil(self.block_rows);
-        self.append_chunks(&chunks, |k| (k / across) * per_plane + block_row * across + k % across)?;
-        if let Some(m) = mask {
-            check_cancelled(self.cancel.as_ref())?;
-            let mi = crate::par::with_max_threads(self.max_threads, || {
-                mask_image(m, cols, h, (self.chunk_w, self.block_rows, self.layout.tile.is_some()))
-            })?;
-            for chunk in mi.chunks {
-                let offset = self.pos;
-                self.file.write_all(&chunk)?;
-                self.pos += chunk.len() as u64;
-                self.check_size()?;
-                if let Some((offsets, counts)) = &mut self.mask {
-                    offsets.push(offset);
-                    counts.push(chunk.len() as u64);
-                }
+        let mut masks = match mask {
+            Some(m) => {
+                check_cancelled(self.cancel.as_ref())?;
+                let tiled = self.layout.tile.is_some();
+                let mi = crate::par::with_max_threads(self.max_threads, || mask_image(m, cols, h, (chunk_w, block_rows, tiled)))?;
+                Some(mi.chunks.into_iter())
+            }
+            None => None,
+        };
+        let first = self.rows_done / block_rows;
+        let per_plane = across * self.rows.div_ceil(block_rows);
+        for (b, block) in chunks.chunks(per_block.max(1)).enumerate() {
+            self.append_chunks(block, |k| (k / across) * per_plane + (first + b) * across + k % across)?;
+            if let Some(masks) = &mut masks {
+                self.write_mask_chunks(masks.by_ref().take(across).collect())?;
             }
         }
+        self.maybe_write_back()?;
         self.rows_done += h;
         Ok(())
     }
@@ -4885,12 +6057,17 @@ impl TiffRows {
             Some(_) => encode_ifd(&tags, first, second, self.big),
             None => main,
         };
+        let mask_ifd = mask_ifd.map(|mt| encode_ifd(&mt, second, 0, self.big));
+        let end = mask_ifd.as_ref().map_or(first + main.len() as u64, |m| second + m.len() as u64);
+        if !self.big && end > u32::MAX as u64 {
+            return Err(Error::InvalidData("the GeoTIFF's directory would end past 4 GiB: write it as a BigTIFF (BIGTIFF=YES)".into()));
+        }
         self.file.write_all(&main)?;
-        if let Some(mt) = mask_ifd {
+        if let Some(m) = mask_ifd {
             if main.len() % 2 == 1 {
                 self.file.write_all(&[0])?;
             }
-            self.file.write_all(&encode_ifd(&mt, second, 0, self.big))?;
+            self.file.write_all(&m)?;
         }
         // The first directory's offset, in the header, which `finish` writes last: until then
         // the file is no TIFF.
@@ -4908,6 +6085,25 @@ impl TiffRows {
         check_cancelled(self.cancel.as_ref())?;
         file.finish()?;
         Ok(())
+    }
+}
+
+/// Lazily encodes at most one interior and one right-edge fill chunk for a block row's height.
+#[derive(Default)]
+struct FillChunkCache {
+    inner: Option<Vec<u8>>,
+    right: Option<Vec<u8>>,
+}
+
+impl FillChunkCache {
+    fn get(&mut self, writer: &TiffRows, col: usize, row_h: usize, chunk_h: usize, clipped: &mut bool) -> Result<&[u8]> {
+        let right_w = writer.cols - (writer.across - 1) * writer.chunk_w;
+        let is_right = right_w != writer.chunk_w && col + 1 == writer.across;
+        let (slot, valid_w) = if is_right { (&mut self.right, right_w) } else { (&mut self.inner, writer.chunk_w) };
+        if slot.is_none() {
+            *slot = Some(writer.encode_fill_chunk(valid_w, row_h, chunk_h, clipped)?);
+        }
+        Ok(slot.as_deref().unwrap())
     }
 }
 
@@ -5232,6 +6428,14 @@ impl CogBuild {
     }
 }
 
+/// Streaming per-band statistics accumulated during [`CogWriter::push`] for `STATISTICS=YES`,
+/// serialized into tag `42112` (`GDAL_METADATA`) in [`CogWriter::finish`].
+struct CogStatsState {
+    acc: Vec<crate::info::StatsAcc>,
+    total: u64,
+    meta: GdalMetadataSpec,
+}
+
 /// A COG written a few rows at a time, from the top, so that the raster is never held whole. Each
 /// level (the full resolution, then the overviews down to one that fits in a tile) compresses its
 /// rows of tiles as they are complete, into a temporary file, and keeps the rows the next level's
@@ -5250,6 +6454,7 @@ pub(crate) struct CogWriter {
     alpha: (Option<usize>, bool),
     mask_without_dataset: bool,
     builds: Vec<CogBuild>,
+    /// The CLB fork's `COG_OVERVIEW_POLICY=SOURCE` overviews, streamed from the full resolution.
     source_builds: Vec<CogOverview>,
     bigtiff: BigTiffPolicy,
     /// GDAL's uncompressed size of the full-resolution image ([`uncompressed_size`]).
@@ -5258,30 +6463,69 @@ pub(crate) struct CogWriter {
     geo: Vec<(u16, Value)>,
     color_map: Option<Value>,
     levels: Vec<CogLevel>,
+    /// Per-band statistics accumulator when `STATISTICS=YES` is requested.
+    stats: Option<CogStatsState>,
     /// Rows of tiles being compressed, in the order they were given: their level, number of
     /// rows, and the compressed image to come.
     #[cfg(not(target_family = "wasm"))]
     in_flight: std::collections::VecDeque<(usize, usize, std::sync::mpsc::Receiver<Result<CogImages>>)>,
+    /// The most rows of tiles queued behind the one being compressed (at most [`COG_IN_FLIGHT`]).
+    #[cfg(not(target_family = "wasm"))]
+    queued_most: usize,
+    /// Under a memory limit, the bytes written to the spools and to the file between the writes of
+    /// their pages to the device: dirty pages count against a cgroup's limit and are written back
+    /// slower than rows of tiles come ([`GeoTiffWriter::maybe_write_back`]).
+    write_back: Option<u64>,
+    /// The bytes added to the spools since their pages were last written to the device.
+    unsynced: u64,
+    /// Whether the caller reads the rows of its next call while this one is made (a strip writer's
+    /// reader), which the process holds besides the writer's own bytes ([`Self::call_bytes_for`]).
+    reads_ahead: bool,
+    /// Extra bytes per output sample the caller's reader holds while producing the next strip (for
+    /// example a wider source-typed strip live during type conversion or scaling).
+    reader_extra_elem: usize,
     /// Whether rows it took failed to be written: a row of tiles failed to be compressed or added
     /// to its level's spools, or rows failed to be resampled or added to a level. The file would
     /// miss them: every later call is refused ([`Self::refuse_failed`]).
     failed: bool,
-    /// Optional per-writer thread bound for tile compression and overview generation.
+    /// The CLB fork's per-writer thread bound for tile compression and overview generation: set,
+    /// the writer works in turn on the calling thread ([`Self::sequential`]).
     max_threads: Option<usize>,
-    /// Optional cooperative cancellation flag.
+    /// The CLB fork's cooperative cancellation flag.
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// While a test write-locks it, the block rows started wait for it before they are computed.
     #[cfg(all(test, not(target_family = "wasm")))]
     hold: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
+/// A margin for what a process that writes a COG holds besides the writer's bytes and its reader's
+/// rows (its heap, and memory the allocator keeps after freeing it): the 32768 x 32768 raster's
+/// writes under a memory limit peaked at 264 to 283 MB of anonymous memory against a count (the
+/// writer's with the reader's rows) of 309 to 312 MB, before this margin.
+const CALLER_BASE_BYTES: usize = 8 << 20;
+
 /// The most rows of tiles a [`CogWriter`] compresses at once, so that the tiles of the next rows
 /// keep the threads busy while the last tiles of the first are compressed.
 #[cfg(not(target_family = "wasm"))]
 const COG_IN_FLIGHT: usize = 3;
 
-/// The most block rows of one overview level a [`CogWriter`] leaves in flight between submissions.
-/// Submitting another waits for the oldest, so input slabs and working buffers stay bounded.
+/// How many rows of tiles a [`CogWriter`] queues behind the one being compressed, for rows of
+/// tiles that are slabs of `slab` bytes: [`COG_IN_FLIGHT`], or fewer when the process can use
+/// `usable` bytes, so that the slabs and the chunks compressed from them (about two slabs for each
+/// row of tiles) of the rows of tiles in flight take at most a quarter of it. A wide raster under
+/// a memory limit compresses its rows of tiles one at a time: the order they are spooled in, and
+/// so the file, are the same.
+#[cfg(not(target_family = "wasm"))]
+fn queued_most(slab: usize, usable: Option<u64>) -> usize {
+    let Some(usable) = usable else { return COG_IN_FLIGHT };
+    let fits = usize::try_from(usable / 4).unwrap_or(usize::MAX) / slab.saturating_mul(2).max(1);
+    fits.saturating_sub(1).min(COG_IN_FLIGHT)
+}
+
+/// The most block rows of one overview level a [`CogWriter`] computes at once on the
+/// thread pool, while the calling thread gives the next rows and the other levels compute theirs.
+/// Each holds the rows it is resampled from and its working buffers, which more at once would
+/// multiply for little time saved.
 #[cfg(not(target_family = "wasm"))]
 const COG_BLOCK_ROWS_IN_FLIGHT: usize = 1;
 
@@ -5322,25 +6566,34 @@ impl CogWriter {
         {
             return Err(Error::Unsupported("SOURCE min/max overview masks are not supported".into()));
         }
-
-        let Plan { tile, layout, geo, color_map } = plan(raster, opts)?;
+        let Plan { tile, layout, geo, color_map, meta } = plan(raster, opts)?;
+        let stats = (opts.statistics == CogStatistics::Yes).then(|| {
+            let samples = raster.bands / layout.parts;
+            let acc = (0..samples).map(|b| crate::info::StatsAcc::new(opts.band_nodata_for(b * layout.parts))).collect();
+            let total = (raster.cols as u64).saturating_mul(raster.rows as u64);
+            CogStatsState { acc, total, meta }
+        });
         let tile = tile.map_or(512, |(t, _)| t as usize);
         check_rows_held(raster, tile)?;
         let chunk_spp = if layout.planar { layout.parts } else { raster.bands };
         crate::dataset::fallible::check_raster_buffer("a GeoTIFF tile", tile, tile, chunk_spp, raster.data_type)?;
         let planes = if layout.planar { raster.bands / layout.parts } else { 1 };
         let mut sizes = vec![(raster.cols, raster.rows)];
-        let source = !opts.gdal_overviews && opts.mask.is_none();
-        if source {
+        // A source's overviews are given as rows of their own, not computed from the image's.
+        let copied = !opts.copied_levels.is_empty();
+        // The CLB fork's `COG_OVERVIEW_POLICY=SOURCE`: terrio's own overviews, streamed by
+        // [`CogOverview`] rather than computed as GDAL does.
+        let source = !copied && !opts.gdal_overviews && opts.mask.is_none();
+        if copied {
+            sizes.extend(opts.copied_levels.iter().copied());
+        } else if source {
             if !opts.no_overviews {
                 sizes.extend(source_sizes(raster.cols, raster.rows, tile, opts.overview_count));
             }
+        } else if opts.gdal_overviews {
+            sizes.extend(gdal_overview::cog_sizes(raster.cols, raster.rows, tile, opts.overview_count));
         } else {
-            sizes.extend(if opts.gdal_overviews {
-                gdal_overview::cog_sizes(raster.cols, raster.rows, tile, opts.overview_count)
-            } else {
-                source_sizes(raster.cols, raster.rows, tile, opts.overview_count)
-            });
+            sizes.extend(source_sizes(raster.cols, raster.rows, tile, opts.overview_count));
         }
         let source_builds = if source {
             (1..sizes.len())
@@ -5357,13 +6610,13 @@ impl CogWriter {
         // `BIGTIFF=NO` refuses what GDAL refuses before anything is written; the file's own size
         // is known once its tiles are compressed.
         opts.bigtiff.bigtiff(image_size, opts.compression != Compression::None, FileSize::Estimated(Some(0)))?;
-        let (method, block) = (cog_method(opts), gdal_overview::ovr_block(opts.source_block));
-        let builds = (1..if source { 1 } else { sizes.len() })
+        let (method, orig_block) = (cog_method(opts), gdal_overview::ovr_block(opts.source_block));
+        let mut builds: Vec<CogBuild> = (1..if copied || source { 1 } else { sizes.len() })
             .map(|level| {
                 // As GDAL does, each overview is computed from the previous one when it is larger.
                 let src = if sizes[level - 1].0 > sizes[level].0 { level - 1 } else { 0 };
-                let plan = gdal_overview::Plan::new(method, sizes[src], sizes[level], raster.bands, block, raster.data_type);
-                let mask_plan = gdal_overview::Plan::new(method, sizes[src], sizes[level], 1, block, DataType::U8);
+                let plan = gdal_overview::Plan::new(method, sizes[src], sizes[level], raster.bands, orig_block, raster.data_type);
+                let mask_plan = gdal_overview::Plan::new(method, sizes[src], sizes[level], 1, orig_block, DataType::U8);
                 CogBuild {
                     level,
                     src,
@@ -5377,6 +6630,28 @@ impl CogWriter {
                 }
             })
             .collect();
+        // Under a memory limit, shrink only the block row height (keeping each level's horizontal
+        // chunk width from `orig_block`) until a block row takes at most a quarter of the memory
+        // the process can use. Keeping horizontal chunk width fixed preserves bit-identical
+        // output even for floating-point `Cubic`/`Lanczos` overviews with non-finite values.
+        let block = gdal_overview::memory_block(orig_block, crate::usable_memory(), |height| {
+            // With a mask the image's block row and the mask's are computed together.
+            builds
+                .iter()
+                .map(|b| {
+                    let image = b.plan.with_chunk_height(height).block_row_bytes(raster.bands, raster.data_type);
+                    let mask = b.mask_plan.with_chunk_height(height).block_row_bytes(1, DataType::U8);
+                    image.saturating_add(if opts.mask.is_some() { mask } else { 0 })
+                })
+                .max()
+                .unwrap_or(0)
+        });
+        if block != orig_block {
+            for build in &mut builds {
+                build.plan = build.plan.with_chunk_height(block);
+                build.mask_plan = build.mask_plan.with_chunk_height(block);
+            }
+        }
         let dir = match &opts.spool_dir {
             Some(custom) => {
                 #[cfg(not(target_family = "wasm"))]
@@ -5432,14 +6707,34 @@ impl CogWriter {
             geo,
             color_map,
             levels,
+            stats,
             #[cfg(not(target_family = "wasm"))]
             in_flight: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            queued_most: queued_most(
+                [tile.min(raster.rows), raster.cols, raster.bands, raster.data_type.size_bytes()]
+                    .iter()
+                    .fold(1, |n: usize, &d| n.saturating_mul(d)),
+                crate::usable_memory(),
+            ),
+            write_back: crate::dataset::fallible::resident_limit().map(|limit| limit / 8),
+            unsynced: 0,
+            reads_ahead: false,
+            reader_extra_elem: 0,
             failed: false,
             max_threads: opts.max_threads,
             cancel: opts.cancel.clone(),
             #[cfg(all(test, not(target_family = "wasm")))]
             hold: Default::default(),
         })
+    }
+
+    /// The caller reads the rows of its next call while this one is made: a strip writer's reader,
+    /// optionally holding `extra_elem` extra bytes per sample (e.g., a source strip during
+    /// conversion).
+    pub(crate) fn reads_ahead(&mut self, extra_elem: usize) {
+        self.reads_ahead = true;
+        self.reader_extra_elem = extra_elem;
     }
 
     /// The number of full-resolution rows given so far.
@@ -5464,6 +6759,94 @@ impl CogWriter {
     pub(crate) fn write_rows_masked(&mut self, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
         self.admit(&data, rows, mask.as_deref(), false)?;
         self.take_admitted(data, rows, mask)
+    }
+
+    /// Appends `rows` full rows filled with the COG's nodata value (or 0), a tile row at a time.
+    pub(crate) fn write_fill_rows(&mut self, rows: usize, mask: Option<&[u8]>) -> Result<()> {
+        self.refuse_failed()?;
+        let cols = self.levels[0].cols;
+        let remaining = self.levels[0].rows - self.levels[0].received;
+        if rows > remaining {
+            return Err(Error::InvalidArgument(format!(
+                "{} rows past the raster's {}",
+                self.levels[0].received.saturating_add(rows),
+                self.levels[0].rows
+            )));
+        }
+        match (&self.levels[0].mask, mask) {
+            (None, Some(_)) => return Err(Error::InvalidArgument("the COG has no mask: give its rows without one".into())),
+            (Some(_), None) => return Err(Error::InvalidArgument("the COG has a mask: give its rows".into())),
+            (Some(_), Some(m)) if cols.checked_mul(rows) != Some(m.len()) => {
+                return Err(Error::InvalidArgument(format!("{} mask values for {rows} rows of {cols} columns", m.len())));
+            }
+            _ => {}
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let fill = self.nodata.unwrap_or(0.0);
+        let mut y = 0;
+        while y < rows {
+            let step = self.tile.min(rows - y);
+            let data = filled_raster_data(self.data_type, step * cols * self.bands, fill);
+            let m = mask.map(|m| m[y * cols..(y + step) * cols].to_vec());
+            match self.admit(&data, step, m.as_deref(), false) {
+                Ok(()) => {}
+                #[cfg(not(target_family = "wasm"))]
+                Err(Error::ResourceLimit(_)) if y > 0 && !self.in_flight.is_empty() => {
+                    // Drain earlier slabs' queued compression jobs before retrying admission.
+                    while !self.in_flight.is_empty() {
+                        self.land()?;
+                    }
+                    self.admit(&data, step, m.as_deref(), false)?;
+                }
+                Err(e) => return Err(e),
+            }
+            self.take_admitted(data, step, m)?;
+            y += step;
+        }
+        Ok(())
+    }
+
+    /// Appends the next `rows` rows of every band of a source overview the COG copies
+    /// ([`TiffOptions::copied_levels`]): `level` is 1 for the first, and `mask` holds the rows of
+    /// the level's own mask when the COG has masks. The levels are given in any order, each from
+    /// its top. As [`Self::write_rows_masked`], the rows are checked before any is taken.
+    ///
+    /// # Errors
+    /// For a level the COG does not copy, rows of another data type or shape or past the level's
+    /// height, a mask given or missing, a call too large for the memory the process can use, and
+    /// after rows failed to be written ([`Self::refuse_failed`]).
+    pub(crate) fn write_level_rows(&mut self, level: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
+        self.refuse_failed()?;
+        if level == 0 || level >= self.levels.len() || !self.builds.is_empty() {
+            return Err(Error::InvalidArgument(format!("the COG copies no overview {level}")));
+        }
+        let l = &self.levels[level];
+        if data.data_type() != self.data_type {
+            return Err(Error::InvalidArgument("the rows are not of the raster's data type".into()));
+        }
+        if l.mask.is_some() != mask.is_some() || mask.as_ref().is_some_and(|m| l.cols.checked_mul(rows) != Some(m.len())) {
+            return Err(Error::InvalidArgument(format!("give {rows} rows of the overview's mask exactly when the COG has masks")));
+        }
+        if rows > l.rows - l.received || l.cols.checked_mul(rows).and_then(|n| n.checked_mul(self.bands)) != Some(data.len()) {
+            return Err(Error::InvalidArgument(format!(
+                "{} values for {rows} rows of {} bands of {} columns of overview {level}, which has {} rows left",
+                data.len(),
+                self.bands,
+                l.cols,
+                l.rows - l.received
+            )));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        self.land_compressed()?;
+        let bytes = data.len().checked_mul(self.data_type.size_bytes());
+        let bytes = bytes.and_then(|bytes| self.call_bytes_for(level, bytes, mask.as_ref().map_or(0, Vec::len), rows, false));
+        crate::dataset::fallible::check_usable(bytes, || "rows of a copied overview are too large to allocate".into())
+            .map_err(Error::ResourceLimit)?;
+        let mask = mask.map(|m| m.into_iter().map(|v| if v != 0 { 255 } else { 0 }).collect());
+        let pushed = if rows > 0 { self.push(level, data, rows, mask) } else { Ok(()) };
+        self.fail_on(pushed)
     }
 
     /// Checks a call giving `rows` rows (`data`, and `mask` when the COG has a mask) before it
@@ -5554,7 +6937,9 @@ impl CogWriter {
 
     /// Adds `rows` rows to level `i`: compresses completed rows of tiles first so tile encoding
     /// overlaps with overview resampling on the thread pool, then shares the rows without copying
-    /// with any overview builds reading from level `i`. Block rows are added to their level in order.
+    /// with any overview builds reading from level `i`. Block rows are computed on the thread pool,
+    /// alongside the next rows and the other levels' block rows, unless the writer works in turn
+    /// ([`Self::sequential`]); either way they are added to their level in order.
     fn push(&mut self, i: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
         check_cancelled(self.cancel.as_ref())?;
         let bands = self.bands;
@@ -5565,7 +6950,20 @@ impl CogWriter {
             (l.cols, l.received == l.rows)
         };
         let received = self.levels[i].received;
+        if i == 0
+            && let Some(stats) = &mut self.stats
+        {
+            let parts = self.encoding.2.parts;
+            let plane = rows * cols;
+            let (alpha_band, alpha_masks) = self.alpha;
+            for (b, acc) in stats.acc.iter_mut().enumerate() {
+                let src_band = b * parts;
+                let alpha = (alpha_masks && alpha_band != Some(src_band)).then_some(alpha_band).flatten();
+                accumulate_band(acc, &data, src_band, plane, mask.as_deref(), alpha);
+            }
+        }
         if i == 0 {
+            // `COG_OVERVIEW_POLICY=SOURCE`: each overview streamed from the full resolution.
             for b in 0..self.source_builds.len() {
                 check_cancelled(self.cancel.as_ref())?;
                 let out = crate::par::with_max_threads(self.max_threads, || self.source_builds[b].write_rows(&data, rows));
@@ -5653,11 +7051,20 @@ impl CogWriter {
                 }
                 check_cancelled(self.cancel.as_ref())?;
                 let (compute, holds) = self.block_row_job(b, mask.is_some());
+                // On the thread pool, while the next rows are given: this thread is not one of the pool's, and
+                // while the strips' reader decodes sources on it, `par::map_range` leaves a caller outside it
+                // too few threads (down to one) for the blocks of a block row, which then takes longer than
+                // the rest of the call. Inside a smaller `with_thread_limit`, or with the fork's
+                // `max_threads`, on the calling thread, after the block rows started before.
                 #[cfg(not(target_family = "wasm"))]
-                if self.max_threads.is_none() {
+                if !self.sequential() {
                     let (tx, rx) = std::sync::mpsc::sync_channel(1);
                     #[cfg(test)]
                     let hold = self.hold.clone();
+                    #[cfg(test)]
+                    POOL_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    #[cfg(test)]
+                    BLOCK_ROW_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     crate::par::spawn(move || {
                         #[cfg(test)]
                         drop(hold.read());
@@ -5673,10 +7080,15 @@ impl CogWriter {
                     continue;
                 }
                 let _ = holds;
+                #[cfg(not(target_family = "wasm"))]
+                while self.land_block_row(b, true)? {}
                 let bd = &mut self.builds[b];
                 bd.next_y += n;
                 bd.drop_spent();
                 let level = bd.level;
+                #[cfg(not(target_family = "wasm"))]
+                let (out, next_mask) = self.run_here(compute);
+                #[cfg(target_family = "wasm")]
                 let (out, next_mask) = compute();
                 self.push(level, out, n, next_mask)?;
             }
@@ -5758,6 +7170,43 @@ impl CogWriter {
         (compute, holds)
     }
 
+    /// Whether the writer computes its block rows and compresses its rows of tiles on the calling
+    /// thread, one after the other: it works in turn ([`Self::sequential`]), or on WebAssembly, and
+    /// no job is on the pool.
+    fn runs_in_turn(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        return self.sequential() && self.in_flight.is_empty() && self.builds.iter().all(|b| b.in_flight.is_empty());
+        #[cfg(target_family = "wasm")]
+        true
+    }
+
+    /// Whether the writer starts no job on the pool: the CLB fork's per-writer `max_threads` bound
+    /// is set (its work runs on the calling thread, within that bound), or the calling thread is in
+    /// a thread limit the pool would not keep ([`Self::thread_limited`]).
+    #[cfg(not(target_family = "wasm"))]
+    fn sequential(&self) -> bool {
+        self.max_threads.is_some() || Self::thread_limited()
+    }
+
+    /// Whether the calling thread is inside a [`crate::with_thread_limit`] of 1, or of fewer threads
+    /// than the pool, which jobs on the pool would not keep: the writer then starts none, and
+    /// compresses rows of tiles and computes block rows before its calls return. Within a larger
+    /// limit the jobs run on the pool, as without one, alongside the calling thread.
+    #[cfg(not(target_family = "wasm"))]
+    fn thread_limited() -> bool {
+        crate::par::scoped_thread_limit().is_some_and(|limit| limit == 1 || limit < crate::par::pool_threads())
+    }
+
+    /// Runs `work` on the calling thread. When it panics, the rows it works on are lost: the writer
+    /// has failed ([`Self::failed`]), as when a job on the pool panics.
+    #[cfg(not(target_family = "wasm"))]
+    fn run_here<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        let failed = std::mem::replace(&mut self.failed, true);
+        let result = work();
+        self.failed = failed;
+        result
+    }
+
     /// Adds the oldest block row of build `b` being computed to its level, waiting for it when
     /// `wait`; whether one was added.
     #[cfg(not(target_family = "wasm"))]
@@ -5780,7 +7229,8 @@ impl CogWriter {
     }
 
     /// Compresses rows of tiles of level `i` (in parallel, on the thread pool, while the next rows
-    /// are given), to be added to its spools in turn.
+    /// are given), to be added to its spools in turn. When the writer works in turn
+    /// ([`Self::sequential`]), they are compressed before this returns, within its thread bound.
     fn compress(
         &mut self,
         i: usize,
@@ -5810,19 +7260,30 @@ impl CogWriter {
                 Ok((level.sparse_image_cancellable(data_type, *compression, codec, layout, None, cancel.as_ref())?, mask))
             })
         };
+        #[cfg(target_family = "wasm")]
+        return self.add(i, rows, encode()?);
         #[cfg(not(target_family = "wasm"))]
-        if self.max_threads.is_none() {
+        {
+            // After the rows of tiles given before, some maybe outside the limit.
+            if self.sequential() {
+                while !self.in_flight.is_empty() {
+                    self.land()?;
+                }
+                let img = self.run_here(encode)?;
+                return self.add(i, rows, img);
+            }
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            #[cfg(test)]
+            POOL_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::par::spawn(move || {
                 let _ = tx.send(encode());
             });
             self.in_flight.push_back((i, rows, rx));
-            while self.in_flight.len() > COG_IN_FLIGHT {
+            while self.in_flight.len() > self.queued_most {
                 self.land()?;
             }
-            return Ok(());
+            Ok(())
         }
-        self.add(i, rows, encode()?)
     }
 
     /// Adds the oldest rows of tiles being compressed to their level's spools; a failure is the
@@ -5907,8 +7368,17 @@ impl CogWriter {
     /// rows of tiles; the overview block rows computed meanwhile, with their working buffers, and
     /// added to the next levels; and the rows of tiles being compressed: their compressed chunks, the
     /// chunks being compressed with their encoders' memory, and the scratch each thread that deflates
-    /// keeps. Count input buffers still held by queued block rows after a build replaces them.
+    /// keeps. The block rows are computed on the thread pool while the next rows are given,
+    /// and the rows they keep that the builds no longer do count too. In a thread limit, the calling
+    /// thread computes them one at a time, and each build copies the rows later blocks read after
+    /// each block row.
     fn call_bytes(&self, data: usize, mask: usize, rows: usize, borrowed: bool) -> Option<usize> {
+        self.call_bytes_for(0, data, mask, rows, borrowed)
+    }
+
+    /// [`Self::call_bytes`] for rows given to `level` (0 for full resolution, `>= 1` for a copied
+    /// overview).
+    fn call_bytes_for(&self, level: usize, data: usize, mask: usize, rows: usize, borrowed: bool) -> Option<usize> {
         // Saturating: a term at `usize::MAX` is more than the address space holds.
         let sum = |parts: &[usize]| parts.iter().fold(0usize, |total, n| total.saturating_add(*n));
         let size = self.data_type.size_bytes();
@@ -5917,16 +7387,19 @@ impl CogWriter {
         let pending =
             |l: &CogLevel| l.pending.len().saturating_mul(size).saturating_add(l.mask.as_ref().map_or(0, |m| m.pending.capacity()));
         let (built, waiting): (Vec<_>, Vec<_>) = (self.builds.iter().map(held).collect(), self.levels.iter().map(pending).collect());
-        // The rows given, the writer's copy of them when they are lent, and a coalescing copy if
-        // an overview build reading level 0 has accumulated `MAX_BUILD_SLABS` small slabs.
-        let coalescing = self.builds.iter().filter(|b| b.src == 0 && b.slabs.len() + 1 >= MAX_BUILD_SLABS).count();
+        // The rows given, the writer's copy of them when they are lent, and a coalescing copy for each
+        // overview build reading the full resolution that has accumulated `MAX_BUILD_SLABS` slabs
+        // (the builds share the rows given without copying them).
+        let coalescing =
+            if level == 0 { self.builds.iter().filter(|b| b.src == 0 && b.slabs.len() + 1 >= MAX_BUILD_SLABS).count() } else { 0 };
         let copies = 1 + usize::from(borrowed) + coalescing;
         let mut terms = vec![new.saturating_mul(copies), sum(&built).saturating_mul(2), sum(&waiting).saturating_mul(2)];
-        let l0 = &self.levels[0];
-        let masked = l0.mask.is_some();
+        let l = &self.levels[level];
+        let masked = l.mask.is_some();
+        let any_masked = self.levels.iter().any(|l| l.mask.is_some());
         // Rows (with those pending) that are not whole rows of tiles are joined, then cut in two:
         // the rows pending are held a third time.
-        let cut = l0.pending_rows > 0 || (!rows.is_multiple_of(self.tile) && l0.received.saturating_add(rows) < l0.rows);
+        let cut = l.pending_rows > 0 || (!rows.is_multiple_of(self.tile) && l.received.saturating_add(rows) < l.rows);
         terms.extend([new.saturating_mul(2 * usize::from(cut)), sum(&waiting)]);
         // A block row of a level: its rows of every band, and of the mask when the COG has one.
         let output = |b: &CogBuild| b.plan.rows(0).0.saturating_mul(b.plan.dst.0).saturating_mul(self.bands * size + usize::from(masked));
@@ -5947,30 +7420,39 @@ impl CogWriter {
             });
         }
         let largest_work = work.iter().copied().max().unwrap_or(0);
-        // One block row per level, plus the second of the level submitting before it waits.
+        // A block row of each level being computed on the pool, and a second of the level waiting for
+        // one; working in turn, the block row the calling thread computes (the builds share their
+        // slabs: no rows are copied after it).
         #[cfg(not(target_family = "wasm"))]
-        terms.extend([sum(&work), largest_work]);
-        // A synchronous block row releases its work buffers before passing its output onward.
+        let overlapped = masked || !self.sequential();
         #[cfg(target_family = "wasm")]
-        terms.push(largest_work);
-        // The rows of tiles being compressed (`COG_IN_FLIGHT` + 1 at most at once; on WebAssembly,
-        // one), each with its rows and its tiles: those still compressed at the call, those of the
-        // rows given that `push` compresses (whole rows of tiles, or all of them with the last rows;
-        // the rows are counted above), and the overviews' (a row of tiles, or a block row and a row
-        // of tiles when block rows do not make whole rows of tiles).
+        let overlapped = masked;
+        let block_work = if overlapped { sum(&[sum(&work), largest_work]) } else { largest_work };
+        // The rows of tiles being compressed (`queued_most` + 1 at most at once, or in a thread limit,
+        // which compresses the call's before it returns, those queued before it and one; on
+        // WebAssembly, one), each with its rows and
+        // its tiles: those still compressed at the call, those of the rows given that `push`
+        // compresses (whole rows of tiles, or all of them with the last rows; the rows are counted
+        // above), and the overviews' (a row of tiles, or a block row and a row of tiles when block
+        // rows do not make whole rows of tiles).
         #[cfg(not(target_family = "wasm"))]
-        let at_once = COG_IN_FLIGHT + 1;
+        let at_once = if self.sequential() { self.in_flight.len() + 1 } else { self.queued_most.max(self.in_flight.len()) + 1 };
         #[cfg(target_family = "wasm")]
         let at_once = 1;
         let tiles = |i: usize, r: usize, bytes: usize| {
             let (image_chunks, mask_tiles) = self.chunks(i, r);
             Compressing { bytes: bytes.saturating_add(self.encoded_bytes(i, r)), image_chunks, mask_tiles }
         };
-        let compressed =
-            |i: usize, r: usize| tiles(i, r, r.saturating_mul(self.levels[i].cols).saturating_mul(self.bands * size + usize::from(masked)));
-        let given = l0.pending_rows.saturating_add(rows);
-        let ready = if l0.received.saturating_add(rows) >= l0.rows { given } else { given / self.tile * self.tile };
-        let mut entries = vec![tiles(0, ready, 0)];
+        let compressed = |i: usize, r: usize| {
+            tiles(
+                i,
+                r,
+                r.saturating_mul(self.levels[i].cols).saturating_mul(self.bands * size + usize::from(self.levels[i].mask.is_some())),
+            )
+        };
+        let given = l.pending_rows.saturating_add(rows);
+        let ready = if l.received.saturating_add(rows) >= l.rows { given } else { given / self.tile * self.tile };
+        let mut entries = vec![tiles(level, ready, 0)];
         #[cfg(not(target_family = "wasm"))]
         entries.extend(self.in_flight.iter().map(|(i, r, _)| compressed(*i, *r)));
         let overview = self.builds.iter().map(|b| {
@@ -5995,22 +7477,60 @@ impl CogWriter {
         // the pool has threads. Each thread that deflates (the mask's tiles, or the chunks of a
         // DEFLATE or LERC_DEFLATE COG) keeps Deflate's scratch for the next.
         let (threads, (image, mask)) = (crate::par::with_max_threads(self.max_threads, crate::par::threads), self.chunk_work());
+        // Deflate scratch is thread-local on pool workers and persists after each task, so any of
+        // `pool_threads()` workers (and the calling thread when `threads <= 1` runs sequentially)
+        // may retain a copy from earlier calls even under a smaller scoped thread limit. Unmasked
+        // non-Deflate COGs (such as the default LZW 304 MiB path) charge zero scratch.
+        let deflate_workers = if threads <= 1 {
+            let pool = crate::par::pool_threads();
+            if pool > 1 { pool.saturating_add(1) } else { 1 }
+        } else {
+            crate::par::pool_threads().max(1)
+        };
+        let deflate_scratch = if any_masked || matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate) {
+            deflate_workers.saturating_mul(crate::deflate_compress::SCRATCH_BYTES)
+        } else {
+            0
+        };
         let working = [
             image.saturating_mul(threads.min(most_at_once(|c| c.image_chunks))),
             mask.saturating_mul(threads.min(most_at_once(|c| c.mask_tiles))),
-            if masked || matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate) {
-                threads.saturating_mul(crate::deflate_compress::SCRATCH_BYTES)
-            } else {
-                0
-            },
         ];
-        terms.extend([most_at_once(|c| c.bytes), sum(&working)]);
-        Some(sum(&terms)).filter(|&bytes| bytes < usize::MAX)
+        let compression = sum(&[most_at_once(|c| c.bytes), sum(&working)]);
+        // Per-thread Deflate scratch persists across calls, so it stays live during both block
+        // work and compression without being double-counted.
+        let held = sum(&terms).saturating_add(deflate_scratch);
+        let together = sum(&[held, block_work, compression]);
+        let reader_extra = if self.reads_ahead && level == 0 {
+            rows.saturating_mul(l.cols).saturating_mul(self.bands).saturating_mul(self.reader_extra_elem)
+        } else {
+            0
+        };
+        // The block rows are computed and the rows of tiles compressed on the calling thread, one
+        // after the other, when no job is on the pool: only the larger of the two is held. A strip
+        // writer's reader holds the next rows (as many as these, plus any source strip held during
+        // conversion) while the call is made, besides the process's own memory
+        // ([`CALLER_BASE_BYTES`]); then the writer's bytes, counted so, and those must fit the
+        // memory the process can use. Never more than the sum for the base output-strip reader.
+        let bytes = if self.runs_in_turn() {
+            let in_turn = sum(&[held, block_work.max(compression)]);
+            if self.reads_ahead {
+                let with_reader = together.min(sum(&[in_turn, new, CALLER_BASE_BYTES]));
+                sum(&[with_reader, reader_extra])
+            } else {
+                in_turn
+            }
+        } else {
+            sum(&[together, reader_extra])
+        };
+        Some(bytes).filter(|&bytes| bytes < usize::MAX)
     }
 
     /// Adds compressed rows of tiles of level `i` to its spools.
     fn add(&mut self, i: usize, rows: usize, (img, mask): CogImages) -> Result<()> {
         img.report_clipping();
+        // The bytes added to the spools, with their leaders and trailers.
+        let mut added: u64 = img.chunks.iter().map(|c| c.len() as u64 + 8).sum();
         let l = &mut self.levels[i];
         let per_plane = l.cols.div_ceil(self.tile) * rows.div_ceil(self.tile);
         // Each plane's chunks (in plane order), framed by their leaders and trailers as they are
@@ -6036,11 +7556,31 @@ impl CogWriter {
                 spool.write_all(&chunk)?;
                 spool.write_all(&chunk_trailer(&chunk))?;
                 out.sizes.push(chunk.len() as u64);
+                added += chunk.len() as u64 + 8;
             }
             spool.into_inner().map_err(std::io::IntoInnerError::into_error)?;
             if out.tags.is_empty() {
                 out.tags = mask.tags;
             }
+        }
+        self.write_back_spools(added)
+    }
+
+    /// Writes the spools' pages to the device once `added` bytes more than the limit allows since the
+    /// last time are in them (under a memory limit); a failed write-back (a file system without it)
+    /// leaves the bytes written all the same.
+    fn write_back_spools(&mut self, added: u64) -> Result<()> {
+        self.unsynced += added;
+        if let Some(every) = self.write_back
+            && self.unsynced > every
+        {
+            #[cfg(not(target_family = "wasm"))]
+            for l in &self.levels {
+                for spool in l.spools.iter().chain(l.mask.iter().map(|m| &m.spool)) {
+                    let _ = spool.sync_data();
+                }
+            }
+            self.unsynced = 0;
         }
         Ok(())
     }
@@ -6070,6 +7610,16 @@ impl CogWriter {
             self.land()?;
         }
         check_cancelled(self.cancel.as_ref())?;
+        // The levels computed are complete once their last block rows are in; those copied, once given.
+        if let Some((i, l)) = self.levels.iter().enumerate().find(|(_, l)| l.received != l.rows) {
+            return Err(Error::InvalidArgument(format!("{} rows written of the {} of overview {i}", l.received, l.rows)));
+        }
+        if let Some(mut stats) = self.stats.take() {
+            let band_stats: Vec<Vec<(String, String)>> =
+                stats.acc.iter().map(|acc| format_band_statistics(acc.finish(), stats.total)).collect();
+            stats.meta.apply_statistics(&band_stats);
+            set_gdal_metadata_tag(&mut self.geo, stats.meta.xml());
+        }
         let mut dirs = Vec::with_capacity(self.levels.len());
         for (i, l) in self.levels.iter_mut().enumerate() {
             let mut tags = std::mem::take(&mut l.tags);
@@ -6106,50 +7656,57 @@ impl CogWriter {
         let compressed = self.encoding.0 != Compression::None;
         let big = self.bigtiff.bigtiff(self.image_size, compressed, FileSize::Known(data_len))?;
         self.file.write_all(&directories(dirs, big, true))?;
-        // Release the output BufWriter's 1 MiB buffer before allocating the spool copy buffer so
-        // peak heap does not grow during finalization, while avoiding std::io::copy's 8 KiB reads.
-        let mut dst = self.file.into_inner().map_err(|e| Error::Io(e.into_error()))?;
-        let copy_len = usize::try_from(data_len).unwrap_or(1 << 20).clamp(8 << 10, 1 << 20);
-        let mut buf = vec![0u8; copy_len];
         use std::io::{Seek, SeekFrom};
+        // The bytes copied since the file's pages were last written to the device, over every spool.
+        let mut since = 0;
         for i in data_order(self.levels.len(), true) {
             check_cancelled(self.cancel.as_ref())?;
             if let Some(mask) = &mut self.levels[i].mask {
                 mask.spool.seek(SeekFrom::Start(0))?;
-                copy_buffered(&mut mask.spool, &mut dst, &mut buf, self.cancel.as_ref())?;
+                copy_written_back(&mut mask.spool, &mut self.file, self.write_back, &mut since)?;
             }
             for spool in &mut self.levels[i].spools {
                 check_cancelled(self.cancel.as_ref())?;
                 spool.seek(SeekFrom::Start(0))?;
-                copy_buffered(spool, &mut dst, &mut buf, self.cancel.as_ref())?;
+                copy_written_back(spool, &mut self.file, self.write_back, &mut since)?;
             }
             // The level's temporary files are closed as soon as they are copied.
             self.levels[i].spools.clear();
             self.levels[i].mask = None;
         }
         check_cancelled(self.cancel.as_ref())?;
-        dst.finish()?;
+        self.file.flush()?;
+        self.file.get_mut().finish()?;
         Ok(())
     }
 }
 
-/// Copies all remaining bytes from `src` to `dst` using the caller's reusable buffer, aborting
-/// with [`Error::Cancelled`] between chunks when `cancel` is set.
-fn copy_buffered(
-    src: &mut (impl std::io::Read + ?Sized),
-    dst: &mut (impl Write + ?Sized),
-    buf: &mut [u8],
-    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> Result<()> {
+/// Copies `spool` to `file`, writing the file's pages to the device every `every` bytes when given
+/// ([`CogWriter::write_back`]): the dirty pages of a file written whole, with the spool's, would
+/// count against a memory limit. `since` counts the bytes written since the last write-back, across
+/// the spools copied one after another: each may be smaller than `every`.
+fn copy_written_back(
+    spool: &mut ChunkSpool,
+    file: &mut std::io::BufWriter<Rewrite>,
+    every: Option<u64>,
+    since: &mut u64,
+) -> std::io::Result<()> {
+    let Some(every) = every else {
+        return std::io::copy(spool, file).map(|_| ());
+    };
+    let mut buf = vec![0u8; 1 << 20];
     loop {
-        check_cancelled(cancel)?;
-        let n = match src.read(buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(Error::Io(e)),
-        };
-        dst.write_all(&buf[..n])?;
+        let n = std::io::Read::read(spool, &mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        file.write_all(&buf[..n])?;
+        *since += n as u64;
+        if *since > every {
+            file.flush()?;
+            let _ = file.get_ref().sync_data();
+            *since = 0;
+        }
     }
 }
 
@@ -6350,10 +7907,15 @@ fn directories(mut images: Vec<Directory>, big: bool, cog: bool) -> Vec<u8> {
 mod tests {
     #[test]
     fn lzw_scratch_estimate_covers_retained_witness_allocations() {
-        let mut encoder = super::super::tiff_lzw::Encoder::new();
+        use super::super::tiff_lzw::Encoder;
+        let mut encoder = Encoder::new();
+        // The witnesses of long matches are allocated by the first chunk; once they are, the
+        // encoder holds all it retains.
+        let retained = Encoder::SCRATCH_BYTES - Encoder::FALLBACK_SCRATCH_BYTES;
+        assert!(encoder.allocated_scratch_bytes() < retained);
         for raw in [64, 256, 4096, 16_384] {
             encoder.encode(&vec![0; raw]).unwrap();
-            assert!(encoder.allocated_scratch_bytes() > 64 << 10);
+            assert!(encoder.allocated_scratch_bytes() >= retained, "{raw}");
             let peak = encoder.allocated_scratch_bytes() + super::super::tiff_lzw::Encoder::FALLBACK_SCRATCH_BYTES;
             assert!(super::super::tiff_lzw::Encoder::SCRATCH_BYTES >= peak);
             let (_, scratch) = encoder_bytes(Compression::Lzw, raw);
@@ -6437,8 +7999,8 @@ mod tests {
         // Metadata preservation is distinct from GDAL's WKT normalization (reference: 3.12.1).
         let wkt = r#"local_cs ("site grid",UNIT["metre",1],AUTHORITY["EPSG","32615"])"#;
         let crs = crate::crs::SpatialRef::from_wkt(wkt).to_crs_info();
-        let r = Raster::from_data(wbraster::RasterConfig { cols: 2, rows: 2, crs, ..Default::default() }, vec![1.0; 4]).unwrap();
-        let tags = geo_tags(&r, &Default::default(), &[], &[]).unwrap();
+        let r = Raster::from_data(crate::raster::RasterConfig { cols: 2, rows: 2, crs, ..Default::default() }, vec![1.0; 4]).unwrap();
+        let (tags, _) = geo_tags(&r, &Default::default(), &[], |_, _| false).unwrap();
         let Some(Value::Shorts(keys)) = tags.iter().find(|(tag, _)| *tag == 34735).map(|(_, value)| value) else { panic!() };
         let Some(Value::Ascii(ascii)) = tags.iter().find(|(tag, _)| *tag == 34737).map(|(_, value)| value) else { panic!() };
         let (entries, remainder) = keys[4..].as_chunks::<4>();
@@ -6451,13 +8013,15 @@ mod tests {
     }
 
     /// Writing over a larger file gives the file a fresh write gives, through every writer, and
-    /// keeps the file itself (a hard link to it sees the new content).
+    /// keeps the file itself (a hard link to it sees the new content; on Windows, only for writes
+    /// that are not streamed).
     #[test]
     fn rewriting_a_larger_file_leaves_only_the_new_one() {
         let dir = tempfile::tempdir().unwrap();
         let raster = |n: usize| {
-            let cfg = wbraster::RasterConfig { cols: n, rows: n, bands: 1, data_type: wbraster::DataType::F32, ..Default::default() };
-            let data = wbraster::raster::RasterData::F32((0..n * n).map(|v| v as f32).collect());
+            let cfg =
+                crate::raster::RasterConfig { cols: n, rows: n, bands: 1, data_type: crate::raster::DataType::F32, ..Default::default() };
+            let data = crate::raster::RasterData::F32((0..n * n).map(|v| v as f32).collect());
             crate::RasterDataset::with_driver(Raster::from_data_native(cfg, data).unwrap(), crate::formats::RasterDriver::GTiff, false)
         };
         let small = dir.path().join("small.tif");
@@ -6478,11 +8042,18 @@ mod tests {
                 }
                 crate::write_raster_dataset(&raster(300), path.to_str().unwrap(), &options).unwrap();
                 std::fs::hard_link(&path, &link).unwrap();
+                let old = std::fs::read(&path).unwrap();
                 write(&path);
                 write(&fresh);
                 let expected = std::fs::read(&fresh).unwrap();
                 assert_eq!(std::fs::read(&path).unwrap(), expected, "{driver:?}, streamed {streamed}");
-                assert_eq!(std::fs::read(&link).unwrap(), expected, "{driver:?}, streamed {streamed}");
+                // On Windows a hard link is not seen, so a streamed write over the file is staged
+                // and renamed over it, and the link keeps the old file (see `stage_existing`).
+                if cfg!(unix) || !streamed {
+                    assert_eq!(std::fs::read(&link).unwrap(), expected, "{driver:?}, streamed {streamed}, link");
+                } else {
+                    assert_eq!(std::fs::read(&link).unwrap(), old, "{driver:?}, streamed {streamed}, link");
+                }
             }
         }
     }
@@ -6510,7 +8081,7 @@ mod tests {
             };
             let maximum = (1u64 << bits) - 1;
             let values: Vec<f64> = (0..37 * 19 * 3).map(|i| (i as u64 * 2654435761 % (maximum + 1)) as f64).collect();
-            let cfg = wbraster::RasterConfig { cols: 37, rows: 19, bands: 3, data_type, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols: 37, rows: 19, bands: 3, data_type, ..Default::default() };
             let raster = Raster::from_data_native(cfg, RasterData::from_f64_vec(data_type, values.clone())).unwrap();
             for tile_size in [None, Some(16)] {
                 for planar in [false, true] {
@@ -6534,7 +8105,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for bits in [1, 4] {
             let _ = crate::warnings::take();
-            let cfg = wbraster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U8, ..Default::default() };
             let raster = Raster::from_data_native(cfg, RasterData::U8(vec![255; 32 * 32])).unwrap();
             let opts = TiffOptions { cog: true, nbits: Some(bits), tile_size: Some(32), ..Default::default() };
             let target = dir.path().join(format!("clipped-{bits}.tif"));
@@ -6555,7 +8126,7 @@ mod tests {
         let source = dir.path().join("base.tif");
         let ovr = dir.path().join("base.tif.ovr");
         for (path, size, bits, value) in [(&source, 4, 9, 10), (&ovr, 2, 12, 2000)] {
-            let cfg = wbraster::RasterConfig { cols: size, rows: size, bands: 1, data_type: DataType::U16, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols: size, rows: size, bands: 1, data_type: DataType::U16, ..Default::default() };
             let raster = Raster::from_data_native(cfg, RasterData::U16(vec![value; size * size])).unwrap();
             std::fs::write(path, encode(&raster, &TiffOptions { nbits: Some(bits), ..Default::default() }).unwrap()).unwrap();
             if path == &source {
@@ -6596,7 +8167,7 @@ mod tests {
     fn resampled_packed_base_without_overviews_keeps_its_width() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("base.tif");
-        let config = wbraster::RasterConfig { cols: 8, rows: 4, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let config = crate::raster::RasterConfig { cols: 8, rows: 4, bands: 1, data_type: DataType::U16, ..Default::default() };
         let raster = Raster::from_data_native(config, RasterData::U16(vec![300; 32])).unwrap();
         std::fs::write(&path, encode(&raster, &TiffOptions { nbits: Some(9), ..Default::default() }).unwrap()).unwrap();
         let mut native = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
@@ -6648,7 +8219,7 @@ mod tests {
     #[test]
     fn packed_tiff_translates_keep_the_source_width() {
         use crate::ops::translate::{TranslateOptions, translate, translate_lazy, translate_path_to_file};
-        let cfg = wbraster::RasterConfig { cols: 37, rows: 19, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 37, rows: 19, bands: 1, data_type: DataType::U8, ..Default::default() };
         let raster = Raster::from_data_native(cfg, RasterData::U8((0..37 * 19).map(|i| (i % 16) as u8).collect())).unwrap();
         let bytes = encode(&raster, &TiffOptions { nbits: Some(4), ..Default::default() }).unwrap();
         let mut source = crate::LazyRaster::from_tiff_bytes(bytes.clone()).unwrap().unwrap();
@@ -6679,14 +8250,14 @@ mod tests {
     #[test]
     fn pixel_is_point_roundtrip_preserves_corners() {
         let r = Raster::from_data(
-            wbraster::RasterConfig {
+            crate::raster::RasterConfig {
                 cols: 4,
                 rows: 3,
                 bands: 1,
                 x_min: 100.0,
                 y_min: 200.0,
                 cell_size: 10.0,
-                crs: wbraster::CrsInfo::from_epsg(32610),
+                crs: crate::raster::CrsInfo::from_epsg(32610),
                 metadata: vec![("AREA_OR_POINT".into(), "Point".into())],
                 ..Default::default()
             },
@@ -6746,17 +8317,21 @@ mod tests {
             (Compression::Jpeg, 3, DataType::U8, ycbcr, small),
             (Compression::Jpeg, 1, DataType::U8, finest, small),
             (Compression::Jpeg, 3, DataType::U8, finest, small),
-            (Compression::WebP, 3, DataType::U8, plain, small),
-            (Compression::WebP, 4, DataType::U8, plain, small),
-            (Compression::WebP, 4, DataType::U8, finest, small),
-            (Compression::WebP, 3, DataType::U8, lossless_webp, small),
-            (Compression::WebP, 4, DataType::U8, lossless_webp, small),
             (Compression::Jxl, 1, DataType::U8, plain, small),
             (Compression::Jxl, 3, DataType::U8, plain, small),
             (Compression::Jxl, 1, DataType::U16, plain, small),
         ];
         if cfg!(feature = "lerc") {
             cases.extend([(Compression::Lerc, 1, DataType::U8, plain, small), (Compression::Lerc, 1, DataType::U16, plain, small)]);
+        }
+        if cfg!(feature = "webp") {
+            cases.extend([
+                (Compression::WebP, 3, DataType::U8, plain, small),
+                (Compression::WebP, 4, DataType::U8, plain, small),
+                (Compression::WebP, 4, DataType::U8, finest, small),
+                (Compression::WebP, 3, DataType::U8, lossless_webp, small),
+                (Compression::WebP, 4, DataType::U8, lossless_webp, small),
+            ]);
         }
         for (compression, spp, t, params, heights) in cases {
             for &h in heights {
@@ -6801,7 +8376,7 @@ mod tests {
 
     #[test]
     fn writes_a_cog_that_reads_back() {
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 70,
             rows: 50,
             bands: 2,
@@ -6810,7 +8385,7 @@ mod tests {
             cell_size: 10.0,
             nodata: -1.0,
             data_type: DataType::I16,
-            crs: wbraster::CrsInfo::from_epsg(32610),
+            crs: crate::raster::CrsInfo::from_epsg(32610),
             ..Default::default()
         };
         let data: Vec<i16> = (0..70 * 50 * 2).map(|i| (i % 1000) as i16 - 1).collect();
@@ -6972,6 +8547,26 @@ mod tests {
         }
     }
 
+    /// Rows written as they come count their chunk tables: 16 by 16 tiles of a Byte image under
+    /// GDAL's 4.2 GB, whose 16.4 million offsets and byte counts take the file past 4 GiB, make a
+    /// BigTIFF with `IF_NEEDED` (as GDAL, a classic TIFF with `NO`, refused when its directory
+    /// would end past 4 GiB).
+    #[test]
+    fn streamed_geotiffs_count_their_chunk_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small_tiles.tif");
+        let path = path.to_str().unwrap();
+        let header = large_header(100_000, 41_984);
+        for (policy, expected) in [("IF_NEEDED", true), ("NO", false)] {
+            let creation_options = [("TILED", "YES"), ("BLOCKXSIZE", "16"), ("BLOCKYSIZE", "16"), ("BIGTIFF", policy)]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .to_vec();
+            let options = crate::RasterWriteOptions { creation_options, ..Default::default() };
+            let big = TiffRows::create(path, &header, &options, None).map(|w| w.big);
+            assert_eq!(big.ok(), Some(expected), "BIGTIFF={policy}");
+        }
+    }
+
     /// A COG with `BIGTIFF=NO` is refused before it is written when GDAL refuses it: uncompressed,
     /// over 4.2 GB with its overviews.
     #[test]
@@ -7025,8 +8620,9 @@ mod tests {
         }
     }
 
-    /// A failed GeoTIFF row write retains only the failed block row and refuses further rows
-    /// and finish; the unconsumed tail of a large caller slab is never copied.
+    /// A failed GeoTIFF row write retains only the rows of the failed flush (a block row, or the
+    /// block rows of [`FLUSH_BYTES`] of input) and refuses further rows and finish; the unconsumed
+    /// tail of a larger caller slab is never copied.
     #[test]
     fn failed_row_writes_stop_the_writer() {
         let raster = overview_fixture(1, DataType::U8, RasterData::U8((0..65 * 35).map(|i| (i % 251) as u8).collect()));
@@ -7046,13 +8642,251 @@ mod tests {
         assert!(w.write_rows(&slice_rows(&raster.data, 35, 20..35, 65, 1), 15, None).is_err());
         assert_eq!(w.rows_written(), 16);
         drop(w);
-        // A later block row fails before consuming the last three rows of the caller slab.
+        // A later flush fails with the rows of the caller slab it holds: all of them here, 19 rows
+        // of 65 bytes in a flush of 16 MiB.
         let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
         w.write_rows(&slice_rows(&raster.data, 35, 0..16, 65, 1), 16, None).unwrap();
         w.pos = u64::from(u32::MAX);
         assert!(w.write_rows(&slice_rows(&raster.data, 35, 16..35, 65, 1), 19, None).is_err());
-        assert_eq!(w.rows_written(), 32);
+        // A flush of several block rows takes the slab whole; with one thread it is a block row.
+        assert_eq!(w.rows_written(), if crate::par::threads() > 1 { 35 } else { 32 });
         assert!(w.finish().is_err());
+    }
+
+    /// A failed flush does not copy the unconsumed tail of a slab larger than a flush: with rows of
+    /// 4 MiB, four rows are a flush of 16 MiB, and the writer retains those of a slab of six.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn a_failed_flush_retains_only_its_rows_of_a_larger_slab() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(4).unwrap();
+            let (cols, rows) = (1 << 21, 6);
+            let data = RasterData::U16(vec![7; cols * rows]);
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+            let raster = Raster::from_data_native(config, data.clone()).unwrap();
+            let mut header = crate::RasterDataset::new(raster, false);
+            header.raster.data = RasterData::U16(Vec::new());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("larger.tif");
+            let options = crate::RasterWriteOptions { creation_options: vec![("BLOCKYSIZE".into(), "1".into())], ..Default::default() };
+            let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
+            assert_eq!(w.flush_rows(), 4);
+            w.pos = u64::from(u32::MAX);
+            assert!(w.write_rows(&data, rows, None).is_err());
+            w.rows_written() == 4 && w.pending.len() == 4 * cols
+        })
+    }
+
+    /// Strips of a row, which GDAL writes for a raster 16384 or more pixels wide, are flushed
+    /// together when a slab holds many of them, to be compressed by several threads: the file is
+    /// the one written a row at a time. With one thread, a block row is flushed at a time.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn strips_of_a_row_in_one_slab_are_flushed_together() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(4).unwrap();
+            use std::sync::atomic::Ordering::Relaxed;
+            let (cols, rows) = (256, 2048);
+            let data = RasterData::U16((0..cols * rows).map(|i| ((i * 7919) % 10007) as u16).collect());
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+            let raster = Raster::from_data_native(config, data.clone()).unwrap();
+            let mut header = crate::RasterDataset::new(raster, false);
+            header.raster.data = RasterData::U16(Vec::new());
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![("COMPRESS".into(), "DEFLATE".into()), ("BLOCKYSIZE".into(), "1".into())],
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("strips.tif");
+            let write = |per_call: usize| {
+                let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
+                for y in (0..rows).step_by(per_call) {
+                    w.write_rows(&slice_rows(&data, rows, y..y + per_call, cols, 1), per_call, None).unwrap();
+                }
+                w.finish().unwrap();
+                std::fs::read(&path).unwrap()
+            };
+            MOST_CHUNKS_FLUSHED.store(0, Relaxed);
+            let by_row = write(1);
+            assert_eq!(MOST_CHUNKS_FLUSHED.load(Relaxed), 1, "a row at a time");
+            MOST_CHUNKS_FLUSHED.store(0, Relaxed);
+            let slab = write(rows);
+            assert_eq!(MOST_CHUNKS_FLUSHED.load(Relaxed), rows, "the slab's strips in one flush");
+            // One thread has no chunks to share: a block row is flushed at a time.
+            MOST_CHUNKS_FLUSHED.store(0, Relaxed);
+            let alone = crate::with_thread_limit(1, || write(rows));
+            assert_eq!(MOST_CHUNKS_FLUSHED.load(Relaxed), 1, "one thread");
+            by_row == slab && alone == slab
+        })
+    }
+
+    /// A flush of several block rows writes the chunks in the order a block row at a time does: for
+    /// each block row its chunks plane after plane, then its mask's, whatever the threads.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn a_flush_of_several_block_rows_writes_chunks_in_the_order_of_one_at_a_time() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(4).unwrap();
+            let (cols, rows) = (64, 96);
+            let dir = tempfile::tempdir().unwrap();
+            for (bands, planar, masked) in [(2, true, false), (1, false, true), (2, true, true)] {
+                let data = RasterData::U8((0..cols * rows * bands).map(|i| ((i * 31) % 251) as u8).collect());
+                let config = crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+                let mut header = crate::RasterDataset::new(Raster::from_data_native(config, data.clone()).unwrap(), false);
+                header.raster.data = RasterData::U8(Vec::new());
+                let options = crate::RasterWriteOptions {
+                    creation_options: vec![
+                        ("COMPRESS".into(), "DEFLATE".into()),
+                        ("BLOCKYSIZE".into(), "4".into()),
+                        ("INTERLEAVE".into(), if planar { "BAND" } else { "PIXEL" }.into()),
+                    ],
+                    mask: masked.then(Vec::new),
+                    ..Default::default()
+                };
+                let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 5 == 0 { 0 } else { 255 }).collect();
+                let path = dir.path().join(format!("order-{bands}-{masked}.tif"));
+                let write = |per_call: usize| {
+                    let mut w = TiffRows::create(path.to_str().unwrap(), &header, &options, None).unwrap();
+                    for y in (0..rows).step_by(per_call) {
+                        let m = masked.then(|| &mask[y * cols..(y + per_call) * cols]);
+                        w.write_rows(&slice_rows(&data, rows, y..y + per_call, cols, bands), per_call, m).unwrap();
+                    }
+                    w.finish().unwrap();
+                    std::fs::read(&path).unwrap()
+                };
+                let by_block_row = write(4);
+                let slab = write(rows);
+                assert!(by_block_row == slab, "{bands} bands, planar {planar}, mask {masked}");
+            }
+            true
+        })
+    }
+
+    /// The compressed chunks a flush holds until it ends are counted in the working set: 2048
+    /// strips of a row of 256 UInt16 samples take at least their samples' bytes.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn the_compressed_chunks_of_a_flush_are_counted_in_its_working_set() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(4).unwrap();
+            let (cols, rows) = (256, 2048);
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+            let raster = Raster::from_data_native(config, RasterData::U16(vec![0; cols * rows])).unwrap();
+            let mut header = crate::RasterDataset::new(raster, false);
+            header.raster.data = RasterData::U16(Vec::new());
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![("COMPRESS".into(), "DEFLATE".into()), ("BLOCKYSIZE".into(), "1".into())],
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let w = TiffRows::create(dir.path().join("results.tif").to_str().unwrap(), &header, &options, None).unwrap();
+            let slab = cols * rows * 2;
+            let results = w.flush_results_bytes(rows).unwrap();
+            assert!(results >= slab, "{results} bytes for {slab} bytes of samples");
+            assert_eq!(w.flush_results_bytes(1), Some(results / rows), "a row");
+            // The total holds them besides the input slab (and the rest the check counted before).
+            let total = w.row_working_set_bytes(cols * rows, rows, 0, 0, 0, rows).unwrap();
+            // And the match finder and sequences of the four threads that deflate them.
+            total >= slab + results + 4 * crate::deflate_compress::SCRATCH_BYTES
+        })
+    }
+
+    /// A flush of several block rows counts what each thread's encoder holds besides its output
+    /// (Zstandard's tables), and the DEFLATE scratch of its mask's tiles whatever the image's codec.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn a_flush_counts_zstandard_workspace_and_mask_deflate_scratch() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(4).unwrap();
+            let (cols, rows) = (256, 64);
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+            let mut header =
+                crate::RasterDataset::new(Raster::from_data_native(config, RasterData::U16(vec![0; cols * rows])).unwrap(), false);
+            header.raster.data = RasterData::U16(Vec::new());
+            let dir = tempfile::tempdir().unwrap();
+            let total = |compress: &str, masked: bool, k: usize| {
+                let options = crate::RasterWriteOptions {
+                    creation_options: vec![("COMPRESS".into(), compress.into()), ("BLOCKYSIZE".into(), "1".into())],
+                    mask: masked.then(Vec::new),
+                    ..Default::default()
+                };
+                let w = TiffRows::create(dir.path().join("w.tif").to_str().unwrap(), &header, &options, None).unwrap();
+                w.row_working_set_bytes(cols * rows, rows, 0, 0, 0, k).unwrap()
+            };
+            let (zstd, none) = (total("ZSTD", false, 32), total("NONE", false, 32));
+            assert!(zstd >= none + 4 * (2 << 20), "{zstd} bytes against {none}");
+            let (masked, plain) = (total("NONE", true, 32), total("NONE", false, 32));
+            assert!(masked >= plain + 4 * crate::deflate_compress::SCRATCH_BYTES, "{masked} bytes against {plain}");
+            // The padded samples of four threads' chunks: tiles of 256 x 256 UInt16 on a raster 64
+            // rows high are mostly padding, where its own rows are small.
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![
+                    ("TILED".into(), "YES".into()),
+                    ("BLOCKXSIZE".into(), "256".into()),
+                    ("BLOCKYSIZE".into(), "256".into()),
+                ],
+                ..Default::default()
+            };
+            let tiled = TiffRows::create(dir.path().join("t.tif").to_str().unwrap(), &header, &options, None).unwrap();
+            assert_eq!(tiled.chunk_buffers_bytes(4), Some(4 * 256 * 256 * 2));
+            assert!(tiled.row_working_set_bytes(cols * rows, rows, 0, 0, 0, 4).unwrap() >= 4 * 256 * 256 * 2);
+            // One block row: as before.
+            assert_eq!(total("ZSTD", false, 1), total("NONE", false, 1));
+            true
+        })
+    }
+
+    /// A flush of several block rows counts its mask's buffers: the caller's mask twice (the copy
+    /// the pending rows keep), where a flush of one block row counts it once, as it did.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn the_mask_of_a_flush_is_counted_with_its_copy() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(4).unwrap();
+            let (cols, rows) = (64, 64);
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let mut header =
+                crate::RasterDataset::new(Raster::from_data_native(config, RasterData::U8(vec![0; cols * rows])).unwrap(), false);
+            header.raster.data = RasterData::U8(Vec::new());
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![("BLOCKYSIZE".into(), "1".into())],
+                mask: Some(Vec::new()),
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let w = TiffRows::create(dir.path().join("mask.tif").to_str().unwrap(), &header, &options, None).unwrap();
+            let bytes = |mask_len, k| w.row_working_set_bytes(cols * rows, rows, 0, 0, mask_len, k).unwrap();
+            assert_eq!(bytes(1000, 1) - bytes(0, 1), 1000, "one block row");
+            assert_eq!(bytes(1000, 8) - bytes(0, 8), 2000, "eight");
+            true
+        })
+    }
+
+    /// The scratch of the LZW encoders a flush runs at once is counted for every chunk of the
+    /// block rows it compresses together, up to a thread each: strips of a row, 2048 in a flush,
+    /// need four encoders, one a thread, not the one of their single chunk across.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn the_lzw_scratch_of_a_flush_counts_an_encoder_a_thread() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(4).unwrap();
+            let (cols, rows) = (256, 2048);
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+            let raster = Raster::from_data_native(config, RasterData::U16(vec![0; cols * rows])).unwrap();
+            let mut header = crate::RasterDataset::new(raster, false);
+            header.raster.data = RasterData::U16(Vec::new());
+            let options = crate::RasterWriteOptions {
+                creation_options: vec![("COMPRESS".into(), "LZW".into()), ("BLOCKYSIZE".into(), "1".into())],
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let w = TiffRows::create(dir.path().join("lzw.tif").to_str().unwrap(), &header, &options, None).unwrap();
+            let encoder = super::super::tiff_lzw::Encoder::SCRATCH_BYTES;
+            assert_eq!(w.lzw_scratch_bytes(1), Some(encoder), "a row");
+            assert_eq!(w.lzw_scratch_bytes(rows), Some(4 * encoder), "a slab");
+            assert_eq!(w.lzw_scratch_bytes(2), Some(2 * encoder), "two block rows");
+            true
+        })
     }
 
     /// Invalid slabs must fail before consuming rows or changing the native overview state.
@@ -7156,7 +8990,7 @@ mod tests {
     fn check_kept_overview_input(masked: bool) {
         let (cols, rows) = (50, 600);
         let data = RasterData::U16((0..cols * rows).map(|i| (i % 1000) as u16).collect());
-        let config = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
         let raster = Raster::from_data_native(config, data.clone()).unwrap();
         let mask = masked.then(|| (0..cols * rows).map(|i| if i % 7 == 0 { 0 } else { 255 }).collect::<Vec<u8>>());
         let opts = TiffOptions { cog: true, tile_size: Some(64), mask: mask.clone(), ..Default::default() };
@@ -7220,7 +9054,7 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     fn a_tile_compression_that_fails_fails_the_writer() {
         let (cols, rows) = (32, 64);
-        let config = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
         let mut header =
             crate::RasterDataset::new(Raster::from_data_native(config, RasterData::F32(vec![0.5; cols * rows])).unwrap(), false);
         header.raster.data = RasterData::F32(Vec::new());
@@ -7291,7 +9125,7 @@ mod tests {
     #[test]
     fn a_masked_cog_call_is_checked_for_the_tiles_it_compresses() {
         let rows = 4096;
-        let config = wbraster::RasterConfig { cols: 1, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let config = crate::raster::RasterConfig { cols: 1, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
         let raster = Raster::from_data_native(config, RasterData::U8(vec![7; rows])).unwrap();
         let opts = TiffOptions { cog: true, tile_size: Some(4096), mask: Some(vec![255; rows]), ..Default::default() };
         let dir = tempfile::tempdir().unwrap();
@@ -7359,7 +9193,7 @@ mod tests {
                 if (r + c) % 11 == 0 || r < 3 || (60..66).contains(&r) { nodata as f32 } else { (r as f32 * 1.25) + (c as f32 * 0.375) }
             })
             .collect();
-        let f32_cfg = wbraster::RasterConfig { cols, rows, bands: 1, nodata, data_type: DataType::F32, ..Default::default() };
+        let f32_cfg = crate::raster::RasterConfig { cols, rows, bands: 1, nodata, data_type: DataType::F32, ..Default::default() };
         let f32_raster = Raster::from_data_native(f32_cfg, RasterData::F32(f32_vals)).unwrap();
         let f32_opts =
             TiffOptions { cog: true, compression: Compression::Lzw, tile_size: Some(64), nodata: Some(nodata), ..Default::default() };
@@ -7380,7 +9214,7 @@ mod tests {
         // Multi-band masked Float32 with coalescing small slabs (step = 1 and step = 19).
         let mb_vals: Vec<f32> = (0..2 * cols * rows).map(|i| ((i * 17) % 503) as f32 * 0.5).collect();
         let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 9 == 0 { 0 } else { 255 }).collect();
-        let mb_cfg = wbraster::RasterConfig { cols, rows, bands: 2, data_type: DataType::F32, ..Default::default() };
+        let mb_cfg = crate::raster::RasterConfig { cols, rows, bands: 2, data_type: DataType::F32, ..Default::default() };
         let mb_raster = Raster::from_data_native(mb_cfg, RasterData::F32(mb_vals)).unwrap();
         let mb_opts =
             TiffOptions { cog: true, compression: Compression::Lzw, tile_size: Some(64), mask: Some(mask.clone()), ..Default::default() };
@@ -7414,13 +9248,15 @@ mod tests {
             let (cols, rows, slab) = (8192, 2048, 512);
             let values: Vec<u8> = (0..cols * rows).map(|i| (i % 251) as u8).collect();
             let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 7 == 0 { 0 } else { 255 }).collect();
-            let config = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
             let raster = Raster::from_data_native(config, RasterData::U8(values.clone())).unwrap();
             let opts =
                 TiffOptions { cog: true, tile_size: Some(512), overview_count: Some(0), mask: Some(mask.clone()), ..Default::default() };
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("spooled.tif");
             let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
+            // Three rows of tiles queued, whatever memory this host has.
+            cog.queued_most = COG_IN_FLIGHT;
             let n = slab * cols;
             let give = |k: usize| (RasterData::U8(values[k * n..(k + 1) * n].to_vec()), Some(mask[k * n..(k + 1) * n].to_vec()));
             // The first three slabs, taken as calls take them once admitted; their rows of tiles are
@@ -7449,6 +9285,242 @@ mod tests {
             assert_eq!(cog.in_flight.len(), 1, "the three rows of tiles compressed are spooled, the fourth's is being compressed");
             cog.finish().unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), encode(&raster, &opts).unwrap());
+            true
+        });
+    }
+
+    /// A wide raster's rows of tiles are queued as the memory the process can use holds their slabs
+    /// and chunks: three behind the one compressing with plenty of memory (or none known), one at 128
+    /// MiB, none at 64 MiB for 8 MiB slabs; a raster of small slabs queues three at any limit.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_cog_queues_fewer_rows_of_tiles_under_a_memory_limit() {
+        let slab = 8 << 20;
+        assert_eq!(queued_most(slab, None), 3);
+        assert_eq!(queued_most(slab, Some(64 << 30)), 3);
+        assert_eq!(queued_most(slab, Some(128 << 20)), 1);
+        assert_eq!(queued_most(slab, Some(64 << 20)), 0);
+        assert_eq!(queued_most(slab, Some(1 << 20)), 0);
+        assert_eq!(queued_most(1 << 20, Some(64 << 20)), 3);
+    }
+
+    /// The bytes added to the spools since their pages were written to the device are those of the
+    /// image's chunks and of the mask's, with their leaders and trailers.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_masked_cogs_spools_count_the_mask_bytes_written_back() {
+        let (cols, rows, slab) = (1024, 1024, 512);
+        let values: Vec<u8> = (0..cols * rows).map(|i| (i * 7 % 251) as u8).collect();
+        let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 5 == 0 { 0 } else { 255 }).collect();
+        let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let raster = Raster::from_data_native(config, RasterData::U8(values.clone())).unwrap();
+        let opts = TiffOptions { cog: true, tile_size: Some(256), overview_count: Some(0), mask: Some(mask.clone()), ..Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("masked.tif");
+        let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
+        // Never written back, so that what is counted is what the spools hold.
+        cog.write_back = Some(u64::MAX);
+        let n = slab * cols;
+        for k in 0..rows / slab {
+            let m = Some(mask[k * n..(k + 1) * n].to_vec());
+            cog.write_rows_masked(RasterData::U8(values[k * n..(k + 1) * n].to_vec()), slab, m).unwrap();
+        }
+        while !cog.in_flight.is_empty() {
+            cog.land().unwrap();
+        }
+        let held: u64 = cog
+            .levels
+            .iter()
+            .flat_map(|l| l.spools.iter().chain(l.mask.iter().map(|m| &m.spool)))
+            .map(|s| s.metadata().unwrap().len())
+            .sum();
+        let masks: u64 = cog.levels.iter().flat_map(|l| l.mask.iter()).map(|m| m.spool.metadata().unwrap().len()).sum();
+        assert!(masks > 0, "the mask's tiles are spooled");
+        assert_eq!(cog.unsynced, held);
+    }
+
+    /// A call made inside a thread limit counts the rows of tiles still compressing from earlier
+    /// calls made outside it, besides the one it compresses itself: they hold their rows and chunks.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_call_in_a_thread_limit_counts_the_rows_of_tiles_queued_before_it() {
+        crate::par::alone(120, || {
+            let (cols, rows, slab) = (8192, 2048, 512);
+            let values: Vec<u8> = (0..cols * rows).map(|i| (i % 251) as u8).collect();
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let raster = Raster::from_data_native(config, RasterData::U8(values.clone())).unwrap();
+            let opts = TiffOptions { cog: true, tile_size: Some(512), overview_count: Some(0), ..Default::default() };
+            let dir = tempfile::tempdir().unwrap();
+            let mut cog = CogWriter::create(dir.path().join("queued.tif").to_str().unwrap(), &raster, &opts).unwrap();
+            // Three rows of tiles queued, whatever memory this host has.
+            cog.queued_most = COG_IN_FLIGHT;
+            let n = slab * cols;
+            for k in 0..3 {
+                cog.take_admitted(RasterData::U8(values[k * n..(k + 1) * n].to_vec()), slab, None).unwrap();
+            }
+            assert_eq!(cog.in_flight.len(), 3);
+            let counted = crate::with_thread_limit(1, || cog.call_bytes(n, 0, slab, false)).unwrap();
+            let queued = std::mem::take(&mut cog.in_flight);
+            let alone = crate::with_thread_limit(1, || cog.call_bytes(n, 0, slab, false)).unwrap();
+            cog.in_flight = queued;
+            assert!(counted >= alone + 3 * n, "{counted} bytes counted with three rows of tiles queued, {alone} without");
+            true
+        });
+    }
+
+    /// The spools copied into the file are written back as one: several each under the limit's
+    /// share still write the file's pages to the device once together they pass it.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn spools_copied_one_after_another_share_one_write_back_count() {
+        use std::io::{Seek, SeekFrom};
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = std::io::BufWriter::new(create_replacing(dir.path().join("out.tif")).unwrap());
+        let spool = || {
+            let mut f = tempfile::tempfile().unwrap();
+            f.write_all(&[7u8; 600]).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f
+        };
+        let mut since = 0;
+        copy_written_back(&mut spool(), &mut file, Some(1000), &mut since).unwrap();
+        assert_eq!(since, 600, "under the limit's share: not written back yet");
+        copy_written_back(&mut spool(), &mut file, Some(1000), &mut since).unwrap();
+        assert_eq!(since, 0, "the second spool brings the file past it: written back");
+    }
+
+    /// A wide COG written under a memory limit compresses its rows of tiles one at a time, none
+    /// queued behind the one compressing, and the file is the one written without the limit (8 MiB
+    /// slabs under 64 MiB, as the 32 MiB slabs of a 32768-pixel UInt16 raster under 256 MiB).
+    #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn a_cog_written_under_a_memory_limit_queues_no_row_of_tiles_and_is_the_same_file() {
+        crate::par::alone(120, || {
+            let (cols, rows, slab) = (8192, 1536, 512);
+            let values: Vec<u16> = (0..cols * rows).map(|i| ((i * 31 + i / cols * 7) % 4099) as u16).collect();
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+            let raster = Raster::from_data_native(config, RasterData::U16(values.clone())).unwrap();
+            let opts = TiffOptions {
+                cog: true,
+                tile_size: Some(512),
+                compression: Compression::Deflate,
+                overview_count: Some(0),
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("limited.tif");
+            let written = {
+                let _limit = crate::vsi::tests::RssLimit::set(64 << 20);
+                (|| {
+                    let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts)?;
+                    assert_eq!(cog.queued_most, 0);
+                    for k in 0..rows / slab {
+                        cog.write_rows(RasterData::U16(values[k * slab * cols..(k + 1) * slab * cols].to_vec()), slab)?;
+                        assert!(cog.in_flight.is_empty(), "no row of tiles is left compressing behind the call");
+                    }
+                    cog.finish()
+                })()
+            };
+            written.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), encode(&raster, &opts).unwrap());
+            true
+        });
+    }
+
+    /// A COG whose overviews are computed from a source of 512-pixel blocks, written under a memory
+    /// limit that a block row of 512 rows would not fit in, is written in smaller blocks and is the
+    /// file written without the limit. With a mask, whose block row is computed with the image's, the
+    /// blocks are smaller still.
+    #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn a_cog_with_computed_overviews_written_under_a_memory_limit_is_the_same_file() {
+        crate::par::alone(120, || {
+            let (cols, rows, slab) = (4096, 2048, 512);
+            let values: Vec<u16> = (0..cols * rows).map(|i| ((i * 31 + i / cols * 7) % 4099) as u16).collect();
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+            let raster = Raster::from_data_native(config, RasterData::U16(values.clone())).unwrap();
+            let mask: Vec<u8> = (0..cols * rows).map(|i| if i % cols < 300 || i % 13 < 5 { 0 } else { 255 }).collect();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("limited.tif");
+            // Without a mask, and with one, whose block row is computed with the image's.
+            let mut rows_by_case = Vec::new();
+            for masked in [false, true] {
+                let opts = TiffOptions {
+                    cog: true,
+                    tile_size: Some(512),
+                    compression: Compression::Deflate,
+                    source_block: Some((512, 512)),
+                    mask: masked.then(|| mask.clone()),
+                    ..Default::default()
+                };
+                let expected = encode(&raster, &opts).unwrap();
+                let (written, block_rows) = {
+                    let _limit = crate::vsi::tests::RssLimit::set(96 << 20);
+                    let mut block_rows = 0;
+                    let written = crate::with_thread_limit(2, || {
+                        let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts)?;
+                        block_rows = cog.builds[0].plan.rows(0).0;
+                        for k in 0..rows / slab {
+                            let part = RasterData::U16(values[k * slab * cols..(k + 1) * slab * cols].to_vec());
+                            cog.write_rows_masked(part, slab, masked.then(|| mask[k * slab * cols..(k + 1) * slab * cols].to_vec()))?;
+                        }
+                        cog.finish()
+                    });
+                    (written, block_rows)
+                };
+                written.unwrap();
+                assert!(block_rows < 512, "block rows of {block_rows} rows");
+                println!("masked {masked}: {block_rows} rows");
+                assert!(
+                    std::fs::read(&path).unwrap() == expected,
+                    "masked {masked}: the file differs from the one written without the limit"
+                );
+                rows_by_case.push(block_rows);
+            }
+            assert!(rows_by_case[1] < rows_by_case[0], "{rows_by_case:?}");
+            true
+        });
+    }
+
+    /// Regression for horizontal chunk-width preservation under a memory limit: a floating-point
+    /// `Cubic` COG with `+infinity` before column 1034 and `-1.0` thereafter (`source_block = 512`,
+    /// `tile_size = 256`) would change output if shrinking the overview block also widened
+    /// `Plan::chunk.0`. Shrinking only `chunk.1` keeps the file byte-identical.
+    #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn a_cubic_f64_cog_with_infinity_under_a_memory_limit_is_the_same_file() {
+        crate::par::alone(120, || {
+            let (cols, rows, slab) = (4096, 2048, 512);
+            let values: Vec<f64> = (0..cols * rows).map(|i| if i % cols < 1034 { f64::INFINITY } else { -1.0 }).collect();
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F64, ..Default::default() };
+            let raster = Raster::from_data_native(config, RasterData::F64(values.clone())).unwrap();
+            let opts = TiffOptions {
+                cog: true,
+                tile_size: Some(256),
+                compression: Compression::Deflate,
+                source_block: Some((512, 512)),
+                cog_resampling: Some(gdal_overview::Method::Cubic),
+                ..Default::default()
+            };
+            let expected = encode(&raster, &opts).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("limited_cubic.tif");
+            let (written, block_rows) = {
+                let _limit = crate::vsi::tests::RssLimit::set(256 << 20);
+                let mut block_rows = 0;
+                let written = crate::with_thread_limit(2, || {
+                    let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts)?;
+                    block_rows = cog.builds[0].plan.rows(0).0;
+                    for k in 0..rows / slab {
+                        cog.write_rows(RasterData::F64(values[k * slab * cols..(k + 1) * slab * cols].to_vec()), slab)?;
+                    }
+                    cog.finish()
+                });
+                (written, block_rows)
+            };
+            written.unwrap();
+            assert!(block_rows < 512, "block rows of {block_rows} rows");
+            assert!(std::fs::read(&path).unwrap() == expected, "the cubic F64 file differs from the one written without the limit");
             true
         });
     }
@@ -7640,7 +9712,7 @@ mod tests {
             #[cfg(feature = "lerc")]
             (73, 127, 2, DataType::F32, true, Some(Nearest), false, Compression::LercDeflate),
         ] {
-            let cfg = wbraster::RasterConfig {
+            let cfg = crate::raster::RasterConfig {
                 cols,
                 rows,
                 bands,
@@ -7649,7 +9721,7 @@ mod tests {
                 cell_size: 10.0,
                 nodata: -1.0,
                 data_type: t,
-                crs: wbraster::CrsInfo::from_epsg(32610),
+                crs: crate::raster::CrsInfo::from_epsg(32610),
                 ..Default::default()
             };
             let n = cols * rows * bands;
@@ -7731,7 +9803,7 @@ mod tests {
                 _ => RasterData::from_f64_vec(data_type, (0..n).map(values).collect()),
             };
             let raster =
-                Raster::from_data_native(wbraster::RasterConfig { cols, rows, bands, data_type, ..Default::default() }, data.clone())
+                Raster::from_data_native(crate::raster::RasterConfig { cols, rows, bands, data_type, ..Default::default() }, data.clone())
                     .unwrap();
             for method in [
                 Method::Nearest,
@@ -7773,7 +9845,7 @@ mod tests {
         let data = RasterData::U8((0..cols * rows * bands).map(|i| (i * 7 % 251) as u8).collect());
         let mask: Vec<u8> = (0..cols * rows).map(|i| if i % cols < 31 || i % 13 < 5 { 0 } else { 255 }).collect();
         let raster = Raster::from_data_native(
-            wbraster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() },
+            crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() },
             data.clone(),
         )
         .unwrap();
@@ -7821,7 +9893,7 @@ mod tests {
     }
 
     fn layouts_raster(bands: usize, t: DataType) -> Raster {
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 70,
             rows: 50,
             bands,
@@ -7830,7 +9902,7 @@ mod tests {
             cell_size: 10.0,
             nodata: -1.0,
             data_type: t,
-            crs: wbraster::CrsInfo::from_epsg(32610),
+            crs: crate::raster::CrsInfo::from_epsg(32610),
             ..Default::default()
         };
         let n = 70 * 50 * bands;
@@ -8025,7 +10097,7 @@ mod tests {
     /// A raster of `cols` x `rows` Float32 pixels whose values mark the level they belong to, so
     /// that no resampling of another level gives them.
     fn level_raster(cols: usize, rows: usize, level: usize) -> std::sync::Arc<Raster> {
-        let cfg = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
         let data = (0..cols * rows).map(|i| level as f32 * 1000.0 + (i % 97) as f32 * 0.5).collect();
         std::sync::Arc::new(Raster::from_data_native(cfg, RasterData::F32(data)).unwrap())
     }
@@ -8110,6 +10182,156 @@ mod tests {
         assert!(gtiff.is_err());
     }
 
+    /// A COG written in rows with the overviews of a source copied (rows of each overview given
+    /// in odd amounts, the levels out of order, with a mask of their own) is the file the whole
+    /// writer makes of the same overviews supplied, byte for byte.
+    #[test]
+    fn copied_overview_rows_make_the_file_supplied_overviews_do() {
+        let r = layouts_raster(1, DataType::F32);
+        let sizes = [(35, 25), (18, 13), (9, 7), (5, 4)];
+        let supplied: Vec<_> = sizes.iter().enumerate().map(|(i, (w, h))| level_raster(*w, *h, i + 1)).collect();
+        let mask = |w: usize, h: usize, k: usize| -> Vec<u8> { (0..w * h).map(|i| u8::from(!(i + k).is_multiple_of(5)) * 7).collect() };
+        for masked in [false, true] {
+            let mut creation_options: Vec<(String, String)> = vec![("BLOCKSIZE".into(), "16".into())];
+            creation_options.push(("COMPRESS".into(), "DEFLATE".into()));
+            let whole = crate::RasterWriteOptions {
+                driver: Some(crate::formats::RasterDriver::Cog),
+                creation_options: creation_options.clone(),
+                overview_data: supplied.clone(),
+                mask: masked.then(|| mask(70, 50, 0)),
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let expected = dir.path().join("whole.tif");
+            crate::write_raster(&r, expected.to_str().unwrap(), &whole).unwrap();
+            let rows = crate::RasterWriteOptions { overview_data: Vec::new(), ..whole.clone() };
+            let mut opts = TiffOptions::from_write_options(&rows, true, Some(-1.0)).unwrap().unwrap();
+            opts.copied_levels = sizes.to_vec();
+            let streamed = dir.path().join("rows.tif");
+            let mut w = CogWriter::create(streamed.to_str().unwrap(), &r, &opts).unwrap();
+            // The levels' rows come in 3, 5 and 4 at a time, the smallest first and the full resolution last.
+            for (i, ov) in supplied.iter().enumerate().rev() {
+                let step = [3, 5, 4, 2][i];
+                let mut y = 0;
+                while y < ov.rows {
+                    let n = step.min(ov.rows - y);
+                    let RasterData::F32(v) = &ov.data else { unreachable!() };
+                    let part = RasterData::F32(v[y * ov.cols..(y + n) * ov.cols].to_vec());
+                    let m = masked.then(|| mask(ov.cols, ov.rows, 0)[y * ov.cols..(y + n) * ov.cols].to_vec());
+                    w.write_level_rows(i + 1, part, n, m).unwrap();
+                    y += n;
+                }
+            }
+            // A level given too many rows, or a missing mask, is refused without taking any.
+            assert!(w.write_level_rows(1, level_raster(35, 1, 1).data.clone(), 1, masked.then(|| vec![1; 35])).is_err());
+            assert!(w.write_level_rows(9, RasterData::F32(vec![0.0; 5]), 1, None).is_err());
+            let RasterData::F32(base) = &r.data else { unreachable!() };
+            for y in (0..50).step_by(10) {
+                let m = masked.then(|| mask(70, 50, 0)[y * 70..(y + 10) * 70].to_vec());
+                w.write_rows_masked(RasterData::F32(base[y * 70..(y + 10) * 70].to_vec()), 10, m).unwrap();
+            }
+            w.finish().unwrap();
+            if !masked {
+                assert_eq!(std::fs::read(&streamed).unwrap(), std::fs::read(&expected).unwrap());
+                continue;
+            }
+            // The whole writer makes the masks of supplied overviews from the full resolution's; the
+            // rows of the masks given are the masks of the copied levels, as given.
+            let mut read = crate::LazyRaster::open_tiff(streamed.to_str().unwrap()).unwrap().unwrap();
+            for (i, ov) in supplied.iter().enumerate() {
+                let given: Vec<u8> = mask(ov.cols, ov.rows, 0).into_iter().map(|v| if v != 0 { 255 } else { 0 }).collect();
+                assert_eq!(read.read_level_mask(crate::Window::full(ov.cols, ov.rows), Some(i)).unwrap(), Some(given), "level {i}");
+            }
+        }
+        // A level left incomplete is refused when the file is finished.
+        let opts = TiffOptions { cog: true, tile_size: Some(16), copied_levels: vec![(35, 25)], ..Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = CogWriter::create(dir.path().join("x.tif").to_str().unwrap(), &r, &opts).unwrap();
+        let RasterData::F32(base) = &r.data else { unreachable!() };
+        w.write_rows(RasterData::F32(base.clone()), 50).unwrap();
+        assert!(w.finish().unwrap_err().to_string().contains("overview 1"));
+    }
+
+    /// `write_level_rows` checks memory against the overview level's own width and pending rows,
+    /// not level 0's (which would inflate narrow overview strips by the decimation factor).
+    #[test]
+    fn copied_overview_call_bytes_uses_overview_level_dimensions() {
+        let cfg = crate::raster::RasterConfig { cols: 16_384, rows: 16, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let header = Raster::from_data_native(cfg, RasterData::F32(vec![0.0; 16_384 * 16])).unwrap();
+        let opts = TiffOptions { cog: true, tile_size: Some(16), copied_levels: vec![(64, 16)], ..Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = CogWriter::create(dir.path().join("wide.tif").to_str().unwrap(), &header, &opts).unwrap();
+        w.write_rows(RasterData::F32(vec![0.0; 16_384 * 16]), 16).unwrap();
+        let ov_bytes = 64 * 16 * std::mem::size_of::<f32>();
+        let lvl1 = w.call_bytes_for(1, ov_bytes, 0, 16, false).unwrap();
+        let lvl0 = w.call_bytes_for(0, ov_bytes, 0, 16, false).unwrap();
+        assert!(
+            lvl0.saturating_sub(lvl1) >= (16_384 - 64) * 16 * std::mem::size_of::<f32>(),
+            "overview call_bytes ({lvl1}) should reflect level 1's 64 cols, not level 0's 16384 cols ({lvl0})"
+        );
+        // Pending rows on level 1 also affect `cut` for level 1 even after level 0 is complete.
+        w.write_level_rows(1, RasterData::F32(vec![0.0; 64 * 8]), 8, None).unwrap();
+        let after_partial = w.call_bytes_for(1, 64 * 8 * std::mem::size_of::<f32>(), 0, 8, false).unwrap();
+        assert!(after_partial > 0);
+        w.write_level_rows(1, RasterData::F32(vec![0.0; 64 * 8]), 8, None).unwrap();
+        w.finish().unwrap();
+    }
+
+    /// In sequential (`runs_in_turn`) mode, retained Deflate scratch stays counted even when
+    /// overview block work dominates compression, and a caller reading ahead a wider source strip
+    /// (e.g. Float64 -> UInt16) adds the source strip bytes without being clamped away.
+    #[test]
+    fn in_turn_call_bytes_keeps_deflate_scratch_and_wider_source_strip() {
+        let cfg = crate::raster::RasterConfig { cols: 1, rows: 1, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let mut header = Raster::from_data_native(cfg, RasterData::U16(vec![0])).unwrap();
+        header.cols = 4096;
+        header.rows = 4096;
+        header.data = RasterData::U16(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let plain_opts = TiffOptions {
+            cog: true,
+            tile_size: Some(512),
+            source_block: Some((512, 512)),
+            compression: Compression::None,
+            ..Default::default()
+        };
+        let deflate_opts = TiffOptions { compression: Compression::Deflate, ..plain_opts.clone() };
+        let plain = CogWriter::create(dir.path().join("plain.tif").to_str().unwrap(), &header, &plain_opts).unwrap();
+        let mut deflate = CogWriter::create(dir.path().join("deflate.tif").to_str().unwrap(), &header, &deflate_opts).unwrap();
+        let strip_rows = 512;
+        let strip_bytes = 4096 * strip_rows * std::mem::size_of::<u16>();
+        let pool = crate::par::pool_threads();
+        let expected_single = if pool > 1 { pool.saturating_add(1) } else { 1 } * crate::deflate_compress::SCRATCH_BYTES;
+        crate::with_thread_limit(1, || {
+            let plain_bytes = plain.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let deflate_bytes = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            assert!(
+                deflate_bytes >= plain_bytes + expected_single,
+                "DEFLATE in-turn admission ({deflate_bytes}) must include retained pool+caller scratch ({expected_single}) over uncompressed ({plain_bytes})"
+            );
+
+            deflate.reads_ahead(0);
+            let same_type = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            deflate.reads_ahead(std::mem::size_of::<f64>());
+            let wider_src = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let expected_extra = 4096 * strip_rows * std::mem::size_of::<f64>();
+            assert_eq!(
+                wider_src - same_type,
+                expected_extra,
+                "wider Float64 source strip ({expected_extra} B) must be added to admission without clamping"
+            );
+        });
+        let expected_pool = pool.max(1) * crate::deflate_compress::SCRATCH_BYTES;
+        crate::with_thread_limit(2, || {
+            let plain_bytes = plain.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            let deflate_bytes = deflate.call_bytes_for(0, strip_bytes, 0, strip_rows, false).unwrap();
+            assert!(
+                deflate_bytes >= plain_bytes + expected_pool,
+                "DEFLATE under thread limit 2 ({deflate_bytes}) must reserve retained pool scratch ({expected_pool}) over uncompressed ({plain_bytes})"
+            );
+        });
+    }
+
     /// Supplied overviews are refused where they cannot be written as given: another band count,
     /// type or a level no smaller than the one before, with factors or a resampling, with
     /// `OVERVIEWS=NONE` or `IGNORE_EXISTING` (which would discard them), in rows, and in formats
@@ -8135,7 +10357,7 @@ mod tests {
         let good = || vec![level_raster(35, 25, 1)];
         assert!(write(Cog, &[], good(), |_| {}).is_ok());
         let i16 = {
-            let cfg = wbraster::RasterConfig { cols: 35, rows: 25, bands: 1, data_type: DataType::I16, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols: 35, rows: 25, bands: 1, data_type: DataType::I16, ..Default::default() };
             std::sync::Arc::new(Raster::from_data_native(cfg, RasterData::I16(vec![0; 35 * 25])).unwrap())
         };
         for (what, result) in [
@@ -8308,14 +10530,14 @@ mod tests {
     /// `ZLEVEL` (1 to 9) sets the Deflate level of DEFLATE and LERC_DEFLATE chunks, in GeoTIFFs and
     /// COGs, written whole or streamed, 6 when it is not given, and `ZSTD_LEVEL` (1 to 22) the
     /// level of ZSTD and LERC_ZSTD chunks (9 when omitted). The pure encoder honors levels
-    /// through 4 and writes higher values (and 0) at level 3, as `zstandard::pure_level` maps them;
+    /// through 4 and writes higher values at 3 (the CLB fork's mapping, commit `430f7c39`);
     /// `libzstd` honors the full range.
     /// Every level reads back to the raster. Both are checked whatever the
     /// compression, as the qualities are: a level out of range is refused.
     #[test]
     fn compression_levels_change_the_chunks_and_are_checked() {
         // A gradient with noise, 256 x 256.
-        let cfg = wbraster::RasterConfig { cols: 256, rows: 256, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 256, rows: 256, bands: 1, data_type: DataType::U8, ..Default::default() };
         let mut x = 7u64;
         let data = (0..256 * 256)
             .map(|i| {
@@ -8327,7 +10549,7 @@ mod tests {
         // LERC's blob of that gradient is about as large compressed as not, at any level: the
         // LERC checks take 64 x 64 Float32 values drawn from 16, whose blob the second stage
         // compresses.
-        let lerc_cfg = wbraster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let lerc_cfg = crate::raster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::F32, ..Default::default() };
         let lerc_data = (0..64 * 64)
             .map(|_| {
                 x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -8410,13 +10632,15 @@ without limitation the rights to use, copy, modify, merge, publish, distribute, 
 copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
 following conditions:
 "#;
-        let cfg = wbraster::RasterConfig { cols: text.len(), rows: 1, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: text.len(), rows: 1, bands: 1, data_type: DataType::U8, ..Default::default() };
         let text_raster = Raster::from_data_native(cfg, RasterData::U8(text.to_vec())).unwrap();
         let encoded = |level: &str| encode_raster(&text_raster, "ZSTD", false, &[("ZSTD_LEVEL", level)]).unwrap();
         let (one, four) = (encoded("1"), encoded("4"));
         if !libzstd {
             assert_ne!(one, four, "ZSTD_LEVEL must reach the pure encoder");
-            // Levels above `zrip`'s 4, such as 22 and the default 9, are written at its level 3.
+            // CLB fork decision (commit `430f7c39`, `zstandard::pure::pure_level`): `zrip` writes
+            // levels above its maximum of 4 (the default 9 among them) at level 3, not 4, as its
+            // level 4 is 1.8-3.5x slower and larger on continuous rasters. Upstream clamps them to 4.
             let three = encoded("3");
             assert_eq!(three, encoded("22"), "the pure encoder writes higher levels at level 3");
             assert_eq!(three, encoded("9"), "the default level 9 is written at level 3");
@@ -8443,12 +10667,52 @@ following conditions:
         }
     }
 
+    /// A COG's `LEVEL` is its Deflate (DEFLATE, LERC_DEFLATE) or Zstandard (ZSTD, LERC_ZSTD)
+    /// level, as GDAL 3.13.3's COG driver takes it, ahead of `ZLEVEL` and `ZSTD_LEVEL`; other
+    /// codecs and GeoTIFFs ignore it.
+    #[test]
+    fn cog_level_is_the_deflate_or_zstd_level() {
+        // Text repeats differently enough for Deflate levels 1 and 9 and Zstandard levels 1 and 4
+        // to give other bytes.
+        let text = b"Permission is hereby granted, free of charge, to any person obtaining a copy of this software \
+            and associated documentation files, to deal in the Software without restriction, including without \
+            limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies.";
+        let cfg = crate::raster::RasterConfig { cols: text.len(), rows: 4, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let r = Raster::from_data_native(cfg, RasterData::U8(text.repeat(4))).unwrap();
+        let write = |compression: &str, cog: bool, co: &[(&str, &str)]| {
+            let options = crate::RasterWriteOptions {
+                compression: Some(compression.into()),
+                creation_options: co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                ..Default::default()
+            };
+            TiffOptions::from_write_options(&options, cog, None).map(|o| encode(&r, &o.unwrap()).unwrap())
+        };
+        let cog = |compression: &str, co: &[(&str, &str)]| write(compression, true, co).unwrap();
+        assert_ne!(cog("DEFLATE", &[("ZLEVEL", "1")]), cog("DEFLATE", &[("ZLEVEL", "9")]));
+        for level in ["1", "9"] {
+            assert_eq!(cog("DEFLATE", &[("LEVEL", level)]), cog("DEFLATE", &[("ZLEVEL", level)]), "LEVEL={level}");
+        }
+        assert_eq!(cog("DEFLATE", &[("LEVEL", "1"), ("ZLEVEL", "9")]), cog("DEFLATE", &[("ZLEVEL", "1")]));
+        assert_ne!(cog("ZSTD", &[("ZSTD_LEVEL", "1")]), cog("ZSTD", &[("ZSTD_LEVEL", "4")]));
+        assert_eq!(cog("ZSTD", &[("LEVEL", "1"), ("ZSTD_LEVEL", "4")]), cog("ZSTD", &[("ZSTD_LEVEL", "1")]));
+        // A GeoTIFF has no LEVEL; LZW none, whatever its value.
+        assert_eq!(write("DEFLATE", false, &[("LEVEL", "1")]).unwrap(), write("DEFLATE", false, &[]).unwrap());
+        assert_eq!(cog("LZW", &[("LEVEL", "99")]), cog("LZW", &[]));
+        for (compression, value, range) in [("DEFLATE", "10", "1 to 9"), ("ZSTD", "23", "1 to 22")] {
+            let error = write(compression, true, &[("LEVEL", value)]).unwrap_err().to_string();
+            assert!(error.contains(&format!("invalid LEVEL '{value}' ({range})")), "{error}");
+        }
+        // LEVEL replaces ZLEVEL and ZSTD_LEVEL, which are still checked.
+        assert!(write("DEFLATE", true, &[("LEVEL", "1"), ("ZLEVEL", "99")]).is_err());
+        assert!(write("ZSTD", true, &[("LEVEL", "1"), ("ZSTD_LEVEL", "99")]).is_err());
+    }
+
     /// `ZLEVEL` reaches the Deflate encoder through each write of a GeoTIFF or COG: whole
     /// (`write_raster`, `write_raster_dataset`), to bytes (`memory::write_raster_bytes`, and the
     /// in-memory codec of WebAssembly builds) and in strips (an operation's `StripWriter`).
     #[test]
     fn zlevel_reaches_the_encoder_through_each_write() {
-        let cfg = wbraster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
         let mut x = 7u64;
         let data = (0..64 * 64)
             .map(|i| {
@@ -8605,6 +10869,16 @@ following conditions:
         }
     }
 
+    /// A build without the `webp` feature refuses WebP before writing anything.
+    #[cfg(not(feature = "webp"))]
+    #[test]
+    fn webp_is_refused_by_a_build_without_webp() {
+        let options = crate::RasterWriteOptions { compression: Some("WEBP".into()), ..Default::default() };
+        let error = TiffOptions::from_write_options(&options, false, None).unwrap_err();
+        assert!(error.to_string().contains("built without the `webp` feature"), "{error}");
+    }
+
+    #[cfg(feature = "webp")]
     #[test]
     fn quality_validation_and_webp_limits_fail_before_encoding() {
         for (compression, key, value, valid) in [
@@ -8641,6 +10915,7 @@ following conditions:
         }
     }
 
+    #[cfg(feature = "webp")]
     #[test]
     fn webp_lossless_preserves_rgb_and_alpha_and_quality_changes_output() {
         for bands in [3, 4] {
@@ -8679,13 +10954,9 @@ following conditions:
     #[test]
     fn jpeg_xl_roundtrips_native_sample_depths_and_layouts() {
         for data_type in [DataType::U8, DataType::U16] {
-            for bands in [1, 3] {
-                let cfg = wbraster::RasterConfig { cols: 35, rows: 19, bands, data_type, ..Default::default() };
-                let data = match data_type {
-                    DataType::U8 => RasterData::U8((0..35 * 19 * bands).map(|i| (i * 37 % 256) as u8).collect()),
-                    _ => RasterData::U16((0..35 * 19 * bands).map(|i| (i * 113 % 65536) as u16).collect()),
-                };
-                let raster = Raster::from_data_native(cfg, data).unwrap();
+            // 128 bands: 127 extra channels, whose header records outgrow a small header buffer.
+            for bands in (1..=5).chain([128]) {
+                let raster = jxl_raster(bands, data_type);
                 for tiled in [false, true] {
                     let bytes = encode(
                         &raster,
@@ -8696,6 +10967,348 @@ following conditions:
                     assert_eq!(back.raster.data.to_f64_vec(), raster.data.to_f64_vec(), "{data_type:?} x{bands} tiled={tiled}");
                 }
             }
+        }
+    }
+
+    /// `cols` x 19 pixels of `bands` bands, every sample different from its neighbours', UInt16
+    /// ones across the whole range.
+    fn jxl_raster(bands: usize, data_type: DataType) -> Raster {
+        let cfg = crate::raster::RasterConfig { cols: 35, rows: 19, bands, data_type, ..Default::default() };
+        let data = match data_type {
+            DataType::U8 => RasterData::U8((0..35 * 19 * bands).map(|i| (i * 37 % 256) as u8).collect()),
+            _ => RasterData::U16((0..35 * 19 * bands).map(|i| (i * 113 % 65536) as u16).collect()),
+        };
+        Raster::from_data_native(cfg, data).unwrap()
+    }
+
+    /// Pixel-interleaved JPEG XL tiles of 2 bands or more hold gray (or RGB, under
+    /// `PHOTOMETRIC=RGB`) colour channels and the other samples as extra channels, optional or
+    /// alpha as the `ExtraSamples` say, as libtiff's JPEG XL codec writes them for GDAL 3.13.3.
+    #[cfg(feature = "jxl")]
+    #[test]
+    fn jpeg_xl_tiles_hold_the_samples_besides_the_colour_ones_as_extra_channels() {
+        let cases = [
+            (2, None, false, (1, vec![false])),
+            // 3 bands follow the photometric too, as GDAL 3.13.3 writes them.
+            (3, Some(1), false, (1, vec![false; 2])),
+            (3, Some(2), false, (3, vec![])),
+            (4, None, false, (1, vec![false; 3])),
+            (4, Some(2), true, (3, vec![true])),
+            (5, Some(2), false, (3, vec![false; 2])),
+            (2, None, true, (1, vec![true])),
+        ];
+        for (bands, photometric, alpha, (color, extra)) in cases {
+            for data_type in [DataType::U8, DataType::U16] {
+                let raster = jxl_raster(bands, data_type);
+                let options = TiffOptions { compression: Compression::Jxl, tile_size: Some(16), photometric, alpha, ..Default::default() };
+                let bytes = encode(&raster, &options).unwrap();
+                let mut lazy = crate::LazyRaster::from_tiff_bytes(bytes.clone()).unwrap().unwrap();
+                assert_eq!(lazy.metadata_item("INTERLEAVE", "IMAGE_STRUCTURE").as_deref(), Some("PIXEL"));
+                let back = lazy.read().unwrap();
+                assert_eq!(back.raster.data.to_f64_vec(), raster.data.to_f64_vec(), "{bands} {photometric:?} {alpha} {data_type:?}");
+                // The first tile's codestream: its channels, and their bit depth.
+                let mut dec = tiff::decoder::Decoder::new(std::io::Cursor::new(&bytes)).unwrap();
+                let offset = dec.get_tag_u64_vec(tiff::tags::Tag::TileOffsets).unwrap()[0] as usize;
+                let size = dec.get_tag_u64_vec(tiff::tags::Tag::TileByteCounts).unwrap()[0] as usize;
+                let image = jxl_oxide::JxlImage::builder().read(&bytes[offset..offset + size]).unwrap();
+                let metadata = &image.image_header().metadata;
+                let bits = data_type.size_bytes() as u32 * 8;
+                assert_eq!(metadata.colour_encoding.colour_space() == jxl_oxide::color::ColourSpace::Grey, color == 1);
+                let found: Vec<bool> = metadata
+                    .ec_info
+                    .iter()
+                    .map(|ec| {
+                        assert_eq!(ec.bit_depth.bits_per_sample(), bits);
+                        assert!(ec.is_alpha() || matches!(ec.ty, jxl_oxide::image::ExtraChannelType::Optional));
+                        ec.is_alpha()
+                    })
+                    .collect();
+                assert_eq!(found, extra, "{bands} {photometric:?} {alpha} {data_type:?}");
+            }
+        }
+        // 66 gray bands, the last alpha: extra sample 64, beyond the alpha mask, is refused
+        // rather than written as an optional channel.
+        let options = TiffOptions { compression: Compression::Jxl, tile_size: Some(16), alpha: true, ..Default::default() };
+        assert!(matches!(encode(&jxl_raster(66, DataType::U8), &options), Err(Error::Unsupported(_))));
+        // 4098 gray bands: 4097 extra channels overflow the header's 12-bit count and are refused.
+        let options = TiffOptions { compression: Compression::Jxl, tile_size: Some(16), ..Default::default() };
+        assert!(matches!(encode(&jxl_raster(4098, DataType::U8), &options), Err(Error::Unsupported(m)) if m.contains("4096")));
+    }
+
+    /// Two or four interleaved JPEG components decode, each, as a gray JPEG of the band's samples
+    /// at the same quality: the tables are libjpeg's for `JCS_UNKNOWN`, the luminance ones for all.
+    #[test]
+    fn jpeg_tiles_of_two_and_four_bands_decode_as_their_bands_in_gray() {
+        // Gradients, then a constant band beside a noisy one: per-band statistics that differ
+        // strongly, which tables optimised per stream would tell apart.
+        for (bands, contrasted) in [(2, false), (4, false), (2, true), (4, true)] {
+            let (cols, rows) = (45, 37);
+            let noisy = |b: usize| contrasted && b == 1;
+            let value = move |b: usize, i: usize| match b {
+                0 if contrasted => 128,
+                1 if contrasted => ((i as u64).wrapping_mul(2_654_435_761) >> 13) as u8,
+                _ => ((i % cols) * 2 + (i / cols) * 2 + b * 20) as u8,
+            };
+            let data: Vec<u8> = (0..bands).flat_map(|b| (0..cols * rows).map(move |i| value(b, i))).collect();
+            let cfg = crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+            let raster = Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
+            for tile_size in [None, Some(16)] {
+                let options = TiffOptions { compression: Compression::Jpeg, tile_size, ..Default::default() };
+                let mut lazy = crate::LazyRaster::from_tiff_bytes(encode(&raster, &options).unwrap()).unwrap().unwrap();
+                assert_eq!(lazy.metadata_item("INTERLEAVE", "IMAGE_STRUCTURE").as_deref(), Some("PIXEL"));
+                let back = lazy.read().unwrap().raster.data.to_f64_vec();
+                for b in 0..bands {
+                    let cfg = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+                    let gray = Raster::from_data_native(cfg, RasterData::U8((0..cols * rows).map(|i| value(b, i)).collect())).unwrap();
+                    let gray = crate::LazyRaster::from_tiff_bytes(encode(&gray, &options).unwrap()).unwrap().unwrap().read().unwrap();
+                    let band = &back[b * cols * rows..(b + 1) * cols * rows];
+                    assert_eq!(band, gray.raster.data.to_f64_vec(), "{bands} bands, band {b}, {tile_size:?}, {contrasted}");
+                    if noisy(b) {
+                        continue;
+                    }
+                    // Lossy, but close.
+                    let mean = band.iter().enumerate().map(|(i, v)| (v - f64::from(value(b, i))).abs()).sum::<f64>() / band.len() as f64;
+                    assert!(mean <= 2.0, "{bands} bands, band {b}: mean error {mean}");
+                }
+            }
+        }
+        let cfg = crate::raster::RasterConfig { cols: 16, rows: 16, bands: 5, data_type: DataType::U8, ..Default::default() };
+        let five = Raster::from_data_native(cfg, RasterData::U8(vec![0; 16 * 16 * 5])).unwrap();
+        let error = encode(&five, &TiffOptions { compression: Compression::Jpeg, ..Default::default() }).unwrap_err();
+        assert!(error.to_string().contains("JPEG is written for 1 to 4 Byte bands"), "{error}");
+    }
+
+    /// Each component of a 2- or 4-band JPEG uses one quantization table: Annex K's luminance table
+    /// scaled as libjpeg scales it for the quality (GDAL 3.13.3's 2-band tiles at quality 75 carry
+    /// the same DQT bytes), stored in zigzag order.
+    #[test]
+    fn jpeg_components_share_libjpegs_scaled_luminance_table() {
+        const ZIGZAG: [usize; 64] = [
+            0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42,
+            49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+        ];
+        for (bands, quality) in [(2, 75), (4, 75), (2, 30), (4, 95)] {
+            let data: Vec<u8> = (0..16 * 16 * bands).map(|i| (i * 37 % 256) as u8).collect();
+            let chunk = ChunkInfo { w: 16, h: 16, spp: bands, t: DataType::U8, valid: (16, 16) };
+            let jpeg = jpeg_encode_components(&data, &chunk, quality).unwrap();
+            let natural = libjpeg_luma_table(quality);
+            let expected: Vec<u8> = ZIGZAG.iter().map(|&i| natural[i] as u8).collect();
+            if quality == 75 {
+                // The DQT of GDAL 3.13.3's 2-band JPEG GeoTIFF at its default quality, 75
+                // (`gdal_create -co COMPRESS=JPEG`, its JPEGTables), in zigzag order.
+                const GDAL_Q75: [u8; 64] = [
+                    8, 6, 6, 7, 6, 5, 8, 7, 7, 7, 9, 9, 8, 10, 12, 20, 13, 12, 11, 11, 12, 25, 18, 19, 15, 20, 29, 26, 31, 30, 29, 26, 28,
+                    28, 32, 36, 46, 39, 32, 34, 44, 35, 28, 28, 40, 55, 41, 44, 48, 49, 52, 52, 52, 31, 39, 57, 61, 56, 50, 60, 46, 51, 52,
+                    50,
+                ];
+                assert_eq!(expected, GDAL_Q75);
+            }
+            // Every table of every DQT segment.
+            let mut found = Vec::new();
+            let mut pos = 2;
+            while pos + 4 <= jpeg.len() && jpeg[pos] == 0xff && jpeg[pos + 1] != 0xda {
+                let len = u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]) as usize;
+                if jpeg[pos + 1] == 0xdb {
+                    found.push(jpeg[pos + 4..pos + 2 + len].to_vec());
+                }
+                pos += 2 + len;
+            }
+            let tables: Vec<Vec<u8>> = found.iter().flat_map(|seg| seg.chunks(65).map(<[u8]>::to_vec)).collect();
+            assert!(!tables.is_empty(), "{bands} bands q{quality}");
+            for table in &tables {
+                // 8-bit precision; LumaOnly writes only table 0.
+                assert_eq!(table[0] >> 4, 0, "{bands} bands q{quality}: 8-bit table");
+                assert_eq!(&table[1..], &expected[..], "{bands} bands q{quality}");
+            }
+        }
+    }
+
+    /// GDAL (reference: 3.13.3, libjpeg-turbo and libjxl through libtiff) reads interleaved JPEG XL
+    /// tiles of 2 to 5 bands as written, and JPEG tiles of 2 and 4 bands as terrio decodes them.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[ignore = "requires GDAL 3.13.3's Python bindings (TERRIO_PYTHON, else python3)"]
+    fn gdal_reads_interleaved_jpeg_and_jpeg_xl_tiles_of_two_bands_or_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cases = Vec::new();
+        for bands in 2..=5 {
+            for data_type in [DataType::U8, DataType::U16] {
+                for (photometric, alpha) in [(None, false), (Some(2), true)] {
+                    if photometric.is_some() && bands < 4 {
+                        continue;
+                    }
+                    let raster = jxl_raster(bands, data_type);
+                    let options =
+                        TiffOptions { compression: Compression::Jxl, tile_size: Some(16), photometric, alpha, ..Default::default() };
+                    cases.push((format!("jxl_{bands}_{data_type:?}_{photometric:?}"), raster.clone(), encode(&raster, &options).unwrap()));
+                }
+            }
+        }
+        for bands in [2, 4] {
+            let raster = jxl_raster(bands, DataType::U8);
+            let options = TiffOptions { compression: Compression::Jpeg, tile_size: Some(16), ..Default::default() };
+            let bytes = encode(&raster, &options).unwrap();
+            let read = crate::LazyRaster::from_tiff_bytes(bytes.clone()).unwrap().unwrap().read().unwrap().raster;
+            cases.push((format!("jpeg_{bands}"), read, bytes));
+        }
+        let paths: Vec<_> = cases
+            .iter()
+            .map(|(name, _, bytes)| {
+                let path = dir.path().join(format!("{name}.tif"));
+                std::fs::write(&path, bytes).unwrap();
+                path
+            })
+            .collect();
+        let script = "import sys\nfrom osgeo import gdal\ngdal.UseExceptions()\nfor p in sys.argv[1:]:\n ds = gdal.Open(p)\n assert ds.GetMetadataItem('INTERLEAVE', 'IMAGE_STRUCTURE') == 'PIXEL', p\n open(p + '.raw', 'wb').write(ds.ReadRaster())\n";
+        let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
+        let output =
+            std::process::Command::new(&python).arg("-c").arg(script).args(&paths).output().unwrap_or_else(|e| panic!("{python}: {e}"));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        for ((name, raster, _), path) in cases.iter().zip(&paths) {
+            let raw = std::fs::read(path.with_extension("tif.raw")).unwrap();
+            let values: Vec<f64> = match raster.data_type {
+                DataType::U8 => raw.iter().map(|&v| f64::from(v)).collect(),
+                _ => raw.as_chunks::<2>().0.iter().map(|b| f64::from(u16::from_ne_bytes(*b))).collect(),
+            };
+            assert!(values == raster.data.to_f64_vec(), "{name}");
+        }
+    }
+
+    /// 512 x 512 JPEG XL tiles of noise above a long uniform run (#1355): images smaller than the
+    /// tile, whose zero padding is the run, and a full tile whose lower rows are constant. The
+    /// noise makes the encoder's sampled statistics give a run's code many bits, so a run's code,
+    /// extra bits and symbol together exceed 32 bits.
+    fn jxl_noise_over_uniform_runs() -> Vec<(String, Raster, Vec<u8>)> {
+        let mut cases = Vec::new();
+        for (cols, rows, noise_rows) in [(480, 300, 300), (512, 300, 300), (480, 480, 480), (512, 512, 300)] {
+            for bands in [1, 3] {
+                for data_type in [DataType::U8, DataType::U16] {
+                    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+                    // 16 bits of noise in the first `noise_rows` rows, then the uniform value 7.
+                    let mut noise = |i: usize| {
+                        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                        (i / cols % rows < noise_rows).then_some(state >> 48)
+                    };
+                    let n = cols * rows * bands;
+                    let data = match data_type {
+                        DataType::U8 => RasterData::U8((0..n).map(|i| noise(i).map_or(7, |v| (v >> 8) as u8)).collect()),
+                        _ => RasterData::U16((0..n).map(|i| noise(i).map_or(7, |v| v as u16)).collect()),
+                    };
+                    let cfg = crate::raster::RasterConfig { cols, rows, bands, data_type, ..Default::default() };
+                    let raster = Raster::from_data_native(cfg, data).unwrap();
+                    let options = TiffOptions { compression: Compression::Jxl, tile_size: Some(512), ..Default::default() };
+                    let bytes = encode(&raster, &options).unwrap();
+                    cases.push((format!("{cols}x{rows}x{bands}_{data_type:?}"), raster, bytes));
+                }
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn jpeg_xl_encoder_errors_read_as_one_line() {
+        let cfg = crate::raster::RasterConfig { cols: 1, rows: 5, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let raster = Raster::from_data_native(cfg, RasterData::U8(vec![3; 5])).unwrap();
+        let error = encode(&raster, &TiffOptions { compression: Compression::Jxl, ..Default::default() }).unwrap_err().to_string();
+        assert!(error.ends_with("JPEG XL: The width is less than 2"), "{error:?}");
+    }
+
+    /// The encoder itself refuses more extra channels than the header's 12-bit count holds, and
+    /// colour channels its options' colour space does not have, whoever calls it.
+    #[test]
+    fn jpeg_xl_encoder_refuses_more_than_4096_extra_channels_and_mismatched_colour() {
+        use super::super::jxl_encoder::{ExtraChannel, JxlSimpleEncoder};
+        use zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions};
+        let data = vec![0u8; 2 * 2 * 4098];
+        let options = EncoderOptions::new(2, 2, ColorSpace::Luma, BitDepth::Eight).set_num_threads(1);
+        let error =
+            JxlSimpleEncoder::new(&data, options).with_channels(1, vec![ExtraChannel::Optional; 4097]).encode(&mut Vec::new()).unwrap_err();
+        assert!(format!("{error:?}").contains("4096"), "{error:?}");
+        // RGB channels on gray options are refused rather than encoded with mixed metadata.
+        let data = vec![0u8; 2 * 2 * 3];
+        let options = EncoderOptions::new(2, 2, ColorSpace::Luma, BitDepth::Eight).set_num_threads(1);
+        let error = JxlSimpleEncoder::new(&data, options).with_channels(3, Vec::new()).encode(&mut Vec::new()).unwrap_err();
+        assert!(format!("{error:?}").contains("colour space"), "{error:?}");
+    }
+
+    #[test]
+    fn jpeg_xl_tiles_of_noise_over_uniform_runs_read_back() {
+        let failed: Vec<_> = jxl_noise_over_uniform_runs()
+            .into_iter()
+            .filter_map(|(name, raster, bytes)| match crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap().read() {
+                Ok(back) if back.raster.data.to_f64_vec() == raster.data.to_f64_vec() => None,
+                Ok(_) => Some(format!("{name}: values differ")),
+                Err(e) => Some(format!("{name}: {e}")),
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// UInt16 JPEG XL tiles whose residuals take the widest codes: a 512 x 512 RGB tile alternating
+    /// (65535, 0, 0) and (0, 0, 65535), whose chroma residuals need 17 extra bits after an 8-bit
+    /// prefix (25 bits a sample), and a 256 x 256 gray tile alternating 0 and 65535, a single
+    /// group whose first channel shares the header's writer. Each overran its writer and panicked.
+    fn jxl_uint16_widest_codes() -> Vec<(String, Raster, Vec<u8>)> {
+        [(512, 3), (256, 1)]
+            .into_iter()
+            .map(|(size, bands)| {
+                let data: Vec<u16> = (0..bands)
+                    .flat_map(|band| {
+                        (0..size * size).map(move |i| {
+                            let odd = (i / size + i % size) % 2 == 1;
+                            match bands {
+                                1 => u16::from(odd) * 65535,
+                                _ => u16::from((band == 0) != odd && band != 1) * 65535,
+                            }
+                        })
+                    })
+                    .collect();
+                let cfg = crate::raster::RasterConfig { cols: size, rows: size, bands, data_type: DataType::U16, ..Default::default() };
+                let raster = Raster::from_data_native(cfg, RasterData::U16(data)).unwrap();
+                let options = TiffOptions { compression: Compression::Jxl, tile_size: Some(size as u32), ..Default::default() };
+                let bytes = encode(&raster, &options).unwrap();
+                (format!("checkerboard_{size}x{size}x{bands}_U16"), raster, bytes)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn jpeg_xl_uint16_tiles_of_the_widest_codes_read_back() {
+        for (name, raster, bytes) in jxl_uint16_widest_codes() {
+            let back = crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap().read().unwrap();
+            assert!(back.raster.data.to_f64_vec() == raster.data.to_f64_vec(), "{name}");
+        }
+    }
+
+    /// GDAL (reference: 3.13.3, libjxl through libtiff) decodes the tiles of
+    /// `jxl_noise_over_uniform_runs` and `jxl_uint16_widest_codes` to the written samples.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[ignore = "requires GDAL 3.13.3's Python bindings (TERRIO_PYTHON, else python3)"]
+    fn gdal_reads_jpeg_xl_tiles_of_noise_over_uniform_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases: Vec<_> = jxl_noise_over_uniform_runs().into_iter().chain(jxl_uint16_widest_codes()).collect();
+        let paths: Vec<_> = cases
+            .iter()
+            .map(|(name, _, bytes)| {
+                let path = dir.path().join(format!("{name}.tif"));
+                std::fs::write(&path, bytes).unwrap();
+                path
+            })
+            .collect();
+        // Each file's samples as GDAL reads them, band after band, in native byte order.
+        let script = "import sys\nfrom osgeo import gdal\ngdal.UseExceptions()\nfor p in sys.argv[1:]:\n open(p + '.raw', 'wb').write(gdal.Open(p).ReadRaster())\n";
+        let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
+        let output =
+            std::process::Command::new(&python).arg("-c").arg(script).args(&paths).output().unwrap_or_else(|e| panic!("{python}: {e}"));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        for ((name, raster, _), path) in cases.iter().zip(&paths) {
+            let raw = std::fs::read(path.with_extension("tif.raw")).unwrap();
+            let values: Vec<f64> = match raster.data_type {
+                DataType::U8 => raw.iter().map(|&v| f64::from(v)).collect(),
+                _ => raw.as_chunks::<2>().0.iter().map(|b| f64::from(u16::from_ne_bytes(*b))).collect(),
+            };
+            assert!(values == raster.data.to_f64_vec(), "{name}");
         }
     }
 
@@ -8791,33 +11404,27 @@ following conditions:
     #[test]
     fn color_interpretations_survive_lazy_reads_and_band_selection() {
         let rgb = layouts_raster(3, DataType::U8);
-        let bytes = encode(
-            &rgb,
-            &TiffOptions {
-                compression: Compression::Jpeg,
-                photometric: Some(6),
-                codec: CodecParams { jpeg_ycbcr: true, ..Default::default() },
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let bytes = encode(&rgb, &TiffOptions { compression: Compression::Jpeg, photometric: Some(6), ..Default::default() }).unwrap();
         let jpeg = crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap().header();
         assert_eq!((1..=3).map(|b| jpeg.band_color_interp(b)).collect::<Vec<_>>(), ["Red", "Green", "Blue"]);
 
+        // Under PHOTOMETRIC=RGB, band 1's Undefined is ignored, as GDAL ignores it; band 4's
+        // Alpha, which no extra sample implies, is kept in GDAL_METADATA.
         let r = layouts_raster(4, DataType::U8);
+        let undefined = crate::BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() };
+        let alpha = crate::BandMetadata { color_interp: Some("Alpha".into()), ..Default::default() };
         let opts = TiffOptions {
             photometric: Some(2),
-            alpha: true,
-            band_metadata: vec![crate::BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() }],
+            band_metadata: vec![undefined.clone(), undefined.clone(), undefined, alpha],
             ..Default::default()
         };
         let mut lazy = crate::LazyRaster::from_tiff_bytes(encode(&r, &opts).unwrap()).unwrap().unwrap();
         let header = lazy.header();
         assert!(header.raster.data.is_empty());
-        assert_eq!((1..=4).map(|b| header.band_color_interp(b)).collect::<Vec<_>>(), ["Undefined", "Green", "Blue", "Alpha"]);
+        assert_eq!((1..=4).map(|b| header.band_color_interp(b)).collect::<Vec<_>>(), ["Red", "Green", "Blue", "Alpha"]);
         let subset =
             lazy.read_window(crate::Window::new(1, 1, 2, 2), &crate::WindowOptions { bands: vec![4, 2, 1], ..Default::default() }).unwrap();
-        assert_eq!((1..=3).map(|b| subset.band_color_interp(b)).collect::<Vec<_>>(), ["Alpha", "Green", "Undefined"]);
+        assert_eq!((1..=3).map(|b| subset.band_color_interp(b)).collect::<Vec<_>>(), ["Alpha", "Green", "Red"]);
     }
 
     #[test]
@@ -8850,8 +11457,8 @@ following conditions:
         let mut lazy = crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap();
         assert_eq!(lazy.overviews(), vec![(35, 25), (18, 13)]);
         let o = lazy.read_window(crate::Window::new(0, 0, 35, 25), &crate::WindowOptions { bands: vec![], overview: Some(0) }).unwrap();
-        let wbraster::raster::RasterData::U8(v) = &o.raster.data else { panic!() };
-        let wbraster::raster::RasterData::U8(src) = &r.data else { panic!() };
+        let crate::raster::RasterData::U8(v) = &o.raster.data else { panic!() };
+        let crate::raster::RasterData::U8(src) = &r.data else { panic!() };
         // The average of each 2x2 block, rounded half up.
         let avg = |r0: usize, c0: usize| {
             let s: u32 = [(0, 0), (0, 1), (1, 0), (1, 1)].iter().map(|(a, b)| src[(r0 + a) * 70 + c0 + b] as u32).sum();
@@ -8861,10 +11468,229 @@ following conditions:
         assert_eq!(v[3 * 35 + 7], avg(6, 14));
     }
 
+    /// A COG written in rows inside [`crate::with_thread_limit`] compresses at most that many
+    /// chunks at once, with a mask or without, including the rows of tiles it compresses while the
+    /// next rows are given; the file is the one written without a limit.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn cog_rows_written_under_a_thread_limit_compress_within_it() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(8).unwrap();
+            use std::sync::atomic::Ordering::Relaxed;
+            let (cols, rows) = (1024, 1024);
+            let data = RasterData::F32((0..cols * rows).map(|i| ((i * 7919) % 10007) as f32 * 0.25).collect());
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
+            let raster = Raster::from_data_native(config, data.clone()).unwrap();
+            let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 13 == 0 { 0 } else { 255 }).collect();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("limited.tif");
+            for masked in [false, true] {
+                let opts = TiffOptions {
+                    cog: true,
+                    tile_size: Some(64),
+                    compression: Compression::Deflate,
+                    mask: masked.then(|| mask.clone()),
+                    ..Default::default()
+                };
+                let write = || {
+                    let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
+                    for r in (0..rows).step_by(96).map(|y| y..(y + 96).min(rows)) {
+                        let values = slice_rows(&data, rows, r.clone(), cols, 1);
+                        let slab_mask = masked.then(|| mask[r.start * cols..r.end * cols].to_vec());
+                        cog.write_rows_masked(values, r.len(), slab_mask).unwrap();
+                    }
+                    cog.finish().unwrap();
+                    std::fs::read(&path).unwrap()
+                };
+                POOL_JOBS.store(0, Relaxed);
+                BLOCK_ROW_JOBS.store(0, Relaxed);
+                let expected = write();
+                assert!(POOL_JOBS.load(Relaxed) > 0);
+                // The overview block rows are computed on the pool with a mask or without.
+                assert!(BLOCK_ROW_JOBS.load(Relaxed) > 0, "masked {masked}");
+                for limit in [1, 2] {
+                    PEAK_COMPRESSIONS.store(0, Relaxed);
+                    POOL_JOBS.store(0, Relaxed);
+                    let got = crate::with_thread_limit(limit, write);
+                    let peak = PEAK_COMPRESSIONS.load(Relaxed);
+                    assert!(peak <= limit, "limit {limit}, masked {masked}: {peak} chunks compressed at once");
+                    // Neither tiles nor masked block rows went to the pool, which has no such limit.
+                    assert_eq!(POOL_JOBS.load(Relaxed), 0, "limit {limit}, masked {masked}");
+                    assert_eq!(LIVE_COMPRESSIONS.load(Relaxed), 0);
+                    assert!(got == expected, "limit {limit}, masked {masked}: the file differs");
+                }
+            }
+            true
+        })
+    }
+
+    /// A COG written in rows is the same file whether the overview block rows are computed on the
+    /// thread pool or by the calling thread (inside a thread limit of 1), for the compressions,
+    /// predictors, tile sizes, resamplings, sample types, nodata values and BigTIFF choices.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn cog_rows_computed_on_the_pool_are_the_file_computed_in_place() {
+        crate::par::alone(300, || {
+            crate::set_max_threads(8).unwrap();
+            let (cols, rows) = (300, 700);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rows.tif");
+            let u16s = || RasterData::U16((0..cols * rows * 2).map(|i| ((i * 7919) % 4001) as u16).collect());
+            let f32s = || RasterData::F32((0..cols * rows * 2).map(|i| ((i * 7919) % 10007) as f32 * 0.25).collect());
+            let u8s = || RasterData::U8((0..cols * rows * 2).map(|i| ((i * 31) % 251) as u8).collect());
+            #[allow(clippy::type_complexity)]
+            let cases: Vec<(DataType, RasterData, Compression, u16, Option<u32>, Option<Method>, Option<f64>, BigTiffPolicy)> = vec![
+                (DataType::U16, u16s(), Compression::Deflate, 2, Some(64), None, None, BigTiffPolicy::IfNeeded),
+                (DataType::U16, u16s(), Compression::Lzw, 1, Some(128), Some(Method::Nearest), Some(0.0), BigTiffPolicy::IfNeeded),
+                (DataType::U16, u16s(), Compression::Zstd, 2, None, Some(Method::Bilinear), Some(7.0), BigTiffPolicy::Yes),
+                (DataType::F32, f32s(), Compression::Deflate, 3, Some(64), Some(Method::Cubic), Some(-9999.0), BigTiffPolicy::IfNeeded),
+                (DataType::F32, f32s(), Compression::None, 1, Some(256), Some(Method::Average), None, BigTiffPolicy::Yes),
+                (DataType::U8, u8s(), Compression::Deflate, 2, Some(64), Some(Method::Mode), Some(255.0), BigTiffPolicy::IfNeeded),
+            ];
+            for (i, (data_type, data, compression, predictor, tile_size, resampling, nodata, bigtiff)) in cases.into_iter().enumerate() {
+                let config = crate::raster::RasterConfig { cols, rows, bands: 2, data_type, ..Default::default() };
+                let raster = Raster::from_data_native(config, data.clone()).unwrap();
+                let opts = TiffOptions {
+                    cog: true,
+                    tile_size,
+                    compression,
+                    predictor,
+                    cog_resampling: resampling,
+                    nodata,
+                    bigtiff,
+                    ..Default::default()
+                };
+                let write = || {
+                    let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
+                    for r in (0..rows).step_by(160).map(|y| y..(y + 160).min(rows)) {
+                        cog.write_rows(slice_rows(&data, rows, r.clone(), cols, 2), r.len()).unwrap();
+                    }
+                    cog.finish().unwrap();
+                    std::fs::read(&path).unwrap()
+                };
+                let on_pool = write();
+                let in_place = crate::with_thread_limit(1, write);
+                assert!(on_pool == in_place, "case {i}: the file differs");
+            }
+            true
+        })
+    }
+
+    /// [`cog_rows_written_under_a_thread_limit_compress_within_it`] on a real DEM: 2048 x 2048
+    /// Float32 samples of `usgs_dem.tif` (`scripts/fetch_test_data.sh`, in `TERRIO_TEST_DATA`;
+    /// skipped without it), written in rows as a DEFLATE COG with the floating-point predictor.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn cog_rows_of_a_real_dem_written_under_a_thread_limit_compress_within_it() {
+        let Some(path) = std::env::var_os("TERRIO_TEST_DATA").map(|d| std::path::PathBuf::from(d).join("usgs_dem.tif")) else { return };
+        if !path.exists() {
+            return;
+        }
+        crate::par::alone(300, || {
+            crate::set_max_threads(8).unwrap();
+            use std::sync::atomic::Ordering::Relaxed;
+            let (cols, rows) = (2048, 2048);
+            let mut reader = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+            let window = reader.read_window(crate::Window::new(800, 800, cols, rows), &crate::WindowOptions::default()).unwrap();
+            let data = window.raster.data.clone();
+            let raster = window.raster;
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("dem.tif");
+            let opts = TiffOptions { cog: true, compression: Compression::Deflate, predictor: 3, ..Default::default() };
+            let write = || {
+                let mut cog = CogWriter::create(out.to_str().unwrap(), &raster, &opts).unwrap();
+                for r in (0..rows).step_by(256).map(|y| y..(y + 256).min(rows)) {
+                    cog.write_rows(slice_rows(&data, rows, r.clone(), cols, 1), r.len()).unwrap();
+                }
+                cog.finish().unwrap();
+                std::fs::read(&out).unwrap()
+            };
+            let expected = write();
+            for limit in [1, 2] {
+                PEAK_COMPRESSIONS.store(0, Relaxed);
+                let got = crate::with_thread_limit(limit, write);
+                let peak = PEAK_COMPRESSIONS.load(Relaxed);
+                assert!(peak <= limit, "limit {limit}: {peak} chunks compressed at once");
+                assert!(got == expected, "limit {limit}: the file differs");
+            }
+            true
+        })
+    }
+
+    /// Rows given outside a thread limit and then inside one, with tiles being compressed and masked
+    /// block rows being computed on the pool when the limit begins: the file is the one written
+    /// without a limit.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn cog_rows_given_in_and_out_of_a_thread_limit_are_written_in_order() {
+        crate::par::alone(120, || {
+            crate::set_max_threads(8).unwrap();
+            let (cols, rows) = (512, 512);
+            let data = RasterData::F32((0..cols * rows).map(|i| ((i * 7919) % 10007) as f32 * 0.25).collect());
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
+            let raster = Raster::from_data_native(config, data.clone()).unwrap();
+            let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 13 == 0 { 0 } else { 255 }).collect();
+            let opts = TiffOptions {
+                cog: true,
+                tile_size: Some(64),
+                compression: Compression::Deflate,
+                mask: Some(mask.clone()),
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mixed.tif");
+            let write = |mixed: bool| {
+                let mut cog = CogWriter::create(path.to_str().unwrap(), &raster, &opts).unwrap();
+                for (k, r) in (0..rows).step_by(64).map(|y| y..y + 64).enumerate() {
+                    let values = slice_rows(&data, rows, r.clone(), cols, 1);
+                    let mask = Some(mask[r.start * cols..r.end * cols].to_vec());
+                    if mixed && k % 2 == 1 {
+                        crate::with_thread_limit(1, || cog.write_rows_masked(values, 64, mask)).unwrap();
+                    } else if mixed {
+                        // The block rows started here wait until the next call, inside the limit, is
+                        // likely to be waiting for them.
+                        let (hold, (tx, rx)) = (cog.hold.clone(), std::sync::mpsc::channel());
+                        std::thread::spawn(move || {
+                            let _held = hold.write();
+                            tx.send(()).unwrap();
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        });
+                        rx.recv().unwrap();
+                        cog.write_rows_masked(values, 64, mask).unwrap();
+                    } else {
+                        cog.write_rows_masked(values, 64, mask).unwrap();
+                    }
+                }
+                cog.finish().unwrap();
+                std::fs::read(&path).unwrap()
+            };
+            assert!(write(false) == write(true), "the file differs");
+            true
+        })
+    }
+
+    /// Work on the calling thread that panics leaves the writer failed: a caller that catches the
+    /// panic cannot finish a file that misses the rows.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_panic_on_the_calling_thread_fails_the_cog_writer() {
+        let raster = overview_fixture(1, DataType::U8, RasterData::U8(vec![1; 65 * 35]));
+        let dir = tempfile::tempdir().unwrap();
+        let opts = TiffOptions { cog: true, tile_size: Some(16), ..Default::default() };
+        let mut cog = CogWriter::create(dir.path().join("panic.tif").to_str().unwrap(), &raster, &opts).unwrap();
+        assert_eq!(cog.run_here(|| 7), 7);
+        assert!(!cog.failed);
+        let panicked =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cog.run_here::<()>(|| std::panic::resume_unwind(Box::new(())))));
+        assert!(panicked.is_err());
+        assert!(cog.write_rows(RasterData::U8(vec![1; 65 * 35]), 35).is_err());
+        assert!(cog.finish().is_err());
+    }
+
     // Scientific SOURCE policy: each overview reduces the original source, preserving
     // sample order and counts. GDAL_3_13 separately retains upstream GDAL recursive kernels.
     fn overview_fixture(bands: usize, data_type: DataType, data: RasterData) -> Raster {
-        Raster::from_data_native(wbraster::RasterConfig { cols: 65, rows: 35, bands, data_type, ..Default::default() }, data).unwrap()
+        Raster::from_data_native(crate::raster::RasterConfig { cols: 65, rows: 35, bands, data_type, ..Default::default() }, data).unwrap()
     }
 
     /// GDAL 3.13.3 own-mask association is per level, including an incomplete mask pyramid.
@@ -8874,7 +11700,7 @@ following conditions:
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("partial-masks.tif");
             let raster = Raster::from_data_native(
-                wbraster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U8, ..Default::default() },
+                crate::raster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U8, ..Default::default() },
                 RasterData::U8(vec![7; 32 * 32]),
             )
             .unwrap();
@@ -8935,7 +11761,7 @@ following conditions:
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("generated-masks.tif");
         let raster = Raster::from_data_native(
-            wbraster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::U8, ..Default::default() },
+            crate::raster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::U8, ..Default::default() },
             RasterData::U8(vec![7; 64 * 64]),
         )
         .unwrap();
@@ -8991,7 +11817,7 @@ following conditions:
             .collect();
         let normalized: Vec<u8> = mask.iter().map(|v| if *v != 0 { 255 } else { 0 }).collect();
         let raster = Raster::from_data_native(
-            wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() },
+            crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() },
             data.clone(),
         )
         .unwrap();
@@ -9048,7 +11874,7 @@ following conditions:
         let (w, h) = (130usize, 70usize);
         let data: Vec<u8> = (0..w * h).map(|i| ((i % w) * 3 + (i / w) * 5) as u8).collect();
         let mask: Vec<u8> = (0..w * h).map(|i| if (i * 7919 + i / w * 31) % 13 < 5 { 0 } else { 255 }).collect();
-        let cfg = wbraster::RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
         let raster = Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
         let options = crate::RasterWriteOptions {
             tile_size: Some(16),
@@ -9532,7 +12358,7 @@ following conditions:
             source[y * cols + x] = value;
         }
         let raster = Raster::from_data_native(
-            wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U64, ..Default::default() },
+            crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U64, ..Default::default() },
             RasterData::U64(source.clone()),
         )
         .unwrap();
@@ -9650,7 +12476,7 @@ following conditions:
                 })
             })
             .collect();
-        let cfg = wbraster::RasterConfig { cols, rows, bands, nodata: -9999.0, data_type: DataType::F32, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols, rows, bands, nodata: -9999.0, data_type: DataType::F32, ..Default::default() };
         Raster::from_data_native(cfg, RasterData::F32(data)).unwrap()
     }
 
@@ -9738,7 +12564,7 @@ following conditions:
         let (cols, rows) = (130usize, 70usize);
         let data: Vec<u8> =
             (0..rows).flat_map(|y| (0..cols).map(move |x| if (x + 2 * y) % 23 < 6 { [3, 7, 11][(x / 9) % 3] } else { 0 })).collect();
-        let cfg = wbraster::RasterConfig { cols, rows, bands: 1, nodata: 0.0, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols, rows, bands: 1, nodata: 0.0, data_type: DataType::U8, ..Default::default() };
         let raster = Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
         let options =
             crate::RasterWriteOptions { tile_size: Some(16), overview_resampling: Some("area_matched_mode".into()), ..Default::default() };
@@ -9756,7 +12582,7 @@ following conditions:
     #[test]
     fn geotiff_area_matched_mode_preserves_u64_classes() {
         let class = (1_u64 << 53) + 1;
-        let cfg = wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, nodata: 0.0, data_type: DataType::U64, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, nodata: 0.0, data_type: DataType::U64, ..Default::default() };
         let raster = Raster::from_data_native(cfg, RasterData::U64(vec![class; 4])).unwrap();
         let options =
             crate::RasterWriteOptions { overviews: vec![2], overview_resampling: Some("area_matched_mode".into()), ..Default::default() };
@@ -9778,7 +12604,7 @@ following conditions:
                 DataType::U64 => RasterData::U64(values.iter().map(|&v| v as u64).collect()),
                 _ => unreachable!(),
             };
-            let cfg = wbraster::RasterConfig { cols: 64, rows: 32, bands: 1, nodata: 0.0, data_type, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols: 64, rows: 32, bands: 1, nodata: 0.0, data_type, ..Default::default() };
             let raster = Raster::from_data_native(cfg, data).unwrap();
             for cog in [false, true] {
                 for method in ["area_matched", "area_matched_mode"] {
@@ -9949,89 +12775,58 @@ following conditions:
         assert_eq!(f, vec![0x3f, 0x01, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00]);
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn predictor_avx2_matches_scalar_byte_for_byte() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return;
-        }
-        let mut widths: Vec<usize> = (0..=139).collect();
-        widths.extend([255, 256, 257, 512, 1024]);
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next_u64 = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-
-        // Predictor 2 across sizes 1, 2, 4, 8 and strides 1..=5, multi-row chunks.
-        let mut tmp_s = Vec::new();
-        let mut tmp_a = Vec::new();
-        for &size in &[1usize, 2, 4, 8] {
-            for stride in 1..=5usize {
-                for &w in &widths {
-                    let rows = if w <= 139 { 3 } else { 2 };
-                    let row_samples = w * stride;
-                    let len = rows * row_samples * size;
-                    let mut input = vec![0u8; len];
-                    for (idx, b) in input.iter_mut().enumerate() {
-                        *b = match idx % 19 {
-                            0 => 0x00,
-                            1 => 0xFF,
-                            2 => 0x80,
-                            3 => 0x7F,
-                            _ => (next_u64() & 0xFF) as u8,
-                        };
+    fn predictors_match_their_per_sample_definition() {
+        // The definition, a sample (2) or a byte (3) at a time, from the last back to the first.
+        fn reference(buf: &mut [u8], predictor: u16, row_samples: usize, stride: usize, size: usize) {
+            let row_len = row_samples * size;
+            for row in buf.chunks_exact_mut(row_len) {
+                if predictor == 2 {
+                    for i in (stride..row_samples).rev() {
+                        let (mut cur, mut prev) = (0u64, 0u64);
+                        for b in (0..size).rev() {
+                            cur = cur << 8 | u64::from(row[i * size + b]);
+                            prev = prev << 8 | u64::from(row[(i - stride) * size + b]);
+                        }
+                        row[i * size..(i + 1) * size].copy_from_slice(&cur.wrapping_sub(prev).to_le_bytes()[..size]);
                     }
-                    let mut scalar_buf = input.clone();
-                    let mut avx2_buf = input.clone();
-                    apply_predictor_scalar(&mut scalar_buf, 2, row_samples, stride, size, &mut tmp_s);
-                    // SAFETY: `is_x86_feature_detected!("avx2")` was checked above.
-                    unsafe { apply_predictor_avx2(&mut avx2_buf, 2, row_samples, stride, size, &mut tmp_a) };
-                    assert_eq!(avx2_buf, scalar_buf, "pred2 mismatch: size={size}, stride={stride}, w={w}");
+                } else {
+                    let tmp = row.to_vec();
+                    for i in 0..row_samples {
+                        for b in 0..size {
+                            row[(size - b - 1) * row_samples + i] = tmp[size * i + b];
+                        }
+                    }
+                    for i in (stride..row_len).rev() {
+                        row[i] = row[i].wrapping_sub(row[i - stride]);
+                    }
                 }
             }
         }
-
-        // Predictor 3 across sizes 2, 4, 8 and strides 1..=5 with adversarial float bit patterns.
-        let special_f32: [f32; 12] = [
-            0.0,
-            -0.0,
-            1.0,
-            -1.0,
-            f32::MAX,
-            f32::MIN,
-            f32::MIN_POSITIVE,
-            f32::from_bits(1),
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NAN,
-            -9999.0,
-        ];
-        for &size in &[2usize, 4, 8] {
-            for stride in 1..=5usize {
-                for &w in &widths {
-                    let rows = if w <= 139 { 3 } else { 2 };
-                    let row_samples = w * stride;
-                    let len = rows * row_samples * size;
-                    let mut input = vec![0u8; len];
-                    if size == 4 {
-                        for s in 0..rows * row_samples {
-                            let bits = if s % 13 < special_f32.len() { special_f32[s % 13].to_bits() } else { next_u64() as u32 };
-                            input[s * 4..(s + 1) * 4].copy_from_slice(&bits.to_le_bytes());
-                        }
-                    } else {
-                        for b in &mut input {
-                            *b = (next_u64() & 0xFF) as u8;
-                        }
+        let mut state = 0x2545_f491_u32;
+        let data: Vec<u8> = (0..3 * 7 * 8 * 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let mut dirty = vec![0xA5u8; 3];
+        for predictor in [2, 3] {
+            for size in [1, 2, 4, 8] {
+                for row_samples in [1, 3, 7, 28] {
+                    for stride in 1..=5 {
+                        let n = 3 * row_samples * size;
+                        let (mut got, mut want) = (data[..n].to_vec(), data[..n].to_vec());
+                        apply_predictor(&mut got, predictor, row_samples, stride, size);
+                        reference(&mut want, predictor, row_samples, stride, size);
+                        assert_eq!(got, want, "predictor {predictor}, size {size}, {row_samples} samples, stride {stride}");
+                        // The CLB fork's scratch reuse: a row buffer left dirty by earlier chunks.
+                        let mut reused = data[..n].to_vec();
+                        apply_predictor_with_tmp(&mut reused, predictor, row_samples, stride, size, &mut dirty);
+                        assert_eq!(reused, want, "reused scratch: predictor {predictor}, size {size}, {row_samples} samples");
                     }
-                    let mut scalar_buf = input.clone();
-                    let mut avx2_buf = input.clone();
-                    apply_predictor_scalar(&mut scalar_buf, 3, row_samples, stride, size, &mut tmp_s);
-                    // SAFETY: `is_x86_feature_detected!("avx2")` was checked above.
-                    unsafe { apply_predictor_avx2(&mut avx2_buf, 3, row_samples, stride, size, &mut tmp_a) };
-                    assert_eq!(avx2_buf, scalar_buf, "pred3 mismatch: size={size}, stride={stride}, w={w}");
                 }
             }
         }
@@ -10084,7 +12879,7 @@ following conditions:
                 ),
                 _ => RasterData::F32(values.iter().map(|v| *v as f32).collect()),
             };
-            let cfg = wbraster::RasterConfig { cols, rows, bands: 2, data_type: t, nodata: fill, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols, rows, bands: 2, data_type: t, nodata: fill, ..Default::default() };
             let raster = Raster::from_data_native(cfg, data).unwrap();
             let header = crate::RasterDataset::new(raster.clone(), nodata.is_some());
             let tiles = [("TILED", "YES"), ("BLOCKXSIZE", "16"), ("BLOCKYSIZE", "16")];
@@ -10140,8 +12935,14 @@ following conditions:
         // which a double does not hold, written over 2^53), or as a band's own, from the file's
         // `.aux.xml`, whole as by window.
         let nodata = 9_007_199_254_740_992u64;
-        let cfg =
-            wbraster::RasterConfig { cols: 32, rows: 32, bands: 2, data_type: DataType::U64, nodata: nodata as f64, ..Default::default() };
+        let cfg = crate::raster::RasterConfig {
+            cols: 32,
+            rows: 32,
+            bands: 2,
+            data_type: DataType::U64,
+            nodata: nodata as f64,
+            ..Default::default()
+        };
         let mut values = vec![nodata; 2 * 32 * 32];
         values[0] = 1;
         let raster = Raster::from_data_native(cfg, RasterData::U64(values)).unwrap();
@@ -10170,7 +12971,7 @@ following conditions:
         // and those of 2^53 left out read back as 2^53.
         let mut values = vec![nodata; 32 * 32];
         values[0] = nodata + 1;
-        let cfg = wbraster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U64, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U64, ..Default::default() };
         let raster = Raster::from_data_native(cfg, RasterData::U64(values.clone())).unwrap();
         let opts = TiffOptions::from_write_options(&options, false, Some(9_007_199_254_740_993u64 as f64)).unwrap().unwrap();
         let bytes = encode(&raster, &opts).unwrap();
@@ -10210,8 +13011,14 @@ following conditions:
             (RasterData::U16(vec![0; 2 * 32 * 32]), None, "<NoDataValue>9</NoDataValue>".to_string(), true, 4),
         ] {
             let data_type = if matches!(data, RasterData::F32(_)) { DataType::F32 } else { DataType::U16 };
-            let cfg =
-                wbraster::RasterConfig { cols: 32, rows: 32, bands: 2, data_type, nodata: nodata.unwrap_or(0.0), ..Default::default() };
+            let cfg = crate::raster::RasterConfig {
+                cols: 32,
+                rows: 32,
+                bands: 2,
+                data_type,
+                nodata: nodata.unwrap_or(0.0),
+                ..Default::default()
+            };
             let raster = Raster::from_data_native(cfg, data).unwrap();
             std::fs::write(dir.path().join("out.tif.aux.xml"), format!("<PAMDataset>{sidecar}</PAMDataset>")).unwrap();
             let _ = crate::warnings::take();
@@ -10257,7 +13064,7 @@ following conditions:
                 DataType::F64 => RasterData::F64(values),
                 _ => RasterData::F32(values.iter().map(|v| *v as f32).collect()),
             };
-            let cfg = wbraster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: t, nodata, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: t, nodata, ..Default::default() };
             let raster = Raster::from_data_native(cfg, data).unwrap();
             let header = crate::RasterDataset::new(raster.clone(), true);
             for writer in ["whole", "rows", "dataset"] {
@@ -10301,8 +13108,10 @@ following conditions:
             creation_options: [("SPARSE_OK", "YES")].iter().chain(extra).map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             ..Default::default()
         };
-        let mut cases = vec![(vec![("COMPRESS", "JPEG")], true), (vec![("COMPRESS", "WEBP")], true)];
-        cases.push((vec![("COMPRESS", "WEBP"), ("WEBP_LOSSLESS", "YES")], false));
+        let mut cases = vec![(vec![("COMPRESS", "JPEG")], true)];
+        if cfg!(feature = "webp") {
+            cases.extend([(vec![("COMPRESS", "WEBP")], true), (vec![("COMPRESS", "WEBP"), ("WEBP_LOSSLESS", "YES")], false)]);
+        }
         if cfg!(feature = "lerc") {
             cases.extend([(vec![("COMPRESS", "LERC"), ("MAX_Z_ERROR", "0.5")], true), (vec![("COMPRESS", "LERC")], false)]);
         }
@@ -10383,7 +13192,7 @@ following conditions:
         let (cols, rows) = (69, 155);
         let data = RasterData::F32((0..cols * rows).map(|i| if i % 19 == 0 { -9999.0 } else { (i % 113) as f32 / 7.0 }).collect());
         let raster = Raster::from_data_native(
-            wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, nodata: -9999.0, ..Default::default() },
+            crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, nodata: -9999.0, ..Default::default() },
             data.clone(),
         )
         .unwrap();
@@ -10680,6 +13489,327 @@ following conditions:
         shared::<CompressedTile>();
         shared::<GeoTiffWriter>();
     }
+
+    /// `write_fill_rows` and `write_block_row` produce identical chunk tables, pixel bits, and
+    /// internal masks to `write_rows` across tiled/striped layouts, pixel/band interleaving,
+    /// `SPARSE_OK` on/off, representable and non-representable nodata, edge blocks, and unaligned
+    /// row splits.
+    #[test]
+    fn write_fill_rows_and_write_block_row_match_write_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let bits = |d: &RasterData| d.to_f64_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let tiles_pixel: &[(&str, &str)] = &[("TILED", "YES"), ("BLOCKXSIZE", "16"), ("BLOCKYSIZE", "16")];
+        let tiles_band: &[(&str, &str)] = &[("TILED", "YES"), ("BLOCKXSIZE", "16"), ("BLOCKYSIZE", "16"), ("INTERLEAVE", "BAND")];
+        let strips_pixel: &[(&str, &str)] = &[("BLOCKYSIZE", "8")];
+        let strips_band: &[(&str, &str)] = &[("BLOCKYSIZE", "8"), ("INTERLEAVE", "BAND")];
+        for (cols, rows, layout) in
+            [(50usize, 38usize, tiles_pixel), (50, 38, tiles_band), (10, 38, tiles_pixel), (50, 38, strips_pixel), (50, 38, strips_band)]
+        {
+            for (t, nodata) in [
+                (DataType::U16, None),
+                (DataType::U16, Some(7.0)),
+                (DataType::F32, Some(f64::NAN)),
+                (DataType::F32, Some(-0.0)),
+                (DataType::U16, Some(7.5)),
+            ] {
+                let fill = nodata.unwrap_or(0.0);
+                for sparse_ok in ["YES", "NO"] {
+                    for with_mask in [false, true] {
+                        let case = format!("{cols}x{rows}, {t:?}, nodata={nodata:?}, {layout:?}, sparse={sparse_ok}, mask={with_mask}");
+                        let mut co: Vec<(String, String)> = layout.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+                        co.push(("SPARSE_OK".into(), sparse_ok.into()));
+                        let options = crate::RasterWriteOptions {
+                            compression: Some("DEFLATE".into()),
+                            creation_options: co,
+                            mask: with_mask.then(Vec::new),
+                            ..Default::default()
+                        };
+                        let cfg = crate::raster::RasterConfig { cols, rows, bands: 2, data_type: t, nodata: fill, ..Default::default() };
+                        // Reference raster: mostly fill, with a few non-fill pixels in block row 0
+                        // (band 0 only) and in the final partial block row (band 1 only).
+                        let mut ref_data = filled_raster_data(t, 2 * cols * rows, fill);
+                        let set_pixel = |data: &mut RasterData, b: usize, y: usize, x: usize, val: f64| {
+                            let i = (b * rows + y) * cols + x;
+                            match data {
+                                RasterData::U16(v) => v[i] = u16::from_f64(val),
+                                RasterData::F32(v) => v[i] = f32::from_f64(val),
+                                _ => unreachable!(),
+                            }
+                        };
+                        set_pixel(&mut ref_data, 0, 2, 1, 13.0);
+                        set_pixel(&mut ref_data, 1, rows - 1, cols - 1, 29.0);
+                        let mask: Vec<u8> = (0..rows * cols).map(|i| if i % 7 == 0 { 0 } else { 255 }).collect();
+                        let mask_ref = with_mask.then_some(mask.as_slice());
+
+                        let header = crate::RasterDataset::new(Raster::new(cfg), nodata.is_some());
+
+                        let ref_path = dir.path().join("ref.tif");
+                        let fast_path = dir.path().join("fast.tif");
+                        let mut w_ref = GeoTiffWriter::create(ref_path.to_str().unwrap(), &header, &options).unwrap();
+                        w_ref.write_rows(&ref_data, rows, mask_ref).unwrap();
+                        w_ref.finish().unwrap();
+
+                        // Write via `write_block_row` (row 0), `write_fill_rows` (middle rows),
+                        // and `write_block_row` (last partial block row, including an explicit
+                        // all-fill block when tiled with >1 column).
+                        let mut w = GeoTiffWriter::create(fast_path.to_str().unwrap(), &header, &options).unwrap();
+                        let (bh, bw) = w.block_shape();
+                        let planes = w.planes();
+                        let extract_block = |y0: usize, vh: usize, x0: usize, vw: usize, plane: Option<usize>| -> RasterData {
+                            let bs: Vec<usize> = match plane {
+                                Some(p) => vec![p],
+                                None => vec![0, 1],
+                            };
+                            match &ref_data {
+                                RasterData::U16(v) => {
+                                    let mut out = Vec::with_capacity(bs.len() * vh * vw);
+                                    for &b in &bs {
+                                        for y in y0..y0 + vh {
+                                            out.extend_from_slice(&v[(b * rows + y) * cols + x0..(b * rows + y) * cols + x0 + vw]);
+                                        }
+                                    }
+                                    RasterData::U16(out)
+                                }
+                                RasterData::F32(v) => {
+                                    let mut out = Vec::with_capacity(bs.len() * vh * vw);
+                                    for &b in &bs {
+                                        for y in y0..y0 + vh {
+                                            out.extend_from_slice(&v[(b * rows + y) * cols + x0..(b * rows + y) * cols + x0 + vw]);
+                                        }
+                                    }
+                                    RasterData::F32(out)
+                                }
+                                _ => unreachable!(),
+                            }
+                        };
+                        let n_br = rows.div_ceil(bh);
+                        let last_br = n_br - 1;
+                        let row0_h = bh.min(rows);
+                        let row0_blocks = if planes == 1 {
+                            vec![(0, 0, extract_block(0, row0_h, 0, bw.min(cols), None))]
+                        } else {
+                            // Only plane 0 has non-fill data in block row 0.
+                            vec![(0, 0, extract_block(0, row0_h, 0, bw.min(cols), Some(0)))]
+                        };
+                        w.write_block_row(&row0_blocks, mask_ref.map(|m| &m[..row0_h * cols])).unwrap();
+
+                        let mid_y0 = row0_h;
+                        let mid_y1 = last_br * bh;
+                        if mid_y1 > mid_y0 {
+                            // Test an unaligned split inside the middle fill rows too.
+                            let split = (mid_y1 - mid_y0) / 2;
+                            if split > 0 {
+                                w.write_fill_rows(split, mask_ref.map(|m| &m[mid_y0 * cols..(mid_y0 + split) * cols])).unwrap();
+                            }
+                            let rest = (mid_y1 - mid_y0) - split;
+                            w.write_fill_rows(rest, mask_ref.map(|m| &m[(mid_y0 + split) * cols..mid_y1 * cols])).unwrap();
+                        }
+
+                        if last_br > 0 {
+                            let ly0 = last_br * bh;
+                            let lvh = rows - ly0;
+                            let last_col = cols.div_ceil(bw) - 1;
+                            let lx0 = last_col * bw;
+                            let lvw = cols - lx0;
+                            let mut last_blocks = Vec::new();
+                            // Also pass an all-fill block at col 0 if distinct from last_col.
+                            if last_col > 0 {
+                                let p = if planes == 1 { None } else { Some(0) };
+                                last_blocks.push((0, 0, extract_block(ly0, lvh, 0, bw.min(cols), p)));
+                            }
+                            if planes == 1 {
+                                last_blocks.push((0, last_col, extract_block(ly0, lvh, lx0, lvw, None)));
+                            } else {
+                                last_blocks.push((1, last_col, extract_block(ly0, lvh, lx0, lvw, Some(1))));
+                            }
+                            w.write_block_row(&last_blocks, mask_ref.map(|m| &m[ly0 * cols..rows * cols])).unwrap();
+                        }
+                        w.finish().unwrap();
+
+                        let mut dec_ref = tiff::decoder::Decoder::new(std::fs::File::open(&ref_path).unwrap()).unwrap();
+                        let mut dec_fast = tiff::decoder::Decoder::new(std::fs::File::open(&fast_path).unwrap()).unwrap();
+                        let t_ref = crate::geotiff::ChunkTables::read(&mut dec_ref).unwrap();
+                        let t_fast = crate::geotiff::ChunkTables::read(&mut dec_fast).unwrap();
+                        let present = |t: &crate::geotiff::ChunkTables| t.counts.iter().map(|&n| n > 0).collect::<Vec<_>>();
+                        assert_eq!(present(&t_fast), present(&t_ref), "{case}");
+                        assert!(t_fast.offsets.iter().zip(&t_fast.counts).all(|(o, n)| (*o == 0) == (*n == 0)), "{case}");
+
+                        let eager_ref = crate::geotiff::read_geotiff(&ref_path).unwrap();
+                        let eager_fast = crate::geotiff::read_geotiff(&fast_path).unwrap();
+                        assert_eq!(bits(&eager_fast.raster.data), bits(&eager_ref.raster.data), "{case}");
+                        let mut lazy_fast = crate::LazyRaster::open(fast_path.to_str().unwrap()).unwrap();
+                        assert_eq!(bits(&lazy_fast.read().unwrap().raster.data), bits(&eager_ref.raster.data), "{case}");
+                        if with_mask {
+                            let mut lazy_ref = crate::LazyRaster::open(ref_path.to_str().unwrap()).unwrap();
+                            let m_ref = lazy_ref.read_mask(crate::Window::full(cols, rows), None).unwrap();
+                            let m_fast = lazy_fast.read_mask(crate::Window::full(cols, rows), None).unwrap();
+                            assert_eq!(m_fast, m_ref, "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A 100,000 x 100,000 x 4 uint16 tiled Deflate `SPARSE_OK` BigTIFF (74.5 GiB declared)
+    /// written with one populated tile and `write_fill_rows` for the remaining 99,744 rows writes
+    /// only its tile index and that one tile, and reads back accurately.
+    #[test]
+    fn write_fill_rows_handles_huge_sparse_bigtiff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge_sparse.tif");
+        let (cols, rows, bands, tile) = (100_000usize, 100_000usize, 4usize, 256usize);
+        // Header-only RasterDataset: start from a 1x1x1 Raster so `Raster::new` does not allocate
+        // 80 GB of pixel storage that `GeoTiffWriter::create` never reads.
+        let cfg = crate::raster::RasterConfig { cols: 1, rows: 1, bands: 1, data_type: DataType::U16, nodata: 9.0, ..Default::default() };
+        let mut r = Raster::new(cfg);
+        r.cols = cols;
+        r.rows = rows;
+        r.bands = bands;
+        r.data = RasterData::new_filled(DataType::U16, 0, 0.0);
+        let header = crate::RasterDataset::new(r, true);
+        let options = crate::RasterWriteOptions {
+            compression: Some("DEFLATE".into()),
+            creation_options: vec![
+                ("TILED".into(), "YES".into()),
+                ("BLOCKXSIZE".into(), tile.to_string()),
+                ("BLOCKYSIZE".into(), tile.to_string()),
+                ("SPARSE_OK".into(), "YES".into()),
+            ],
+            ..Default::default()
+        };
+        let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
+        assert_eq!(w.block_shape(), (tile, tile));
+        assert_eq!(w.planes(), 1);
+        let tile0 = RasterData::U16(vec![42u16; bands * tile * tile]);
+        w.write_block_row(&[(0, 0, tile0)], None).unwrap();
+        w.write_fill_rows(rows - tile, None).unwrap();
+        w.finish().unwrap();
+
+        let mut dec = tiff::decoder::Decoder::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let tables = crate::geotiff::ChunkTables::read(&mut dec).unwrap();
+        let expected_tiles = cols.div_ceil(tile) * rows.div_ceil(tile);
+        assert_eq!(tables.counts.len(), expected_tiles);
+        assert_eq!(tables.counts.iter().filter(|&&c| c > 0).count(), 1);
+        assert!(tables.counts[0] > 0 && tables.offsets[0] > 0);
+        assert!(tables.offsets[1..].iter().all(|&o| o == 0));
+
+        let mut lazy = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+        let win_opt = crate::WindowOptions::default();
+        let w0 = lazy.read_window(crate::Window::new(0, 0, tile, tile), &win_opt).unwrap();
+        assert!(matches!(w0.raster.data, RasterData::U16(ref v) if v.len() == bands * tile * tile && v.iter().all(|&x| x == 42)));
+        let w1 = lazy.read_window(crate::Window::new(tile, 0, tile, tile), &win_opt).unwrap();
+        assert!(matches!(w1.raster.data, RasterData::U16(ref v) if v.len() == bands * tile * tile && v.iter().all(|&x| x == 9)));
+        let w_corner = lazy.read_window(crate::Window::new(cols - tile, rows - tile, tile, tile), &win_opt).unwrap();
+        assert!(matches!(w_corner.raster.data, RasterData::U16(ref v) if v.len() == bands * tile * tile && v.iter().all(|&x| x == 9)));
+    }
+
+    /// Validation errors for `write_fill_rows` and `write_block_row` (including COG behavior).
+    #[test]
+    fn write_fill_rows_and_write_block_row_validation_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("val.tif");
+        let cfg = crate::raster::RasterConfig { cols: 32, rows: 32, bands: 2, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
+        let mut r = Raster::new(cfg);
+        r.data = RasterData::new_filled(DataType::U8, 0, 0.0);
+        let header = crate::RasterDataset::new(r, false);
+        let options = crate::RasterWriteOptions {
+            creation_options: vec![
+                ("TILED".into(), "YES".into()),
+                ("BLOCKXSIZE".into(), "16".into()),
+                ("BLOCKYSIZE".into(), "16".into()),
+                ("SPARSE_OK".into(), "YES".into()),
+            ],
+            ..Default::default()
+        };
+        let mut w = GeoTiffWriter::create(path.to_str().unwrap(), &header, &options).unwrap();
+        // Rows past height rejected without poisoning.
+        assert!(w.write_fill_rows(33, None).is_err());
+        // Mask rejected when writer has none.
+        assert!(w.write_fill_rows(16, Some(&vec![255u8; 16 * 32])).is_err());
+        // Out-of-range plane and col rejected.
+        assert!(w.write_block_row(&[(1, 0, RasterData::U8(vec![1; 2 * 16 * 16]))], None).is_err());
+        assert!(w.write_block_row(&[(0, 2, RasterData::U8(vec![1; 2 * 16 * 16]))], None).is_err());
+        // Duplicate block rejected.
+        assert!(
+            w.write_block_row(&[(0, 0, RasterData::U8(vec![1; 2 * 16 * 16])), (0, 0, RasterData::U8(vec![2; 2 * 16 * 16]))], None).is_err()
+        );
+        // Wrong dtype and wrong length rejected.
+        assert!(w.write_block_row(&[(0, 0, RasterData::U16(vec![1; 2 * 16 * 16]))], None).is_err());
+        assert!(w.write_block_row(&[(0, 0, RasterData::U8(vec![1; 16 * 16]))], None).is_err());
+        // Partial fill rows make `write_block_row` refuse unaligned calls.
+        w.write_fill_rows(5, None).unwrap();
+        assert!(w.write_block_row(&[], None).is_err());
+        // Finish the remaining rows cleanly.
+        w.write_fill_rows(27, None).unwrap();
+        w.finish().unwrap();
+
+        // COG writer supports `write_fill_rows` and refuses `write_block_row`.
+        let cog_path = dir.path().join("fill.cog.tif");
+        let cog_opts = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::Cog), ..Default::default() };
+        let mut cw = GeoTiffWriter::create(cog_path.to_str().unwrap(), &header, &cog_opts).unwrap();
+        assert!(cw.write_block_row(&[], None).is_err());
+        cw.write_fill_rows(32, None).unwrap();
+        cw.finish().unwrap();
+        let read = crate::geotiff::read_geotiff(&cog_path).unwrap();
+        assert!(matches!(read.raster.data, RasterData::U8(ref v) if v.len() == 2 * 32 * 32 && v.iter().all(|&x| x == 0)));
+
+        // Complex writer with nonzero nodata: both dense (`SPARSE_OK=NO`) and sparse
+        // (`SPARSE_OK=YES`) fill every component (real and imaginary) with nodata so both agree.
+        let ccfg =
+            crate::raster::RasterConfig { cols: 32, rows: 32, bands: 2, data_type: DataType::F32, nodata: 5.0, ..Default::default() };
+        let mut cheader = crate::RasterDataset::new(Raster::new(ccfg), true);
+        cheader.complex = true;
+        for sparse_ok in ["NO", "YES"] {
+            let cpath = dir.path().join(format!("complex_{sparse_ok}.tif"));
+            let copts = crate::RasterWriteOptions {
+                creation_options: vec![
+                    ("TILED".into(), "YES".into()),
+                    ("BLOCKXSIZE".into(), "16".into()),
+                    ("BLOCKYSIZE".into(), "16".into()),
+                    ("SPARSE_OK".into(), sparse_ok.into()),
+                ],
+                ..Default::default()
+            };
+            let mut cw = GeoTiffWriter::create(cpath.to_str().unwrap(), &cheader, &copts).unwrap();
+            let mut tile0 = vec![5.0f32; 2 * 16 * 16];
+            tile0[0] = 1.0; // real part of pixel (0, 0)
+            tile0[16 * 16] = 2.0; // imaginary part of pixel (0, 0)
+            cw.write_block_row(&[(0, 0, RasterData::F32(tile0))], None).unwrap();
+            cw.write_fill_rows(16, None).unwrap();
+            cw.finish().unwrap();
+            let mut dec = tiff::decoder::Decoder::new(std::fs::File::open(&cpath).unwrap()).unwrap();
+            let tables = crate::geotiff::ChunkTables::read(&mut dec).unwrap();
+            assert_eq!(tables.counts.iter().filter(|&&c| c > 0).count(), if sparse_ok == "YES" { 1 } else { 4 });
+            let eager = crate::geotiff::read_geotiff(&cpath).unwrap();
+            let lazy = crate::LazyRaster::open(cpath.to_str().unwrap()).unwrap().read().unwrap();
+            for data in [&eager.raster.data, &lazy.raster.data] {
+                let RasterData::F32(v) = data else { panic!("expected F32") };
+                // Pixel (0, 0) holds 1 + 2j; unwritten pixels hold 5 + 5j in both dense and sparse.
+                assert_eq!((v[0], v[32 * 32]), (1.0, 2.0));
+                assert_eq!((v[20 * 32 + 20], v[32 * 32 + 20 * 32 + 20]), (5.0, 5.0));
+            }
+        }
+    }
+
+    #[test]
+    fn gdal_g_formatting_matches_printf_significant_digits() {
+        assert_eq!(format_gdal_g(0.0, 14), "0");
+        assert_eq!(format_gdal_g(4095.0, 14), "4095");
+        assert_eq!(format_gdal_g(2047.5, 14), "2047.5");
+        assert_eq!(format_gdal_g(1182.4133160617242, 14), "1182.4133160617");
+        assert_eq!(format_gdal_g(1e12, 14), "1000000000000");
+        assert_eq!(format_gdal_g(1e14, 14), "1e+14");
+        assert_eq!(format_gdal_g(1e-4, 4), "0.0001");
+        assert_eq!(format_gdal_g(1e-5, 4), "1e-05");
+        assert_eq!(format_gdal_g(100.0, 4), "100");
+        assert_eq!(format_gdal_g(200.0 / 3.0, 4), "66.67");
+        assert_eq!(format_gdal_g(2.0 / 4096.0 * 100.0, 4), "0.04883");
+        assert_eq!(format_gdal_g(9999.9, 4), "1e+04");
+        assert_eq!(format_gdal_g(f64::INFINITY, 14), "inf");
+        assert_eq!(format_gdal_g(f64::NEG_INFINITY, 14), "-inf");
+        assert_eq!(format_gdal_g(f64::NAN, 14), "nan");
+    }
 }
 
 /// COG creation options, predictors and overviews given or built in place of GDAL's resampling.
@@ -10689,7 +13819,7 @@ mod cog_option_tests {
     use std::sync::Arc;
 
     fn grid(cols: usize, rows: usize, t: DataType, f: impl Fn(usize, usize) -> f64) -> Raster {
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands: 1,
@@ -10698,7 +13828,7 @@ mod cog_option_tests {
             cell_size: 10.0,
             nodata: -9999.0,
             data_type: t,
-            crs: wbraster::CrsInfo::from_epsg(32610),
+            crs: crate::raster::CrsInfo::from_epsg(32610),
             ..Default::default()
         };
         let v: Vec<f64> = (0..rows).flat_map(|y| (0..cols).map(move |x| (x, y))).map(|(x, y)| f(x, y)).collect();
@@ -10906,9 +14036,9 @@ mod cog_option_tests {
     #[test]
     fn cog_options_are_acted_on_or_refused() {
         let r = grid(40, 30, DataType::F32, |x, _| x as f64);
+        // Options the COG driver does not take (GTiff's tiling) are warned about and ignored, as
+        // GDAL does (upstream), not refused; so is LEVEL with a codec that has no level.
         let refused: &[&[(&str, &str)]] = &[
-            &[("TILED", "YES")],
-            &[("BLOCKXSIZE", "256")],
             &[("OVERVIEWS", "SOMETIMES")],
             // GDAL's filters are the default policy's, not SOURCE's.
             &[("COG_OVERVIEW_POLICY", "SOURCE"), ("RESAMPLING", "CUBIC")],
@@ -10916,7 +14046,6 @@ mod cog_option_tests {
             &[("COMPRESS", "DEFLATE"), ("OVERVIEW_COMPRESS", "LZW")],
             &[("COMPRESS", "DEFLATE"), ("PREDICTOR", "YES"), ("OVERVIEW_PREDICTOR", "2")],
             &[("COMPRESS", "LERC"), ("MAX_Z_ERROR", "0.01"), ("MAX_Z_ERROR_OVERVIEW", "0.1")],
-            &[("COMPRESS", "LZW"), ("LEVEL", "6")],
             &[("COMPRESS", "DEFLATE"), ("LEVEL", "12")],
             &[("TILING_SCHEME", "GoogleMapsCompatible")],
             &[("BIGTIFF", "MAYBE")],
@@ -10926,6 +14055,9 @@ mod cog_option_tests {
             assert!(matches!(e, Some(Error::InvalidArgument(_) | Error::Unsupported(_))), "{co:?}: {e:?}");
         }
         let accepted: &[&[(&str, &str)]] = &[
+            &[("TILED", "YES")],
+            &[("BLOCKXSIZE", "256")],
+            &[("COMPRESS", "LZW"), ("LEVEL", "6")],
             &[("OVERVIEWS", "AUTO")],
             &[("OVERVIEWS", "IGNORE_EXISTING"), ("OVERVIEW_RESAMPLING", "nearest")],
             &[("COMPRESS", "DEFLATE"), ("OVERVIEW_COMPRESS", "deflate"), ("LEVEL", "9"), ("SPARSE_OK", "YES")],
@@ -11233,7 +14365,7 @@ mod cog_option_tests {
     #[test]
     fn area_matched_report_holds_every_band() {
         let (cols, rows) = (1100, 700);
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands: 2,
@@ -11270,7 +14402,7 @@ mod cog_option_tests {
     #[test]
     fn area_matched_report_in_the_default_domain() {
         let (cols, rows) = (1100, 700);
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands: 2,
@@ -11759,8 +14891,8 @@ mod cog_option_tests {
 
 #[cfg(all(test, feature = "lerc"))]
 mod lerc_encoder_tests {
+    use crate::raster::RasterData;
     use crate::{Error, RasterWriteOptions};
-    use wbraster::raster::RasterData;
 
     /// A smooth 300 x 200 Float32 surface on a centimetre grid, with a NaN hole and NaN along the
     /// bottom edge, so that tiles of 128 are partial at the right and bottom.
@@ -11839,7 +14971,7 @@ mod lerc_encoder_tests {
         )
         .unwrap();
         let p = super::CodecParams { max_z_error: 0.001, ..Default::default() };
-        let c = super::ChunkInfo { w: 128, h: 128, spp: 1, t: wbraster::DataType::F32, valid: (128, 128) };
+        let c = super::ChunkInfo { w: 128, h: 128, spp: 1, t: crate::raster::DataType::F32, valid: (128, 128) };
         let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
         assert_eq!(super::lerc_encode(&bytes, &c, &p).unwrap(), expected);
     }

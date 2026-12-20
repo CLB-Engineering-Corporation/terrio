@@ -183,7 +183,7 @@ fn check_decoded(dataset: crate::Dataset, options: &CheckOptions) -> Result<Chec
 #[cfg(fs)]
 pub fn check_path(path: &str, options: &CheckOptions) -> Result<CheckSummary> {
     use crate::formats::Kind;
-    if ["NETCDF:", "HDF5:", "ZARR:", "GPKG:", "GDAL:"]
+    if ["NETCDF:", "HDF5:", "ZARR:", "ICECHUNK:", "GPKG:", "GDAL:"]
         .iter()
         .any(|prefix| path.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)))
     {
@@ -343,8 +343,8 @@ pub fn check_bytes(bytes: Vec<u8>, filename: &str, options: &CheckOptions) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raster::RasterData;
     use crate::{DataType, Raster, RasterConfig, RasterDataset};
-    use wbraster::raster::RasterData;
 
     fn raster(width: usize, height: usize, bands: usize) -> RasterDataset {
         let config = RasterConfig { cols: width, rows: height, bands, data_type: DataType::U8, ..Default::default() };
@@ -518,7 +518,7 @@ mod tests {
         let source = raster(3, 2, 1);
         let mut builder = crate::drivers::vector::geopackage::Builder::new();
         let mut layer = crate::Layer::new("points");
-        layer.add_feature(Some(wbvector::Geometry::point(1., 2.)), &[]).unwrap();
+        layer.add_feature(Some(crate::vector::Geometry::point(1., 2.)), &[]).unwrap();
         builder.add_layer(&layer).unwrap();
         for name in ["first", "second:colon"] {
             crate::drivers::gpkg::add_raster(&mut builder, &source.raster, None, name, None).unwrap();

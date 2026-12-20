@@ -130,7 +130,10 @@ Use `preserve_fid=True` on `write_vector`, `convert`, `Layer.write`,
 `Layer.to_bytes` or `VectorDataset.write` to use feature IDs as GeoPackage
 primary keys, including IDs substituted by a reader. Conflicting key attributes and
 duplicate IDs raise an error. See the [GeoPackage write options](rust.md#writing)
-for GeoJSON limitations, precedence and signed IDs.
+for GeoJSON limitations, precedence and signed IDs. A field named as the primary key column
+(`fid`, ignoring case) that is not an integer field with unique, non-null values raises
+`InvalidArgumentError`, as GDAL refuses it; `options={"FID": "gpkg_fid"}` names the key column
+otherwise and keeps the field.
 
 The GeoPackage is changed in place, as SQLite changes it: only the pages that change are written (new
 rows, R-tree nodes, the tables describing the layer), in a transaction protected by a rollback
@@ -141,9 +144,28 @@ back).
 Driver open options go in `options` on `open_vector` and `info`, by their GDAL names, as `terrio
 convert --oo` takes them (`HEADERS`, `FIELD_TYPES`, `HEADER_ROWS`, `FIRST_ROW` and `RANGE` for XLSX;
 `X_POSSIBLE_NAMES` and `Y_POSSIBLE_NAMES` for CSV and XLSX; `ZOOM_LEVEL` and `CLIP` for vector tiles;
-`WFS_*`; and `DATETIME`, `CRS`, `PAGE_SIZE`, `IGNORE_SCHEMA` and `OAPIF_*` limits for OAPIF);
+`WFS_*`; `SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES` and `XSD` for GML,
+see [GML open options](formats.md#gml-open-options); and `DATETIME`, `CRS`, `PAGE_SIZE`,
+`IGNORE_SCHEMA` and `OAPIF_*` limits for OAPIF);
 `write_vector`, `Layer.write`, `Layer.to_bytes`, `VectorDataset.write` and `convert` take
-`cityjson_version`, `citygml_version` and `citygml_lod0_surface` for CityJSON and CityGML writes.
+`cityjson_version`, `citygml_version` and `citygml_lod0_surface` for CityJSON and CityGML writes,
+and layer creation options in `options`, by their GDAL names, as `terrio convert --lco` takes
+them (`GEOMETRY`, `SEPARATOR` for CSV; `RFC7946`, `ID_FIELD`, `ID_TYPE` for GeoJSON;
+`GEOMETRY`, `HEADER_STYLE`, `FREEZE_HEADER`, `AUTOFILTER`, `COLUMN_WIDTH` and the date formats
+for XLSX; `FID`, the primary key column, for GeoPackage; `SRSNAME_FORMAT` and `COMPOUND_CURVE` for GML; `COMPRESSION`, `COMPRESSION_LEVEL` and
+`ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX`, `COVERING_BBOX_NAME` and `USE_PARQUET_GEO_TYPES` for GeoParquet; `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION` for FlatGeobuf;
+`MINZOOM`, `MAXZOOM`, `EXTENT`, `BUFFER`, `SIMPLIFICATION`... for vector tiles; see
+[`--lco`](cli.md#convert)). A name no writer of the output takes, or a name given twice (names
+are case-insensitive), raises `InvalidArgumentError`; as with `--lco`, outputs other than XLSX and
+vector tiles accept both the CSV and the GeoJSON names, and each applies to its own format
+only. On `convert`, `options` holds raster creation options for a raster input and layer
+creation options for a vector input:
+
+```python
+layer.write("points.csv", options={"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"})
+terrio.convert("parcels.gpkg", "parcels.csv", options={"GEOMETRY": "AS_EWKT"})
+```
+
 HEC-RAS geometry and plan HDF files (the package is built with the `hecras` feature) read as
 vector layers this way, with the results HEC-RAS stored joined by open options
 (see [HEC-RAS](hecras.md)):
@@ -164,7 +186,7 @@ Every operation that takes vector data (`zonal_stats` zones, `warp`'s `cutline`,
 takes it in any of these forms:
 
 ```python
-"fields.gpkg"; pathlib.Path("fields.gpkg")      # a file (a URL only as str: pathlib mangles //)
+"zones.gpkg"; pathlib.Path("zones.gpkg")        # a file (a URL only as str: pathlib mangles //)
 layer; dataset; [layer1, layer2]                # terrio Layers and VectorDatasets
 gdf; gdf.geometry; pyarrow_table                # GeoPandas objects, Arrow data (GeoArrow, WKB)
 shapely.box(0, 0, 1, 1); [geom1, geom2]         # Shapely geometries, alone or in a sequence
@@ -320,9 +342,11 @@ terrio.write_vector(pyarrow_table, "out.gpkg", layer_name="countries")
 
 The attributes become typed columns (integers as `int64`, reals as `double`, `bool`, `string`,
 `binary`, dates as `date32`, date-times as millisecond timestamps, UTC when they have time zones)
-and the geometries a [GeoArrow](https://geoarrow.org) column: WKB (`geoarrow.wkb`) by default,
-which holds any geometry, or the native encodings for layers of one geometry type (a type and its
-multi-part form are written as the multi-part form). The CRS is in the column's metadata, as
+and the geometries a [GeoArrow](https://geoarrow.org) column: ISO WKB (`geoarrow.wkb`) by default,
+which holds any geometry (including Z and M dimensions; absent Z or M ordinates within a
+mixed-dimension geometry are written as `0.0`), or the native encodings for layers of one geometry
+type (a type and its multi-part form are written as the multi-part form). The CRS is in the
+column's metadata, as
 PROJJSON. On import, the geometry column is found by its GeoArrow metadata (WKB, WKT or native),
 GDAL's `ogc.wkb`, GeoParquet `geo` metadata (as `pyarrow.parquet` keeps it), or a binary column
 named `geometry` or `wkb_geometry`; struct columns are flattened and lists become JSON, as in GDAL.
@@ -407,14 +431,20 @@ GeoPackage edits.
 
 ### SQL queries
 
-`terrio.sql(src, query, layers=None)` returns a `Layer`. Inputs may be a vector path,
+`terrio.sql(src, query, layers=None, nlt=None)` returns a `Layer`. Inputs may be a vector path,
 `VectorDataset`, `Layer`, list of layers, or GeoJSON. It implements the shared
 [SQL subset](sql.md), including computed columns, DISTINCT, grouped summaries,
-attribute joins and the documented spatial functions.
+attribute joins and the documented spatial functions. As in GDAL's OGR SQL, the result keeps
+the geometry without the query naming it; `nlt="NONE"` drops it (as `ogr2ogr -sql ... -nlt
+NONE`), and a single-layer query of a GeoParquet path then leaves its geometry column unread
+unless it uses it (joins and WHERE clauses with spatial functions read the layer whole first).
+`terrio.convert(..., nlt="NONE")` drops the geometry of a conversion the same way, leaving it
+unread in streamed conversions without `sql`.
 
 ```python
 result = terrio.sql("countries.gpkg", "SELECT ADMIN, POP_EST/1000000.0 AS millions FROM countries")
 summary = terrio.sql("countries.gpkg", "SELECT COUNT(*) AS n, SUM(POP_EST) AS population FROM countries")
+table = terrio.sql("countries.parquet", "SELECT ADMIN FROM countries WHERE POP_EST > 1e8", nlt="NONE")
 ```
 
 Raw GeoJSON inputs use the layer name `layer`; use `Layer.from_geojson(..., name=...)`
@@ -446,6 +476,28 @@ multi = terrio.set_geom_type("roads.gpkg", multi=True, dim="XYZ")
 ordered = terrio.sort(multi, method="strtree")
 ```
 
+For per-geometry codecs (such as GML and JSON-FG) without layer wrappers, `terrio.Geometry`,
+`terrio.Transformer` (a reusable coordinate operation built once and applied across many
+geometries or WKB payloads), and the WKB-in/WKB-out functions (`gml_to_wkb`, `wkb_to_gml`,
+`geojson_to_wkb`, `wkb_to_geojson`, `reproject_wkb`, `to_linear_wkb`, `to_curve_wkb`,
+`is_curved_wkb`, `wkb_bounds`, `to_multi_wkb`, `to_single_wkb`, `force_to_wkb`, `wkb_to_ewkb`)
+preserve circular-arc curves and Z/M dimensions. The WKB-input functions and
+`Transformer.transform_wkb` accept a single bytes-like payload (`bytes`, `bytearray`, or
+`memoryview`), a sequence of `bytes | None`, or an Arrow binary array (processed in parallel with
+the GIL released); text-input functions (`gml_to_wkb`, `geojson_to_wkb`) accept `str` or a sequence
+of `str | None`.
+
+```python
+wkb = terrio.gml_to_wkb(gml_fragment)
+fg_json = terrio.wkb_to_geojson(wkb, allow_curve=True)
+wkb_25832 = terrio.reproject_wkb(wkb, "EPSG:31467", "EPSG:25832", only_best=True)
+tx = terrio.Transformer("EPSG:25832", "EPSG:4326", only_best=True)
+wkb_4326 = tx.transform_wkb(wkb_25832)
+ewkb = terrio.wkb_to_ewkb(wkb_25832, srid=25832)
+multi_wkb = terrio.to_multi_wkb(wkb_25832)
+bbox = terrio.wkb_bounds(wkb_25832)  # exact arc bounds
+```
+
 ## Operations
 
 The operations take the command-line options as keyword arguments. Inputs are paths or objects
@@ -455,10 +507,11 @@ in memory; outputs are returned, and also written when a destination is given.
 terrio.info("dem.tif", stats=True)  # the same dict as `terrio info --json`
 terrio.convert("countries.shp", "europe.gpkg", where="CONTINENT = 'Europe'", select=["NAME"])
 terrio.convert("https://example.com/cog.tif", "window.tif", srcwin=(0, 0, 512, 512))
+terrio.convert("big.tif", "copy.tif", compress="DEFLATE")  # read and written by strips, as `terrio convert`
 terrio.translate("dem.tif", "small.tif", outsize=("25%", "25%"), resampling="average")
 terrio.translate("cog.tif", "full.tif", outsize=(512, 512), resampling="average", overview="NONE")
 terrio.warp("dem.tif", "dem_4326.tif", t_srs="EPSG:4326", resampling="bilinear")
-terrio.mosaic(["n40w106.tif", "n40w107.tif"], "mosaic.tif")
+terrio.mosaic(["n40w106.tif", "n40w107.tif"], "mosaic.tif")  # read and written by strips, lazy result
 terrio.rasterize("counties.gpkg", "pop.tif", attribute="POPULATION", tr=(0.01, 0.01), ot="Int32")
 polygons = terrio.polygonize("landcover.tif", connectedness=8)
 shade = terrio.dem("dem.tif", "hillshade", z=2, multidirectional=True)  # like gdaldem
@@ -488,8 +541,9 @@ raster = terrio.open_bytes(data, "dem.tif")  # from bytes; to bytes with raster.
 `transform_points` raises on failed points by default. Pass `errcheck=False` to
 set every output ordinate of a failed point to positive infinity and continue
 with the same transformer. Invalid CRS definitions, operation setup and unequal
-array lengths still raise. The rio coordinate and geometry helpers use this
-batch mode to keep valid points when a batch contains missing or invalid values.
+array lengths still raise. The rasterio-compatible `terrio.rio.warp.transform`
+and `terrio.rio.warp.transform_geom` helpers raise `TransformError` when any
+point fails to transform, matching rasterio's failure behavior.
 The `errcheck` option currently applies to Python. JavaScript `transformPoints`
 retains its strict failure policy; adding the equivalent optional batch policy
 to that binding remains a follow-up.
@@ -504,9 +558,7 @@ reject duplicate names that differ only in case, such as `COMPRESS` and
 `create_raster` requires `dst` whenever file-output options, including `options`, are supplied.
 For GeoTIFF/COG, `compress` overrides `options["COMPRESS"]`, and `bigtiff=True` forces BigTIFF
 even with `options={"BIGTIFF": "NO"}`. `options["BIGTIFF"]` takes GDAL's `YES`, `NO`,
-`IF_NEEDED` (the default) and `IF_SAFER`. Terrio follows GDAL's image-size thresholds and
-also chooses BigTIFF when the output would exceed the classic TIFF address space. For streamed
-compressed rows it estimates the final size before writing. See `terrio::BigTiffPolicy`.
+`IF_NEEDED` (the default) and `IF_SAFER`, chosen as GDAL chooses (see `terrio::BigTiffPolicy`).
 Explicit block-size creation options override `tile_size`:
 `BLOCKXSIZE`/`BLOCKYSIZE` for tiled GeoTIFF, or `BLOCKSIZE` for COG. Otherwise `tile_size`
 supplies the tile dimensions. These GeoTIFF/COG precedence rules also apply to `Raster.write`.
@@ -537,8 +589,23 @@ matching GDAL 3.13.3; explicit level numbers use the selected level's resolution
 `"AUTO-0"` is `"AUTO"` in translate and all other resampled readers, including whole-read
 fallbacks where `"AUTO"` is accepted. A full-resolution output can use more memory than the
 previous overview-sized output; specify `outsize` or `tr` to limit it.
-With `dst`, the output is translated whole in memory and then written, where `terrio translate`
+With `dst`, the file holds what `terrio translate` writes with the same options (a COG is the same
+file byte for byte; a GeoTIFF has the same pixels, mask, tags and profile, though not the command's
+layout of strips): a COG copies the overviews of a source that has them, as `gdal_translate -of COG`
+does, a GeoTIFF or COG keeps the source's dataset mask (other formats refuse a masked source), and a
+source without a geotransform gives an output without one. The returned `Raster` holds the pixels alone: open `dst` for its mask
+and overviews. The output is translated whole in memory and then written, where `terrio translate`
 writes a GeoTIFF or COG a strip at a time: use the command for outputs larger than memory.
+
+`mosaic` given paths and a lossless GeoTIFF `dst` (named `.tif` or `.tiff`, with creation options that leave
+the pixels as they are, and not an existing file that the command writes in place: hard-linked, of
+another group, or in a folder that refuses new files) writes the file `terrio mosaic` writes with
+the same options (the same bytes), reading the sources by windows and writing it a strip of rows at a
+time, so that neither the sources nor the mosaic are held whole (sources in different CRSs, and a
+`dst` that is one of the sources, are read whole). The `Raster` it returns is opened lazily on `dst`,
+which must stay in place. `Raster` sources (alone or mixed with paths), other formats and names (a COG
+included, not written by strips yet), and a lossy compression (JPEG, WEBP, `NBITS`, LERC with
+`MAX_Z_ERROR`...) are mosaicked in memory and then written, the mosaic returned in memory.
 
 `clean_collar` and `nearblack` return a Byte `Raster`; a mask (`add_mask`, or an input's mask
 kept by `clean_collar`) needs `dst`, which holds it, and the returned `Raster` is then read from
@@ -546,6 +613,62 @@ kept by `clean_collar`) needs `dst`, which holds it, and the returned `Raster` i
 (`terrio clean-collar --update`). See [neighbors](cli.md#neighbors),
 [clean-collar](cli.md#clean-collar-and-nearblack) and [enhance](cli.md#enhance) for the
 options, GDAL's arithmetic and the known differences.
+
+### Warp progress and cancellation
+
+Pass `progress` to `terrio.warp`, `terrio.rio.warp.reproject`, `WarpedVRT`, or
+`WarpedVRT.read` to receive a nondecreasing fraction from 0 to 1. Reports arrive
+at the start, between chunks or regions, periodically across output rows on slow
+chunks, and reach 1 before publication or returning. Writing a warped VRT
+reports 0 and 1 around planning. The callback runs synchronously during the
+call. Returning `None` or a truthy value continues, and any other falsy value
+raises `terrio.errors.CancelledError`. Exceptions from the callback propagate to
+the caller. Cancellation, including at 1, leaves the destination untouched (and
+does not cache half-computed blocks in `WarpedVRT`).
+JavaScript uses a stricter cancellation rule: only the boolean `false` cancels.
+
+```python
+def report(fraction):
+    """Print the completed fraction of the warp."""
+    print(f"{fraction:.0%}")
+
+terrio.warp("dem.tif", "dem_4326.tif", t_srs="EPSG:4326", progress=report)
+```
+
+To cancel `terrio.rio` reads and warps without changing rasterio-compatible
+callers, use `terrio.CancelToken` and `terrio.cancel_scope` (also re-exported
+from `terrio.rio`). `cancel_scope` is stored in a `contextvars.ContextVar`, so
+it propagates into worker threads launched with `asyncio.to_thread` or
+`contextvars.copy_context().run` and composes cleanly when nested:
+
+```python
+import asyncio
+import terrio
+import terrio.rio as rio
+from terrio.rio.vrt import WarpedVRT
+
+def read_tile(path):
+    with rio.open(path) as src, WarpedVRT(src, crs="EPSG:4326") as vrt:
+        return vrt.read(1)
+
+# Bound a read by wall-clock timeout (checked natively without holding the GIL):
+async def bounded(path):
+    with terrio.cancel_scope(timeout=1.0):
+        return await asyncio.to_thread(read_tile, path)
+
+# Or cancel from another thread with a shared token:
+token = terrio.CancelToken()
+# Worker: with terrio.cancel_scope(token): read_tile(path)
+# Caller: token.cancel()
+```
+
+`cancel_scope` accepts `token` (a `CancelToken`), `timeout` (seconds from scope
+entry on the monotonic clock), or `deadline` (an absolute `time.monotonic()`
+timestamp). `WarpedVRT` reads, `terrio.rio.warp.reproject`, resampled
+`DatasetReader.read`, and `terrio.warp` check the active scope across chunks and
+output rows and raise `terrio.errors.CancelledError` when cancelled. Subsequent
+reads on an open `DatasetReader` or `WarpedVRT` after a cancelled read continue
+to work cleanly.
 
 ### Warp source overviews
 
@@ -757,17 +880,37 @@ and applies them only when the affine error is below the supplied threshold.
 Both operations preserve pixel values.
 
 `add_overviews`, `delete_overviews` and `refresh_overviews` manage internal or
-external GeoTIFF levels. `update_raster(src, dst, ...)` warps valid source pixels
-into an existing file and returns its changed window, or None for no overlap.
-Their keyword options follow the CLI, including compression, partial refresh,
-clipping geometry and overview updates. Local writable little-endian GeoTIFFs
-are required for in-place changes; external overview updates can fail after the
-base update commits. External overviews (`external=True`) write only the `.ovr`
-sidecar (and, for a `.msk` sidecar mask, the mask's overviews in its `.msk.ovr`, as
-GDAL does), so the GeoTIFF may be read-only, as with `gdaladdo -ro`. They read that
-`.ovr` under `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` too; the `.msk`, `.aux.xml`
-and `.ovr.msk` beside the GeoTIFF still follow the option. Overviews are
-managed for GeoTIFFs only.
+external GeoTIFF levels. `update_raster(src, dst, ...)` warps valid source
+pixels into an existing file and returns its changed window, or None for no
+overlap. Their keyword options follow the CLI, including compression, partial
+refresh, clipping geometry and overview updates. Local writable little-endian
+GeoTIFFs are required for in-place changes; external overview updates can fail
+after the base update commits. External overviews (`external=True`) write only
+the `.ovr` sidecar (and, for a `.msk` sidecar mask, the mask's overviews in its
+`.msk.ovr`, as GDAL does), so the source may be read-only, as with `gdaladdo
+-ro`, and may be any local raster format Terrio reads (such as GeoTIFF, VRT,
+EHdr, ENVI, JPEG 2000, PNG, JPEG, Imagine, or AAIGrid). Lazily read formats
+stream windows without loading the full raster into memory; eager-only formats
+are bounded by `TERRIO_OVERVIEW_MAX_EAGER_BYTES` (256 MiB by default; `0`
+refuses eager-only formats). The budget covers the eager sources a VRT, or the
+items a `STACIT:` mosaic, keeps open together, closing held ones to make room,
+and refuses a raster from its header where its reader checks one first (such as
+AAIGrid, interlaced PNG, and JPEG of any frame type read whole); other eager
+readers are refused once decoded. An external refresh over an extent (`bbox` or
+`like`) keeps the `.ovr`'s pixels outside it, for every one of these formats: it
+reads that `.ovr` under `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` too (in place
+of a VRT's or JPEG 2000 file's own levels), while the `.msk`, `.aux.xml`, world
+file and `.ovr.msk` beside the raster still follow the option. It is refused for
+a raster with overviews of its own (a GeoTIFF's internal ones, an Imagine file's;
+under `EMPTY_DIR` an Imagine file's `.rrd` or `.aux` overviews are not read, so
+its `.ovr` is refreshed), and when the `.ovr` is not read as the raster's
+overviews (unreadable, or of other bands or another data type).
+Terrio and GDAL read the `.ovr` written beside any of these formats when they
+open the raster, except that under `EMPTY_DIR` an ordinary Terrio open does not
+look for it (only the refresh attaches it). Internal overviews
+(`external=False`) remain GeoTIFF-only. A refresh over an extent, internal or
+external, is refused for a raster without a geotransform of its own, as by GDAL
+3.13.3 ("Dataset has no geotransform").
 
 `add_overviews(..., progress=callback)` calls `callback(fraction)` as the
 overviews are computed, with a fraction from 0 to 1 that never decreases (1 once
@@ -878,6 +1021,12 @@ supported transformers, built-in functions, kernels and masks.
 [commands](cli.md); see `help(terrio.contour)` for each one's arguments. `list_layers(path)` and
 `write_raster(raster, path, ...)` are the plain I/O helpers.
 
+`pipeline` treats loaded GDALG JSON as data: saved write destinations are discarded
+and named materialization becomes an in-memory snapshot. Set
+`allow_saved_outputs=True` only for a definition whose destinations and overwrite
+options you trust. `write=True` remains the separate choice to write those outputs;
+explicit command strings retain their requested outputs.
+
 `zonal_stats` reads rasters lazily (paths, URLs, STAC assets or `Raster` objects) and accepts
 labelled inputs: dicts, or a pandas DataFrame, with `raster`, `time`, `label` and `band`:
 
@@ -885,7 +1034,7 @@ labelled inputs: dicts, or a pandas DataFrame, with `raster`, `time`, `label` an
 # items: pystac Items, e.g. from pystac_client's search(...).items()
 rows = [{"raster": item.assets[band].href, "time": item.datetime.date().isoformat(), "label": band}
         for item in items for band in ["red", "nir"]]
-stats = terrio.zonal_stats(fields, rows, stats=["mean", "quantile_25", "quantile_75", "mode"])
+stats = terrio.zonal_stats(zones, rows, stats=["mean", "quantile_25", "quantile_75", "mode"])
 # fields named 2024_07_01_red_mean, 2024_07_01_nir_mean, ...
 ```
 
@@ -909,12 +1058,12 @@ streams one at a time to bound them. In a stream fed arrays of one 8- or 16-bit 
 of at least 256 or 65,536 pixels counts them in a histogram of 2 or 512 KiB instead.
 
 ```python
-reducer = terrio.ZonalReducer(fields, width, height, transform, "EPSG:32631", stats=["mean", "median"])
+reducer = terrio.ZonalReducer(zones, width, height, transform, "EPSG:32631", stats=["mean", "median"])
 stream = reducer.stream()
 for i, (x, y, w, h) in enumerate(reducer.windows()):
     red, nir = (a.astype("float64") for a in read_strip(x, y, w, h))  # shape (h, w); no uint16 wrap
     stream.add(i, (nir - red) / (nir + red))  # 0/0 is NaN, left out
-ndvi = stream.finish()  # {"mean": array, "median": array}, one value per field
+ndvi = stream.finish()  # {"mean": array, "median": array}, one value per zone
 ```
 
 `finish()` returns one array per statistic: `count` and `variety` are int64 (`count` is float64
@@ -1026,6 +1175,32 @@ must agree; data pages are not validated. See [CLI supported scope](cli.md#parqu
 leaving the input unchanged. Both preserve encoded table/index records and schema SQL.
 See [supported scope and storage safety](cli.md#geopackage-repacking).
 
+`import_interlis_gpkg(src, dst, *, epsg=None, models=None, ili2db=False)` imports an INTERLIS 2.3 (XTF) file as a
+GeoPackage with its relations and returns the counts of what was written and left unrelated.
+`models` is a list of `.ili` files or directories (paths, not bytes) that types the columns, and
+`ili2db=True` writes the [layout of ili2gpkg](cli.md#the-layout-of-ili2gpkg). See
+[INTERLIS import](cli.md#interlis-import).
+
+### GeoPackage stored tables
+
+```python
+db = terrio.open_gpkg_tables("data.gpkg", max_rows=1_000_000)
+print(db.encoding)  # "UTF-8", "UTF-16le" or "UTF-16be"
+for table in db.tables():
+    print(table["name"], table["kind"], table["columns"], table["rowid_column"])
+for rowid, values in db.rows("gpkg_contents"):
+    print(rowid, values)  # values: None, int, float, str and bytes, as sqlite3 reads them
+```
+
+`open_gpkg_tables(source, *, max_rows=None, max_record_bytes=None, max_row_bytes=None,
+max_total_bytes=None, max_schema_bytes=None)` opens a GeoPackage or any SQLite database (a path,
+`/vsimem/` path, URL or `bytes`) to read its stored tables apart from its vector layers: the
+catalog and extension tables included. `tables()` lists them; `rows(table)` returns a
+`StoredRows` iterator of `(rowid, values)` tuples that reads the table as it is iterated, with
+each value in its SQLite storage class. Going past a limit raises `ResourceLimitError`; a
+`WITHOUT ROWID` or virtual table, a pending write-ahead log or hot journal raise
+`UnsupportedError`. See [the policies and limits](cli.md#geopackage-stored-tables).
+
 ## COG validation
 
 ```python
@@ -1073,7 +1248,9 @@ terrio.network_stats()  # {"request_count": 1, "received_bytes": 16384, "sent_by
 terrio.clear_http_cache()
 
 # The cache of decoded GeoTIFF/COG chunks (GDAL's GetCacheMax/SetCacheMax): TERRIO_CACHEMAX, else
-# GDAL_CACHEMAX, else 64 MiB; 0 turns it off. It also keeps the bands lazy GRIB reads decode.
+# GDAL_CACHEMAX, else 64 MiB; 0 turns it off. It also keeps the bands lazy GRIB reads decode and
+# the Zarr chunks a window read covers in part, for as long as their array is open: a chunk
+# rewritten in the store meanwhile is read anew only by an array opened after the change.
 terrio.block_cache_max()  # 67108864
 terrio.set_block_cache_max(256 << 20)
 terrio.clear_block_cache()

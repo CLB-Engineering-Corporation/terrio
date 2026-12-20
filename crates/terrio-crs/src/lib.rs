@@ -71,11 +71,14 @@ use serde::Serialize;
 #[cfg(feature = "wbprojection-fallback")]
 use wbprojection as wbp;
 
+mod axes;
+pub use axes::AxisInfo;
 mod bodies;
 mod catalog;
 mod datum;
 mod def;
 mod epsg;
+mod equality;
 mod fits;
 use fits::{Datums, declared_fits, esri_fits, esri_same_datum, same_content, same_ellipsoid};
 pub(crate) use fits::{declared_fits_but_meridian, identify_by_shared_name};
@@ -110,7 +113,7 @@ pub fn proj_boolean_parameters(definition: &str) -> Result<Vec<(String, bool)>> 
     Ok(parameters.boolean_parameters())
 }
 
-pub use catalog::{AUTHORITIES, CrsEntry, CrsKind, CrsQuery, EPSG_VERSION, check_authorities, list_crs};
+pub use catalog::{AUTHORITIES, CrsEntry, CrsKind, CrsQuery, EPSG_VERSION, check_authorities, list_crs, lookup_crs};
 pub(crate) use def::Def;
 pub use grid::{
     GridUse, confine_grid_search_paths, default_grid_search_paths, register_grid, reset_grid_cache, set_grid_search_paths,
@@ -124,6 +127,13 @@ pub use wkt1_write::{Described, describe, epsg_ellipsoid, from_proj_on};
 #[doc(hidden)]
 pub fn prefetch() {
     epsg::prefetch();
+}
+
+/// Whether the EPSG table has been indexed whole: the lookup of a CRS by its code reads its lines
+/// only.
+#[doc(hidden)]
+pub fn table_loaded() -> bool {
+    epsg::table_loaded()
 }
 
 /// The EPSG geographic 2D CRS on an EPSG geodetic datum with an ellipsoid (PROJ parameters such
@@ -352,7 +362,8 @@ pub fn epsg_reference_code(s: &str) -> Option<u32> {
 /// Whether an upper-cased definition names WGS 84's longitude/latitude CRS (EPSG:4326) by an
 /// alias: `WGS84`, `OGC:CRS84`, `CRS84`, or their URN and URL forms.
 fn is_wgs84_alias(upper: &str) -> bool {
-    matches!(upper, "WGS84" | "WGS 84" | "OGC:CRS84" | "CRS84" | "URN:OGC:DEF:CRS:OGC:1.3:CRS84") || upper.ends_with("/OGC/1.3/CRS84")
+    matches!(upper, "WGS84" | "WGS 84" | "OGC:CRS84" | "CRS84" | "URN:OGC:DEF:CRS:OGC:1.3:CRS84" | "URN:OGC:DEF:CRS:OGC::CRS84")
+        || upper.ends_with("/OGC/1.3/CRS84")
 }
 
 /// Canonical authority forms are independent of the optional projection engine.
@@ -417,6 +428,21 @@ pub struct ProjParams {
     pub b: f64,
     /// Metres per linear unit of the coordinates (`+to_meter` or `+units`); 1 for a geographic CRS.
     pub to_meter: f64,
+}
+
+/// The gravity-related height (or depth) axis of a CRS's vertical CRS (see
+/// [`SpatialRef::vertical_axis`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct VerticalAxis {
+    /// The vertical CRS's EPSG code, when known: 5701 (ODN height) for EPSG:7405 (British National
+    /// Grid + ODN height).
+    pub epsg: Option<u32>,
+    /// Metres per unit of heights: 0.3048 for the international foot, 0.3048006096012192 for
+    /// the US survey foot (1200 / 3937, as the EPSG registry gives it).
+    pub to_meter: f64,
+    /// Whether the axis points down: depths, positive below the datum (EPSG:5715, MSL depth).
+    pub down: bool,
 }
 
 /// The order of a CRS's first two axes (see [`SpatialRef::axis_order`]).
@@ -678,7 +704,9 @@ impl SpatialRef {
     /// The CRS as PROJJSON v0.7: geographic 2D and 3D, geocentric, projected, vertical, compound
     /// and bound (`+towgs84`) CRSs, as PROJ writes them, with the differences listed in the CRS
     /// documentation. Fails for CRSs it cannot write (dynamic CRSs, projections without an EPSG
-    /// method).
+    /// method). Among those differences, a polar CS whose axes run along meridians (EPSG:32661,
+    /// both `south`) is written with `east` and `north` axes, in the CRS's order and without
+    /// meridians, so its directions differ from [`SpatialRef::axes`], which gives PROJ's.
     pub fn to_projjson(&self) -> Result<String> {
         projjson_write::write(self)
     }
@@ -1123,6 +1151,47 @@ impl SpatialRef {
         Def::shared(self).is_ok_and(|d| d.has_height())
     }
 
+    /// The unit and direction of the CRS's gravity-related height (or depth) axis: that of a
+    /// vertical CRS, or of a compound CRS's vertical CRS, as PROJ 9.9.0 reads the axis of
+    /// `proj_crs_get_sub_crs(crs, 1)`. It is given for EPSG codes, `A+B` codes, WKT 1, WKT 2,
+    /// ESRI's `VERTCS` (alone or after a horizontal CRS), PROJJSON, and PROJ strings with
+    /// `+geoidgrids` (in `+vunits`).
+    ///
+    /// `None` for a CRS without a vertical CRS. A geographic 3D or a geocentric CRS has heights
+    /// ([`Self::has_height`]), but ellipsoidal ones on its geodetic axes, not a vertical CRS's;
+    /// a 2D CRS has none.
+    /// ```
+    /// use terrio_crs::SpatialRef;
+    /// // WGS 84 + NAVD88 height (ftUS): heights in US survey feet, positive up.
+    /// let axis = SpatialRef::parse("EPSG:4326+6360")?.vertical_axis().unwrap();
+    /// assert_eq!((axis.epsg, axis.down), (Some(6360), false));
+    /// assert!((axis.to_meter - 1200.0 / 3937.0).abs() < 1e-15);
+    /// // MSL depth: depths in metres, positive down.
+    /// assert!(SpatialRef::from_epsg(5715)?.vertical_axis().unwrap().down);
+    /// assert_eq!(SpatialRef::from_epsg(4979)?.vertical_axis(), None);
+    /// # Ok::<(), terrio_crs::Error>(())
+    /// ```
+    pub fn vertical_axis(&self) -> Option<VerticalAxis> {
+        // A vertical CRS alone, by its code or its WKT (`VERT_CS`, ESRI's `VERTCS`, `VERTCRS`). A
+        // WKT whose unit is unreadable (not a positive number) has no axis to give: `None`.
+        if let Some(code) = self.epsg
+            && let Some(v) = epsg::vertical(code)
+        {
+            return Some(VerticalAxis { epsg: Some(code), to_meter: v.to_meter, down: v.down });
+        }
+        // A PROJ string beside the WKT defines the CRS instead, as `Def::build` reads it.
+        if self.proj4.is_none()
+            && let Some(w) = self.wkt.as_deref()
+            && keywords::is(keywords::root_key(w), keywords::VERTICAL_CRS)
+        {
+            let (to_meter, down) = vertical_axis(w)?;
+            return Some(VerticalAxis { epsg: def::vertical_code(w), to_meter, down });
+        }
+        let def = Def::shared(self).ok()?;
+        let v = def.vertical()?;
+        Some(VerticalAxis { epsg: v.code, to_meter: v.to_meter, down: v.down })
+    }
+
     /// Whether the enabled engines recognize a geographic (longitude/latitude) CRS.
     /// Unrecognized definitions return `false`, as do projected and geocentric CRSs.
     pub fn is_geographic(&self) -> bool {
@@ -1184,9 +1253,10 @@ impl SpatialRef {
             (b'n', b'e') => AxisOrder::NorthEast,
             _ => AxisOrder::Other,
         };
-        // PROJ's Polar Stereographic has both axes pointing south (or north) along meridians,
-        // unless a WKT states others.
-        let polar = def.params().is_some_and(|p| p.method == "stere" && p.lat_0.abs() == 90.0);
+        // PROJ's Polar Stereographic and polar Lambert azimuthal equal-area (`io.cpp`, within
+        // 1e-10 of a pole) have both axes pointing south (or north) along meridians, unless a WKT
+        // states others (#1012 item 41).
+        let polar = def.params().is_some_and(|p| matches!(p.method.as_str(), "stere" | "laea") && (p.lat_0.abs() - 90.0).abs() < 1e-10);
         // A PROJ string's axes (one from the WKT of an IAU_2015 CRS goes by the WKT, as PROJ
         // reads it).
         let iau = self.wkt.as_deref().and_then(iau::declared).is_some();
@@ -1224,6 +1294,34 @@ impl SpatialRef {
                 None => AxisOrder::EastNorth,
             },
         }
+    }
+
+    /// The axes of this CRS's coordinate system, in authority or definition order (matching
+    /// PROJ 9.9.0 / pyproj `CRS.axis_info` and OSR axis order and axis count).
+    ///
+    /// For compound CRSs, returns the horizontal axes followed by the vertical axis. Returns an
+    /// empty vector for an unknown CRS or one whose WKT terrio cannot parse. A polar CS keeps
+    /// its axes along meridians (EPSG:32661's both point `south`), where
+    /// [`SpatialRef::to_projjson`] writes `east` and `north`. `SpatialRef::parse` reads
+    /// `OGC:CRS84` as EPSG:4326, so its axes here are latitude first; use
+    /// [`SpatialRef::axes_for_definition`] with the definition for PROJ's longitude-first order.
+    ///
+    /// ```
+    /// use terrio_crs::SpatialRef;
+    /// let axes = SpatialRef::from_epsg(4326)?.axes();
+    /// assert_eq!(axes.len(), 2);
+    /// assert_eq!((axes[0].abbrev.as_str(), axes[0].direction.as_str()), ("Lat", "north"));
+    /// assert_eq!((axes[1].abbrev.as_str(), axes[1].direction.as_str()), ("Lon", "east"));
+    /// # Ok::<(), terrio_crs::Error>(())
+    /// ```
+    pub fn axes(&self) -> Vec<AxisInfo> {
+        axes::axes(self)
+    }
+
+    /// The coordinate-system axes for a parsed CRS together with its original `definition` string,
+    /// preserving longitude-first axis order for `OGC:CRS84` aliases.
+    pub fn axes_for_definition(&self, definition: &str) -> Vec<AxisInfo> {
+        axes::axes_for_definition(definition, self)
     }
 
     /// The parameters of the CRS's conversion, as its PROJ string (from the registry, as given,
@@ -1268,7 +1366,7 @@ impl SpatialRef {
     }
 
     /// Whether `Def::new` reads the CRS from the EPSG or ESRI table.
-    fn registry_entry(&self) -> bool {
+    pub(crate) fn registry_entry(&self) -> bool {
         match self.epsg {
             Some(code) => epsg::get(code).is_some() || epsg::compound(code).is_some(),
             None => self.esri.is_some_and(|c| !ESRI_UNLIKE_PROJ.contains(&c) && epsg::esri(c).is_some()),
@@ -1288,6 +1386,11 @@ impl SpatialRef {
     /// # Ok::<(), terrio_crs::Error>(())
     /// ```
     pub fn body(&self) -> Option<&'static str> {
+        // A vertical CRS has no ellipsoid, and PROJ no body for it (#1012 item 41).
+        let vertical_wkt = self.wkt.as_deref().is_some_and(|w| keywords::is(keywords::root_key(w), keywords::VERTICAL_CRS));
+        if self.epsg.and_then(epsg::vertical).is_some() || vertical_wkt {
+            return None;
+        }
         let def = Def::shared(self).ok()?;
         if let Some(code) = def.declared_body() {
             return bodies::NAIF.binary_search_by_key(&code, |(c, _)| *c).ok().map(|i| bodies::NAIF[i].1);
@@ -1347,6 +1450,25 @@ impl SpatialRef {
                 self.to_wkt().is_some() && self.to_wkt() == other.to_wkt()
             }
         }
+    }
+
+    /// Whether this CRS is semantically equivalent to `other`, matching GDAL 3.12.1
+    /// (`OSRIsSameEx` with `IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=NO` when `ignore_axis_order` is
+    /// `false`, or `=YES` when `true`).
+    ///
+    /// Compares ellipsoid, datum, prime meridian, units, conversion parameters (within PROJ's
+    /// `1e-10` relative tolerance), explicit datum shifts, and axis order.
+    pub fn is_same(&self, other: &SpatialRef, ignore_axis_order: bool) -> bool {
+        equality::is_same(None, self, None, other, ignore_axis_order)
+    }
+
+    /// Whether two literal CRS definition strings describe semantically equivalent CRSs, matching
+    /// GDAL 3.12.1 (`OSRIsSameEx`). Preserves axis-order distinctions of aliases such as
+    /// `OGC:CRS84` (east-north) versus `EPSG:4326` (north-east).
+    pub fn is_same_definitions(a: &str, b: &str, ignore_axis_order: bool) -> Result<bool> {
+        let sa = Self::parse_literal(a)?;
+        let sb = Self::parse_literal(b)?;
+        Ok(equality::is_same(Some(a), &sa, Some(b), &sb, ignore_axis_order))
     }
 
     /// Converts to the projection engine's CRS.
@@ -1790,6 +1912,11 @@ pub fn identify_epsg(wkt: &str) -> Option<u32> {
             };
             theirs.iter().any(|d| datums.contains(d))
         };
+        // A conversion terrio reads but refuses (an Albers conic of parallels 29.5° and -29.5°,
+        // which PROJ refuses too) is no registered CRS, whatever its name: no code.
+        if own.is_none() && refused_conversion(wkt) {
+            return None;
+        }
         // Else wbprojection's registry (projections terrio cannot compare, CRSs its table lacks).
         let report = wbp::identify_epsg_from_wkt_report(wkt, wbp::EpsgIdentifyPolicy::Lenient)?;
         // The registry matches loosely: keep a code only when its definition converts coordinates
@@ -1826,6 +1953,73 @@ pub fn identify_epsg(wkt: &str) -> Option<u32> {
     }
     #[cfg(not(feature = "wbprojection-fallback"))]
     None
+}
+
+/// Whether a WKT's conversion is one terrio reads into a PROJ string of a method it knows but
+/// refuses for its parameters, rather than one of a method it does not know: the conversion alone,
+/// on a sphere, so that an ellipsoid or datum terrio cannot read does not count.
+#[cfg(feature = "wbprojection-fallback")]
+fn refused_conversion(wkt: &str) -> bool {
+    const FIGURE: &[&str] = &["ellps", "datum", "a", "b", "f", "rf", "es", "e", "R", "towgs84", "nadgrids", "geoidgrids", "pm"];
+    let Some(root) = crate::parsed::tree(wkt) else { return false };
+    let c = if wkt2::handles(&root) { model::wkt2_to_proj(wkt).ok() } else { model::wkt1_to_proj(wkt) };
+    let Some(c) = c else { return false };
+    let conversion: Vec<&str> = c
+        .proj
+        .split_whitespace()
+        .filter(|t| !FIGURE.contains(&t.trim_start_matches('+').split('=').next().unwrap_or_default()) && !t.starts_with("+R_"))
+        .collect();
+    // `unsupported projection:` is the method's refusal (`Def::wkt_conversion` reads it alike).
+    matches!(Def::from_proj(&format!("{} +R=6371000", conversion.join(" "))), Err(Error::Crs(m)) if !m.starts_with("unsupported projection:"))
+}
+
+/// The name of a CRS's geodetic CRS from its WKT, where [`SpatialRef::geographic_wkt`] gives
+/// none (an unregistered WKT 2 `GEOGCRS`): the root's own name, a compound CRS's horizontal
+/// one's, or a projected CRS's base geodetic CRS's.
+fn geodetic_crs_name(s: &SpatialRef) -> Option<String> {
+    let root = crate::parsed::tree(s.wkt.as_deref()?)?;
+    let horizontal = root.first_in(keywords::HORIZONTAL_CRS).unwrap_or(&root);
+    let geodetic = |n: &wkt1::Node| n.is(keywords::GEOGRAPHIC_OR_GEODETIC_CRS) || n.is(keywords::WKT1_GEOGRAPHIC);
+    let node = if geodetic(horizontal) { horizontal } else { horizontal.first_in(keywords::GEODETIC_BASE)? };
+    node.name().map(str::to_string)
+}
+
+/// The name of a CRS's vertical CRS: the registry's for a code, else that of its WKT's vertical
+/// CRS (the root, or a compound CRS's).
+fn vertical_crs_name(def: &Def, s: &SpatialRef) -> Option<String> {
+    let vertical = def.vertical()?;
+    if let Some(v) = vertical.code.and_then(epsg::vertical) {
+        return Some(v.name.clone());
+    }
+    let root = crate::parsed::tree(s.wkt.as_deref()?)?;
+    let node = if root.is(keywords::VERTICAL_CRS) { &root } else { root.first_in(keywords::VERTICAL_CRS)? };
+    node.name().map(str::to_string)
+}
+
+/// The steps of PROJ 9.9.0's ballpark between geographic CRSs `s` and `t`, of prime meridians
+/// `from` and `to` (radians), by name.
+fn geographic_ballpark(s: &str, t: &str, from: f64, to: f64) -> Vec<String> {
+    if (from - to).abs() < 1e-12 {
+        vec![format!("Ballpark geographic offset from {s} to {t}")]
+    } else if from != 0.0 {
+        let altered = format!("{s} altered to use prime meridian of {t}");
+        vec![format!("Transformation from {s} to {altered}"), format!("Ballpark geographic offset from {altered} to {t}")]
+    } else {
+        let altered = format!("{t} altered to use prime meridian of {s}");
+        vec![format!("Ballpark geographic offset from {s} to {altered}"), format!("Transformation from {s} to {altered}")]
+    }
+}
+
+/// The name of the inverse of the steps of an operation, as PROJ 9.9.0 gives it: the steps the
+/// other way, each inverted. A step whose CRS names hold ` + ` stays whole, quoted as PROJ quotes it
+/// (`Inverse of 'Ballpark geographic offset from Alpha + Beta to WGS 84'`).
+fn inverse(steps: &[String]) -> String {
+    let inverted: Vec<String> = steps
+        .iter()
+        .rev()
+        .map(|step| if step.contains(" + ") { format!("Inverse of '{step}'") } else { format!("Inverse of {step}") })
+        .collect();
+    inverted.join(" + ")
 }
 
 /// Whether a registry CRS has a definition's conversion on its ellipsoid.
@@ -1912,7 +2106,7 @@ pub(crate) fn is_registry_extension(wkt: &str, code: u32) -> bool {
 
 /// The node of a WKT whose axes are its horizontal axes, as PROJ 9.9.0 reads them: a compound
 /// CRS's horizontal CRS, and a bound CRS's source CRS (#1012 item 60); else its root.
-fn horizontal_root(wkt: &str) -> Option<wkt1::Node> {
+pub(crate) fn horizontal_root(wkt: &str) -> Option<wkt1::Node> {
     let horizontal = def::split_compound(wkt).map(|(horizontal, _)| horizontal);
     let root = crate::parsed::tree(horizontal.as_deref().unwrap_or(wkt))?;
     let source = root.key.eq_ignore_ascii_case("BOUNDCRS").then(|| root.child("SOURCECRS")).flatten().and_then(|s| {
@@ -1938,7 +2132,12 @@ pub(crate) fn vertical_axis(wkt: &str) -> Option<(f64, bool)> {
         .child("UNIT")
         .or_else(|| root.child("LENGTHUNIT"))
         .or_else(|| axis.and_then(|a| a.child("LENGTHUNIT").or_else(|| a.child("UNIT"))));
-    Some((unit.and_then(|u| u.num(1)).unwrap_or(1.0), down))
+    let to_meter = match unit {
+        Some(u) if matches!(u.args.get(1), None | Some(wkt1::Arg::Node(_))) => 1.0,
+        Some(u) => u.num(1).filter(|v| v.is_finite() && *v > 0.0)?,
+        None => 1.0,
+    };
+    Some((to_meter, down))
 }
 
 /// Whether a WKT 2 geographic CRS is 3D, by its `CS` dimension; `None` when it is not one. A
@@ -2033,8 +2232,14 @@ fn strip_authorities(wkt: &str) -> String {
 /// PROJ's database; an identifier of another authority counts (`ID["IGNF","WGS84G"]` before
 /// EPSG:4326 declares no EPSG code, as in PROJ, which has IGNF:WGS84G). A single identifier is read
 /// whatever its code.
-pub(crate) fn declared_epsg(wkt: &str) -> Option<u32> {
+#[doc(hidden)]
+pub fn declared_epsg(wkt: &str) -> Option<u32> {
     declared_code(wkt, "EPSG")
+}
+
+/// The ESRI code a WKT declares, under the same rules as [`declared_epsg`].
+pub(crate) fn declared_esri(wkt: &str) -> Option<u32> {
+    declared_code(wkt, "ESRI")
 }
 
 /// The kind of CRS a root keyword is: the kind PROJ creates an identifier's code for
@@ -2216,6 +2421,17 @@ pub struct TransformOptions {
 }
 
 impl TransformOptions {
+    /// Validates option values, rejecting non-finite coordinate epochs.
+    pub fn validate(&self) -> Result<()> {
+        if self.source_coordinate_epoch.is_some_and(|e| !e.is_finite()) {
+            return Err(Error::InvalidArgument("source coordinate epoch must be finite".into()));
+        }
+        if self.target_coordinate_epoch.is_some_and(|e| !e.is_finite()) {
+            return Err(Error::InvalidArgument("target coordinate epoch must be finite".into()));
+        }
+        Ok(())
+    }
+
     /// Parse a dedicated coordinate-operation option list, rejecting unknown keys.
     pub fn from_strict_options<K: AsRef<str>, V: AsRef<str>>(items: &[(K, V)]) -> Result<Self> {
         for (key, _) in items {
@@ -2268,14 +2484,15 @@ pub struct Transformer {
     cartesian_src: Option<Def>,
     cartesian_dst: Option<Def>,
     identity: bool,
+    matching_geographic_coordinates: bool,
     route: route::Route,
     best_route: std::sync::OnceLock<route::Route>,
     bounds_reverse_route: std::sync::OnceLock<route::Route>,
     policy: TransformOptions,
-    missing_grid_checked: std::sync::OnceLock<()>,
+    missing_grid_checked: std::sync::atomic::AtomicBool,
     /// The missing grids of the best operation, for the warning: those of the first point it
-    /// was found missing for.
-    missing_grids: std::sync::OnceLock<String>,
+    /// was found missing for. Cleared on error rollback when bit 2 is rolled back.
+    missing_grids: std::sync::Mutex<Option<String>>,
     /// The geoid models with grids of the source and target vertical CRSs, found on first use.
     src_geoid_grids: std::sync::OnceLock<Vec<std::sync::Arc<datum::Op>>>,
     dst_geoid_grids: std::sync::OnceLock<Vec<std::sync::Arc<datum::Op>>>,
@@ -2300,6 +2517,9 @@ pub struct Transformer {
     /// each with the horizontal route from the source to the geographic CRS it interpolates in,
     /// when that is on another datum.
     vertical_ops: Vec<(std::sync::Arc<datum::Op>, Option<route::Route>)>,
+    /// The intersection of two EPSG compound CRSs' areas, PROJ's area of interest for the
+    /// operations it lists between them.
+    compound_area: Option<[f64; 4]>,
     /// The source's and target's vertical CRSs when `vertical_ops` are listed between them, and
     /// the transformations PROJ lists between them when every grid can be found (for
     /// [`Transformer::best_operation_grids_at`]), built on first use.
@@ -2518,8 +2738,22 @@ fn run_model(ops: &[std::sync::Arc<datum::Op>], p: datum::Point, reverse: bool) 
 pub struct CoordinateOperation {
     /// The names of the transformations, in the order they run, joined by ` + ` as PROJ joins
     /// them (`Inverse of OSGB36 to WGS 84 (6)`). Conversions (projections, units, axes) are not
-    /// named. PROJ's ballpark transformations are `Ballpark geographic offset` and
-    /// `Ballpark vertical transformation`.
+    /// named. PROJ's ballpark transformations are named as PROJ 9.9.0 names them:
+    /// - `Ballpark geographic offset from Beijing 1954 to WGS 84`, between the geographic CRSs,
+    ///   with a transformation of the prime meridian between CRSs of different ones
+    ///   (`Transformation from Monte Mario (Rome) to Monte Mario (Rome) altered to use prime
+    ///   meridian of WGS 84 + Ballpark geographic offset from Monte Mario (Rome) altered to use
+    ///   prime meridian of WGS 84 to WGS 84`); `Ballpark geographic offset` in a chain of other
+    ///   datum transformations;
+    /// - `Transformation from EGM96 height to NAVD88 height (ballpark vertical transformation)`,
+    ///   between the vertical CRSs; to a CRS without one, after the horizontal transformation:
+    ///   `Ballpark geographic offset from Beijing 1954 to WGS 84 + Transformation from EGM96
+    ///   height to WGS 84 (ballpark vertical transformation, without ellipsoid height to vertical
+    ///   height correction)`. Into a CRS with a vertical CRS from one without, PROJ names the
+    ///   operation the other way, inverted (`Inverse of Transformation from EGM96 height to WGS
+    ///   84 (...) + Inverse of Ballpark geographic offset from Beijing 1954 to WGS 84`).
+    ///   `Ballpark vertical transformation` when a vertical CRS (`+geoidgrids`) or the geographic
+    ///   CRS on the other side has no name.
     pub name: String,
     /// The accuracy in metres: the sum of the transformations' accuracies, as PROJ adds them;
     /// `None` when one of them has none (a ballpark, a `+towgs84` definition).
@@ -2558,6 +2792,7 @@ impl Transformer {
     /// measured for the 2D [`transform`](Self::transform) that the warper calls.
     pub fn with_reverse_degree_division(mut self) -> Self {
         if !self.web_mercator_to_wgs84 && !self.wgs84_to_web_mercator {
+            // Both endpoints change together, so their cached coordinate match still applies.
             self.src.inverted_degrees = true;
             self.dst.inverted_degrees = true;
         }
@@ -2576,7 +2811,11 @@ impl Transformer {
     /// static, the target epoch when the target is dynamic and the source static, and the source
     /// epoch when both are dynamic and both epochs are given.
     pub fn with_options(src: &SpatialRef, dst: &SpatialRef, opts: &TransformOptions) -> Result<Self> {
+        opts.validate()?;
         let (mut s, mut d) = (Def::new(src)?, Def::new(dst)?);
+        if let Some(why) = s.no_pipeline.as_ref().or(d.no_pipeline.as_ref()) {
+            return Err(Error::Crs(why.to_string()));
+        }
         s.compatible_body(&d)?;
         // Why a `BOUNDCRS`'s transformation is not applied, for the warning (#1012 item 12).
         let unapplied: Vec<String> = [s.unapplied(), d.unapplied()].into_iter().flatten().map(str::to_string).collect();
@@ -2665,10 +2904,12 @@ impl Transformer {
         });
         let src_horizontal = s.horizontal();
         let identity = src.same_as(dst) && motion.is_none();
+        let matching_geographic_coordinates = cartesian_src.is_none() && cartesian_dst.is_none() && s.same_geographic_coordinates(&d);
         let wgs84_to_web_mercator = web_mercator_to_wgs84(dst, src);
         let web_mercator_to_wgs84 = web_mercator_to_wgs84(src, dst);
         Ok(Self {
             identity,
+            matching_geographic_coordinates,
             src_ref: src.clone(),
             dst_ref: dst.clone(),
             src: s,
@@ -2680,6 +2921,10 @@ impl Transformer {
             heights,
             motion,
             vertical_ops,
+            compound_area: {
+                let area = |c: &SpatialRef| c.epsg.and_then(epsg::compound).and_then(|k| k.area);
+                area(src).zip(area(dst)).and_then(|(a, b)| route::intersection(&a, &b))
+            },
             same_vertical_datum,
             ballpark_heights,
             vertical_codes,
@@ -2690,8 +2935,8 @@ impl Transformer {
             best_route: std::sync::OnceLock::new(),
             bounds_reverse_route: std::sync::OnceLock::new(),
             policy: opts.clone(),
-            missing_grid_checked: std::sync::OnceLock::new(),
-            missing_grids: std::sync::OnceLock::new(),
+            missing_grid_checked: std::sync::atomic::AtomicBool::new(false),
+            missing_grids: std::sync::Mutex::new(None),
             src_geoid_grids: std::sync::OnceLock::new(),
             dst_geoid_grids: std::sync::OnceLock::new(),
             emitted_diagnostics: std::sync::atomic::AtomicU8::new(0),
@@ -2860,11 +3105,20 @@ impl Transformer {
     /// Emit recorded diagnostics on the caller's thread. Repeated calls emit only new warnings.
     /// Operations should call this before draining their warning sink; Drop is a fallback.
     pub fn flush_warnings(&self) {
-        let flags = self.diagnostics.load(std::sync::atomic::Ordering::Relaxed);
+        // Read bit 2 and the missing-grid names under one lock, so a concurrent rollback
+        // (`restore_diagnostics_on_error`) cannot clear the names between the two reads.
+        let names = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut flags = self.diagnostics.load(std::sync::atomic::Ordering::Relaxed);
+        // Under ONLY_BEST=YES, a missing grid is a refusal (returned as an error from
+        // `transform` and `check_policy`), not a fallback warning.
+        if self.policy.only_best {
+            flags &= !2;
+        }
         let previous = self.emitted_diagnostics.fetch_or(flags, std::sync::atomic::Ordering::Relaxed);
         let flags = flags & !previous;
-        let missing =
-            if flags & 2 != 0 { missing_grid_message(self.missing_grids.get().map_or("", String::as_str)) } else { String::new() };
+        let missing = if flags & 2 != 0 { missing_grid_message(names.as_deref().unwrap_or_default()) } else { String::new() };
+        // Release the lock before running the warning handler.
+        drop(names);
         for (bit, message) in [
             (1, "ballpark coordinate operation used between different ellipsoids; datum shift is unknown"),
             (2, missing.as_str()),
@@ -2885,17 +3139,62 @@ impl Transformer {
         }
     }
 
+    /// Diagnostic bit mask (bits 0..=4); bit 7 carries `missing_grid_checked` in snapshots.
+    const DIAGNOSTIC_BITS_MASK: u8 = 0x1f;
+    const MISSING_GRID_CHECKED_BIT: u8 = 1 << 7;
+
+    /// Snapshot of currently recorded diagnostic bits and advisory-check gate before a compound
+    /// operation.
+    pub fn diagnostic_snapshot(&self) -> u8 {
+        let flags = self.diagnostics.load(std::sync::atomic::Ordering::Relaxed) & Self::DIAGNOSTIC_BITS_MASK;
+        let checked = if self.missing_grid_checked.load(std::sync::atomic::Ordering::Relaxed) { Self::MISSING_GRID_CHECKED_BIT } else { 0 };
+        flags | checked
+    }
+
+    /// Restores recorded diagnostic bits and the advisory missing-grid check gate to `before`
+    /// after a failed compound operation (such as `transform_geometry` or
+    /// `reproject_wkb_many_with_transformer`), so warnings, stored missing-grid names, and strict
+    /// `only_best` failure state triggered only by the failed call are not emitted alongside the
+    /// error or left behind to poison later calls on a reused transformer, while preserving
+    /// constructor-time diagnostics (bit 16) and any previously recorded unflushed warnings or
+    /// previously consumed advisory gate.
+    pub fn restore_diagnostics_on_error(&self, before: u8) {
+        let before_flags = before & Self::DIAGNOSTIC_BITS_MASK;
+        let before_checked = (before & Self::MISSING_GRID_CHECKED_BIT) != 0;
+        // Hold the names lock across the bit rollback so it pairs with `record_missing_grid`,
+        // which stores the names and sets bit 2 under the same lock, and with `flush_warnings` /
+        // `check_policy`, which read both under it: bit 2 is never seen set without names.
+        let mut names = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let emitted = self.emitted_diagnostics.load(std::sync::atomic::Ordering::Relaxed) & Self::DIAGNOSTIC_BITS_MASK;
+        let keep = before_flags | emitted;
+        let prev = self.diagnostics.fetch_and(keep, std::sync::atomic::Ordering::Relaxed);
+        if (keep & 2) == 0 {
+            if (prev & 2) != 0 {
+                *names = None;
+            }
+            if !before_checked {
+                self.missing_grid_checked.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Suppresses all pending warnings on a one-shot transformer that is about to be dropped
+    /// after returning an error, so `Drop` does not emit warnings alongside the error.
+    pub fn suppress_warnings_on_drop(&self) {
+        self.emitted_diagnostics.store(u8::MAX, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Return any strict coordinate-operation failure observed by this transformer, including
     /// those encountered by raster workers which represent failed points as invalid pixels.
     pub fn check_policy(&self) -> Result<()> {
-        self.flush_warnings();
+        // Read bit 2 and the names under one lock (see `flush_warnings`).
+        let names = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let flags = self.diagnostics.load(std::sync::atomic::Ordering::Relaxed);
         if self.policy.only_best && flags & 2 != 0 {
-            return Err(Error::MissingGrid(format!(
-                "ONLY_BEST=YES: {}",
-                missing_grid_message(self.missing_grids.get().map_or("", String::as_str))
-            )));
+            return Err(Error::MissingGrid(format!("ONLY_BEST=YES: {}", missing_grid_message(names.as_deref().unwrap_or_default()))));
         }
+        drop(names);
+        self.flush_warnings();
         Ok(())
     }
 
@@ -2909,14 +3208,26 @@ impl Transformer {
             .map(|(n, _)| grid::diagnostic_grid_name(&grid::grid_use(&n, false).name))
             .collect();
         let names = names.join(", ");
-        self.missing_grids.get_or_init(|| names.clone());
+        let mut stored = self.missing_grids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stored.is_none() {
+            *stored = Some(names.clone());
+        }
+        // Set bit 2 while still holding the lock (see `restore_diagnostics_on_error`).
         self.diagnostics.fetch_or(2, std::sync::atomic::Ordering::Relaxed);
+        drop(stored);
         names
     }
 
-    fn record_operation(&self, op: Option<&datum::Op>, outside: bool) {
+    fn operation_flags(&self, op: Option<&datum::Op>, outside: bool) -> u8 {
         let ballpark = op.is_none_or(|op| op.ballpark) && (self.src.ell.a != self.dst.ell.a || self.src.ell.es != self.dst.ell.es);
-        let flags = u8::from(ballpark) | if outside { 4 } else { 0 };
+        u8::from(ballpark) | if outside { 4 } else { 0 }
+    }
+
+    fn record_operation(&self, op: Option<&datum::Op>, outside: bool) {
+        self.record_flags(self.operation_flags(op, outside));
+    }
+
+    fn record_flags(&self, flags: u8) {
         if flags != 0 && self.diagnostics.load(std::sync::atomic::Ordering::Relaxed) & flags != flags {
             self.diagnostics.fetch_or(flags, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2926,36 +3237,34 @@ impl Transformer {
         if self.route.same_datum() {
             return;
         }
-        // Advisory availability diagnostics use the first point; strict selection checks
-        // every point. Ordinary transforms select their actual operation only once.
-        self.missing_grid_checked.get_or_init(|| {
+        // Advisory availability diagnostics use the first successful point; strict selection
+        // checks every point. Ordinary transforms select their actual operation only once.
+        if !self.missing_grid_checked.swap(true, std::sync::atomic::Ordering::Relaxed) {
             let (ideal, _) = self.best_route().selected(&self.src, x, y, p);
             if let Some(op) = ideal.filter(|op| !op.available()) {
                 self.record_missing_grid(op);
             }
-        });
+        }
     }
 
-    fn check_point_policy(&self, x: f64, y: f64, p: datum::Point) -> Result<Option<&datum::Op>> {
+    fn check_point_policy(&self, x: f64, y: f64, p: datum::Point) -> Result<(Option<&datum::Op>, bool)> {
         if self.route.same_datum() {
-            return Ok(None);
+            return Ok((None, false));
         }
-        let selected = if self.policy.only_best {
+        let (selected, outside) = if self.policy.only_best {
             let (ideal, outside) = self.best_route().selected(&self.src, x, y, p);
-            self.record_operation(ideal, outside);
             if let Some(op) = ideal.filter(|op| !op.available()) {
                 let names = self.record_missing_grid(op);
                 return Err(Error::MissingGrid(format!("ONLY_BEST=YES: {}", missing_grid_message(&names))));
             }
-            ideal
+            (ideal, outside)
         } else {
-            self.note_missing_grid(x, y, p);
-            if self.policy.allow_ballpark == Some(false) { self.route.selected(&self.src, x, y, p).0 } else { None }
+            if self.policy.allow_ballpark == Some(false) { self.route.selected(&self.src, x, y, p) } else { (None, false) }
         };
         if self.policy.allow_ballpark == Some(false) && selected.is_none_or(|op| op.has_ballpark()) {
             return Err(Error::NoOperation("ALLOW_BALLPARK=NO: no non-ballpark coordinate operation for this point".into()));
         }
-        Ok(selected)
+        Ok((selected, outside))
     }
 
     /// Refuses keeping the heights of a vertical CRS as they are (PROJ's ballpark vertical
@@ -2996,9 +3305,36 @@ impl Transformer {
         }
     }
 
+    /// Runs `transform` on a point, but for a geographic source longitude beyond 10 radians
+    /// (572.96°), which PROJ's `fwd_prepare()` refuses going into a projection, a conversion to
+    /// geocentric coordinates or a datum shift's, though not through a null transformation or a
+    /// ballpark, which keep it (#1012 item 23).
+    fn within_ten_radians(&self, x: f64, y: f64, transform: impl FnOnce() -> Result<(f64, f64, f64)>) -> Result<(f64, f64, f64)> {
+        let beyond = self.cartesian_src.is_none() && self.src.source_degrees(x, y).is_some_and(|(lon, _)| lon.to_radians().abs() > 10.0);
+        if !beyond {
+            return transform();
+        }
+        let fail = || Error::Crs(format!("cannot transform ({x}, {y})"));
+        if self.cartesian_dst.is_some() || !self.dst.is_geographic() {
+            return Err(fail());
+        }
+        let (result, used) = route::recording_forwarded(transform);
+        if used.iter().any(|u| u.shifts) { Err(fail()) } else { result }
+    }
+
     /// The 2D transformation of a point, with its height kept (or, for transformations PROJ runs
     /// without keeping heights, transformed).
     fn transform_2d(&self, x: f64, y: f64, z: f64, t: Option<f64>) -> Result<(f64, f64, f64)> {
+        self.within_ten_radians(x, y, || self.transform_2d_unchecked(x, y, z, t))
+    }
+
+    fn transform_2d_unchecked(&self, x: f64, y: f64, z: f64, t: Option<f64>) -> Result<(f64, f64, f64)> {
+        self.transform_2d_inner(x, y, z, t, true)
+    }
+
+    /// Core 2D transformation shared between `transform_2d` (which records diagnostics) and
+    /// synthetic bounds probes (which silence diagnostics and operation tracking).
+    fn transform_2d_inner(&self, x: f64, y: f64, z: f64, t: Option<f64>, record_diagnostics: bool) -> Result<(f64, f64, f64)> {
         let fail = || Error::Crs(format!("cannot transform ({x}, {y})"));
         if self.web_mercator_to_wgs84 {
             let (lon, lat) = mercator_sphere_inverse(x, y).ok_or_else(fail)?;
@@ -3007,17 +3343,11 @@ impl Transformer {
             return Ok((tx, ty, z));
         }
         let (lon, lat) = self.src.unproject(x, y).ok_or_else(fail)?;
-        let p = datum::Point { lon, lat, h: z, t };
-        let selected = if self.policy.only_best {
-            self.check_point_policy(x, y, p)?
-        } else {
-            self.note_missing_grid(x, y, p);
-            None
-        };
-        let refused_ballpark = std::cell::Cell::new(false);
-
+        let input = datum::Point { lon, lat, h: z, t };
+        let (selected, selected_outside) =
+            if record_diagnostics && self.policy.only_best { self.check_point_policy(x, y, input)? } else { (None, false) };
         let p = match &self.motion {
-            Some(steps) => datum::run(steps, p, false, true).ok_or_else(|| {
+            Some(steps) => datum::run(steps, input, false, true).ok_or_else(|| {
                 let names = steps.iter().flat_map(|s| s.grid_names()).map(|(g, _)| g).collect::<Vec<_>>().join(", ");
                 // A velocity grid that is not there, or whose download failed (with the network
                 // on, a grid counts as available until it is fetched), is a missing grid, not a
@@ -3029,25 +3359,59 @@ impl Transformer {
                 }
                 Error::Crs(format!("cannot move ({x}, {y}) between coordinate epochs: outside the velocity grid ({names})"))
             })?,
-            None => p,
+            None => input,
         };
-        let q = if self.policy.only_best {
-            self.best_route().apply_selected(&self.src, x, y, p, false, selected)
+        let mut reported_flags = 0u8;
+        let q = if !record_diagnostics {
+            self.bounds_probe_forward(x, y, p).ok_or_else(fail)?
         } else {
-            self.route.apply_reporting(&self.src, x, y, p, false, &|op, outside| {
-                if self.policy.allow_ballpark == Some(false) && op.is_none_or(|op| op.has_ballpark()) {
-                    refused_ballpark.set(true);
-                } else {
-                    self.record_operation(op, outside);
+            let refused_ballpark = std::cell::Cell::new(false);
+            let reported = std::cell::Cell::new(0u8);
+            let q = if self.policy.only_best {
+                self.best_route().apply_selected(&self.src, x, y, p, false, selected)
+            } else {
+                self.route.apply_reporting(&self.src, x, y, p, false, &|op, outside| {
+                    if self.policy.allow_ballpark == Some(false) && op.is_none_or(|op| op.has_ballpark()) {
+                        refused_ballpark.set(true);
+                    } else {
+                        reported.set(reported.get() | self.operation_flags(op, outside));
+                    }
+                })
+            }
+            .ok_or_else(fail)?;
+            if refused_ballpark.get() {
+                return Err(Error::NoOperation("ALLOW_BALLPARK=NO: no non-ballpark coordinate operation for this point".into()));
+            }
+            reported_flags = reported.get();
+            q
+        };
+        let (tx, ty) = self.project_after_operation((x, y), (lon, lat), q).ok_or_else(fail)?;
+        // Record advisory diagnostics only after the point succeeded, so a refused or failed
+        // transformation does not also emit a warning.
+        if record_diagnostics {
+            if self.policy.only_best {
+                if !self.route.same_datum() {
+                    self.record_operation(selected, selected_outside);
                 }
-            })
+            } else {
+                self.note_missing_grid(x, y, input);
+                self.record_flags(reported_flags);
+            }
         }
-        .ok_or_else(fail)?;
-        if refused_ballpark.get() {
-            return Err(Error::NoOperation("ALLOW_BALLPARK=NO: no non-ballpark coordinate operation for this point".into()));
-        }
-        let (tx, ty) = self.dst.project(q.lon, q.lat).ok_or_else(fail)?;
         Ok((tx, ty, q.h))
+    }
+
+    /// Keep the original geographic coordinates when the operation left their horizontal values
+    /// intact and projecting back only adds rounding error. The caller still uses the new height.
+    fn project_after_operation(&self, input: (f64, f64), lon_lat: (f64, f64), output: datum::Point) -> Option<(f64, f64)> {
+        let projected = self.dst.project(output.lon, output.lat)?;
+        if self.matching_geographic_coordinates
+            && lon_lat == (output.lon, output.lat)
+            && self.src.retains_longitude_revolution(input, projected)
+        {
+            return Some(input);
+        }
+        Some(projected)
     }
 
     /// Transforms a point with a height. Between CRSs that both have heights (geographic 3D and
@@ -3102,9 +3466,69 @@ impl Transformer {
     /// The point is transformed to find out, so this costs a transformation; the result is not
     /// kept, and the transformer is not changed (it can be shared between threads).
     pub fn operation_at(&self, x: f64, y: f64, z: f64) -> Result<Option<CoordinateOperation>> {
-        let (result, used) = route::recording(|| self.transform_at(x, y, z, self.time));
+        let (result, mut used) = route::recording(|| self.transform_at(x, y, z, self.time));
         result?;
+        self.name_ballparks(&mut used);
         Ok(CoordinateOperation::from_used(used))
+    }
+
+    /// Names PROJ's ballparks in a point's transformation as PROJ 9.9.0 names them (#1012 item
+    /// 54), from the CRSs' names:
+    /// - a geographic ballpark that is the only datum operation, from the geographic CRSs: `Ballpark
+    ///   geographic offset from Beijing 1954 to WGS 84`. Between CRSs of different prime meridians,
+    ///   PROJ alters the source to the target's prime meridian, or the target to the source's when
+    ///   the source's is Greenwich;
+    /// - a vertical ballpark, from the vertical CRSs: `Transformation from EGM96 height to NAVD88
+    ///   height (ballpark vertical transformation)`; from a vertical CRS to a CRS with ellipsoidal
+    ///   heights (geographic 3D, geocentric), to its geographic CRS: `Transformation from EGM96 height to WGS 84
+    ///   (ballpark vertical transformation, without ellipsoid height to vertical height
+    ///   correction)`, after the horizontal operations, as PROJ runs it.
+    ///
+    /// A vertical CRS's name is used as it is, empty too, as PROJ uses it; without one (`+geoidgrids`)
+    /// the step keeps `Ballpark vertical transformation`, and its place after the horizontal
+    /// operations.
+    ///
+    /// Into a CRS with a vertical CRS from one without, PROJ names the operation the other way,
+    /// inverted: `Inverse of Transformation from EGM96 height to WGS 84 (...) + Inverse of
+    /// Ballpark geographic offset from Beijing 1954 to WGS 84`.
+    fn name_ballparks(&self, used: &mut Vec<route::Used>) {
+        if !used.iter().any(|u| u.name == route::GEOGRAPHIC_BALLPARK || u.name == route::VERTICAL_BALLPARK) {
+            return;
+        }
+        let geographic = |s: &SpatialRef| s.geographic_wkt().and_then(|w| SpatialRef::from_wkt(&w).name()).or_else(|| geodetic_crs_name(s));
+        let (src, dst) = (geographic(&self.src_ref), geographic(&self.dst_ref));
+        let (src_vertical, dst_vertical) = (vertical_crs_name(&self.src, &self.src_ref), vertical_crs_name(&self.dst, &self.dst_ref));
+        let inverted = self.src.vertical().is_none() && self.dst.vertical().is_some();
+        let mut datum = used.iter_mut().filter(|u| u.datum);
+        if let (Some(op), None) = (datum.next(), datum.next())
+            && op.name == route::GEOGRAPHIC_BALLPARK
+            && let (Some(s), Some(t)) = (&src, &dst)
+        {
+            op.name = if inverted {
+                inverse(&geographic_ballpark(t, s, self.dst.pm(), self.src.pm()))
+            } else {
+                geographic_ballpark(s, t, self.src.pm(), self.dst.pm()).join(" + ")
+            };
+        }
+        const WITHOUT: &str = "ballpark vertical transformation, without ellipsoid height to vertical height correction";
+        let name = match (src_vertical, dst_vertical) {
+            (Some(a), Some(b)) => Some(format!("Transformation from {a} to {b} (ballpark vertical transformation)")),
+            (Some(a), None) if self.dst.vertical().is_none() => dst.map(|g| format!("Transformation from {a} to {g} ({WITHOUT})")),
+            (None, Some(b)) if inverted => src.map(|g| format!("Inverse of Transformation from {b} to {g} ({WITHOUT})")),
+            _ => None,
+        };
+        // The vertical ballparks, named or not (without a vertical CRS name, the generic one).
+        let vertical: Vec<bool> = used.iter().map(|u| !u.datum && u.name == route::VERTICAL_BALLPARK).collect();
+        if let Some(name) = name {
+            for (u, _) in used.iter_mut().zip(&vertical).filter(|(_, v)| **v) {
+                u.name.clone_from(&name);
+            }
+        }
+        // From a vertical CRS to a CRS without one, after the horizontal operations.
+        if self.src.vertical().is_some() && self.dst.vertical().is_none() {
+            let (ballparks, rest): (Vec<_>, Vec<_>) = used.drain(..).zip(vertical).partition(|(_, v)| *v);
+            used.extend(rest.into_iter().chain(ballparks).map(|(u, _)| u));
+        }
     }
 
     /// The grids the transformation of a point needs, with where to get them, missing ones
@@ -3181,7 +3605,7 @@ impl Transformer {
                 lacks(&all[i].0)
                     || all[i].1.as_ref().is_some_and(|r| r.grid_operations_at(&self.src_horizontal, x, y, p).into_iter().any(lacks))
             };
-            if let Some((i, _)) = self.vertical_pick(all, x, y, p, missing) {
+            if let Some((i, _)) = self.vertical_pick(all, x, y, p, missing, missing) {
                 names.extend(all[i].0.grids());
                 // The horizontal transformation to the CRS it interpolates in (NZGD49 to NZGD2000
                 // for the Auckland 1946 height grid), as PROJ chains it.
@@ -3234,6 +3658,11 @@ impl Transformer {
     }
 
     fn transform_geographic_at(&self, x: f64, y: f64, z: f64, t: Option<f64>) -> Result<(f64, f64, f64)> {
+        // The heights' paths too, which do not all go through `transform_2d`.
+        self.within_ten_radians(x, y, || self.transform_geographic_unchecked(x, y, z, t))
+    }
+
+    fn transform_geographic_unchecked(&self, x: f64, y: f64, z: f64, t: Option<f64>) -> Result<(f64, f64, f64)> {
         if self.identity {
             return Ok((x, y, z));
         }
@@ -3260,7 +3689,7 @@ impl Transformer {
             return Ok((
                 tx,
                 ty,
-                match self.vertical_height(x, y, p) {
+                match self.vertical_height(x, y, p)? {
                     Some(h) => h / b.to_meter,
                     // None applies: heights are kept, as by PROJ's ballpark.
                     None => {
@@ -3273,7 +3702,8 @@ impl Transformer {
         }
         let fail = || Error::Crs(format!("cannot transform ({x}, {y}, {z})"));
         let (lon, lat) = self.src.unproject(x, y).ok_or_else(fail)?;
-        let _ = self.check_point_policy(x, y, datum::Point { lon, lat, h: z, t })?;
+        let raw_point = datum::Point { lon, lat, h: z, t };
+        let (selected, selected_outside) = self.check_point_policy(x, y, raw_point)?;
         let p0 = datum::Point { lon, lat, h: self.src.vertical().map_or(z, |v| v.to_metres(z)), t };
         // Through PROJ's ballpark vertical transformation: the horizontal transformation PROJ
         // picks among those of unknown accuracy, and the height kept.
@@ -3283,7 +3713,7 @@ impl Transformer {
                     self.check_vertical_policy(!v.models.is_empty())?;
                 }
             }
-            self.note_missing_geoid(&self.src_geoid_grids, self.src.vertical(), p0);
+            // PROJ names the ballpark vertical step before the horizontal one: record it first.
             route::note(None, false, route::OpKind::Vertical);
             // The height runs through the horizontal transformation, which keeps it unless PROJ
             // runs it between geographic 3D CRSs, in the vertical CRS's unit, where PROJ's
@@ -3294,11 +3724,21 @@ impl Transformer {
                 _ => z,
             };
             let (tx, ty, h) = self.transform_2d(x, y, h, t)?;
+            self.note_missing_geoid(&self.src_geoid_grids, self.src.vertical(), p0);
             if let Some((lon, lat)) = self.dst.unproject(tx, ty) {
                 self.note_missing_geoid(&self.dst_geoid_grids, self.dst.vertical(), datum::Point { lon, lat, h, t });
             }
             return Ok((tx, ty, if self.dst.vertical().is_some() { h } else { self.src.vertical().map_or(h, |v| v.to_metres(h)) }));
         }
+        let record_horizontal = || {
+            if self.policy.only_best {
+                if !self.route.same_datum() {
+                    self.record_operation(selected, selected_outside);
+                }
+            } else {
+                self.note_missing_grid(x, y, raw_point);
+            }
+        };
         // To ellipsoidal heights, on the source CRS or a geoid model's CRS.
         let (mut start, mut geoid) = (None, false);
         for (i, ops) in &h.src.models {
@@ -3318,9 +3758,9 @@ impl Transformer {
         if start.is_none() && self.src.vertical().is_some_and(|v| !v.ballpark) {
             return Err(fail());
         }
-        if self.src.vertical().is_some() && !geoid {
+        let missing_src_geoid = self.src.vertical().is_some() && !geoid;
+        if missing_src_geoid {
             self.check_vertical_policy(!h.src.models.is_empty())?;
-            self.note_missing_geoid(&self.src_geoid_grids, self.src.vertical(), p0);
         }
         if start.is_none() && self.src.vertical().is_some() {
             route::note(None, false, route::OpKind::Vertical);
@@ -3336,13 +3776,19 @@ impl Transformer {
             let Some((r, applied)) = run_model(ops, q, false) else { continue };
             if !applied {
                 self.check_vertical_policy(true)?;
-                self.note_missing_geoid(&self.dst_geoid_grids, self.dst.vertical(), q);
             }
             let r = match &h.dst.routes[*j] {
                 Some(route) => route.apply(&h.dst.defs[*j], r.lon.to_degrees(), r.lat.to_degrees(), r, false).ok_or_else(fail)?,
                 None => r,
             };
-            let (tx, ty) = self.dst.project(r.lon, r.lat).ok_or_else(fail)?;
+            let (tx, ty) = self.project_after_operation((x, y), (lon, lat), r).ok_or_else(fail)?;
+            record_horizontal();
+            if missing_src_geoid {
+                self.note_missing_geoid(&self.src_geoid_grids, self.src.vertical(), p0);
+            }
+            if !applied {
+                self.note_missing_geoid(&self.dst_geoid_grids, self.dst.vertical(), q);
+            }
             return Ok((tx, ty, self.dst.vertical().map_or(r.h, |v| v.height_of(r.h))));
         }
         if self.dst.vertical().is_some_and(|v| !v.ballpark) {
@@ -3350,11 +3796,17 @@ impl Transformer {
         }
         if self.dst.vertical().is_some() {
             self.check_vertical_policy(!h.dst.models.is_empty())?;
-            self.note_missing_geoid(&self.dst_geoid_grids, self.dst.vertical(), p);
             route::note(None, false, route::OpKind::Vertical);
         }
         let q = h.middle(i, 0).apply(&h.src.defs[i], sx, sy, p, true).ok_or_else(fail)?;
-        let (tx, ty) = self.dst.project(q.lon, q.lat).ok_or_else(fail)?;
+        let (tx, ty) = self.project_after_operation((x, y), (lon, lat), q).ok_or_else(fail)?;
+        record_horizontal();
+        if missing_src_geoid {
+            self.note_missing_geoid(&self.src_geoid_grids, self.src.vertical(), p0);
+        }
+        if self.dst.vertical().is_some() {
+            self.note_missing_geoid(&self.dst_geoid_grids, self.dst.vertical(), p);
+        }
         // From or into a vertical CRS without a transformation: PROJ's ballpark vertical
         // transformation, which keeps the height, not the ellipsoidal height the horizontal datum
         // shift changes.
@@ -3366,34 +3818,58 @@ impl Transformer {
     /// between the vertical CRSs PROJ picks for it: the most accurate whose area holds the point,
     /// a transformation interpolating in another datum's geographic CRS counting the accuracy of
     /// the horizontal transformation to it both ways (as PROJ chains it); the next when it fails
-    /// (outside its grid), up to three. `None` when none applies.
-    fn vertical_height(&self, x: f64, y: f64, p: datum::Point) -> Option<f64> {
-        match self.vertical_pick(&self.vertical_ops, x, y, p, |_| false)? {
-            (i, Some(h)) => {
+    /// (outside its grid), up to three. Stops with an error when the selected operation fails due
+    /// to a failed grid download, matching PROJ 9.9.0's `proj_trans` network-error behavior.
+    /// Returns `Ok(None)` when no vertical operation applies.
+    fn vertical_height(&self, x: f64, y: f64, p: datum::Point) -> Result<Option<f64>> {
+        // Check `network_failed()` only after `run_op` returns `None`, matching `datum::transform_with`:
+        // an operation whose grid is already retained still succeeds for in-coverage points even if
+        // another call recorded a fetch failure, while a failed download or remote pixel-block I/O
+        // error stops instead of falling back. Note that `fetch_failed` is tracked per grid name
+        // (as in `datum::transform_with`), so a point outside a grid's extent after a recorded fetch
+        // failure on that grid also stops until the cache is reset or the grid is registered.
+        let failed = |i: usize| {
+            self.vertical_ops[i].0.network_failed()
+                || self.vertical_ops[i]
+                    .1
+                    .as_ref()
+                    .is_some_and(|r| r.grid_operations_at(&self.src_horizontal, x, y, p).into_iter().any(|op| op.network_failed()))
+        };
+        match self.vertical_pick(&self.vertical_ops, x, y, p, |_| false, failed) {
+            Some((i, Some(h))) => {
                 route::note(Some(&self.vertical_ops[i].0), false, route::OpKind::Vertical);
-                Some(h)
+                Ok(Some(h))
             }
-            (_, None) => None,
+            Some((_, None)) => Err(Error::Crs(format!("cannot transform ({x}, {y}, {})", p.h))),
+            None => Ok(None),
         }
     }
 
     /// The transformation between the vertical CRSs [`Transformer::vertical_height`] picks for a
-    /// point among `ops`, with the height it gives; or, the first `stop` holds for (by its index:
-    /// one whose grid is missing), with none.
+    /// point among `ops`, with the height it gives; or, the first `stop_before` (before running
+    /// the op) or `stop_after` (after `run_op` fails) holds for, with none.
     fn vertical_pick(
         &self,
         ops: &[(std::sync::Arc<datum::Op>, Option<route::Route>)],
         x: f64,
         y: f64,
         p: datum::Point,
-        stop: impl Fn(usize) -> bool,
+        stop_before: impl Fn(usize) -> bool,
+        stop_after: impl Fn(usize) -> bool,
     ) -> Option<(usize, Option<f64>)> {
         let horizontal = &self.src_horizontal;
         let (dlon, dlat) = (p.lon.to_degrees(), p.lat.to_degrees());
         let mut candidates: Vec<(usize, f64)> = ops
             .iter()
             .enumerate()
-            .filter(|(_, (op, _))| op.contains(dlon, dlat))
+            // The only one also outside its area where it holds the CRSs' area of interest and
+            // needs no grid: PROJ then lists it alone, without the ballpark, and `proj_trans`
+            // checks no area for a single operation (Belfast height to Malin Head height (1),
+            // #1012 item 69).
+            .filter(|(_, (op, _))| {
+                op.contains(dlon, dlat)
+                    || (ops.len() == 1 && !op.needs_grids() && self.compound_area.is_some_and(|a| route::contains(&op.bounds, &a)))
+            })
             .map(|(i, (op, route))| {
                 let accuracy = match route {
                     None => op.accuracy,
@@ -3420,7 +3896,7 @@ impl Transformer {
             }
             let (i, _) = best?;
             let (op, route) = &ops[i];
-            if stop(i) {
+            if stop_before(i) {
                 return Some((i, None));
             }
             // The point's position in the interpolation CRS; its height stays as it is.
@@ -3431,8 +3907,8 @@ impl Transformer {
             if let Some(h) = q.and_then(|q| datum::run_op(op, q, false, true)).map(|r| r.h) {
                 return Some((i, Some(h)));
             }
-            // A grid it failed for by this run (a failed download).
-            if stop(i) {
+            // A grid it failed for by this run (a failed download or range read).
+            if stop_after(i) {
                 return Some((i, None));
             }
             excluded.push(i);
@@ -3449,20 +3925,26 @@ impl Transformer {
 
     /// Transforms bounds with `densify` interior points per edge. Projected boxes containing
     /// a pole include that pole and the full longitude range in a geographic target CRS.
-    /// Geographic antimeridian crossings retain scalar longitude minima and maxima; wrapped
-    /// bounds with `min_x > max_x` are not produced.
+    /// When a non-identity transformation into a wrapping geographic CRS has an edge crossing
+    /// the antimeridian (or covering a full longitude revolution), the longitude bounds expand
+    /// to the full `[-180°, 180°]` range in the target's angular units; wrapped bounds with
+    /// `min_x > max_x` are not produced.
     /// Counts above 65,536 interior points per edge are refused to bound computation time.
     pub fn transform_bounds_densified(&self, b: (f64, f64, f64, f64), densify: usize) -> Result<(f64, f64, f64, f64)> {
         let steps = densify.checked_add(1).ok_or_else(|| Error::Crs("densify count is too large".into()))?;
         if densify > 65_536 {
             return Err(Error::Crs("densify count must not exceed 65536 interior points per edge".into()));
         }
+        // Note: when the target CRS is geocentric, `self.dst` holds its geographic endpoint,
+        // so `self.cartesian_dst.is_none()` is required to restrict this to geographic targets.
+        let half_turn = (!self.identity && self.cartesian_dst.is_none()).then(|| self.dst.wrapped_longitude_half_turn()).flatten();
+        let mut edge_tracker = half_turn.filter(|_| steps >= 4).map(AntimeridianTracker::new);
         let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for i in 0..=steps {
             let t = i as f64 / steps as f64;
             let x = b.0 + (b.2 - b.0) * t;
             let y = b.1 + (b.3 - b.1) * t;
-            for (px, py) in [(x, b.1), (x, b.3), (b.0, y), (b.2, y)] {
+            for (edge, (px, py)) in [(x, b.1), (x, b.3), (b.0, y), (b.2, y)].into_iter().enumerate() {
                 if let Ok((tx, ty)) = self.transform(px, py)
                     && tx.is_finite()
                     && ty.is_finite()
@@ -3471,13 +3953,48 @@ impl Transformer {
                     y0 = y0.min(ty);
                     x1 = x1.max(tx);
                     y1 = y1.max(ty);
+                    if let Some(tracker) = &mut edge_tracker {
+                        tracker.push(edge, Some(self.dst.longitude_coordinate(tx, ty)));
+                    }
+                } else if let Some(tracker) = &mut edge_tracker {
+                    tracker.push(edge, None);
                 }
             }
         }
         if !x0.is_finite() {
             return Err(Error::Crs("no point of the bounds could be transformed".into()));
         }
-        if self.src.is_projected() && self.dst.is_geographic() {
+        if let Some(half) = half_turn {
+            let tracker = edge_tracker.unwrap_or_else(|| {
+                // With fewer than four steps per edge (densify <= 2), a wide non-crossing edge
+                // can jump more than 180° in one hop while a 360° edge's corners can coincide.
+                // Probe the edges without altering the sampled latitudes or recording diagnostics.
+                const PROBE_STEPS: usize = 23;
+                let mut tracker = AntimeridianTracker::new(half);
+                for i in 0..=PROBE_STEPS {
+                    let t = i as f64 / PROBE_STEPS as f64;
+                    let x = b.0 + (b.2 - b.0) * t;
+                    let y = b.1 + (b.3 - b.1) * t;
+                    for (edge, (px, py)) in [(x, b.1), (x, b.3), (b.0, y), (b.2, y)].into_iter().enumerate() {
+                        let lon = self
+                            .bounds_probe_point(px, py)
+                            .filter(|(tx, ty)| tx.is_finite() && ty.is_finite())
+                            .map(|(tx, ty)| self.dst.longitude_coordinate(tx, ty));
+                        tracker.push(edge, lon);
+                    }
+                    if tracker.crossed {
+                        break;
+                    }
+                }
+                tracker
+            });
+            if tracker.spans_full_longitude(self.cartesian_src.is_none().then_some(&self.src), b) {
+                let mut bounds = (x0, y0, x1, y1);
+                self.dst.expand_longitude_bounds(&mut bounds, half);
+                (x0, y0, x1, y1) = bounds;
+            }
+        }
+        if self.src.is_projected() && self.dst.is_geographic() && self.cartesian_dst.is_none() {
             // Synthetic probes must not record diagnostics or change operation reporting for
             // actual edge coordinates. In particular, UTM's projected pole is usually outside
             // the box and outside the datum operation's area of use.
@@ -3520,6 +4037,20 @@ impl Transformer {
         Ok((x0, y0, x1, y1))
     }
 
+    /// Transform a synthetic bounds-probe point without recording diagnostics.
+    fn bounds_probe_point(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let (x, y, z) = match &self.cartesian_src {
+            Some(src) => src.unproject_geocentric(x, y, 0.0)?,
+            None => (x, y, 0.0),
+        };
+        route::recording(|| self.within_ten_radians(x, y, || self.transform_2d_inner(x, y, z, self.time, false)).ok())
+            .0
+            .map(|(tx, ty, _)| (tx, ty))
+    }
+
     /// Apply the forward policy to a synthetic bounds probe without recording diagnostics.
     fn bounds_probe_forward(&self, x: f64, y: f64, p: datum::Point) -> Option<datum::Point> {
         if self.policy.only_best && !self.route.same_datum() {
@@ -3543,9 +4074,118 @@ impl Transformer {
     }
 }
 
+/// Tracks consecutive transformed longitudes along the four edges of a bounding box to detect
+/// antimeridian crossings in a wrapping geographic target CRS.
+struct AntimeridianTracker {
+    half: f64,
+    tol: f64,
+    first: [Option<f64>; 4],
+    prev: [Option<f64>; 4],
+    started_on_cut: [bool; 4],
+    saw_cut: [bool; 4],
+    all_ok: [bool; 4],
+    crossed: bool,
+}
+
+impl AntimeridianTracker {
+    fn new(half: f64) -> Self {
+        Self {
+            half,
+            tol: half * 1e-12,
+            first: [None; 4],
+            prev: [None; 4],
+            started_on_cut: [false; 4],
+            saw_cut: [false; 4],
+            all_ok: [true; 4],
+            crossed: false,
+        }
+    }
+
+    fn push(&mut self, edge: usize, lon: Option<f64>) {
+        let Some(lon) = lon else {
+            self.prev[edge] = None;
+            self.saw_cut[edge] = false;
+            self.all_ok[edge] = false;
+            return;
+        };
+        if self.crossed {
+            return;
+        }
+        // Longitudes on the cut (±half) belong to both sides. Recording a seam contact only
+        // after an interior longitude keeps seam-only box corners (such as a polar boundary
+        // corner at -180°) from looking like a crossing, while catching an edge that crosses
+        // through ±180° from one side to the other even when the remaining interior jump is
+        // exactly 180° (e.g. [0, 90, 180, -90, 0]).
+        if self.half - lon.abs() <= self.tol {
+            if self.prev[edge].is_some() {
+                self.saw_cut[edge] = true;
+            } else if self.all_ok[edge] && self.first[edge].is_none() {
+                self.started_on_cut[edge] = true;
+            }
+            return;
+        }
+        if self.first[edge].is_none() {
+            self.first[edge] = Some(lon);
+        }
+        if let Some(prev) = self.prev[edge] {
+            let jumped_across = (lon - prev).abs() > self.half + self.tol;
+            let crossed_at_cut = self.saw_cut[edge] && prev != 0.0 && lon != 0.0 && prev.signum() != lon.signum();
+            if jumped_across || crossed_at_cut {
+                self.crossed = true;
+            }
+        }
+        self.saw_cut[edge] = false;
+        self.prev[edge] = Some(lon);
+    }
+
+    /// Whether the tracked edges cross the antimeridian or cover a full longitude revolution.
+    fn spans_full_longitude(&self, geographic_src: Option<&Def>, b: (f64, f64, f64, f64)) -> bool {
+        if self.crossed {
+            return true;
+        }
+        // An edge that starts on the cut, visits opposite hemispheres, and returns to the cut
+        // covers a full turn (e.g. EPSG:3857 [H, 3H] sampling [+180, -90, 0, +90, +180]).
+        let seam_to_seam_turn = (0..4).any(|e| {
+            self.all_ok[e]
+                && self.started_on_cut[e]
+                && self.saw_cut[e]
+                && matches!(
+                    (self.first[e], self.prev[e]),
+                    (Some(first), Some(last)) if first != 0.0 && last != 0.0 && first.signum() != last.signum()
+                )
+        });
+        if seam_to_seam_turn {
+            return true;
+        }
+        let Some(src) = geographic_src else { return false };
+        let Some(period) = src.longitude_period() else { return false };
+        let Some(span) = src.longitude_span(b) else { return false };
+        if span < period {
+            return false;
+        }
+        if src.longitude_is_first_axis() { self.all_ok[0] || self.all_ok[1] } else { self.all_ok[2] || self.all_ok[3] }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A conversion terrio refuses for its parameters (an Albers conic of parallels 29.5° and
+    /// -29.5°, which PROJ 9.9.0 refuses too) is refused; one of a method neither terrio nor
+    /// wbprojection reads (Goode Homolosine) is not, so its WKT still reaches wbprojection's registry.
+    #[cfg(feature = "wbprojection-fallback")]
+    #[test]
+    fn refused_conversion_tells_a_refused_conversion_from_an_unknown_method() {
+        let albers = SpatialRef::from_epsg(5070).unwrap().to_wkt().unwrap();
+        let refused = albers.replace("\"standard_parallel_2\",45.5", "\"standard_parallel_2\",-29.5");
+        assert_ne!(refused, albers);
+        assert!(refused_conversion(&refused));
+        assert!(!refused_conversion(&albers));
+        let goode = r#"PROJCRS["Goode",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],UNIT["degree",0.0174532925199433]],CONVERSION["Goode",METHOD["Goode Homolosine"],PARAMETER["Longitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["False easting",0,LENGTHUNIT["metre",1]],PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["(E)",east],AXIS["(N)",north],LENGTHUNIT["metre",1]]"#;
+        assert!(model::wkt2_to_proj(goode).is_ok_and(|c| c.proj.contains("+proj=goode")), "{goode}");
+        assert!(!refused_conversion(goode));
+    }
 
     /// Missing destination geoid warnings use the destination datum's coordinates.
     /// GDAL 3.13.3 uses the same horizontal datum shift for this compound CRS.
@@ -3627,6 +4267,131 @@ mod tests {
         let identity = Transformer::new(&SpatialRef::from_epsg(4326).unwrap(), &SpatialRef::from_epsg(4326).unwrap()).unwrap();
         assert_eq!(identity.transform_bounds_densified(b, 65_536).unwrap(), b);
         assert!(t.transform_bounds((f64::NAN, f64::NAN, f64::NAN, f64::NAN)).is_err());
+    }
+
+    #[test]
+    fn transform_bounds_expands_antimeridian_crossings_to_full_longitude() {
+        let wgs84 = SpatialRef::from_epsg(4326).unwrap();
+        let sphere = SpatialRef::from_proj4("+proj=longlat +R=6371229 +no_defs").unwrap();
+        let nad83 = SpatialRef::from_epsg(4269).unwrap();
+        let merc = SpatialRef::from_epsg(3857).unwrap();
+        let utm60 = SpatialRef::from_epsg(32660).unwrap();
+        let h = 20_037_508.342_789_244;
+
+        // Every box from #1613 crossing ±180° must cover [-180, 180] for every densify count.
+        let crossing_cases = [
+            ("sphere 0.1 deg grid", &sphere, (-180.05, -90.05, 179.95, 90.05)),
+            ("sphere 0.25 deg grid", &sphere, (-180.125, -90.125, 179.875, 90.125)),
+            ("sphere 0..360 grid", &sphere, (-0.125, -90.125, 359.875, 90.125)),
+            ("sphere exact 0..360", &sphere, (0.0, -90.0, 360.0, 90.0)),
+            ("sphere 180..540", &sphere, (180.0, 0.0, 540.0, 10.0)),
+            ("sphere multi-turn 0..720", &sphere, (0.0, 0.0, 720.0, 10.0)),
+            ("sphere partial west", &sphere, (-180.05, -10.0, -170.0, 10.0)),
+            ("sphere partial east", &sphere, (170.0, -10.0, 180.05, 10.0)),
+            ("EPSG:4269 global", &nad83, (-180.05, -90.0, 179.95, 90.0)),
+            ("EPSG:3857 global shifted", &merc, (-1.001 * h, -1e6, 0.999 * h, 1e6)),
+            ("EPSG:3857 aligned 0..2H", &merc, (0.0, 0.0, 2.0 * h, 1e6)),
+            ("EPSG:3857 aligned H..3H", &merc, (h, 0.0, 3.0 * h, 1e6)),
+            ("EPSG:32660 across 180", &utm60, (600_000.0, 0.0, 900_000.0, 1_000_000.0)),
+        ];
+        for (label, src, box_in) in crossing_cases {
+            let t = Transformer::new(src, &wgs84).unwrap();
+            for densify in [0, 1, 2, 3, 4, 21, 100] {
+                let out = t.transform_bounds_densified(box_in, densify).unwrap();
+                assert_eq!((out.0, out.2), (-180.0, 180.0), "{label} densify={densify}: {out:?}");
+                assert!(out.1 <= out.3 && out.1.is_finite() && out.3.is_finite(), "{label} densify={densify}: {out:?}");
+            }
+        }
+
+        // Identical CRSs keep original coordinates verbatim, even past ±180°.
+        let id = Transformer::new(&wgs84, &wgs84).unwrap();
+        let past = (-180.05, -90.0, 179.95, 90.0);
+        for densify in [0, 1, 2, 21, 100] {
+            assert_eq!(id.transform_bounds_densified(past, densify).unwrap(), past);
+        }
+
+        // Exact [-180, 180] stays [-180, 180].
+        let sphere_t = Transformer::new(&sphere, &wgs84).unwrap();
+        for densify in [0, 1, 2, 21, 100] {
+            assert_eq!(sphere_t.transform_bounds_densified((-180.0, -90.0, 180.0, 90.0), densify).unwrap(), (-180.0, -90.0, 180.0, 90.0));
+        }
+
+        // Wide boxes that do NOT cross ±180° must retain their true longitude bounds even at densify=0.
+        let non_crossing = [
+            ("sphere -120..120", &sphere, (-120.0, -10.0, 120.0, 10.0), (-120.0, 120.0)),
+            ("sphere -179..179", &sphere, (-179.0, -10.0, 179.0, 10.0), (-179.0, 179.0)),
+            ("sphere wholly past 180", &sphere, (190.0, 0.0, 210.0, 10.0), (-170.0, -150.0)),
+            ("EPSG:3857 -162..162", &merc, (-0.9 * h, -1e6, 0.9 * h, 1e6), (-162.0, 162.0)),
+        ];
+        for (label, src, box_in, (exp_min, exp_max)) in non_crossing {
+            let t = Transformer::new(src, &wgs84).unwrap();
+            for densify in [0, 1, 2, 21] {
+                let out = t.transform_bounds_densified(box_in, densify).unwrap();
+                assert!(
+                    (out.0 - exp_min).abs() < 1e-9 && (out.2 - exp_max).abs() < 1e-9,
+                    "{label} densify={densify}: got ({}, {}), expected ({exp_min}, {exp_max})",
+                    out.0,
+                    out.2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transform_bounds_antimeridian_edges_units_axes_and_probes() {
+        let wgs84 = SpatialRef::from_epsg(4326).unwrap();
+
+        // Vertical edge crossing ±180° in Polar Stereographic (EPSG:3413, lon_0 = -45).
+        let polar = Transformer::new(&SpatialRef::from_epsg(3413).unwrap(), &wgs84).unwrap();
+        for densify in [0, 21] {
+            let out = polar.transform_bounds_densified((-2e6, 0.5e6, -1e6, 2.5e6), densify).unwrap();
+            assert_eq!((out.0, out.2), (-180.0, 180.0), "vertical edge densify={densify}: {out:?}");
+        }
+        // Boundary pole corner lying directly on ±180° must not falsely expand to +180°.
+        let boundary = polar.transform_bounds((-1e6, 0.0, 2e6, 1e6)).unwrap();
+        assert_eq!(boundary.0, -180.0);
+        assert!(boundary.2 < 176.0, "{boundary:?}");
+
+        // Alternate angular units and prime meridian: EPSG:4807 (NTF Paris, grads, half-turn = 200).
+        let paris = SpatialRef::from_epsg(4807).unwrap();
+        let to_paris = Transformer::new(&wgs84, &paris).unwrap();
+        for densify in [0, 21] {
+            let crossing = to_paris.transform_bounds_densified((-179.0, 40.0, -176.0, 45.0), densify).unwrap();
+            assert_eq!((crossing.0, crossing.2), (-200.0, 200.0), "paris crossing densify={densify}: {crossing:?}");
+            let local = to_paris.transform_bounds_densified((0.0, 40.0, 10.0, 45.0), densify).unwrap();
+            assert!(local.0 > -10.0 && local.2 < 20.0, "paris local densify={densify}: {local:?}");
+        }
+
+        // Swapped axis order (+axis=neu): longitude is the second coordinate.
+        let neu = SpatialRef::from_proj4("+proj=longlat +datum=WGS84 +axis=neu +no_defs").unwrap();
+        let sphere = SpatialRef::from_proj4("+proj=longlat +R=6371229 +no_defs").unwrap();
+        let to_neu = Transformer::new(&sphere, &neu).unwrap();
+        for densify in [0, 21] {
+            let out = to_neu.transform_bounds_densified((-180.05, -10.0, 179.95, 10.0), densify).unwrap();
+            assert_eq!((out.1, out.3), (-180.0, 180.0), "neu densify={densify}: {out:?}");
+            assert!((out.0 - -10.0).abs() < 1e-9 && (out.2 - 10.0).abs() < 1e-9, "neu densify={densify}: {out:?}");
+        }
+
+        // Target with +over does not wrap longitudes, so bounds stay unwrapped.
+        let src_over = SpatialRef::from_proj4("+proj=longlat +R=6371229 +over +no_defs").unwrap();
+        let dst_over = SpatialRef::from_proj4("+proj=longlat +datum=WGS84 +over +no_defs").unwrap();
+        let over_t = Transformer::new(&src_over, &dst_over).unwrap();
+        for densify in [0, 21] {
+            let out = over_t.transform_bounds_densified((-180.05, -10.0, 179.95, 10.0), densify).unwrap();
+            assert!((out.0 - -180.05).abs() < 1e-9 && (out.2 - 179.95).abs() < 1e-9, "over densify={densify}: {out:?}");
+        }
+
+        // Low-densify synthetic probes must not record diagnostics on a regional box.
+        let regional = Transformer::new(&SpatialRef::from_epsg(25830).unwrap(), &wgs84).unwrap();
+        let rb = regional.transform_bounds_densified((500_000.0, 4_000_000.0, 600_000.0, 4_100_000.0), 0).unwrap();
+        assert!(rb.0 > -4.0 && rb.2 < -1.0, "{rb:?}");
+        assert_eq!(regional.diagnostics.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Geocentric targets (cartesian_dst = Some) must not be treated as wrapping geographic CRSs.
+        let ecef = SpatialRef::from_epsg(4978).unwrap();
+        let to_ecef = Transformer::new(&SpatialRef::from_epsg(3413).unwrap(), &ecef).unwrap();
+        let ecef_b = to_ecef.transform_bounds((-1e6, -1e6, 1e6, 1e6)).unwrap();
+        assert!(ecef_b.0 < -1e5 && ecef_b.2 > 1e5, "{ecef_b:?}");
     }
 
     /// GDAL 3.12.1 axis predicates: projected, geographic, 3D and non-NE controls.
@@ -4509,5 +5274,23 @@ mod gdal_proj4_tests {
         // DMS seconds are no quoted value.
         let tokens = crate::proj_write::tokens(r#"+proj=longlat +pm=2d20'14.025"E +type=crs"#, true);
         assert_eq!(tokens, ["+proj=longlat", r#"+pm=2d20'14.025"E"#, "+type=crs"]);
+    }
+
+    #[test]
+    fn vertical_axis_rejects_non_positive_or_non_finite_units() {
+        for unit in ["0", "-1", "NaN", "inf", "-inf", "\"abc\""] {
+            let wkt2 =
+                format!(r#"VERTCRS["bad",VDATUM["d"],CS[vertical,1],AXIS["gravity-related height (H)",up,LENGTHUNIT["metre",{unit}]]]"#);
+            assert_eq!(crate::vertical_axis(&wkt2), None, "WKT2 unit {unit}");
+            assert!(crate::def::vertical_from_wkt(&wkt2).is_none(), "vertical_from_wkt accepted WKT2 unit {unit}");
+            let wkt1 = format!(r#"VERT_CS["bad",VERT_DATUM["d",2005],UNIT["metre",{unit}],AXIS["Gravity-related height",UP]]"#);
+            assert_eq!(crate::vertical_axis(&wkt1), None, "WKT1 unit {unit}");
+        }
+        let valid = r#"VERTCRS["foot",VDATUM["d"],CS[vertical,1],AXIS["gravity-related height (H)",up,LENGTHUNIT["foot",0.3048]]]"#;
+        assert_eq!(crate::vertical_axis(valid), Some((0.3048, false)));
+        let unitless = r#"VERT_CS["bare",VERT_DATUM["d",2005],AXIS["Gravity-related height",UP]]"#;
+        assert_eq!(crate::vertical_axis(unitless), Some((1.0, false)));
+        let factorless_unit = r#"VERT_CS["bare",VERT_DATUM["d",2005],UNIT["metre"],AXIS["Gravity-related height",UP]]"#;
+        assert_eq!(crate::vertical_axis(factorless_unit), Some((1.0, false)));
     }
 }

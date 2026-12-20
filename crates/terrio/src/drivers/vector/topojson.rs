@@ -1,93 +1,179 @@
 // Written to match the behavior of:
-//   GDAL v3.13.3:
+//   GDAL v3.13.3 (the source read):
 //     ogr/ogrsf_frmts/geojson/ogrtopojsonreader.cpp
+//     ogr/ogrsf_frmts/geojson/ogrgeojsonreader.cpp (field typing, through the GeoJSON reader's)
+//   Field types and values are validated against GDAL 3.13.2 (tests/data/geojson_lists).
 // No code is translated from these sources.
 
 //! TopoJSON, read as GDAL reads it and written without shared arcs.
 //!
 //! Each GeometryCollection object is a layer of its geometries; the other objects form a layer
 //! named `TopoJSON`, as in GDAL, with the object's key as its `id`. Fields are `id` (a string)
-//! and the properties, typed from their JSON values (objects and arrays become JSON text). The
-//! CRS is the one a GeoJSON 2008 `crs` member of the topology names, as GDAL reads it; without
-//! one, EPSG:4326 when every coordinate is a longitude/latitude, and unknown otherwise.
+//! and the properties, typed from their values as GDAL's GeoJSON reader types them, as GDAL's
+//! TopoJSON reader does: arrays of integers, reals or strings are list fields (JSON text whose
+//! OGR list type [`crate::VectorDataset::ogr_type`] reports), other arrays and objects JSON text.
+//! The CRS is the one a GeoJSON 2008 `crs` member of the topology names, as GDAL reads it;
+//! without one, EPSG:4326 when every coordinate is a longitude/latitude, and unknown otherwise.
 //!
 //! Writing names the layers' CRS in a `crs` member (TopoJSON has no default CRS, and GDAL, which
 //! has no TopoJSON writer, reads the member): `urn:ogc:def:crs:OGC:1.3:CRS84` for EPSG:4326,
 //! `urn:ogc:def:crs:EPSG::<code>` for the others.
 
+use super::geojson::{SchemaScan, property_value};
+use super::geojson_lists::State;
 use crate::crs::SpatialRef;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 use crate::{Error, Result};
 use serde_json::{Map, Value, json};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 /// Reads a TopoJSON file.
 pub fn read(path: &str) -> Result<Vec<Layer>> {
     parse(&std::fs::read(path)?)
 }
 
+/// Maximum bytes of emitted coordinates per TopoJSON parse (a fixed cap, independent of host memory).
+const MAX_COORD_BYTES: usize = 256 * 1024 * 1024;
+
+#[cfg(test)]
+#[test]
+fn atlas_fixtures_remain_below_the_expansion_limit() {
+    let Ok(dir) = std::env::var("TERRIO_TEST_DATA") else { return };
+    for (name, features) in [("world-110m.topojson", 178), ("us-states-10m.topojson", 57)] {
+        let path = std::path::Path::new(&dir).join(name);
+        let layers = read(path.to_str().unwrap()).unwrap();
+        assert_eq!(layers.iter().map(Layer::len).sum::<usize>(), features, "{name}");
+        let coords: usize = layers
+            .iter()
+            .flat_map(|layer| &layer.features)
+            .filter_map(|feature| feature.geometry.as_ref())
+            .map(crate::vector::coord_count)
+            .sum();
+        eprintln!("{name}: {coords} expanded coordinates");
+        assert!(coords > 0 && coords <= MAX_COORD_BYTES / std::mem::size_of::<Coord>());
+    }
+}
+
 struct Topology {
     arcs: Vec<Vec<Coord>>,
     transform: Option<([f64; 2], [f64; 2])>,
+    coords: usize,
+    max_coords: usize,
 }
 
 impl Topology {
-    fn position(&self, v: &Value) -> Option<Coord> {
-        let a = v.as_array()?;
-        let (x, y) = (a.first()?.as_f64()?, a.get(1)?.as_f64()?);
+    fn charge_coords(&mut self, n: usize) -> Result<()> {
+        let next = self.coords.saturating_add(n);
+        if next > self.max_coords {
+            return Err(Error::ResourceLimit(format!("TopoJSON: expanded coordinates exceed the {} coordinate limit", self.max_coords)));
+        }
+        self.coords = next;
+        Ok(())
+    }
+
+    fn position(&mut self, v: &Value) -> Result<Option<Coord>> {
+        let Some(a) = v.as_array() else { return Ok(None) };
+        let (Some(x), Some(y)) = (a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64)) else {
+            return Ok(None);
+        };
+        self.charge_coords(1)?;
         let (x, y) = match self.transform {
             Some((s, t)) => (x * s[0] + t[0], y * s[1] + t[1]),
             None => (x, y),
         };
-        Some(Coord { x, y, z: a.get(2).and_then(Value::as_f64), m: None })
+        Ok(Some(Coord { x, y, z: a.get(2).and_then(Value::as_f64), m: None }))
     }
 
     /// The coordinates of a line made of arcs (a negative index `~i` is arc `i` reversed).
-    fn line(&self, arcs: &Value) -> Vec<Coord> {
+    fn line(&mut self, arcs: &Value) -> Result<Vec<Coord>> {
         let mut out: Vec<Coord> = Vec::new();
         for i in arcs.as_array().into_iter().flatten().filter_map(Value::as_i64) {
             let (idx, reversed) = if i < 0 { ((!i) as usize, true) } else { (i as usize, false) };
-            let Some(arc) = self.arcs.get(idx) else { continue };
-            let mut pts = arc.clone();
-            if reversed {
-                pts.reverse();
-            }
+            let Some(arc_len) = self.arcs.get(idx).map(Vec::len) else { continue };
             // Consecutive arcs share their end and start points.
             let skip = usize::from(!out.is_empty());
-            out.extend(pts.into_iter().skip(skip));
+            let added = arc_len.saturating_sub(skip);
+            self.charge_coords(added)?;
+            let arc = &self.arcs[idx];
+            if reversed {
+                out.extend(arc.iter().rev().skip(skip).cloned());
+            } else {
+                out.extend(arc.iter().skip(skip).cloned());
+            }
         }
-        out
+        Ok(out)
     }
 
-    fn ring(&self, arcs: &Value) -> Ring {
-        let mut cs = self.line(arcs);
-        if cs.len() > 1 && cs.first().map(|c| (c.x, c.y)) == cs.last().map(|c| (c.x, c.y)) {
-            cs.pop();
-        }
-        Ring::new(cs)
+    fn ring(&mut self, arcs: &Value) -> Result<Ring> {
+        Ok(crate::vector::open_ring(self.line(arcs)?))
     }
 
     /// A polygon's rings, without degenerate rings of fewer than three points (dropped by GDAL).
-    fn polygon(&self, rings: &Value) -> Option<(Ring, Vec<Ring>)> {
-        let mut rs = rings.as_array()?.iter().map(|r| self.ring(r)).filter(|r| r.len() >= 3);
-        let exterior = rs.next()?;
-        Some((exterior, rs.collect()))
+    fn polygon(&mut self, rings: &Value) -> Result<Option<(Ring, Vec<Ring>)>> {
+        let Some(items) = rings.as_array() else { return Ok(None) };
+        let mut exterior = None;
+        let mut interiors = Vec::new();
+        for r in items {
+            let ring = self.ring(r)?;
+            if ring.len() < 3 {
+                continue;
+            }
+            if exterior.is_none() {
+                exterior = Some(ring);
+            } else {
+                interiors.push(ring);
+            }
+        }
+        Ok(exterior.map(|ext| (ext, interiors)))
     }
 
-    fn geometry(&self, g: &Value) -> Option<Geometry> {
-        let list = |k: &str| g[k].as_array().cloned().unwrap_or_default();
-        Some(match g["type"].as_str()? {
-            "Point" => Geometry::Point(self.position(&g["coordinates"])?),
-            "MultiPoint" => Geometry::MultiPoint(list("coordinates").iter().filter_map(|p| self.position(p)).collect()),
-            "LineString" => Geometry::LineString(self.line(&g["arcs"])),
-            "MultiLineString" => Geometry::MultiLineString(list("arcs").iter().map(|a| self.line(a)).collect()),
+    fn geometry(&mut self, g: &Value) -> Result<Option<Geometry>> {
+        let Some(kind) = g["type"].as_str() else { return Ok(None) };
+        Ok(Some(match kind {
+            "Point" => {
+                let Some(p) = self.position(&g["coordinates"])? else { return Ok(None) };
+                Geometry::Point(p)
+            }
+            "MultiPoint" => {
+                let mut pts = Vec::new();
+                for p in g["coordinates"].as_array().into_iter().flatten() {
+                    if let Some(c) = self.position(p)? {
+                        pts.push(c);
+                    }
+                }
+                Geometry::MultiPoint(pts)
+            }
+            "LineString" => Geometry::LineString(self.line(&g["arcs"])?),
+            "MultiLineString" => {
+                let mut lines = Vec::new();
+                for a in g["arcs"].as_array().into_iter().flatten() {
+                    lines.push(self.line(a)?);
+                }
+                Geometry::MultiLineString(lines)
+            }
             "Polygon" => {
-                let (exterior, interiors) = self.polygon(&g["arcs"])?;
+                let Some((exterior, interiors)) = self.polygon(&g["arcs"])? else { return Ok(None) };
                 Geometry::Polygon { exterior, interiors }
             }
-            "MultiPolygon" => Geometry::MultiPolygon(list("arcs").iter().filter_map(|p| self.polygon(p)).collect()),
-            "GeometryCollection" => Geometry::GeometryCollection(list("geometries").iter().filter_map(|p| self.geometry(p)).collect()),
-            _ => return None,
-        })
+            "MultiPolygon" => {
+                let mut polys = Vec::new();
+                for p in g["arcs"].as_array().into_iter().flatten() {
+                    if let Some(poly) = self.polygon(p)? {
+                        polys.push(poly);
+                    }
+                }
+                Geometry::MultiPolygon(polys)
+            }
+            "GeometryCollection" => {
+                let mut geoms = Vec::new();
+                for p in g["geometries"].as_array().into_iter().flatten() {
+                    if let Some(geom) = self.geometry(p)? {
+                        geoms.push(geom);
+                    }
+                }
+                Geometry::GeometryCollection(geoms)
+            }
+            _ => return Ok(None),
+        }))
     }
 }
 
@@ -105,7 +191,8 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Layer>> {
         Some((pair("scale")?, pair("translate")?))
     });
     let crs = super::geojson::read_crs_member(doc.get("crs"), "TopoJSON")?;
-    let mut topo = Topology { arcs: Vec::new(), transform };
+    let max_coords = (MAX_COORD_BYTES / std::mem::size_of::<Coord>()).max(1);
+    let mut topo = Topology { arcs: Vec::new(), transform, coords: 0, max_coords };
     // Quantized arcs are delta-encoded.
     for arc in doc["arcs"].as_array().into_iter().flatten() {
         let mut pts = Vec::new();
@@ -143,20 +230,27 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Layer>> {
     for (name, members) in groups {
         let mut layer = Layer::new(&name);
         layer.add_field(FieldDef::new("id", FieldType::Text));
-        let mut keys: Vec<(String, Option<FieldType>)> = Vec::new();
+        // GDAL's TopoJSON reader types properties with its GeoJSON reader's code.
+        let mut scan = SchemaScan::topojson();
         for (_, g) in &members {
-            for (k, v) in g["properties"].as_object().into_iter().flatten() {
-                let t = json_type(v);
-                match keys.iter_mut().find(|(n, _)| n == k) {
-                    Some((_, prev)) => *prev = widen(*prev, t),
-                    None => keys.push((k.clone(), t)),
+            if let Some(props) = g["properties"].as_object() {
+                scan.add_properties(props);
+            }
+        }
+        // The list type of each field that holds lists, by field index.
+        let mut lists: Vec<Option<State>> = vec![None];
+        let mut list_types = Vec::new();
+        for (k, t, list) in scan.property_fields() {
+            if layer.schema.field_index(k).is_none() {
+                layer.add_field(FieldDef::new(k, t));
+                lists.push(list);
+                if let Some(ogr) = list.and_then(State::list_type) {
+                    list_types.push((k.to_string(), ogr));
                 }
             }
         }
-        for (k, t) in &keys {
-            if layer.schema.field_index(k).is_none() {
-                layer.add_field(FieldDef::new(k, t.unwrap_or(FieldType::Text)));
-            }
+        if !list_types.is_empty() {
+            super::geojson::declare_list_types(&layer.name, list_types);
         }
         let mut lonlat = true;
         for (fid, (key, g)) in members.iter().enumerate() {
@@ -173,10 +267,10 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Layer>> {
             };
             for (k, v) in props {
                 if let Some(i) = layer.schema.field_index(k).filter(|&i| i > 0) {
-                    attrs[i] = value(v, layer.schema.fields()[i].field_type);
+                    attrs[i] = property_value(v, layer.schema.fields()[i].field_type, lists[i]);
                 }
             }
-            let geometry = topo.geometry(g);
+            let geometry = topo.geometry(g)?;
             if let Some(b) = geometry.as_ref().and_then(|g| g.bbox()) {
                 lonlat &= b.min_x >= -180.0 && b.max_x <= 180.0 && b.min_y >= -90.0 && b.max_y <= 90.0;
             }
@@ -211,17 +305,6 @@ pub(super) fn widen(a: Option<FieldType>, b: Option<FieldType>) -> Option<FieldT
         (Some(a), Some(b)) if a == b => Some(a),
         (Some(FieldType::Integer), Some(FieldType::Float)) | (Some(FieldType::Float), Some(FieldType::Integer)) => Some(FieldType::Float),
         _ => Some(FieldType::Text),
-    }
-}
-
-fn value(v: &Value, t: FieldType) -> FieldValue {
-    match (t, v) {
-        (_, Value::Null) => FieldValue::Null,
-        (FieldType::Integer, v) => v.as_i64().map_or(FieldValue::Null, FieldValue::Integer),
-        (FieldType::Float, v) => v.as_f64().map_or(FieldValue::Null, FieldValue::Float),
-        (FieldType::Boolean, Value::Bool(b)) => FieldValue::Boolean(*b),
-        (_, Value::String(s)) => FieldValue::Text(s.clone()),
-        (_, v) => FieldValue::Text(v.to_string()),
     }
 }
 
@@ -317,6 +400,9 @@ fn field_json(v: &FieldValue, t: FieldType) -> Value {
 }
 
 fn encode(g: &Geometry, add: &mut impl FnMut(&[Coord], bool) -> Value) -> Value {
+    if g.is_curved() {
+        return encode(&g.to_linear(), add);
+    }
     let polygon = |e: &Ring, hs: &[Ring], add: &mut dyn FnMut(&[Coord], bool) -> Value| -> Value {
         Value::Array(std::iter::once(e).chain(hs).map(|r| json!([add(&r.0, true)])).collect())
     };
@@ -334,6 +420,11 @@ fn encode(g: &Geometry, add: &mut impl FnMut(&[Coord], bool) -> Value) -> Value 
         Geometry::GeometryCollection(gs) => {
             json!({"type": "GeometryCollection", "geometries": gs.iter().map(|g| encode(g, add)).collect::<Vec<_>>()})
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 
@@ -374,6 +465,77 @@ mod tests {
     }
 
     #[test]
+    fn array_properties_are_list_fields() {
+        use crate::ops::vector_schema::{OgrFieldSubType, OgrFieldType, OgrType};
+        // The reproduction of opengeos/terrio#1462, and the same properties on top-level objects
+        // (the `TopoJSON` layer); GDAL 3.13.2 types both layers alike.
+        let props = [
+            json!({"ints": [1, 2], "reals": [1.5, 2.5], "strs": ["a", "b"], "n": 1}),
+            json!({"ints": [3], "reals": [3.5], "strs": ["c"], "n": 2}),
+        ];
+        let geometries: Vec<Value> = props.iter().map(|p| json!({"type": "Point", "coordinates": [1, 2], "properties": p})).collect();
+        let doc = json!({"type": "Topology", "arcs": [], "objects": {
+            "pts": {"type": "GeometryCollection", "geometries": geometries},
+            "a": geometries[0], "b": geometries[1]}});
+        let ds = crate::memory::open_vector_bytes(doc.to_string().into_bytes(), "lists.topojson", &Default::default()).unwrap();
+        assert_eq!(ds.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["pts", "TopoJSON"]);
+        for layer in &ds.layers {
+            let types: Vec<(&str, OgrType)> =
+                (0..layer.schema.len()).map(|i| (layer.schema.fields()[i].name.as_str(), ds.ogr_type(layer, i))).collect();
+            let t = |field_type| OgrType { field_type, subtype: OgrFieldSubType::None };
+            assert_eq!(
+                types,
+                [
+                    ("id", t(OgrFieldType::String)),
+                    ("ints", t(OgrFieldType::IntegerList)),
+                    ("reals", t(OgrFieldType::RealList)),
+                    ("strs", t(OgrFieldType::StringList)),
+                    ("n", t(OgrFieldType::Integer))
+                ],
+                "{}",
+                layer.name
+            );
+            assert_eq!(layer.features.iter().map(|f| f.fid).collect::<Vec<_>>(), [0, 1]);
+            let second = &layer.features[1].attributes;
+            assert_eq!(
+                second[1..],
+                [
+                    FieldValue::Text("[3]".into()),
+                    FieldValue::Text("[3.5]".into()),
+                    FieldValue::Text("[\"c\"]".into()),
+                    FieldValue::Integer(2)
+                ]
+            );
+        }
+        assert_eq!(ds.layers[1].features[1].attributes[0], FieldValue::Text("b".into()));
+    }
+
+    #[test]
+    fn integers_at_the_ends_of_the_64_bit_range_stay_integers() {
+        use crate::ops::vector_schema::OgrFieldType;
+        // GDAL 3.13.2's TopoJSON reader reads them as integers, where its GeoJSON reader takes
+        // `i64::MIN` for a clamped real.
+        let (min, max) = (i64::MIN, i64::MAX);
+        let props =
+            [json!({"min": min, "max": max, "mins": [min, 1], "maxs": [max]}), json!({"min": 1, "max": 1, "mins": [1], "maxs": [1]})];
+        let geometries: Vec<Value> = props.iter().map(|p| json!({"type": "Point", "coordinates": [1, 2], "properties": p})).collect();
+        let doc = json!({"type": "Topology", "arcs": [], "objects": {"pts": {"type": "GeometryCollection", "geometries": geometries}}});
+        let ds = crate::memory::open_vector_bytes(doc.to_string().into_bytes(), "ends.topojson", &Default::default()).unwrap();
+        let layer = &ds.layers[0];
+        let types: Vec<OgrFieldType> = (1..layer.schema.len()).map(|i| ds.ogr_type(layer, i).field_type).collect();
+        assert_eq!(types, [OgrFieldType::Integer64, OgrFieldType::Integer64, OgrFieldType::Integer64List, OgrFieldType::Integer64List]);
+        assert_eq!(
+            layer.features[0].attributes[1..],
+            [
+                FieldValue::Integer(min),
+                FieldValue::Integer(max),
+                FieldValue::Text(format!("[{min},1]")),
+                FieldValue::Text(format!("[{max}]"))
+            ]
+        );
+    }
+
+    #[test]
     fn names_a_projected_crs() {
         let mut l = Layer::new("utm");
         l.add_field(FieldDef::new("id", FieldType::Text));
@@ -399,5 +561,27 @@ mod tests {
         second.set_crs_epsg(None);
         assert!(to_string(&[first, second.clone()]).is_err());
         assert!(to_string(&[Layer::new("unknown"), second]).is_ok());
+    }
+
+    #[test]
+    fn multiplicative_arc_expansion_hits_coordinate_limit() {
+        // 1 arc of 4,000 coords referenced 2,000 times = ~8M coords (~384 MiB > 256 MiB limit).
+        let arc: Vec<[f64; 2]> = (0..4000).map(|i| [i as f64 * 0.001, 0.0]).collect();
+        let refs = vec![0i64; 2000];
+        let doc = json!({
+            "type": "Topology",
+            "arcs": [arc],
+            "objects": {
+                "expanded": {
+                    "type": "LineString",
+                    "arcs": refs
+                }
+            }
+        });
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let Err(err) = parse(&bytes) else {
+            panic!("expected ResourceLimit, got Ok");
+        };
+        assert!(matches!(err, Error::ResourceLimit(_)), "expected ResourceLimit, got: {err:?}");
     }
 }

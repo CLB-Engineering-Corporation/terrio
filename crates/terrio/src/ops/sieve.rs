@@ -23,9 +23,8 @@
 use super::rle_ccl::{self, NONE, Regions};
 use super::{BandView, Grid, build_raster_data, convert_value};
 use crate::pixel::Pixel;
+use crate::raster::{DataType, RasterData};
 use crate::{Error, RasterDataset, Result};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// Which pixels take part in the sieve.
 #[derive(Debug, Clone, Default)]
@@ -317,14 +316,24 @@ fn merges<K>(regions: &Regions<K>, w: usize, h: usize, eight: bool, threshold: u
 }
 
 /// GDAL's nodata mask: pixels equal to the nodata value (NaN matching NaN; floats compared with
-/// GDAL's tolerance).
+/// GDAL's tolerance). The sieve reads its mask from the band in its own type
+/// ([`nodata_mask_view`]); this one serves the tests' references.
+#[cfg(test)]
 pub(crate) fn nodata_mask(values: &[f64], nd: f64, dt: DataType) -> Vec<bool> {
     values.iter().map(|v| super::gdal_nodata_valid(*v, nd, dt)).collect()
 }
 
 /// Typed mask without allocating a widened f64 copy of the band.
 pub(crate) fn nodata_mask_view(view: super::BandView<'_>, nd: f64, dt: DataType) -> Vec<bool> {
-    crate::par::map_range(view.len(), |i| super::gdal_nodata_valid(view.get(i), nd, dt))
+    let mut out = vec![false; view.len()];
+    let len = crate::par::chunk_len(out.len(), 1 << 16);
+    crate::par::chunks_mut(&mut out, len, |i, chunk| {
+        let base = i * len;
+        for (k, slot) in chunk.iter_mut().enumerate() {
+            *slot = super::gdal_nodata_valid(view.get(base + k), nd, dt);
+        }
+    });
+    out
 }
 
 #[cfg(test)]
@@ -378,8 +387,8 @@ mod tests {
     mod reference {
         use super::super::super::{Grid, build_raster};
         use super::super::{SieveMask, SieveOptions, nodata_mask};
+        use crate::raster::DataType;
         use crate::{Error, RasterDataset, Result};
-        use wbraster::DataType;
 
         fn find(parent: &mut [u32], mut i: u32) -> u32 {
             while parent[i as usize] != i {
@@ -690,7 +699,7 @@ mod tests {
 
     /// A one-band `Float32` raster.
     fn f32_ds(values: Vec<f32>, w: usize, h: usize, nodata: Option<f64>) -> RasterDataset {
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: w,
             rows: h,
             bands: 1,
@@ -698,7 +707,7 @@ mod tests {
             nodata: nodata.unwrap_or(-9999.0),
             ..Default::default()
         };
-        let mut d = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::F32(values)).unwrap(), nodata.is_some());
+        let mut d = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::F32(values)).unwrap(), nodata.is_some());
         d.set_geo_transform([0.0, 1.0, 0.0, h as f64, 0.0, -1.0]);
         d
     }

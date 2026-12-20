@@ -23,7 +23,7 @@ pub struct Args {
     config: Option<String>,
     /// Stretch this source range linearly over the bins, without tables (gdalenhance parses
     /// -src_scale but ignores it).
-    #[arg(long = "src-scale", alias = "src_scale", num_args = 2, value_names = ["MIN", "MAX"], allow_hyphen_values = true, conflicts_with_all = ["equalize", "config"])]
+    #[arg(action = clap::ArgAction::Set, long = "src-scale", alias = "src_scale", num_args = 2, value_names = ["MIN", "MAX"], allow_hyphen_values = true, conflicts_with_all = ["equalize", "config"])]
     src_scale: Option<Vec<f64>>,
     /// The number of bins of the tables (256, as in gdalenhance).
     #[arg(long = "lut-bins", alias = "lutbins", default_value_t = 256)]
@@ -50,7 +50,8 @@ pub fn run(a: Args) -> terrio::Result<()> {
     let luts: Vec<BandLut> = if a.equalize {
         super::quiet(|| equalization_luts_from_path(&a.input, o.bins))?
     } else if let Some(config) = &a.config {
-        parse_luts(&std::fs::read_to_string(config)?, src.band_count(), o.bins)?
+        let text = super::read_regular_file_string(config, super::MAX_AUX_FILE, "the enhance config file")?;
+        parse_luts(&text, src.band_count(), o.bins)?
     } else if let Some(s) = &a.src_scale {
         linear_luts(src.band_count(), s[0], s[1])?
     } else {

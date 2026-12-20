@@ -14,7 +14,7 @@ WebAssembly for browsers and Node.js. Datasets are opened from bytes, with a fil
 format, and written back to bytes.
 
 ```js
-import init, { open, fromGeoJSON, fromArrowIPC, rasterFromArray, registerGrid, transformPoints, describeCrs, listCrs, openPoints, pointsFromArrays } from "terrio-js";
+import init, { open, fromGeoJSON, fromArrowIPC, rasterFromArray, registerGrid, transformPoints, describeCrs, crsEquals, listCrs, openPoints, pointsFromArrays } from "terrio-js";
 
 await init(); // in Node.js: await init({ module_or_path: fs.readFileSync(wasmPath) })
 
@@ -101,6 +101,9 @@ opens in about 6 seconds in Node.js. Written with a nodata value, a JPEG 2000 co
 archive of the `.jp2` file and the `.aux.xml` sidecar that holds the value, as GDAL writes it;
 `open` reads that archive back.
 
+A page that only transforms coordinates or describes CRSs can load
+[`terrio-crs`](https://www.npmjs.com/package/terrio-crs) instead: the CRS functions of this
+package alone, in a module of about 5 MB (2 MB gzipped).
 
 ## A smaller download: `terrio-js/core`
 
@@ -122,11 +125,17 @@ not a guarantee for other Rust/wasm-opt versions:
 | `terrio-js` | 22.10 MB | 7.71 MB | 5.67 MB |
 | `terrio-js/core` | 9.67 MB | 3.36 MB | 2.56 MB |
 
+The modules that carry the CRS engine (`terrio-js`, `terrio-js/core`, the `terrio-crs` package) hold the EPSG table in
+chunks of 128 KiB that compress on their own, with an index of the CRSs, so that reading one CRS (opening a GeoTIFF, `describeCrs`)
+decompresses a few of them, not the whole table: the first lookup of a process takes about 7 ms and 6 MB instead of 22 ms and 40 MB.
+The chunks are 0.45 MB larger than the table compressed whole (a local `wasm-release` build: `terrio-js` 34.33 to 34.78 MB, gzip
+12.13 to 12.51 MB), which the table above, from CI at that commit, does not include.
+
 ```js
 import init, { open, features } from "terrio-js/core";
 
 await init();
-features(); // { build: "terrio-js/core", features: ["flatgeobuf", "jxl", "lerc", "lzma", "sqlite", "tiles"] }
+features(); // { build: "terrio-js/core", features: ["crs-fallback", "flatgeobuf", "jxl", "lerc", "lzma", "sqlite", "tiles", "vector-ops", "webp"] }
 ```
 
 A format the module leaves out fails with a message that says so (``built without the `jp2`
@@ -232,6 +241,16 @@ give; for a URL whose file name ends in `.parquet`, with the same requests (`ope
 names from their start). The open reads the file's GeoParquet metadata, which `openUrl` reads at
 its first read, so a file whose metadata terrio refuses fails to open.
 
+A read decodes its features a record batch (8,192 rows) at a time and appends each to the GeoJSON,
+so the layer's features are not all held beside the GeoJSON: on a 400,000-polygon file the peak
+was 0.76-0.79 GB, against 1.1 GB when the layer was built whole. The GeoJSON objects (about
+520 MB there), the decoded row groups and the blocks fetched for the read are still held (an
+active read fetches all selected column chunks before trimming retained blocks down to `cacheSize`
+at completion, so `cacheSize` bounds blocks kept between reads rather than peak cached blocks
+during a read). A full read without a `bbox` filter skips the file's covering `bbox` column, which
+is not an output; a `bbox` read still fetches it for row filtering even though the payload pass
+excludes it.
+
 Without the CRS engine, `epsg` is the EPSG code the file's `crs` names, read from its text: a
 PROJJSON identifier (or a bound CRS's source; 4326 for OGC:CRS84 or an unidentified WGS 84
 geographic CRS), or a reference such as `EPSG:32631`, its URN or URL forms or `OGC:CRS84`; 4326
@@ -248,13 +267,13 @@ snapshot:
 
 ## Threads: `terrio-js/load` and `terrio-js/threads`
 
-A separate module, `terrio-js/threads`, has every format and a thread pool of Web Workers (or
-Node.js worker threads) over shared memory: GeoTIFF tiles and strips, JPEG 2000 tiles and Zarr
-chunks decode in parallel, and GeoTIFF/COG tiles, overviews and Zarr chunks are compressed in
-parallel, as natively. `terrio-js/load` picks it where WebAssembly threads run (Node.js 22 or
-later, and pages that are cross-origin isolated, served with `Cross-Origin-Opener-Policy:
-same-origin` and `Cross-Origin-Embedder-Policy: require-corp`), starts its pool, and loads the
-single-threaded module everywhere else:
+A separate module, `terrio-js/threads` (the package `terrio-js-threads`, see below), has every
+format and a thread pool of Web Workers (or Node.js worker threads) over shared memory: GeoTIFF
+tiles and strips, JPEG 2000 tiles and Zarr chunks decode in parallel, and GeoTIFF/COG tiles,
+overviews and Zarr chunks are compressed in parallel, as natively. `terrio-js/load` picks it where
+WebAssembly threads run (Node.js 22 or later, and pages that are cross-origin isolated, served with
+`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`), starts
+its pool, and loads the single-threaded module everywhere else:
 
 ```js
 import { load } from "terrio-js/load";
@@ -279,13 +298,41 @@ Work on vector features (parsing and writing GeoJSON, FlatGeobuf, GeoPackage...)
 calling thread in WebAssembly: its many small allocations contend on WebAssembly's allocator, one
 lock for all threads, and ran several times slower on more threads.
 
+### Packages of their own: `terrio-js-threads` and `terrio-js-memory64`
+
+The threaded and memory64 modules are published as packages of their own, `terrio-js-threads` and
+`terrio-js-memory64`, at terrio-js's version: with them inside, terrio-js was larger than the 150 MB
+per package that CDNs such as jsDelivr serve. terrio-js names both as optional dependencies, so `npm
+install terrio-js` installs them with it, and `terrio-js/threads` and `terrio-js/memory64` re-export
+them, so imports of those names keep working. Their files are in their own packages:
+`terrio-js-threads/terrio_bg.wasm` (in Node.js,
+`import.meta.resolve("terrio-js-threads/terrio_bg.wasm")`) where it was
+`terrio-js/threads/terrio_bg.wasm`, and `terrio-js-memory64/terrio_bg.wasm` likewise.
+
+`load` imports them by these names. Installed without optional dependencies (`npm install
+--omit=optional`), or on a page without a bundler or an import map that maps the names, it falls
+back to the single-threaded module, as where threads cannot run, and `onFallback` reports why.
+Only `load` falls back: there, an import of `terrio-js/threads` or `terrio-js/memory64` itself fails
+(`ERR_MODULE_NOT_FOUND` in Node.js). The fallback happens when the page or process runs, so a
+bundler (webpack, Vite, Rollup), which resolves `load`'s imports when it builds, fails the build
+instead: an app bundled with `terrio-js/load` needs both packages installed. A page loading
+terrio-js from a CDN maps them itself:
+
+```html
+<script type="importmap">
+  { "imports": {
+      "terrio-js-threads": "https://cdn.jsdelivr.net/npm/terrio-js-threads@VERSION/terrio.js",
+      "terrio-js-memory64": "https://cdn.jsdelivr.net/npm/terrio-js-memory64@VERSION/terrio.js" } }
+</script>
+```
+
 ## Datasets larger than 4 GB: `terrio-js/memory64`
 
-WebAssembly modules have 32-bit memories, at most 4 GB. The `terrio-js/memory64` module (every
-format, single-threaded) is built for WebAssembly's 64-bit memories (memory64), up to 16 GB, the
-limit of V8. `load({ memory64: true })` loads it where the runtime has memory64 (Node.js 24 and
-later, Chrome and Edge 133, Firefox 134), and the usual 32-bit module elsewhere (Safari), which
-`onFallback` reports and `features().build` tells:
+WebAssembly modules have 32-bit memories, at most 4 GB. The `terrio-js/memory64` module (the package
+`terrio-js-memory64`; every format, single-threaded) is built for WebAssembly's 64-bit memories
+(memory64), up to 16 GB, the limit of V8. `load({ memory64: true })` loads it where the runtime has
+memory64 (Node.js 24 and later, Chrome and Edge 133, Firefox 134), and the usual 32-bit module
+elsewhere (Safari), which `onFallback` reports and `features().build` tells:
 
 ```js
 import { load, memory64Supported } from "terrio-js/load";
@@ -307,9 +354,9 @@ built on nightly with `-Z build-std`; its SIMD intrinsics, which zlib-rs uses, a
 ([rust-lang/rust#90599](https://github.com/rust-lang/rust/issues/90599)); wasm-pack builds for
 wasm32 only, so `js/build.mjs` runs cargo and wasm-bindgen (which supports wasm64) itself; and the
 wasm-opt wasm-pack downloads (binaryen 117) cannot read 64-bit tables, so the module is not
-passed through it. Three crates treat WebAssembly as wasm32 only, and the build patches copies of
-them (`target_arch = "wasm32"` read as `target_family = "wasm"`): `tar`, which wbraster depends
-on, acadrust and `arrow-buffer`; getrandom, which seeds ahash's hash maps, has no wasm64 backend
+passed through it. Two crates treat WebAssembly as wasm32 only, and the build patches copies of
+them (`target_arch = "wasm32"` read as `target_family = "wasm"`): acadrust and
+`arrow-buffer`; getrandom, which seeds ahash's hash maps, has no wasm64 backend
 and is given one (`crypto.getRandomValues`).
 
 ## Building
@@ -326,6 +373,7 @@ node --test js/tests/node.test.mjs        # TERRIO_TEST_DATA=... adds real files
 wasm-pack build js --release --target nodejs --out-dir pkg-node/core --out-name terrio --no-pack -- --no-default-features --features core
 TERRIO_JS_PKG=../pkg-node/core/terrio.js node --test js/tests/node.test.mjs
 node js/bench/bench.mjs ../terrio-data    # timings of decoding and writing real files
+python scripts/perf_matrix.py run --format geotiff --js  # terrio-js/cog and terrio-js against geotiff.js and GDAL, in the matrix (docs/benchmarks.md)
 ```
 
 ### Warp source overviews
@@ -341,6 +389,25 @@ const level = warp(dataset, { overview: 1 });
 mosaics preserve their stored pyramids. The output grid is planned at full
 resolution before source levels are selected. `toBytes` also accepts `overviews`
 (decimation factors) and `overviewResampling` when writing GeoTIFF pyramids.
+
+### Non-finite nodata values
+
+Nodata options (`warp` and `mosaic` `srcNodata`/`dstNodata`, `translate` `aNodata`,
+`rasterize`, `calc`, `proximity`, `createRaster`, `editRaster`, `openCatalog`,
+`vectorGrid`, `xyz`, `PointCloud.grid`, `nodataToAlpha`, `contour` and the others) keep
+`NaN`, `Infinity` and `-Infinity`, given as numbers or as the strings `"nan"`, `"inf"` and
+`"-inf"`. Burn and initial values (`rasterize` `burn` and `init`, `createRaster` `burn`)
+accept them too. Strings may hold any number (`"5"`, `"1e3"`, `"infinity"`).
+
+```js
+const nanFilled = warp(dataset, { dstNodata: NaN });   // the same as { dstNodata: "nan" }
+```
+
+A non-finite value of any other numeric option is refused rather than read as unset. A
+string option given one receives its text (`layerName: NaN` names a layer `nan`).
+`PointCloud.read` options (`resolution`, `maxPoints`, `maxLevel`) refuse them too.
+`pansharpen` takes its nodata the same way, but refuses a non-finite value because its
+engine needs a finite one.
 
 ### Fill nodata
 
@@ -427,8 +494,9 @@ const groups = terrio.dissolve(buffered, {fields: ["region"]});
 
 Results are vector `Dataset` objects. Raster inputs accept uploaded bytes or
 shared datasets; contour/footprint hold full input pixels in memory. Contour
-also supports `band`, `levels`, `offset`, `nodata`, `ignoreNodata` and `layerName`. Nonfinite nodata overrides use strings `"nan"`,
-`"inf"` or `"-inf"`; raw nonfinite numbers and null are rejected.
+also supports `band`, `levels`, `offset`, `nodata`, `ignoreNodata` and `layerName`.
+Non-finite nodata overrides are `NaN`, `Infinity`, `-Infinity` or the strings `"nan"`,
+`"inf"` or `"-inf"`; null is rejected.
 Footprint supports `intersection`, a same-grid `mask` dataset/upload and explicit
 text `attributes`; no source-path field is added automatically.
 
@@ -506,8 +574,14 @@ const files = result.outputBytes(); // { "selected.tif": Uint8Array }
 saved-definition output; its JSON is available through `outputBytes()`. Imported
 GDALG JSON can use `{ baseFile: "folder/definition.gdalg.json" }` for relative
 reference resolution; supply corresponding input aliases. Outputs remain in
-memory. Raster band/crop views retain window and overview reads. Vector `select`
-requires `_ogr_geometry_` to retain geometry and CRS. Supported steps and their
+memory. Saved write and checkpoint destinations are discarded by default; use
+`{ allowSavedOutputs: true }` only for trusted GDALG definitions to retain those
+destinations for explicit byte export. Nested definitions used as inputs always
+discard their saved outputs. If a trusted definition contains an `--append`
+output, `outputBytes()` rejects the entire result, including its other outputs.
+Remove `--append` from the definition when byte export is needed.
+Raster band/crop views retain window and overview
+reads. Vector `select` requires `_ogr_geometry_` to retain geometry and CRS. Supported steps and their
 limits are listed in the CLI pipeline reference.
 
 Use `{ inputKind: "raster" }` or `{ inputKind: "vector" }` to force the input

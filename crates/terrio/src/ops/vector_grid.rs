@@ -40,12 +40,12 @@
 
 use crate::crs::SpatialRef;
 use crate::ops::sql::{Expression, field_index};
+use crate::raster::{DataType, RasterConfig};
+use crate::vector::{Coord, Feature, FieldValue, Geometry, Layer};
 use crate::{Error, RasterDataset, Result};
 use rstar::primitives::GeomWithData;
 use rstar::{AABB, RTree};
 use std::cmp::Ordering;
-use wbraster::{DataType, RasterConfig};
-use wbvector::{Coord, Feature, FieldValue, Geometry, Layer};
 
 /// Above this many points, GDAL searches a quadtree rather than every point
 /// (`GDAL_GRID_POINT_COUNT_THRESHOLD`).
@@ -1685,16 +1685,9 @@ fn field_value(f: &Feature, i: usize) -> Option<f64> {
         Some(FieldValue::Integer(v)) => Some(*v as f64),
         Some(FieldValue::Float(v)) => Some(*v),
         Some(FieldValue::Boolean(b)) => Some(*b as i64 as f64),
-        Some(FieldValue::Text(s)) => Some(leading_number(s)),
+        Some(FieldValue::Text(s)) => Some(super::leading_number(s)),
         Some(_) => Some(0.0),
     }
-}
-
-/// The number at the start of a string, as C's `atof`; 0 when there is none.
-pub(crate) fn leading_number(s: &str) -> f64 {
-    let s = s.trim_start();
-    let ends: Vec<usize> = s.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(s.len())).collect();
-    ends.into_iter().rev().find_map(|end| s[..end].parse::<f64>().ok()).unwrap_or(0.0)
 }
 
 /// Calls `f` with every vertex of a geometry, as GDAL's default geometry visitor (rings closed).
@@ -1708,6 +1701,9 @@ fn visit_coords(g: &Geometry, f: &mut dyn FnMut(&Coord)) {
             f(a);
         }
     };
+    if g.is_curved() {
+        return visit_coords(&g.to_linear(), f);
+    }
     match g {
         Geometry::Point(c) => f(c),
         Geometry::MultiPoint(cs) | Geometry::LineString(cs) => cs.iter().for_each(f),
@@ -1719,6 +1715,11 @@ fn visit_coords(g: &Geometry, f: &mut dyn FnMut(&Coord)) {
             }
         }
         Geometry::GeometryCollection(gs) => gs.iter().for_each(|g| visit_coords(g, f)),
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
 }
 
@@ -1836,8 +1837,8 @@ pub fn vector_grid(layers: &[Layer], options: &VectorGridOptions) -> Result<Rast
 }
 
 /// The values as a buffer of the data type (already converted to its range).
-fn typed(v: Vec<f64>, dt: DataType) -> wbraster::raster::RasterData {
-    use wbraster::raster::RasterData as R;
+fn typed(v: Vec<f64>, dt: DataType) -> crate::raster::RasterData {
+    use crate::raster::RasterData as R;
     match dt {
         DataType::U8 => R::U8(v.into_iter().map(|x| x as u8).collect()),
         DataType::I8 => R::I8(v.into_iter().map(|x| x as i8).collect()),
@@ -2078,7 +2079,7 @@ mod tests {
 
     #[test]
     fn nan_field_values_and_geometry_z_follow_gdal() {
-        use wbvector::{FieldDef, FieldType};
+        use crate::vector::{FieldDef, FieldType};
         let mut layer = Layer::new("points");
         layer.schema.add_field(FieldDef::new("value", FieldType::Text));
         for (i, z, value) in [(0, f64::NAN, "nan"), (1, 5., "5")] {
@@ -2118,7 +2119,7 @@ mod tests {
 
     #[test]
     fn grids_layers() {
-        use wbvector::{FieldDef, FieldType};
+        use crate::vector::{FieldDef, FieldType};
         let mut layer = Layer::new("pts");
         layer.schema.add_field(FieldDef::new("v", FieldType::Float));
         for (i, (x, y)) in [(0.0, 0.0), (4.0, 0.0), (0.0, 4.0), (4.0, 4.0)].into_iter().enumerate() {

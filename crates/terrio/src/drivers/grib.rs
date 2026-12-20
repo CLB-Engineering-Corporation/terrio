@@ -60,10 +60,10 @@
 //! hostile file is an error, never an abort.
 
 use crate::formats::RasterDriver;
+use crate::raster::RasterData;
+use crate::raster::{CrsInfo, DataType};
 use crate::{Error, RasterDataset, Result};
 use std::path::Path;
-use wbraster::raster::RasterData;
-use wbraster::{CrsInfo, DataType};
 
 mod grib1;
 mod local;
@@ -203,6 +203,20 @@ impl Band<'_> {
         }
     }
 
+    /// The points of its grid: 0 when the grid cannot be read, which its decode then reports.
+    fn points(&self) -> usize {
+        self.grid().map_or(0, |g| (g.nx as usize).saturating_mul(g.ny as usize))
+    }
+
+    /// Whether its decoded values are expected to be Float32 ([`CachedGrid`]): those of a GRIB2
+    /// field whose units are not converted are unpacked to Float32, but for integer fields above
+    /// 2^24 and missing values moved above the data. A GRIB1 field is decoded in Float64. The
+    /// expectation sizes the band's claim ([`Source::keeps_whole`]); what is kept depends on the
+    /// values themselves ([`Source::decode_and_keep`]), whatever was expected.
+    fn float32(&self) -> bool {
+        matches!(self, Band::Grib2(f) if tables::unit_conversion(f).is_none())
+    }
+
     /// The band's nodata, as GDAL reports it.
     fn nodata(&self) -> Result<Option<f64>> {
         match self {
@@ -250,7 +264,7 @@ fn header_with(
     point_count(cols, rows, file_len)?;
     let band_nodata: Vec<Option<f64>> = nodata.collect::<Result<_>>()?;
     let nodata = band_nodata[0];
-    let raster = wbraster::Raster {
+    let raster = crate::raster::Raster {
         cols,
         rows,
         bands: count,
@@ -295,16 +309,17 @@ fn decode_band(b: &Band, i: usize, file_len: usize) -> Result<Decoded> {
 /// and remote ones by range. `None` when `path` is not a GRIB file.
 pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     use crate::vfs::Location;
-    let lower = path.to_ascii_lowercase();
-    let lower = lower.split(['?', '#']).next().unwrap_or_default();
-    let by_extension = RasterDriver::for_extension(lower);
     let location = Location::parse(path);
+    let by_extension = RasterDriver::for_extension(&location.file_name());
     let grib = match &location {
         Location::Local(p) => by_extension == Some(RasterDriver::GRIB) || (by_extension.is_none() && p.is_file() && is_grib(p)),
         // A remote file without a raster extension (NOAA's `gfs.t00z.pgrb2.1p00.f000`) by its
         // first bytes, so that it is read by range as a named one is, not downloaded whole.
         Location::Url(_) | Location::S3 { .. } => {
             by_extension == Some(RasterDriver::GRIB) || (by_extension.is_none() && crate::formats::remote_is_grib(&location))
+        }
+        Location::Subfile { .. } => {
+            by_extension == Some(RasterDriver::GRIB) || (by_extension.is_none() && crate::formats::subfile_is_grib(&location))
         }
         _ => by_extension == Some(RasterDriver::GRIB),
     };
@@ -317,10 +332,32 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     {
         return Some(Err(e));
     }
+    #[cfg(not(target_family = "wasm"))]
+    if matches!(location, Location::Subfile { .. }) {
+        let (base, offset, length) = match location.flatten_subfile() {
+            Ok(parts) => parts,
+            Err(e) => return Some(Err(e)),
+        };
+        #[cfg(remote)]
+        if let Some(remote) = base.remote() {
+            return Some(remote::open_subfile(&remote, offset, length).map_err(|e| match e {
+                Error::InvalidData(m) => Error::InvalidData(format!("{}: {m}", crate::vsi::redact_diagnostic_location(path))),
+                e => e,
+            }));
+        }
+        if let Location::Local(p) = base {
+            if let Err(e) = crate::vfs::check_local_not_invalid_vsi(p) {
+                return Some(Err(e));
+            }
+            return Some(local::open_subfile(p, offset, length));
+        }
+        return Some(crate::vfs::resolve(path).and_then(local::open));
+    }
     #[cfg(remote)]
     if let Some(remote) = location.remote().filter(|_| matches!(location, Location::Url(_) | Location::S3 { .. })) {
+        // The error names the file without the userinfo, query or fragment of its URL.
         return Some(remote::open(&remote).map_err(|e| match e {
-            Error::InvalidData(m) => Error::InvalidData(format!("{path}: {m}")),
+            Error::InvalidData(m) => Error::InvalidData(format!("{}: {m}", crate::vsi::redact_diagnostic_location(path))),
             e => e,
         }));
     }
@@ -336,12 +373,13 @@ pub(crate) fn open_lazy_bytes(bytes: Vec<u8>) -> Result<crate::LazyRaster> {
 fn bytes_source(bytes: Vec<u8>) -> Result<(RasterDataset, Source)> {
     let normalize = normalize_units();
     let (header, split) = header(&bands(&bytes, normalize)?, bytes.len())?;
-    let index = band_index(&bytes)?;
+    let index = band_index(&bytes, normalize)?;
     Ok(Source::new(header, split, normalize, Store::Bytes(bytes, index), crate::block_cache::Handle::new()))
 }
 
 /// The most bytes a read of several bands decodes them with at once, at least one band: the decoded
-/// values of the bands it decodes in parallel and, for a local file, the messages read for them.
+/// values of the bands it decodes in parallel, the Float32 copies of the rows they keep in the
+/// block cache and, for a local file, the messages read for them.
 const DECODE_BYTES: usize = 256 << 20;
 
 /// The chunk of the block cache that holds a band, or the part of it a read keeps.
@@ -360,12 +398,13 @@ struct BandAt {
     /// The points of its grid, whose decoded Float64 values take 8 bytes each: 0 when the grid
     /// cannot be read, which the band's decode then reports.
     points: usize,
+    /// Whether its decoded values are expected to be Float32 ([`Band::float32`]).
+    float32: bool,
 }
 
 impl BandAt {
     fn of(start: usize, len: usize, k: usize, band: &Band) -> BandAt {
-        let points = band.grid().map_or(0, |g| (g.nx as usize).saturating_mul(g.ny as usize));
-        BandAt { start, len, k, points }
+        BandAt { start, len, k, points: band.points(), float32: band.float32() }
     }
 }
 
@@ -402,6 +441,25 @@ impl Store {
         found.ok_or_else(|| Error::InvalidArgument(format!("band {b} out of range")))
     }
 
+    /// The points of the grid of band `b` (from 1): 0 when it cannot be read.
+    fn points(&self, b: usize) -> Option<usize> {
+        match self {
+            Store::Bytes(_, index) | Store::File(_, index) => index.get(b.wrapping_sub(1)).map(|at| at.points),
+            #[cfg(remote)]
+            Store::Remote(messages) => messages.points(b.wrapping_sub(1)),
+        }
+    }
+
+    /// Whether the decoded values of band `b` (from 1) are expected to be Float32
+    /// ([`Band::float32`]).
+    fn float32(&self, b: usize) -> bool {
+        match self {
+            Store::Bytes(_, index) | Store::File(_, index) => index.get(b.wrapping_sub(1)).is_some_and(|at| at.float32),
+            #[cfg(remote)]
+            Store::Remote(messages) => messages.float32(b.wrapping_sub(1)),
+        }
+    }
+
     /// The message of band `b` (from 1), and the band's index among the message's bands.
     fn message(&self, b: usize) -> Result<(std::borrow::Cow<'_, [u8]>, usize)> {
         let out_of_range = || Error::InvalidArgument(format!("band {b} out of range"));
@@ -425,10 +483,14 @@ impl Store {
 
 /// A GRIB file read band by band: the bands read are decoded whole, as GDAL decodes them, and
 /// kept as decoded in the process-wide block cache ([`crate::block_cache`], `TERRIO_CACHEMAX`),
-/// one chunk a band, with the decoded chunks of other files. A read shares the cache equally among
-/// the bands it reads, and keeps of each band the rows it needed and as many of those after them
-/// (then before them) as its share holds: the whole band when it fits. A later read of rows the
-/// cache no longer holds decodes the band again.
+/// one chunk a band (as Float32 when its values are, [`CachedGrid`]), with the decoded chunks of
+/// other files. A read shares the cache equally among the bands it reads, and keeps of each band
+/// the rows it needed and as many of those after them (then before them) as its share holds: the
+/// whole band when it fits. A later read of rows the cache no longer holds decodes the band again.
+/// A band that a read keeps whole ([`Source::keeps_whole`]) is claimed while it is decoded: the
+/// other readers of the file that miss it meanwhile wait for it, and decode it themselves if the
+/// cache then does not hold their rows. A band kept in part is not claimed: each reader that needs
+/// rows the cache does not hold decodes it.
 struct Source {
     store: Store,
     cols: usize,
@@ -455,23 +517,78 @@ fn kept_rows(wanted: std::ops::Range<usize>, rows: usize, held: usize) -> std::o
     wanted.start - before..wanted.end + after
 }
 
-/// Where each band of the messages in `b` is, in band order, as [`bands`] finds them.
-fn band_index(b: &[u8]) -> Result<Vec<BandAt>> {
+/// Where each band of the messages in `b` is, in band order, as [`bands`] finds them, its values
+/// read with units normalized or not (`normalize`).
+fn band_index(b: &[u8], normalize: bool) -> Result<Vec<BandAt>> {
     let mut out = Vec::new();
     for (start, len) in message_spans(b)? {
-        let bands = message_bands(&b[start..start + len], len, b.len(), true)?;
+        let bands = message_bands(&b[start..start + len], len, b.len(), normalize)?;
         out.extend(bands.iter().enumerate().map(|(k, band)| BandAt::of(start, len, k, band)));
     }
     Ok(out)
 }
 
+/// A band's values as the block cache keeps them: as Float32 when each of them is one, as the
+/// values of most GRIB2 fields are (they are unpacked to Float32; a unit conversion, for one, makes
+/// others), which takes half the memory, else as Float64.
+enum CachedGrid<'a> {
+    F64(GridValues<'a, f64>),
+    F32(GridValues<'a, f32>),
+}
+
+impl CachedGrid<'_> {
+    /// [`GridValues::holds`].
+    fn holds(&self, rows: std::ops::Range<usize>) -> bool {
+        match self {
+            Self::F64(g) => g.holds(rows),
+            Self::F32(g) => g.holds(rows),
+        }
+    }
+
+    /// [`place`].
+    fn place(self, cols: usize, split: usize, window: crate::Window, out: &mut Vec<f64>) {
+        match self {
+            Self::F64(g) => place(g, cols, split, window, out),
+            Self::F32(g) => place(g, cols, split, window, out),
+        }
+    }
+}
+
 /// The grid, or the part of it, that a chunk of a [`Source`] in the block cache holds: its size,
 /// the first of its rows the chunk holds (degrib's order, south to north) and their values.
-fn grid_of(chunk: &crate::block_cache::CachedChunk) -> Option<GridValues<'_>> {
+fn grid_of(chunk: &crate::block_cache::CachedChunk) -> Option<CachedGrid<'_>> {
+    fn part<T>(nx: usize, ny: usize, first: usize, values: &[T]) -> Option<GridValues<'_, T>> {
+        let held = values.len().checked_div(nx)?;
+        (held * nx == values.len() && first + held <= ny).then_some(GridValues { nx, ny, first, values })
+    }
     let ((nx, ny), first) = (chunk.dims, chunk.first_row);
-    let tiff::decoder::DecodingResult::F64(values) = &chunk.samples else { return None };
-    let held = values.len().checked_div(nx)?;
-    (held * nx == values.len() && first + held <= ny).then_some(GridValues { nx, ny, first, values })
+    match &chunk.samples {
+        tiff::decoder::DecodingResult::F64(values) => part(nx, ny, first, values).map(CachedGrid::F64),
+        tiff::decoder::DecodingResult::F32(values) => part(nx, ny, first, values).map(CachedGrid::F32),
+        _ => None,
+    }
+}
+
+/// The values `start..end` of `values`, moved to its front and its end given back, so that keeping
+/// part of a band takes no memory it did not have.
+fn keep_part<T: Copy>(mut values: Vec<T>, start: usize, end: usize) -> Vec<T> {
+    if start > 0 {
+        values.copy_within(start..end, 0);
+    }
+    values.truncate(end - start);
+    values.shrink_to_fit();
+    values
+}
+
+/// `values` as Float32 when each of them is one, bit for bit (`NaN` payloads and the sign of zero
+/// included), so that widening them back gives `values`.
+fn exact_f32(values: &[f64]) -> Option<Vec<f32>> {
+    if !values.iter().all(|&v| f64::from(v as f32).to_bits() == v.to_bits()) {
+        return None;
+    }
+    let mut out = try_vec(values.len()).ok()?;
+    out.extend(values.iter().map(|&v| v as f32));
+    Some(out)
 }
 
 impl Source {
@@ -501,39 +618,103 @@ impl Source {
             return None;
         }
         let file_len = self.store.file_len();
-        crate::block_cache::get(self.handle.id(), b, BAND_CHUNK)
-            .filter(|c| grid_of(c).is_some_and(|g| g.holds(rows.clone())) && point_count(c.dims.0, c.dims.1, file_len).is_ok())
+        crate::block_cache::get(self.handle.id(), b, BAND_CHUNK).filter(|c| Self::covers(c, rows.clone(), file_len))
+    }
+
+    /// Whether a cached chunk holds the rows `rows` of its band, of a file of `file_len` bytes, as
+    /// [`Self::cached`] requires.
+    fn covers(c: &crate::block_cache::CachedChunk, rows: std::ops::Range<usize>, file_len: usize) -> bool {
+        grid_of(c).is_some_and(|g| g.holds(rows)) && point_count(c.dims.0, c.dims.1, file_len).is_ok()
+    }
+
+    /// Whether what this reader decodes may go in its handle's chunks: not, for a remote file's
+    /// reader that shares them with other readers, once a response it fetched came from another
+    /// origin or a request carried other settings than its open's (it leaves them at its next
+    /// read, [`Source::leave_shared_if_refused`]).
+    fn may_keep_shared(&self) -> bool {
+        #[cfg(remote)]
+        if let Store::Remote(messages) = &self.store
+            && self.handle.is_shared()
+        {
+            return messages.may_share();
+        }
+        true
+    }
+
+    /// For a remote file's reader that shares its bands with other readers: runs the consent
+    /// check that a read of the file's cached bytes runs (a refusal fails the read), and gives the
+    /// reader a handle of its own once it may no longer share them (it reads under a STAC asset
+    /// read policy, or a fetch came from another origin or with other settings). A reader of its
+    /// own handle reads as before.
+    fn leave_shared_if_refused(&mut self) -> Result<()> {
+        #[cfg(remote)]
+        if let Store::Remote(messages) = &self.store
+            && self.handle.is_shared()
+            && !messages.check_sharing()?
+        {
+            self.handle = crate::block_cache::Handle::new();
+        }
+        Ok(())
+    }
+
+    /// Whether a read that decodes band `b` keeps it whole in its `share` of the block cache: as
+    /// Float32 when its values are expected to be ([`Band::float32`]; should they not all be, it
+    /// is kept in part, and a reader that waited for it decodes it itself), else as Float64.
+    fn keeps_whole(&self, b: usize, share: u64) -> bool {
+        let width = if self.store.float32(b) { 4 } else { 8 };
+        self.store.points(b).is_some_and(|p| p > 0 && crate::block_cache::entry_cost((p as u64).saturating_mul(width)) <= share)
     }
 
     /// Band `b` (from 1), band `k` of `message`, decoded: the values of `window`, placed north up.
-    /// The rows of the band its `share` of the block cache holds go in it ([`kept_rows`]): moved to
-    /// the front of the decoded values, whose end is given back, so that keeping part of a band
-    /// takes no memory it did not have.
+    /// The rows of the band its `share` of the block cache holds go in it ([`kept_rows`]): as
+    /// Float32 when each value of the rows it holds as Float32 is one ([`CachedGrid`]), copied
+    /// before the decoded values are dropped (at most half a band more for the time of the copy,
+    /// and no more than `share`, which [`Source::at_once`] counts),
+    /// else as Float64, moved to the front of the decoded values, whose end is given back
+    /// ([`keep_part`]), so that keeping part of a band takes no memory it did not have.
     fn decode_and_keep(&self, message: &[u8], k: usize, b: usize, window: crate::Window, share: u64) -> Result<Vec<f64>> {
         let file_len = self.store.file_len();
         let bands = message_bands(message, message.len(), file_len, self.normalize)?;
         let band = bands.get(k).ok_or_else(|| Error::InvalidArgument(format!("band {b} out of range")))?;
-        let Decoded { nx, ny, mut values } = decode_band(band, b - 1, file_len)?;
+        let Decoded { nx, ny, values } = decode_band(band, b - 1, file_len)?;
         let mut out = try_vec(window.width * window.height)?;
         place(GridValues { nx, ny, first: 0, values: &values }, self.cols, self.split, window, &mut out);
-        // The most rows whose values, with the cache's entry, hold in `share`.
-        let row_bytes = (nx as u64).saturating_mul(8).max(1);
-        let held = usize::try_from(share.saturating_sub(crate::block_cache::entry_cost(0)) / row_bytes).unwrap_or(usize::MAX);
+        if share < crate::block_cache::entry_cost(0) || !self.may_keep_shared() {
+            return Ok(out);
+        }
+        // The most rows whose values, `width` bytes each, with the cache's entry, hold in `share`,
+        // and those of them kept.
         let wanted = window.y.min(ny)..(window.y + window.height).min(ny);
-        let rows = kept_rows(wanted.clone(), ny, held.min(ny));
+        let kept = |width: u64| {
+            let row_bytes = (nx as u64).saturating_mul(width).max(1);
+            let held = usize::try_from(share.saturating_sub(crate::block_cache::entry_cost(0)) / row_bytes).unwrap_or(usize::MAX);
+            kept_rows(wanted.clone(), ny, held.min(ny))
+        };
+        // As Float32 when the rows Float32 values would keep are all Float32: twice as many.
+        let narrow = kept(4);
         // A window below a grid shorter than its band keeps no row but the grid's size, which
         // serves the windows below it.
-        if share < crate::block_cache::entry_cost(0) || (rows.is_empty() && !wanted.is_empty()) {
+        if narrow.is_empty() && !wanted.is_empty() {
             return Ok(out);
         }
         // The grid's rows are south to north: the band's rows `rows` are its rows from `first`.
+        let values_of = |rows: &std::ops::Range<usize>| (ny - rows.end) * nx..(ny - rows.start) * nx;
+        let (rows, samples) = match exact_f32(&values[values_of(&narrow)]) {
+            Some(f32s) => {
+                drop(values);
+                (narrow, tiff::decoder::DecodingResult::F32(f32s))
+            }
+            None => {
+                let rows = kept(8);
+                if rows.is_empty() && !wanted.is_empty() {
+                    return Ok(out);
+                }
+                let at = values_of(&rows);
+                (rows, tiff::decoder::DecodingResult::F64(keep_part(values, at.start, at.end)))
+            }
+        };
         let first = ny - rows.end;
-        if first > 0 {
-            values.copy_within(first * nx..(first + rows.len()) * nx, 0);
-        }
-        values.truncate(rows.len() * nx);
-        values.shrink_to_fit();
-        crate::block_cache::insert_part(self.handle.id(), b, BAND_CHUNK, tiff::decoder::DecodingResult::F64(values), (nx, ny), first);
+        crate::block_cache::insert_part(self.handle.id(), b, BAND_CHUNK, samples, (nx, ny), first);
         Ok(out)
     }
 
@@ -568,7 +749,7 @@ impl Source {
         let mut out = Vec::with_capacity(missing.len());
         let mut rest = missing.as_slice();
         while !rest.is_empty() {
-            let (now, later) = rest.split_at(self.at_once(rest));
+            let (now, later) = rest.split_at(self.at_once(rest, share));
             out.extend(self.decode_together(now, window, share)?);
             rest = later;
         }
@@ -577,9 +758,10 @@ impl Source {
 
     /// How many of the bands `missing` (from 1, sorted), from the first, are decoded at once: the
     /// first, then as many as hold in [`DECODE_BYTES`] with it, counting the decoded values of each
-    /// band's own grid and, for a local file, the messages read for them, which are held until they
-    /// are all decoded.
-    fn at_once(&self, missing: &[usize]) -> usize {
+    /// band's own grid, the Float32 copy of the rows each may keep in its `share` of the block
+    /// cache ([`Source::decode_and_keep`]) and, for a local file, the messages read for them, which
+    /// are held until they are all decoded.
+    fn at_once(&self, missing: &[usize], share: u64) -> usize {
         let index = match &self.store {
             Store::Bytes(_, index) | Store::File(_, index) => index,
             #[cfg(remote)]
@@ -597,7 +779,8 @@ impl Source {
                 } else {
                     0
                 };
-                bytes = bytes.saturating_add(at.points.saturating_mul(8)).saturating_add(message);
+                let copy = usize::try_from(share).unwrap_or(usize::MAX).min(at.points.saturating_mul(4));
+                bytes = bytes.saturating_add(at.points.saturating_mul(8)).saturating_add(copy).saturating_add(message);
             }
             bytes <= DECODE_BYTES
         };
@@ -657,6 +840,7 @@ impl crate::cog::WindowSource for Source {
         if window.x + window.width > self.cols || window.y + window.height > self.rows {
             return Err(Error::InvalidArgument("window outside the raster".into()));
         }
+        self.leave_shared_if_refused()?;
         let mut out = try_vec(window.width * window.height * bands.len())?;
         let rows = window.y..window.y + window.height;
         // The cache shared equally among the bands read at once, so that none of them pushes the
@@ -665,6 +849,9 @@ impl crate::cog::WindowSource for Source {
         distinct.sort_unstable();
         distinct.dedup();
         let share = crate::block_cache::max_bytes() / distinct.len().max(1) as u64;
+        // One bound on waiting for other readers' bands across the whole read, not one per group:
+        // set when the read first waits.
+        let mut started = None;
         for group in bands.chunks(decode_group(self.cols, self.rows)) {
             let mut cached = Vec::new();
             let mut missing = Vec::new();
@@ -677,12 +864,49 @@ impl crate::cog::WindowSource for Source {
                     None => missing.push(b),
                 }
             }
-            let decoded = self.decode(missing, window, share)?;
+            // The bands missed that this read keeps whole are claimed: the other readers of the file
+            // that miss them meanwhile (its other datasets, on other threads) wait for them rather
+            // than decode them too. Those another reader decodes are waited for once this read's
+            // own are decoded, then looked up again, and decoded here if the cache does not hold
+            // them then (a read that failed, a chunk evicted).
+            let (mut claims, mut theirs) = (Vec::new(), Vec::new());
+            // A reader that will not keep what it decodes (its fetches crossed origins or changed
+            // settings) claims nothing, so no reader waits for a band that never reaches the cache.
+            let shared = self.may_keep_shared();
+            let file_len = self.store.file_len();
+            missing.retain(|&b| {
+                if !shared || !self.keeps_whole(b, share) {
+                    return true;
+                }
+                match crate::block_cache::claim(self.handle.id(), b, BAND_CHUNK, |c| Self::covers(c, rows.clone(), file_len)) {
+                    Some(claim) => {
+                        claims.push(claim);
+                        true
+                    }
+                    None => {
+                        theirs.push(b);
+                        false
+                    }
+                }
+            });
+            let mut decoded = self.decode(missing, window, share)?;
+            drop(claims);
+            if !theirs.is_empty() {
+                crate::block_cache::wait_decoded(self.handle.id(), &theirs, BAND_CHUNK, &mut started);
+                let mut again = Vec::new();
+                for b in theirs {
+                    match self.cached(b, rows.clone()) {
+                        Some(chunk) => cached.push((b, chunk)),
+                        None => again.push(b),
+                    }
+                }
+                decoded.extend(self.decode(again, window, share)?);
+            }
             for &b in group {
                 if let Some((_, values)) = decoded.iter().find(|(k, _)| *k == b) {
                     out.extend_from_slice(values);
                 } else if let Some(grid) = cached.iter().find(|(k, _)| *k == b).and_then(|(_, c)| grid_of(c)) {
-                    place(grid, self.cols, self.split, window, &mut out);
+                    grid.place(self.cols, self.split, window, &mut out);
                 } else {
                     // Not reached: each band of the group is decoded, or found in the cache with a
                     // grid. Should that change, the read fails rather than return fewer values.
@@ -704,7 +928,7 @@ fn place_band(d: &Decoded, cols: usize, rows: usize, split: usize, out: &mut Vec
 /// The values of `window` of the band of `cols` columns that [`place_band`] places from the grid
 /// `g`: in each row, the grid's columns from the split column on, then those before it, then zeros.
 /// `g` holds the grid's rows the window needs ([`GridValues::holds`]).
-fn place(g: GridValues<'_>, cols: usize, split: usize, window: crate::Window, out: &mut Vec<f64>) {
+fn place<T: Copy + Into<f64>>(g: GridValues<'_, T>, cols: usize, split: usize, window: crate::Window, out: &mut Vec<f64>) {
     let (gx, gy) = (g.nx, g.ny);
     let split = if gx != cols { 0 } else { split };
     let copy = cols.min(gx);
@@ -718,8 +942,8 @@ fn place(g: GridValues<'_>, cols: usize, split: usize, window: crate::Window, ou
         }
         let at = gy - r - 1 - g.first;
         let src = &g.values[at * gx..(at + 1) * gx];
-        out.extend_from_slice(&src[split + x0.min(wrap)..split + x1.min(wrap)]);
-        out.extend_from_slice(&src[x0.clamp(wrap, copy) - wrap..x1.clamp(wrap, copy) - wrap]);
+        out.extend(src[split + x0.min(wrap)..split + x1.min(wrap)].iter().map(|&v| v.into()));
+        out.extend(src[x0.clamp(wrap, copy) - wrap..x1.clamp(wrap, copy) - wrap].iter().map(|&v| v.into()));
         out.resize(out.len() + x1.max(copy) - x0.max(copy), 0.0);
     }
 }
@@ -770,6 +994,11 @@ fn message_spans(b: &[u8]) -> Result<Vec<(usize, usize)>> {
     find_messages(b.len(), find, |at| Ok(b[at..at + 16].into()))
 }
 
+/// Converts a 64-bit GRIB2 message length into the target address width without truncation.
+fn grib2_message_len<T: TryFrom<u64>>(raw: u64, at: usize) -> Result<T> {
+    T::try_from(raw).map_err(|_| Error::InvalidData(format!("GRIB message at offset {at} exceeds addressable size")))
+}
+
 /// The offset and length of every message of a file of `len` bytes, in file order, given the
 /// offset of the first "GRIB" at or after an offset (`find`) and the 16 bytes at an offset
 /// (`start`): a message is "GRIB" followed by its edition, 1 or 2, and the next one is looked for
@@ -787,7 +1016,7 @@ fn find_messages<'a>(
         }
         let head = start(at)?;
         let n = match head[7] {
-            2 => be(&head[8..16]) as usize,
+            2 => grib2_message_len::<usize>(be(&head[8..16]), at)?,
             1 => grib1::message_len(&head)?,
             _ => {
                 pos = at + 4;
@@ -1896,14 +2125,14 @@ impl Decoded {
 /// The values of a decoded grid of `nx` x `ny` points, or of its rows from `first` on (degrib's
 /// order, south to north), as [`Decoded`] holds them or the block cache keeps them.
 #[derive(Clone, Copy)]
-struct GridValues<'a> {
+struct GridValues<'a, T = f64> {
     nx: usize,
     ny: usize,
     first: usize,
-    values: &'a [f64],
+    values: &'a [T],
 }
 
-impl GridValues<'_> {
+impl<T> GridValues<'_, T> {
     /// Whether it holds the values of the band's rows `rows` (north up) that the grid has: the
     /// others are zeros.
     fn holds(&self, rows: std::ops::Range<usize>) -> bool {
@@ -2304,7 +2533,7 @@ fn unpack(drtn: u16, s5: &[u8], s7: &[u8], ndpts: usize) -> Result<Vec<f32>> {
 }
 
 /// The values of packed integers, allocated as [`try_vec`].
-fn scaled(ints: &[i32], value: impl Fn(i32) -> f32) -> Result<Vec<f32>> {
+fn scaled<T: Copy>(ints: &[T], value: impl Fn(T) -> f32) -> Result<Vec<f32>> {
     let mut out = try_vec(ints.len())?;
     out.extend(ints.iter().map(|&i| value(i)));
     Ok(out)
@@ -2630,8 +2859,9 @@ fn aec_decode(data: &[u8], nbits: u32, flags: u8, block: u32, rsi: i32, out: &mu
     rust_aec::decode_into(data, params, samples, &mut out[..samples * width]).is_ok()
 }
 
-/// PNG packing (5.41), g2clib's `pngunpack` and `dec_png`: the image's samples as libpng gives
-/// them (`PNG_TRANSFORM_IDENTITY`), `bit_depth / 8` bytes a pixel, then `nbits`-bit integers.
+/// PNG packing (5.41), g2clib's `pngunpack` and `dec_png`: decodes the PNG image with
+/// `PNG_TRANSFORM_IDENTITY` and unpacks `nbits`-bit big-endian integer samples per row (including
+/// sub-byte 1-, 2- and 4-bit grayscale, 8- and 16-bit grayscale, and 8-bit RGB/RGBA).
 fn png(s5: &[u8], data: &[u8], ndpts: usize) -> Result<Vec<f32>> {
     let rd = |bits: u32| rdieee(bits);
     let ref_v = rd(uoct(s5, 12, 4) as u32);
@@ -2643,57 +2873,63 @@ fn png(s5: &[u8], data: &[u8], ndpts: usize) -> Result<Vec<f32>> {
     if nbits == 0 {
         return try_filled(ndpts, ref_d);
     }
-    let nbytes = (nbits / 8) as usize;
-    let mut ctemp = try_filled(ndpts.checked_mul(nbytes).ok_or_else(|| Error::InvalidData("grid too large".into()))?, 0u8)?;
-    // A failed decode leaves the samples zeros, as g2clib's (whose error g2_unpack7 ignores).
-    if let Some(samples) = png_samples(data, ndpts, nbits)? {
-        let n = samples.len().min(ctemp.len());
-        ctemp[..n].copy_from_slice(&samples[..n]);
-    }
-    let ints = BitReader::new(&ctemp).read_many(nbits.min(32), ndpts)?;
+    // A failed decode leaves the samples zeros, as g2clib's (whose error g2_unpack7 ignores);
+    // unsupported PNG color/depth encodings return an explicit error.
+    let ints = match png_decode_ints(data, ndpts, nbits)? {
+        Some(ints) => ints,
+        None => try_filled(ndpts, 0u32)?,
+    };
     scaled(&ints, |i| ref_d + bdscale * i as f32)
 }
 
-/// The PNG's rows, `bit_depth / 8` bytes a pixel, when its size and depth are those expected.
-fn png_samples(data: &[u8], ndpts: usize, nbits: u32) -> Result<Option<Vec<u8>>> {
-    Ok(png_samples_sized(data, ndpts, nbits)
-        .map(|(size, w, h, bytes)| -> Result<Option<Vec<u8>>> {
-            let mut dec = png::Decoder::new(std::io::Cursor::new(data));
-            dec.set_transformations(png::Transformations::IDENTITY);
-            let Ok(mut reader) = dec.read_info() else { return Ok(None) };
-            let mut buf = try_filled(size, 0u8)?;
-            let Ok(frame) = reader.next_frame(&mut buf) else { return Ok(None) };
-            let line = frame.line_size;
-            let mut out = try_vec(w * h * bytes)?;
-            for row in buf.chunks(line).take(h) {
-                out.extend_from_slice(&row[..(w * bytes).min(row.len())]);
-            }
-            Ok(Some(out))
-        })
-        .transpose()?
-        .flatten())
-}
-
-/// The PNG's output buffer size, width, height and bytes a sample, when its size and depth are
-/// those expected.
-fn png_samples_sized(data: &[u8], ndpts: usize, nbits: u32) -> Option<(usize, usize, usize, usize)> {
+/// Decodes a GRIB2 Template 5.41 PNG payload directly into `ndpts` unsigned integer sample values,
+/// respecting per-row PNG byte padding for sub-byte grayscale/indexed bit depths (1, 2, 4) and
+/// validating 8-bit channel depth for RGB/RGBA.
+///
+/// Indexed (palette) PNGs decode to their raw palette indices under `IDENTITY`, matching GDAL
+/// v3.13.3 `g2clib`'s `dec_png.c`; grayscale+alpha and 16-bit RGB/RGBA are rejected because
+/// Template 5.41 and `dec_png.c` do not define them.
+fn png_decode_ints(data: &[u8], ndpts: usize, nbits: u32) -> Result<Option<Vec<u32>>> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(data));
     dec.set_transformations(png::Transformations::IDENTITY);
-    let reader = dec.read_info().ok()?;
+    let Ok(mut reader) = dec.read_info() else { return Ok(None) };
     let info = reader.info();
     let (w, h) = (info.width as usize, info.height as usize);
     if w.checked_mul(h) != Some(ndpts) {
-        return None;
+        return Ok(None);
     }
-    let bit_depth = match info.color_type {
-        png::ColorType::Rgb => 24,
-        png::ColorType::Rgba => 32,
-        _ => info.bit_depth as u32,
+    let bit_depth = match (info.color_type, info.bit_depth) {
+        (png::ColorType::Grayscale | png::ColorType::Indexed, d) => d as u32,
+        (png::ColorType::Rgb, png::BitDepth::Eight) => 24,
+        (png::ColorType::Rgba, png::BitDepth::Eight) => 32,
+        (png::ColorType::Rgb | png::ColorType::Rgba, d) => {
+            return Err(Error::Unsupported(format!("GRIB2 PNG packing with {:?} at {}-bit channel depth", info.color_type, d as u32)));
+        }
+        (other, _) => {
+            return Err(Error::Unsupported(format!("GRIB2 PNG packing with color type {other:?}")));
+        }
     };
     if bit_depth != nbits {
-        return None;
+        return Ok(None);
     }
-    Some((reader.output_buffer_size()?, w, h, (bit_depth / 8) as usize))
+    let Some(size) = reader.output_buffer_size() else { return Ok(None) };
+    let mut buf = try_filled(size, 0u8)?;
+    let Ok(frame) = reader.next_frame(&mut buf) else { return Ok(None) };
+    let line = frame.line_size;
+    let row_bytes =
+        w.checked_mul(bit_depth as usize).map(|bits| bits.div_ceil(8)).ok_or_else(|| Error::InvalidData("grid too large".into()))?;
+    let mut ints = try_filled(ndpts, 0u32)?;
+    for (r, row) in buf.chunks(line).take(h).enumerate() {
+        let mut br = BitReader::new(&row[..row_bytes.min(row.len())]);
+        let dst = &mut ints[r * w..(r + 1) * w];
+        for slot in dst {
+            match br.read(bit_depth) {
+                Some(x) => *slot = x,
+                None => break,
+            }
+        }
+    }
+    Ok(Some(ints))
 }
 
 #[cfg(test)]
@@ -2811,10 +3047,45 @@ mod tests {
                         let mut placed = Vec::new();
                         place(g, cols, split, window, &mut placed);
                         assert_eq!(placed, cropped, "grid {nx} x {ny} from row {}, split {split}, {window:?}", g.first);
+                        // The same grid kept as Float32 places the same values.
+                        let narrow = exact_f32(g.values).unwrap();
+                        let mut placed = Vec::new();
+                        place(GridValues { values: &narrow, nx: g.nx, ny: g.ny, first: g.first }, cols, split, window, &mut placed);
+                        assert_eq!(placed, cropped, "Float32 grid {nx} x {ny} from row {}, split {split}, {window:?}", g.first);
                     }
                 }
             }
         }
+    }
+
+    /// Catches a band expected to be Float32 that is converted, or the reverse: a GRIB2 field of
+    /// temperatures read in Celsius is not, once `GRIB_NORMALIZE_UNITS` keeps them in Kelvin it
+    /// is, and IEEE Float32 values are; so too where a file in memory records its bands.
+    #[test]
+    fn grib2_fields_without_unit_conversion_are_expected_to_be_float32() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/grib");
+        for (name, normalize, float32) in
+            [("temperature.grib2", true, false), ("temperature.grib2", false, true), ("ieee.grib2", true, true)]
+        {
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            let bands = message_bands(&bytes, bytes.len(), bytes.len(), normalize).unwrap();
+            assert_eq!(bands[0].float32(), float32, "{name}, normalized: {normalize}");
+            let values = decode_band(&bands[0], 0, bytes.len()).unwrap().values;
+            assert_eq!(exact_f32(&values).is_some(), float32, "{name}, normalized: {normalize}");
+            assert_eq!(band_index(&bytes, normalize).unwrap()[0].float32, float32, "{name} in memory, normalized: {normalize}");
+        }
+    }
+
+    /// Catches values kept as Float32 that Float32 does not hold: 0.1, or a NaN with a payload
+    /// Float32 cannot hold, give no Float32 values; Float32 values, signed zeros, infinities and
+    /// the quiet NaN included, are kept bit for bit.
+    #[test]
+    fn exact_f32_keeps_only_what_float32_holds() {
+        assert_eq!(exact_f32(&[0.1]), None);
+        assert_eq!(exact_f32(&[f64::from_bits(0x7ff8_0000_0000_0001)]), None);
+        let values = [1.5, -0.0, f64::INFINITY, f64::from(f32::MAX), f64::NAN];
+        let kept = exact_f32(&values).unwrap();
+        assert_eq!(kept.iter().map(|&v| f64::from(v).to_bits()).collect::<Vec<_>>(), values.map(f64::to_bits));
     }
 
     #[cfg(feature = "gdal")]
@@ -2866,7 +3137,7 @@ mod tests {
     #[test]
     fn damaged_files_do_not_panic() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/grib");
-        let mut reads = 0;
+        let mut files = Vec::new();
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_none_or(|e| e != "grib2") {
@@ -2876,16 +3147,113 @@ mod tests {
             if bytes.len() > 8 << 10 {
                 continue;
             }
-            for i in 0..bytes.len() {
-                for v in [0x00, 0xff, bytes[i].wrapping_add(1), bytes[i] ^ 0x80] {
-                    let mut b = bytes.clone();
-                    b[i] = v;
-                    let _ = super::read_bytes(&b);
-                    reads += 1;
-                }
-                let _ = super::read_bytes(&bytes[..i]);
-            }
+            files.push(bytes);
         }
+        // Each thread damages every `THREADS`th byte of each file: they share the work evenly.
+        const THREADS: usize = 4;
+        let damage = |first: usize| {
+            let mut reads = 0;
+            for bytes in &files {
+                for i in (first..bytes.len()).step_by(THREADS) {
+                    for v in [0x00, 0xff, bytes[i].wrapping_add(1), bytes[i] ^ 0x80] {
+                        let mut b = bytes.clone();
+                        b[i] = v;
+                        let _ = super::read_bytes(&b);
+                        reads += 1;
+                    }
+                    let _ = super::read_bytes(&bytes[..i]);
+                }
+            }
+            reads
+        };
+        let reads: usize = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..THREADS).map(|first| s.spawn(move || damage(first))).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        });
         assert!(reads > 10_000, "{reads}");
+    }
+
+    fn encode_test_png(w: u32, h: u32, color: png::ColorType, depth: png::BitDepth, raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(color);
+            enc.set_depth(depth);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(raw).unwrap();
+        }
+        out
+    }
+
+    fn png_section5(nbits: u8) -> Vec<u8> {
+        // Section 5 template 5.41: ref_v = 10.0, bscale = 2^0 = 1, dscale = 10^0 = 1, nbits.
+        let mut s5 = vec![0u8; 21];
+        s5[11..15].copy_from_slice(&10.0f32.to_bits().to_be_bytes());
+        s5[19] = nbits;
+        s5
+    }
+
+    #[test]
+    fn png_packing_decodes_sub_byte_grayscale_and_rejects_16bit_rgb() {
+        // 1-bit grayscale, 5x2 (row padded to 1 byte): row 0 = [1,0,1,0,1], row 1 = [0,1,1,0,0].
+        let p1 = encode_test_png(5, 2, png::ColorType::Grayscale, png::BitDepth::One, &[0b1010_1000, 0b0110_0000]);
+        let vals1 = super::png(&png_section5(1), &p1, 10).unwrap();
+        assert_eq!(vals1, vec![11., 10., 11., 10., 11., 10., 11., 11., 10., 10.]);
+
+        // 2-bit grayscale, 3x2 (row padded to 1 byte): row 0 = [3,2,1], row 1 = [0,1,3].
+        let p2 = encode_test_png(3, 2, png::ColorType::Grayscale, png::BitDepth::Two, &[0b11_10_01_00, 0b00_01_11_00]);
+        let vals2 = super::png(&png_section5(2), &p2, 6).unwrap();
+        assert_eq!(vals2, vec![13., 12., 11., 10., 11., 13.]);
+
+        // 4-bit grayscale, 3x2 (row padded to 2 bytes): row 0 = [1,15,7], row 1 = [8,0,12].
+        let p4 = encode_test_png(3, 2, png::ColorType::Grayscale, png::BitDepth::Four, &[0x1f, 0x70, 0x80, 0xc0]);
+        let vals4 = super::png(&png_section5(4), &p4, 6).unwrap();
+        assert_eq!(vals4, vec![11., 25., 17., 18., 10., 22.]);
+
+        // 8-bit RGB (24-bit integer per pixel) succeeds.
+        let p24 = encode_test_png(2, 1, png::ColorType::Rgb, png::BitDepth::Eight, &[0, 0, 5, 0, 1, 0]);
+        let vals24 = super::png(&png_section5(24), &p24, 2).unwrap();
+        assert_eq!(vals24, vec![15., 266.]);
+
+        // 8-bit RGBA (32-bit unsigned integer per pixel) with high-bit red >= 0x80 does not wrap negative.
+        let p32 = encode_test_png(2, 1, png::ColorType::Rgba, png::BitDepth::Eight, &[0x80, 0, 0, 0, 0, 0, 0, 5]);
+        let vals32 = super::png(&png_section5(32), &p32, 2).unwrap();
+        assert!(vals32[0] > 0.0);
+        assert_eq!(vals32, vec![10.0f32 + (0x8000_0000u32 as f32), 15.]);
+
+        // Indexed (palette) PNGs decode to their raw palette indices (matching g2clib's dec_png).
+        let mut p_idx = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut p_idx, 2, 1);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_palette(vec![10, 20, 30, 40, 50, 60, 70, 80, 90]);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[1, 2]).unwrap();
+        }
+        let vals_idx = super::png(&png_section5(8), &p_idx, 2).unwrap();
+        assert_eq!(vals_idx, vec![11., 12.]);
+
+        // Grayscale+alpha and 16-bit RGB/RGBA are rejected with Error::Unsupported instead of truncating rows.
+        let p_ga = encode_test_png(2, 1, png::ColorType::GrayscaleAlpha, png::BitDepth::Eight, &[1, 2, 3, 4]);
+        assert!(matches!(super::png(&png_section5(16), &p_ga, 2), Err(Error::Unsupported(_))));
+        let p48 = encode_test_png(2, 1, png::ColorType::Rgb, png::BitDepth::Sixteen, &[0u8; 12]);
+        assert!(matches!(super::png(&png_section5(24), &p48, 2), Err(Error::Unsupported(_))));
+        let p64 = encode_test_png(2, 1, png::ColorType::Rgba, png::BitDepth::Sixteen, &[0u8; 16]);
+        assert!(matches!(super::png(&png_section5(32), &p64, 2), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn find_messages_rejects_oversized_64bit_grib2_length() {
+        // Exercise the 32-bit narrowing check directly on 64-bit hosts as well as end-to-end.
+        let err = super::grib2_message_len::<u32>((1u64 << 32) + 16, 0).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(ref m) if m.contains("exceeds addressable size")), "{err}");
+        assert_eq!(super::grib2_message_len::<u32>(32, 0).unwrap(), 32);
+
+        let mut msg = vec![0u8; 16];
+        msg[..4].copy_from_slice(b"GRIB");
+        msg[7] = 2;
+        msg[8..16].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert!(matches!(super::message_spans(&msg), Err(Error::InvalidData(_))));
     }
 }

@@ -15,7 +15,9 @@ const JUMP_LEN: usize = 1 << JUMP_BITS;
 const JUMP_SHIFT: u32 = 64 - JUMP_BITS;
 const JUMP_MIN_LEN: usize = 8;
 
-/// Direct-mapped eight-byte prefix witness for skipping repeated multi-byte matches.
+/// An entry of the jump table, which is direct-mapped by a string's first eight bytes (its head):
+/// the longest code of at least eight bytes with that head since a code of another head last took
+/// the slot. A jump is correct with any code of the head; the longest only skips the most.
 #[derive(Clone, Copy, Default)]
 struct JumpEntry {
     head: u64,
@@ -30,11 +32,12 @@ pub(super) struct Encoder {
     pairs: Vec<u32>,
     epoch: u32,
     // Packed `(20-bit prefix/symbol key << 12) | 12-bit code` for `prefix >= 256`.
-    // `key` is at least `256 << 8`, so zero uniquely marks an empty slot.
+    // `key` is at least `258 << 8` (prefixes of the hash path are codes), so zero uniquely marks
+    // an empty slot.
     table: Vec<u32>,
     successors: Vec<u8>,
-    // Witness metadata for multi-byte prefix jumps (`length >= 8`).
-    // Offsets use `usize` so chunks above 4 GiB remain valid.
+    // The witness of each code, for jumps: where its string occurs in the chunk (`starts`) and its
+    // prefix code (`parents`). Offsets use `usize` so chunks above 4 GiB remain valid.
     starts: Vec<usize>,
     parents: Vec<u16>,
     jump: Vec<JumpEntry>,
@@ -270,6 +273,7 @@ fn advance_epoch(epoch: u32, pairs: &mut [u32], jump: &mut [JumpEntry]) -> u32 {
 /// seventeenth successors are never stored, so they have no descendants), so jumping to a
 /// matching code or ancestor reaches the exact same `(prefix, cursor)` state as byte-by-byte
 /// lookup.
+// The tables are arguments: a struct of them made whole LZW writes 1-2% slower.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn try_jump(
@@ -296,7 +300,11 @@ fn try_jump(
     }
     let limit = clen.min(data.len() - start);
     let witness = starts[usize::from(e.code)];
-    let matched = JUMP_MIN_LEN + common_prefix(&data[start + JUMP_MIN_LEN..start + limit], &data[witness + JUMP_MIN_LEN..witness + limit]);
+    // The witness is an earlier occurrence of the code's string (it may overlap this one, in a
+    // run): `witness < start` and `limit <= data.len() - start`, so both slices are in `data`.
+    let rest = &data[start + JUMP_MIN_LEN..start + limit];
+    let earlier = &data[witness + JUMP_MIN_LEN..witness + limit];
+    let matched = JUMP_MIN_LEN + common_prefix(rest, earlier);
     if matched == clen {
         *prefix = e.code;
         *cursor = start + clen;
@@ -347,6 +355,8 @@ impl Bits {
 
     #[inline(always)]
     fn put(&mut self, code: u16, width: u8) {
+        // `pending` is not masked: the shift drops bits already written off its top, and `as u32`
+        // below keeps only the 32 bits being written (`count` stays under 44).
         self.pending = (self.pending << width) | u64::from(code);
         self.count += u32::from(width);
         if self.count >= 32 {
@@ -390,6 +400,8 @@ mod tests {
         let mut encoder = Encoder::new();
         let expected = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(input).unwrap();
         assert_eq!(encoder.encode(input).unwrap(), expected);
+        // It exhausts the normal budget.
+        assert!(encoder.encode_chunk(input, input.len() * 8 + 256).is_none());
         // Zero collision budget forces fallback to weezl on the same input.
         assert!(encoder.encode_chunk(input, 0).is_none());
         assert_eq!(encoder.encode_with_budget(input, 0).unwrap(), expected);
@@ -399,7 +411,7 @@ mod tests {
     #[test]
     fn collision_budget_restarts_and_preserves_reuse() {
         let mut state = 37u32;
-        let plain: Vec<_> = (0..65536)
+        let random: Vec<_> = (0..65536)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 17;
@@ -407,13 +419,13 @@ mod tests {
                 state as u8
             })
             .collect();
-        let mut adaptive = plain.clone();
-        adaptive[4352..4384].fill(0);
-        adaptive[8448..8480].fill(0);
+        let mut with_runs = random.clone();
+        with_runs[4352..4384].fill(0);
+        with_runs[8448..8480].fill(0);
         let mut encoder = Encoder::new();
-        assert!(encoder.encode_chunk(&plain, 0).is_none());
-        assert!(encoder.encode_chunk(&adaptive, 0).is_none());
-        for input in [&plain, &adaptive] {
+        assert!(encoder.encode_chunk(&random, 0).is_none());
+        assert!(encoder.encode_chunk(&with_runs, 0).is_none());
+        for input in [&random, &with_runs] {
             let expected = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(input).unwrap();
             let fallback = encoder.encode_with_budget(input, 0).unwrap();
             assert_eq!(fallback, expected);
@@ -423,19 +435,37 @@ mod tests {
         assert!(Encoder::SCRATCH_BYTES >= encoder.allocated_scratch_bytes() + Encoder::FALLBACK_SCRATCH_BYTES);
     }
 
+    /// When the dictionary number wraps, the tables are cleared: entries of an earlier dictionary
+    /// numbered 1, as the next one is, would otherwise be found.
     #[test]
     fn epoch_wraparound_clears_tables_and_matches_weezl() {
+        let mut state = 37u32;
+        let data: Vec<u8> = (0..3000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
         let mut encoder = Encoder::new();
-        encoder.epoch = 0xFFFFE;
-        let mut data = Vec::with_capacity(65536);
-        for i in 0..16384u32 {
-            data.extend_from_slice(&((i % 257) as f32).to_le_bytes());
-        }
-        for _ in 0..4 {
-            let encoded = encoder.encode(&data).unwrap();
-            assert_eq!(weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).decode(&encoded).unwrap(), data);
-        }
-        assert!(encoder.epoch > 0 && encoder.epoch < 100);
+        encoder.encode(&data).unwrap();
+        assert_eq!(encoder.epoch, 1);
+        encoder.epoch = 0xFFFFF;
+        let expected = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(&data[1..]).unwrap();
+        assert_eq!(encoder.encode(&data[1..]).unwrap(), expected);
+        assert_eq!(encoder.epoch, 1);
+
+        // The jump table too: a run makes strings of eight bytes and more, whose entries carry
+        // dictionary 1. An empty chunk across the wrap, which writes no entry, must clear them.
+        let mut encoder = Encoder::new();
+        encoder.encode(&[7; 200]).unwrap();
+        assert_eq!(encoder.epoch, 1);
+        assert!(encoder.jump.iter().any(|e| e.epoch == 1));
+        encoder.epoch = 0xFFFFF;
+        encoder.encode(&[]).unwrap();
+        assert_eq!(encoder.epoch, 1);
+        assert!(encoder.jump.iter().all(|e| e.epoch != 1));
     }
 
     #[test]

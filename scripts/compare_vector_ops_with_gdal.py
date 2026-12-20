@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -35,13 +36,14 @@ gdal.UseExceptions()
 ogr.UseExceptions()
 
 
-def run(cmd: list[str]) -> None:
+def run(cmd: list[str], *, env: dict[str, str] | None = None) -> None:
     """Runs a command, raising with its error output when it fails.
 
     Args:
         cmd: The program and its arguments.
+        env: The subprocess environment, if supplied.
     """
-    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
+    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, env=env)
     if r.returncode != 0:
         raise RuntimeError(f"{' '.join(map(str, cmd))}\n{r.stderr.strip()}")
 
@@ -137,6 +139,8 @@ def compare_sql(data: Path, work: Path, terrio: Path) -> list[str]:
         ("computed predicate", "SELECT ADMIN, POP_EST>100000000 AS large FROM countries LIMIT 20"),
         ("computed nulls", "SELECT amount*2 AS doubled, amount/2 AS half, label='FIRST' AS same, label<='FIRST' AS ordered, label BETWEEN 'FIRST' AND 'FIRST' AS range_value FROM lookup"),
         ("computed empty schema", "SELECT POP_EST*2 AS doubled FROM countries WHERE POP_EST<0"),
+        # OGR SQL keeps the geometry a projection does not name.
+        ("projection keeps geometry", "SELECT ADMIN, POP_EST FROM countries WHERE POP_EST>100000000"),
         ("distinct", "SELECT DISTINCT CONTINENT FROM countries ORDER BY CONTINENT DESC LIMIT 5"),
         ("distinct null and case", "SELECT DISTINCT continent FROM lookup ORDER BY continent"),
         ("summary numeric", "SELECT COUNT(*) AS n, SUM(POP_EST) AS total, AVG(POP_EST) AS average, MIN(POP_EST) AS smallest, MAX(POP_EST) AS largest FROM countries"),
@@ -194,10 +198,51 @@ def compare_convert(data: Path, work: Path, terrio: Path) -> list[str]:
     counties = data / "UScounties.gpkg"
     cables = data / "cables.geojson"
     tn = data / "TN_Counties.geojson"
+    countries_parquet = work / "countries.parquet"
+    countries_parquet.unlink(missing_ok=True)
+    try:
+        gdal.VectorTranslate(str(countries_parquet), str(countries), format="Parquet")
+    except RuntimeError as e:
+        # Without GDAL's Parquet driver, the GeoParquet case reports the missing file as an ERROR.
+        print(f"cannot write {countries_parquet}: {e}", file=sys.stderr)
+    # Synthetic GPKG with a binary column for OGRSQL IN / NOT IN NULL and incomparable-type parity.
+    blob_src = work / "where_in_blob.gpkg"
+    blob_src.unlink(missing_ok=True)
+    blob_ds = ogr.GetDriverByName("GPKG").CreateDataSource(str(blob_src))
+    blob_lyr = blob_ds.CreateLayer("items", geom_type=ogr.wkbNone)
+    blob_lyr.CreateField(ogr.FieldDefn("pop", ogr.OFTInteger))
+    blob_lyr.CreateField(ogr.FieldDefn("raw", ogr.OFTBinary))
+    for pop_val, hex_val in ((1, "DEADBEEF"), (2, "01020304")):
+        feat = ogr.Feature(blob_lyr.GetLayerDefn())
+        feat.SetField("pop", pop_val)
+        feat.SetFieldBinaryFromHexString("raw", hex_val)
+        blob_lyr.CreateFeature(feat)
+    blob_ds = None
     cases = [
         ("where numeric", countries, ["-where", "POP_EST > 50000000"]),
         ("where AND/OR/NOT", countries, ["-where", "NOT (CONTINENT = 'Africa' OR CONTINENT = 'Asia') AND POP_EST >= 1e7"]),
         ("where IN", countries, ["-where", "continent IN ('Europe', 'Oceania')"]),
+        ("where IN NULL", countries, ["-where", "CONTINENT IN ('Europe', NULL)"]),
+        ("where NOT IN NULL", countries, ["-where", "CONTINENT NOT IN ('Europe', NULL)"]),
+        ("where NOT (IN NULL)", countries, ["-where", "NOT (CONTINENT IN ('Europe', NULL))"]),
+        (
+            "where blob IN text",
+            blob_src,
+            ["-dialect", "OGRSQL", "-sql", "SELECT * FROM items WHERE raw IN ('a', 'b')"],
+            ["--where", "raw IN ('a', 'b')"],
+        ),
+        (
+            "where blob NOT IN text",
+            blob_src,
+            ["-dialect", "OGRSQL", "-sql", "SELECT * FROM items WHERE raw NOT IN ('a', 'b')"],
+            ["--where", "raw NOT IN ('a', 'b')"],
+        ),
+        (
+            "where blob NOT IN NULL",
+            blob_src,
+            ["-dialect", "OGRSQL", "-sql", "SELECT * FROM items WHERE raw NOT IN ('a', NULL)"],
+            ["--where", "raw NOT IN ('a', NULL)"],
+        ),
         ("where LIKE", countries, ["-where", "ADMIN LIKE '%Republic%' OR ADMIN LIKE '%republic%'"]),
         ("where ILIKE", countries, ["-where", "ADMIN ILIKE '%REPUBLIC%'"]),
         ("where LIKE _", places, ["-where", "name LIKE 'S_n %'"]),
@@ -217,6 +262,10 @@ def compare_convert(data: Path, work: Path, terrio: Path) -> list[str]:
         ("nlt MULTILINESTRING", tn, ["-nlt", "MULTILINESTRING"]),
         ("nlt POLYGON", tn, ["-nlt", "POLYGON"]),
         ("nlt CONVERT_TO_LINEAR", countries, ["-nlt", "CONVERT_TO_LINEAR"]),
+        ("nlt NONE", countries, ["-nlt", "NONE"]),
+        ("where + select + nlt NONE", places, ["-where", "adm0name = 'China'", "-select", "name,pop_max", "-nlt", "NONE"]),
+        # GeoParquet input: terrio leaves the dropped geometry column unread.
+        ("parquet + nlt NONE", countries_parquet, ["-where", "POP_EST > 50000000", "-select", "ADMIN,POP_EST", "-nlt", "NONE"]),
         ("explodecollections", countries, ["-explodecollections"]),
         ("explode + limit", cables, ["-explodecollections", "-limit", "50"]),
         ("t_srs", tn, ["-t_srs", "EPSG:3857"]),
@@ -225,22 +274,25 @@ def compare_convert(data: Path, work: Path, terrio: Path) -> list[str]:
         ("sql", countries, ["-sql", "SELECT ADMIN, POP_EST AS pop FROM ne_110m_admin_0_countries WHERE CONTINENT = 'Asia' ORDER BY POP_EST DESC"]),
     ]
     lines = []
-    for label, src, gdal_args in cases:
+    for label, src, gdal_args, *terrio_override in cases:
         # GeoPackage outputs: terrio's GeoJSON writer always writes WGS 84 coordinates.
         g_out, t_out = work / "g.gpkg", work / "t.gpkg"
         for p in (g_out, t_out):
             p.unlink(missing_ok=True)
-        terrio_args = []
-        i = 0
-        while i < len(gdal_args):
-            a = gdal_args[i]
-            if a == "-explodecollections":
-                terrio_args.append("--explodecollections")
-                i += 1
-                continue
-            n = 4 if a == "-spat" else 1
-            terrio_args += ["--" + a.lstrip("-").replace("_", "-")] + gdal_args[i + 1 : i + 1 + n]
-            i += 1 + n
+        if terrio_override:
+            terrio_args = list(terrio_override[0])
+        else:
+            terrio_args = []
+            i = 0
+            while i < len(gdal_args):
+                a = gdal_args[i]
+                if a == "-explodecollections":
+                    terrio_args.append("--explodecollections")
+                    i += 1
+                    continue
+                n = 4 if a == "-spat" else 1
+                terrio_args += ["--" + a.lstrip("-").replace("_", "-")] + gdal_args[i + 1 : i + 1 + n]
+                i += 1 + n
         try:
             run(["ogr2ogr", "-f", "GPKG", g_out, src, *gdal_args])
             run([terrio, "convert", src, t_out, *terrio_args])
@@ -513,6 +565,91 @@ def compare_rasterize(data: Path, work: Path, terrio: Path, only_nodata: bool = 
     return lines
 
 
+def compare_rasterize_polygon_edges(_data: Path, work: Path, terrio: Path) -> list[str]:
+    """Compares clipped polygons, holes, and shared center-line edges.
+
+    The top edge and hole vertices straddle pixel centers by one ULP. Use two
+    stripes so that longer rings cross a stripe boundary. Reference: GDAL 3.13.3.
+
+    Args:
+        _data: Dataset directory, unused for these generated geometries.
+        work: Directory for generated inputs and comparison outputs.
+        terrio: Path to the Terrio CLI executable.
+
+    Returns:
+        Comparison results for each rasterization mode.
+    """
+    def ring(vertices):
+        """Densify and close a ring in raster coordinates.
+
+        Args:
+            vertices: Unclosed sequence of polygon vertices.
+
+        Returns:
+            Closed ring with eight samples per edge and negated y coordinates.
+        """
+        # Densify the rings so they exercise the active-edge path.
+        dense = [
+            [a + (c - a) * i / 8, -(b + (d - b) * i / 8)]
+            for (a, b), (c, d) in zip(vertices, vertices[1:] + vertices[:1])
+            for i in range(8)
+        ]
+        return dense + dense[:1]
+
+    above = math.nextafter(1.5, math.inf)
+    outer = ring([(-2.5, above), (11.5, above), (11.5, 13.5), (24.5, 13.5),
+                  (24.5, 36.5), (14.5, 50.5), (-2.5, 43.5)])
+    hole = ring([(math.nextafter(2.5, -math.inf), 15.5), (math.nextafter(11.5, math.inf), 15.5),
+                 (11.5, 27.5), (3.5, 29.5)])[::-1]
+    shared = ring([(11.5, 4.5), (22.5, 4.5), (22.5, 13.5), (11.5, 13.5)])[::-1]
+    island = ring([(15.5, 28.5), (18.5, 28.5), (18.5, 33.5), (15.5, 33.5)])
+    source = work / "polygon-edges.geojson"
+    source.write_text(json.dumps({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"value": 2},
+             "geometry": {"type": "Polygon", "coordinates": [outer, hole]}},
+            {"type": "Feature", "properties": {"value": 3},
+             "geometry": {"type": "MultiPolygon", "coordinates": [[shared], [island]]}},
+        ],
+    }), encoding="utf-8")
+    bounds = (0, -48, 24, 0)
+    out = work / "polygon-edges.tif"
+    lines = []
+    for add in (False, True):
+        for all_touched in (False, True):
+            label = f"{'add' if add else 'replace'}, {'all touched' if all_touched else 'centers'}"
+            flags = (["-add"] if add else []) + (["-at"] if all_touched else [])
+            out.unlink(missing_ok=True)
+            try:
+                expected = gdal.Rasterize("", str(source), options=gdal.RasterizeOptions(
+                    options=flags, format="MEM", attribute="value", outputType=gdal.GDT_Int16,
+                    outputBounds=bounds, xRes=1, yRes=1, noData=-7, initValues=[-7],
+                ))
+                run([terrio, "rasterize", source, out, "--te", *map(str, bounds), "--tr", "1", "1",
+                     "-a", "value", "--ot", "Int16", "--init", "-7", "--a-nodata", "-7",
+                     *["-" + flag for flag in flags]], env={**os.environ, "RAYON_NUM_THREADS": "2"})
+                actual = gdal.Open(str(out))
+                e, a = expected.GetRasterBand(1), actual.GetRasterBand(1)
+                problems = []
+                if not np.array_equal(e.ReadAsArray(), a.ReadAsArray()):
+                    problems.append("pixels differ")
+                if not np.array_equal(e.GetMaskBand().ReadAsArray(), a.GetMaskBand().ReadAsArray()):
+                    problems.append("mask differs")
+                if a.GetNoDataValue() != e.GetNoDataValue() or a.DataType != e.DataType:
+                    problems.append("nodata or data type differs")
+                if actual.RasterCount != expected.RasterCount or actual.GetGeoTransform() != expected.GetGeoTransform():
+                    problems.append("band count or geotransform differs")
+                ec, ac = expected.GetSpatialRef(), actual.GetSpatialRef()
+                if ac is None or not ec.IsSame(ac):
+                    problems.append("CRS differs")
+                result = "DIFF " + "; ".join(problems) if problems else "OK"
+                lines.append(f"{label:<28} {result}")
+            except RuntimeError as e:
+                lines.append(f"{label:<28} ERROR {e}")
+    return lines
+
+
 def compare_rasterize_background(data: Path, work: Path, terrio: Path) -> list[str]:
     """Compare edits over real NLCD pixels with GDAL's update rasterization.
 
@@ -694,7 +831,7 @@ def main() -> int:
     parser.add_argument("data", type=Path, help="the test data directory")
     parser.add_argument("--terrio", type=Path, default=Path(__file__).resolve().parents[1] / "target/release/terrio")
     parser.add_argument(
-        "--only", choices=["rasterize-nodata", "rasterize-background"],
+        "--only", choices=["rasterize-nodata", "rasterize-background", "rasterize-polygon-edges"],
         help="run only selected rasterization comparisons",
     )
     args = parser.parse_args()
@@ -707,12 +844,15 @@ def main() -> int:
             ("convert --append/--overwrite vs ogr2ogr", compare_append),
             ("rasterize vs gdal_rasterize", compare_rasterize),
             ("rasterize background vs gdal_rasterize", compare_rasterize_background),
+            ("rasterize polygon edges vs GDAL", compare_rasterize_polygon_edges),
             ("polygonize vs gdal_polygonize", compare_polygonize),
         ]
         if args.only == "rasterize-nodata":
             sections = [("rasterize nodata vs gdal_rasterize", partial(compare_rasterize, only_nodata=True))]
         elif args.only == "rasterize-background":
             sections = [("rasterize background vs gdal_rasterize", compare_rasterize_background)]
+        elif args.only == "rasterize-polygon-edges":
+            sections = [("rasterize polygon edges vs GDAL", compare_rasterize_polygon_edges)]
         for title, fn in sections:
             print(f"## {title}")
             for line in fn(args.data, work, args.terrio):

@@ -1,9 +1,11 @@
 """The color interpretation `terrio.rio` writes (rasterio not needed).
 
 A dataset's color interpretation, set with `colorinterp`, copied by `shutil.copy` or kept by an
-update, reads back as it was set. Given no `PHOTOMETRIC`, which a COG never takes and an update
-passes only for an RGB file, the GeoTIFF writer gives three Byte bands, or four compressed with
-WebP, the red, green and blue interpretation unless told otherwise, as it does with
+update, reads back as it was set, but in YCbCr, as GDAL writes it: a GeoTIFF given
+`PHOTOMETRIC=YCBCR` reads back red, green and blue on its first three bands, and a COG of three JPEG
+Byte bands on those of them set `undefined`. Given no `PHOTOMETRIC`, which a COG never takes and an
+update passes only for an RGB file, the GeoTIFF writer gives three Byte bands, or four compressed
+with WebP, the red, green and blue interpretation unless told otherwise, as it does with
 `PHOTOMETRIC=YCBCR`; `terrio.rio` sends it each band whose interpretation differs from that.
 
 Such bands came back with red, green or blue on every band whose interpretation was not sent:
@@ -13,6 +15,8 @@ The other writers take neither `PHOTOMETRIC` nor `ALPHA` and give the bands role
 count (JPEG 2000, PNG, WebP, Zarr and GRIB each their own): a new dataset reports those, as its
 file reads back when none is set.
 """
+
+import struct
 
 import numpy as np
 import pytest
@@ -30,6 +34,14 @@ MASK[:8] = 0
 # Interpretations of three bands that are not red, green and blue, and two that are colors.
 NOT_RGB = [(U, U, U), (GRAY, U, U), (U, G, B), (GRAY, GRAY, GRAY)]
 COLORS = [(R, G, B), (B, G, R)]
+
+
+def _gdal_gray_first(colorinterp):
+    """What GDAL 3.13.3 writes for `colorinterp` on a gray (MINISBLACK) GeoTIFF or COG: band 1 given
+    as `undefined` reads back `gray` while no other band has an interpretation of its own, so
+    `undefined` x 3 reads back `gray, undefined, undefined` (`create` + `colorinterp`, `CreateCopy`
+    and an update alike) and `undefined, green, blue` keeps its `undefined`."""
+    return (GRAY, *colorinterp[1:]) if colorinterp == (U, U, U) else colorinterp
 
 
 def _write(
@@ -129,10 +141,11 @@ def test_a_cog_of_four_byte_bands_compressed_with_webp_reads_back_its_color_inte
 def test_shutil_copy_to_a_cog_keeps_the_source_color_interpretation(tmp_path, colorinterp):
     """`shutil.copy` to a COG keeps its GeoTIFF source's interpretation of three Byte bands."""
     src = tmp_path / "src.tif"
+    expected = _gdal_gray_first(colorinterp)
     _write(src, "GTiff", colorinterp, photometric="minisblack")
-    assert _read_back(src) == colorinterp
+    assert _read_back(src) == expected
     rio_shutil.copy(str(src), str(tmp_path / "copy.tif"), driver="COG")
-    assert _read_back(tmp_path / "copy.tif") == colorinterp
+    assert _read_back(tmp_path / "copy.tif") == expected
 
 
 @pytest.mark.parametrize(
@@ -142,7 +155,7 @@ def test_shutil_copy_to_a_cog_keeps_the_source_color_interpretation(tmp_path, co
         (4, "uint8", (GRAY, U, U, U), (GRAY, U, U, U)),
         (4, "uint8", (R, G, B, ALPHA), (R, G, B, ALPHA)),
         (3, "uint16", None, (GRAY, U, U)),
-        (3, "uint16", (U, U, U), (U, U, U)),
+        (3, "uint16", (U, U, U), (GRAY, U, U)),  # GDAL 3.13.3: Gray first, as Create gives
         (3, "uint16", (R, G, B), (R, G, B)),
         (5, "uint8", (R, G, B, U, U), (R, G, B, U, U)),
     ],
@@ -162,7 +175,10 @@ def test_other_cogs_keep_their_default_and_their_color_interpretation(
     """Other band counts and types (four Byte bands without WebP, three UInt16 bands, five Byte
     bands) are written gray, then undefined, by default, and keep the interpretation set."""
     path = tmp_path / "a.tif"
-    assert _write(path, "COG", colorinterp, count=count, dtype=dtype) == expected
+    before = _write(path, "COG", colorinterp, count=count, dtype=dtype)
+    assert before == (
+        expected if colorinterp is None else colorinterp
+    )  # the dataset says what was set
     assert _read_back(path) == expected
 
 
@@ -187,15 +203,16 @@ def test_an_update_keeps_the_color_interpretation_of_three_byte_bands(
     them red, green and blue: `undefined` x 3 came back as `undefined, green, blue`, and
     `gray, undefined, undefined` as RGB."""
     path = tmp_path / "a.tif"
+    expected = _gdal_gray_first(colorinterp) if options else colorinterp  # MINISBLACK only
     _write(path, driver, colorinterp, **options)
-    assert _read_back(path) == colorinterp
+    assert _read_back(path) == expected
     if limit:
         monkeypatch.setenv("TERRIO_RIO_IN_MEMORY_LIMIT", limit)
     with rio.open(path, "r+") as dst:
         dst.update_tags(note="updated")
     with rio.open(path) as src:
         assert src.tags()["note"] == "updated"
-        assert src.colorinterp == colorinterp
+        assert src.colorinterp == expected
 
 
 @pytest.mark.parametrize(
@@ -203,15 +220,48 @@ def test_an_update_keeps_the_color_interpretation_of_three_byte_bands(
     [None, (U, U, U), (GRAY, U, U), (B, G, R)],
     ids=lambda c: "default" if c is None else "-".join(i.name for i in c),
 )
-def test_jpeg_ycbcr_bands_read_back_their_color_interpretation(tmp_path, colorinterp):
-    """A GeoTIFF of three Byte bands compressed with JPEG in YCbCr (`photometric="ycbcr"`) is
-    red, green and blue by default, as the dataset says before it is written, and keeps any
-    other interpretation set."""
+def test_jpeg_ycbcr_bands_read_back_red_green_and_blue(tmp_path, colorinterp):
+    """A GeoTIFF of three Byte bands compressed with JPEG in YCbCr (`photometric="ycbcr"`) reads
+    back red, green and blue whatever interpretation was set, as GDAL 3.13.3 writes it (its
+    GDAL_METADATA holds none); the dataset says what was set before it is written."""
     path = tmp_path / "a.tif"
     before = _write(path, "GTiff", colorinterp, exact=False, compress="jpeg", photometric="ycbcr")
-    expected = (R, G, B) if colorinterp is None else colorinterp
-    assert before == expected
-    assert _read_back(path) == expected
+    assert before == ((R, G, B) if colorinterp is None else colorinterp)
+    assert _read_back(path) == (R, G, B)
+
+
+def test_non_jpeg_ycbcr_bands_use_supported_color_interpretations(tmp_path):
+    """Non-JPEG YCbCr TIFF metadata maps GDAL component names to rio enum members."""
+    import terrio
+    from terrio.rio._tiff import default_structure
+
+    path = tmp_path / "ycbcr.tif"
+    # A real uncompressed 2x2 YCbCr TIFF with 1x1 chroma subsampling. Terrio's writer
+    # only emits YCbCr with JPEG, so construct this supported input format directly.
+    tags = [
+        (256, 4, 1, 2),
+        (257, 4, 1, 2),
+        (258, 3, 3, 146),
+        (259, 3, 1, 1),
+        (262, 3, 1, 6),
+        (273, 4, 1, 152),
+        (277, 3, 1, 3),
+        (278, 4, 1, 2),
+        (279, 4, 1, 12),
+        (284, 3, 1, 1),
+        (530, 3, 2, 0x00010001),
+    ]
+    path.write_bytes(
+        b"II"
+        + struct.pack("<HIH", 42, 8, len(tags))
+        + b"".join(struct.pack("<HHII", *tag) for tag in tags)
+        + struct.pack("<IHHH", 0, 8, 8, 8)
+        + bytes([100, 128, 128] * 4)
+    )
+    native = terrio.open_raster(str(path))
+    assert default_structure(native).colorinterp == [ColorInterp.Y, ColorInterp.Cb, ColorInterp.Cr]
+    # The rio TIFF layer advertises the decoded RGB output after reading the native metadata.
+    assert _read_back(path) == (R, G, B)
 
 
 def _case(driver, extension, count, dtype="uint8", **options):
@@ -229,6 +279,8 @@ def _case(driver, extension, count, dtype="uint8", **options):
         _case("JP2", "jp2", 4),
         _case("JP2", "jp2", 5),
         _case("JP2", "jp2", 4, alpha="yes"),
+        _case("JPEG", "jpg", 1),
+        _case("JPEG", "jpg", 3, photometric="minisblack"),
         _case("PNG", "png", 2),
         _case("PNG", "png", 3, photometric="minisblack"),
         _case("PNG", "png", 4),
@@ -263,3 +315,55 @@ def test_zarr_bands_read_back_the_color_interpretation_they_were_given(tmp_path,
     path = tmp_path / "a.zarr"
     _write(path, "Zarr", colorinterp)
     assert _read_back(path) == colorinterp
+
+
+def test_jpeg_color_interpretation_and_copies(tmp_path):
+    """Three-band JPEGs read back red, green and blue across lazy, eager and rio readers and keep
+    those roles when copied to GeoTIFF or COG (including JPEG-compressed COG); one-band JPEGs stay
+    gray."""
+    import terrio
+
+    rgb_path = tmp_path / "rgb.jpg"
+    assert _write(rgb_path, "JPEG", count=3, exact=False) == (R, G, B)
+    assert _read_back(rgb_path) == (R, G, B)
+    assert [m["color_interp"] for m in terrio.open(str(rgb_path)).band_metadata] == [
+        "Red",
+        "Green",
+        "Blue",
+    ]
+    assert [m["color_interp"] for m in terrio.open_raster(str(rgb_path)).band_metadata] == [
+        "Red",
+        "Green",
+        "Blue",
+    ]
+
+    for name, options in (
+        ("copy.tif", {"driver": "GTiff"}),
+        ("copy-cog.tif", {"driver": "COG"}),
+        ("copy-cog-jpeg.tif", {"driver": "COG", "compress": "JPEG"}),
+    ):
+        out = tmp_path / name
+        rio_shutil.copy(rgb_path, out, **options)
+        assert _read_back(out) == (R, G, B), name
+
+    for name, kwargs in (
+        ("convert.tif", {"format": "GTiff"}),
+        ("convert-cog.tif", {"format": "COG"}),
+        ("convert-cog-jpeg.tif", {"format": "COG", "compress": "JPEG"}),
+    ):
+        out = tmp_path / name
+        terrio.convert(str(rgb_path), str(out), **kwargs)
+        assert _read_back(out) == (R, G, B), name
+
+    gray_path = tmp_path / "gray.jpg"
+    assert _write(gray_path, "JPEG", count=1, exact=False) == (GRAY,)
+    assert _read_back(gray_path) == (GRAY,)
+    assert [m["color_interp"] for m in terrio.open(str(gray_path)).band_metadata] == ["Gray"]
+    assert [m["color_interp"] for m in terrio.open_raster(str(gray_path)).band_metadata] == ["Gray"]
+    for name, options in (
+        ("gray-copy.tif", {"driver": "GTiff"}),
+        ("gray-cog.tif", {"driver": "COG"}),
+    ):
+        out = tmp_path / name
+        rio_shutil.copy(gray_path, out, **options)
+        assert _read_back(out) == (GRAY,), name

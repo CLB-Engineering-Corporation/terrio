@@ -5,8 +5,27 @@ use crate::{Dataset, js_err, parse_options};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use terrio::formats::VectorDriver;
-use terrio::ops::{contour as lines, footprint as area, topology};
+#[cfg(feature = "vector-ops")]
+use terrio::ops::topology;
+use terrio::ops::{contour as lines, footprint as area};
 use wasm_bindgen::prelude::*;
+
+/// A fixed contour level: a number, or `"min"`/`"max"` for the raster's range.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ContourLevel {
+    Number(f64),
+    Text(String),
+}
+
+impl ContourLevel {
+    fn value(self) -> Result<f64, JsError> {
+        match self {
+            Self::Number(v) => Ok(v),
+            Self::Text(t) => lines::parse_level(&t).map_err(|e| JsError::new(&e.to_string())),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -14,11 +33,15 @@ struct ContourOptions {
     band: usize,
     interval: Option<f64>,
     offset: f64,
-    levels: Vec<f64>,
+    exp_base: Option<f64>,
+    levels: Vec<ContourLevel>,
     nodata: Option<NodataValue>,
     ignore_nodata: bool,
     with_z: bool,
     field_name: String,
+    polygons: bool,
+    min_field_name: String,
+    max_field_name: String,
     layer_name: String,
 }
 impl Default for ContourOptions {
@@ -28,27 +51,35 @@ impl Default for ContourOptions {
             band: o.band,
             interval: o.interval,
             offset: o.offset,
-            levels: o.levels,
+            exp_base: o.exp_base,
+            levels: Vec::new(),
             nodata: o.nodata.map(NodataValue::Number),
             ignore_nodata: o.ignore_nodata,
             with_z: o.with_z,
             field_name: o.field_name,
+            polygons: o.polygons,
+            min_field_name: o.min_field_name,
+            max_field_name: o.max_field_name,
             layer_name: o.layer_name,
         }
     }
 }
-/// Contour an uploaded/shared raster. Options mirror the CLI in camelCase.
-/// The source raster and generated lines are held in memory.
+/// Contour an uploaded/shared raster as lines, or with `polygons: true` as the polygons between
+/// consecutive levels. Options mirror the CLI in camelCase; fixed `levels` may start with
+/// `"min"` and end with `"max"`. The source raster and generated geometry are held in memory.
 #[wasm_bindgen]
 pub fn contour(src: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    // JSON.stringify otherwise turns explicit NaN/Infinity overrides into None.
+    // An explicit null nodata, interval or base is refused rather than read as unset. Non-finite
+    // nodata (NaN, Infinity or 'nan', 'inf', '-inf') is kept; a non-finite interval or base is
+    // refused.
     if options.is_object() {
-        for name in ["nodata", "interval"] {
+        for name in ["nodata", "interval", "expBase"] {
             let raw = js_sys::Reflect::get(&options, &JsValue::from_str(name)).map_err(|_| JsError::new("invalid contour option"))?;
-            if raw.is_null() || raw.as_f64().is_some_and(|value| !value.is_finite()) {
-                return Err(JsError::new(
-                    "interval/nodata cannot be null or a non-finite number; use strings 'nan', 'inf' or '-inf' for nodata",
-                ));
+            if raw.is_null() {
+                return Err(JsError::new(&format!("{name} cannot be null")));
+            }
+            if name != "nodata" && raw.as_f64().is_some_and(|value| !value.is_finite()) {
+                return Err(JsError::new(&format!("{name} cannot be a non-finite number")));
             }
         }
     }
@@ -57,14 +88,25 @@ pub fn contour(src: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
         band: a.band,
         interval: a.interval,
         offset: a.offset,
-        levels: a.levels,
+        exp_base: a.exp_base,
+        levels: a.levels.into_iter().map(ContourLevel::value).collect::<Result<_, _>>()?,
         nodata: a.nodata.map(NodataValue::number).transpose()?,
         ignore_nodata: a.ignore_nodata,
         with_z: a.with_z,
         field_name: a.field_name,
+        polygons: a.polygons,
+        min_field_name: a.min_field_name,
+        max_field_name: a.max_field_name,
         layer_name: a.layer_name,
     };
-    let layer = lines::contour(&input_raster(src)?, &options).map_err(js_err)?;
+    // A file's bytes the lazy reader refuses (a TIFF the whole decode reads) are decoded whole.
+    let mut raster = match crate::ops::file_bytes(src) {
+        Some((bytes, name)) if Dataset::lookup(src).is_none() => {
+            terrio::memory::open_raster_lazy_bytes_or_whole(bytes, &name).map_err(js_err)?.into_lazy()
+        }
+        _ => crate::ops::input_lazy_raster(src)?,
+    };
+    let layer = lines::contour_lazy(&mut raster, &options).map_err(js_err)?;
     Ok(Dataset::from_layers(vec![layer], VectorDriver::GeoJSON))
 }
 
@@ -98,11 +140,13 @@ fn vector_op(src: &JsValue, apply: impl FnMut(&terrio::Layer) -> terrio::Result<
     let out = input_layers(src)?.iter().map(apply).collect::<terrio::Result<Vec<_>>>().map_err(js_err)?;
     Ok(Dataset::from_layers(out, VectorDriver::GeoJSON))
 }
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct BufferOptions {
     quadrant_segments: usize,
 }
+#[cfg(feature = "vector-ops")]
 impl Default for BufferOptions {
     fn default() -> Self {
         Self { quadrant_segments: topology::BufferOptions::default().quadrant_segments }
@@ -111,9 +155,18 @@ impl Default for BufferOptions {
 /// Planar buffers in CRS units. Options: quadrantSegments (default 30).
 #[wasm_bindgen]
 pub fn buffer(src: &JsValue, distance: f64, options: JsValue) -> Result<Dataset, JsError> {
-    let a: BufferOptions = parse_options(&options)?;
-    vector_op(src, |layer| topology::buffer(layer, &topology::BufferOptions { distance, quadrant_segments: a.quadrant_segments }))
+    #[cfg(feature = "vector-ops")]
+    {
+        let a: BufferOptions = parse_options(&options)?;
+        vector_op(src, |layer| topology::buffer(layer, &topology::BufferOptions { distance, quadrant_segments: a.quadrant_segments }))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, distance, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct DissolveOptions {
@@ -122,18 +175,42 @@ struct DissolveOptions {
 /// Dissolve each input layer, optionally grouped by options.fields.
 #[wasm_bindgen]
 pub fn dissolve(src: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    let a: DissolveOptions = parse_options(&options)?;
-    vector_op(src, |layer| topology::dissolve(layer, &a.fields))
+    #[cfg(feature = "vector-ops")]
+    {
+        let a: DissolveOptions = parse_options(&options)?;
+        vector_op(src, |layer| topology::dissolve(layer, &a.fields))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 /// Return layers annotated with is_valid and valid_reason, preserving source geometry.
 #[wasm_bindgen(js_name=checkGeometry)]
 pub fn check_geometry(src: &JsValue) -> Result<Dataset, JsError> {
-    vector_op(src, |layer| Ok(topology::validity(layer)))
+    #[cfg(feature = "vector-ops")]
+    {
+        vector_op(src, |layer| Ok(topology::validity(layer)))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = src;
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 /// Repair invalid geometries, retaining attributes, IDs and already-valid Z/M values.
 #[wasm_bindgen(js_name=makeValid)]
 pub fn make_valid(src: &JsValue) -> Result<Dataset, JsError> {
-    vector_op(src, topology::make_valid)
+    #[cfg(feature = "vector-ops")]
+    {
+        vector_op(src, topology::make_valid)
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = src;
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 
 #[derive(Deserialize)]

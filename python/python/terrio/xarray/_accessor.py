@@ -40,7 +40,7 @@ from terrio.rio.crs import CRS
 from terrio.rio.enums import Resampling
 from terrio.rio.errors import CRSError, WindowError
 from terrio.rio.io import MemoryFile, driver_from_extension
-from terrio.xarray import _ops, _zonal
+from terrio.xarray import _ops, _warp, _zonal
 from terrio.xarray._crs import crs_from_cf, crs_from_user_input, crs_to_cf
 from terrio.xarray._options import EXPORT_GRID_MAPPING, SKIP_MISSING_SPATIAL_DIMS, get_option
 from terrio.xarray._spatial import (
@@ -1276,9 +1276,18 @@ class TerrioArray(XRasterBase):
         transform: Affine | None = None,
         resampling: _Resampling = Resampling.nearest,
         nodata: float | None = None,
+        chunks: int | tuple[Any, Any] | Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> xarray.DataArray:
         """Reprojects the array with terrio's warper, as `rio.reproject` does with GDAL's.
+
+        A NumPy array is warped from the source pixels the result needs, copied once. A dask array
+        stays lazy: each chunk of the result reads the source pixels it needs, with the same pixels
+        as the array in memory. The bands of a 3-D dask array are warped together,
+        in one chunk, unless the array has no nodata value and the target's is NaN. An array
+        georeferenced by GCPs or RPCs, or with an option that needs the whole array
+        (`grid_invariant=False`, alpha bands), is computed first and warped by
+        `terrio.rio.warp.reproject`.
 
         Args:
             dst_crs: The target CRS.
@@ -1287,6 +1296,8 @@ class TerrioArray(XRasterBase):
             transform: The target transform.
             resampling: The resampling method (a `Resampling` or its name).
             nodata: The target nodata value (default: the array's, else the data type's).
+            chunks: For a dask array, the target's chunks along y and x, or a dict of them
+                (default: the size of the array's own).
             **kwargs: Options of `terrio.rio.warp.reproject` (`tolerance`...).
 
         Returns:
@@ -1333,7 +1344,6 @@ class TerrioArray(XRasterBase):
             dst_shape: tuple[int, ...] = (self._obj[extra_dim].size, dst_height, dst_width)
         else:
             dst_shape = (dst_height, dst_width)
-        dst_data = np.zeros(dst_shape, dtype=self._obj.dtype.type)
         default_nodata = (
             NODATA_DTYPE_MAP.get(self._obj.dtype.name) if self.nodata is None else self.nodata
         )
@@ -1343,18 +1353,40 @@ class TerrioArray(XRasterBase):
         # centre on a source pixel edge falls in the pixel that edge starts. Flipping either grid
         # first moves such a centre to the neighbouring source pixel, and a centre on the
         # source's far edge inside it.
-        warp.reproject(
-            source=np.ascontiguousarray(self._obj.values),
-            destination=dst_data,
-            src_transform=None if georef else src_affine,
-            src_crs=self.crs,
-            src_nodata=self.nodata,
-            dst_transform=dst_affine,
-            dst_crs=dst_crs,
-            dst_nodata=dst_nodata,
-            resampling=resampling,
-            **{k: v for k, v in kwargs.items() if k not in ("dst_width", "dst_height")},
-        )
+        options = {k: v for k, v in kwargs.items() if k not in ("dst_width", "dst_height")}
+        data = self._obj.variable._data
+        if not _warp.is_dask_collection(data):
+            data = self._obj.values
+        if _warp.can_warp_by_region(data, resampling, options):
+            dst_data = _warp.reproject_by_region(
+                data,
+                src_transform=src_affine,
+                src_crs=self.crs,
+                src_nodata=self.nodata,
+                dst_transform=dst_affine,
+                dst_crs=dst_crs,
+                dst_nodata=dst_nodata,
+                dst_shape=(dst_height, dst_width),
+                resampling=resampling,
+                chunks=chunks,
+                **options,
+            )
+        else:
+            dst_data = np.zeros(dst_shape, dtype=self._obj.dtype.type)
+            warp.reproject(
+                source=np.ascontiguousarray(
+                    self._obj.values if _warp.is_dask_collection(data) else data
+                ),
+                destination=dst_data,
+                src_transform=None if georef else src_affine,
+                src_crs=self.crs,
+                src_nodata=self.nodata,
+                dst_transform=dst_affine,
+                dst_crs=dst_crs,
+                dst_nodata=dst_nodata,
+                resampling=resampling,
+                **options,
+            )
         new_attrs = generate_attrs(src_data_array=self._obj, dst_nodata=dst_nodata)
         dst_dims: list[Hashable] = []
         for dim in self._obj.dims:
@@ -1365,7 +1397,6 @@ class TerrioArray(XRasterBase):
             else:
                 dst_dims.append(dim)
         xda = xarray.DataArray(
-            name=self._obj.name,
             data=dst_data,
             coords=make_coords(
                 src_data_array=self._obj,
@@ -1378,6 +1409,7 @@ class TerrioArray(XRasterBase):
             dims=tuple(dst_dims),
             attrs=new_attrs,
         )
+        xda.name = self._obj.name  # for None, the constructor takes the dask array's
         xda.encoding = self._obj.encoding
         acc = xda.terrio
         acc.write_transform(dst_affine, inplace=True)
@@ -1693,6 +1725,122 @@ class TerrioArray(XRasterBase):
         add_attrs_proj(new_data_array=cropped, src_data_array=self._obj)
         return cropped
 
+    def _disk_wrapper_and_indexes(self) -> tuple[Any, int | list[int]] | None:
+        """Resolves the lazy wrapper and file band indexes without trusting mutable coords."""
+        from collections.abc import Mapping
+
+        from xarray.core import indexing
+
+        from terrio.xarray._io import TerrioArrayWrapper
+
+        if self._source is None:
+            return None
+        data: Any = self._obj._variable._data
+        chunked_shape: tuple[int, ...] | None = None
+        chunked_dtype: Any = None
+        dask_layers = getattr(getattr(data, "dask", None), "layers", None)
+        dask_name = getattr(data, "name", None)
+        if (
+            isinstance(dask_layers, Mapping)
+            and isinstance(dask_name, str)
+            and dask_name.startswith("open_rasterio-")
+            and len(dask_layers) == 2
+            and dask_name in dask_layers
+            and f"original-{dask_name}" in dask_layers
+        ):
+            orig_layer = dask_layers[f"original-{dask_name}"]
+            if isinstance(orig_layer, Mapping) and len(orig_layer) == 1:
+                chunked_shape = getattr(data, "shape", None)
+                chunked_dtype = getattr(data, "dtype", None)
+                data = next(iter(orig_layer.values()))
+        lazy_key: Any = None
+        while not isinstance(data, TerrioArrayWrapper):
+            if isinstance(data, indexing.LazilyIndexedArray):
+                if lazy_key is not None:
+                    return None
+                lazy_key = data.key
+                data = data.array
+            elif isinstance(
+                data,
+                (
+                    indexing.MemoryCachedArray,
+                    indexing.CopyOnWriteArray,
+                    indexing.ImplicitToExplicitIndexingAdapter,
+                ),
+            ):
+                data = data.array
+            else:
+                return None
+        if data.source is not self._source:
+            return None
+        if chunked_shape is not None and (
+            chunked_shape != data.shape or chunked_dtype != data.dtype
+        ):
+            return None
+        if lazy_key is None:
+            band_key: Any = slice(None)
+            y_key: Any = slice(None)
+            x_key: Any = slice(None)
+        elif (
+            isinstance(lazy_key, (indexing.BasicIndexer, indexing.OuterIndexer))
+            and len(lazy_key.tuple) == 3
+        ):
+            band_key, y_key, x_key = lazy_key.tuple
+        else:
+            return None
+        if not (
+            isinstance(y_key, slice)
+            and y_key.indices(self._source.height) == (0, self._source.height, 1)
+        ):
+            return None
+        if not (
+            isinstance(x_key, slice)
+            and x_key.indices(self._source.width) == (0, self._source.width, 1)
+        ):
+            return None
+        source_bands = data.bands
+        if self._obj.dims == (self.y_dim, self.x_dim):
+            if isinstance(band_key, bool) or not isinstance(band_key, (int, np.integer)):
+                return None
+            pos = int(band_key)
+            if pos < 0:
+                pos += len(source_bands)
+            if not 0 <= pos < len(source_bands):
+                return None
+            band_index = int(source_bands[pos])
+            if not 1 <= band_index <= self._source.count:
+                return None
+            return data, band_index
+        if self._obj.dims == ("band", self.y_dim, self.x_dim):
+            if isinstance(band_key, slice):
+                positions = list(range(*band_key.indices(len(source_bands))))
+            elif isinstance(band_key, (np.ndarray, list, tuple)):
+                arr = np.asarray(band_key)
+                if arr.ndim != 1 or not np.issubdtype(arr.dtype, np.integer):
+                    return None
+                positions = [int(p) for p in arr.tolist()]
+            else:
+                return None
+            band_list: list[int] = []
+            for pos in positions:
+                if pos < 0:
+                    pos += len(source_bands)
+                if not 0 <= pos < len(source_bands):
+                    return None
+                b = int(source_bands[pos])
+                if not 1 <= b <= self._source.count:
+                    return None
+                band_list.append(b)
+            if not band_list or len(band_list) != self._obj.sizes["band"]:
+                return None
+            return data, band_list
+        return None
+
+    def _disk_band_indexes(self) -> int | list[int] | None:
+        """Resolves file band indexes from the lazy wrapper without trusting mutable coords."""
+        spec = self._disk_wrapper_and_indexes()
+        return None if spec is None else spec[1]
+
     def _clip_from_disk(
         self, geometries: list[Any], *, all_touched: bool, drop: bool, invert: bool
     ) -> xarray.DataArray | None:
@@ -1710,14 +1858,70 @@ class TerrioArray(XRasterBase):
         if self._source is None or self._source.overview is not None:
             warnings.warn("File object not available, clipping in-memory.", stacklevel=3)
             return None
-        with rio_open(self._source.name) as rio_dataset:
-            out_image, out_transform = rio_mask.mask(
-                rio_dataset, geometries, all_touched=all_touched, invert=invert, crop=drop
-            )
-        encoded = self.encoded_nodata
-        if encoded is not None and not np.isnan(encoded):
-            out_image = out_image.astype(np.float64)
-            out_image[out_image == encoded] = np.nan
+        if self._source.alpha_band is not None or any(f & 2 for f in self._source.mask_flags):
+            return None
+        if (
+            self._obj.sizes.get(self.y_dim) != self._source.height
+            or self._obj.sizes.get(self.x_dim) != self._source.width
+        ):
+            return None
+        spec = self._disk_wrapper_and_indexes()
+        if spec is None:
+            return None
+        wrapper, indexes = spec
+        enc = self._obj.encoding
+        has_cf_encoding = any(
+            k in enc for k in ("scale_factor", "scales", "add_offset", "offsets", "_Unsigned")
+        )
+        if has_cf_encoding and not wrapper.mask_and_scale:
+            return None
+        if wrapper.mask_and_scale:
+            with rio_open(self._source.name) as rio_dataset:
+                masked_image, out_transform = rio_mask.mask(
+                    rio_dataset,
+                    geometries,
+                    all_touched=all_touched,
+                    invert=invert,
+                    crop=drop,
+                    indexes=indexes,
+                    filled=False,
+                )
+            raw = np.asarray(masked_image.data)
+            mask = np.ma.getmaskarray(masked_image)
+            if wrapper._unsigned_dtype is not None:
+                raw = raw.astype(wrapper._unsigned_dtype)
+            out_image = raw.astype(wrapper.dtype, copy=True)
+            if mask.any():
+                np.copyto(out_image, wrapper.fill_value, where=mask)
+            if isinstance(indexes, int):
+                scale = self._source.scales[indexes - 1]
+                offset = self._source.offsets[indexes - 1]
+                if scale != 1:
+                    np.multiply(out_image, scale, out=out_image)
+                if offset != 0:
+                    np.add(out_image, offset, out=out_image)
+            else:
+                for i, b in enumerate(indexes):
+                    scale = self._source.scales[b - 1]
+                    offset = self._source.offsets[b - 1]
+                    if scale != 1:
+                        np.multiply(out_image[i], scale, out=out_image[i])
+                    if offset != 0:
+                        np.add(out_image[i], offset, out=out_image[i])
+        else:
+            with rio_open(self._source.name) as rio_dataset:
+                out_image, out_transform = rio_mask.mask(
+                    rio_dataset,
+                    geometries,
+                    all_touched=all_touched,
+                    invert=invert,
+                    crop=drop,
+                    indexes=indexes,
+                )
+            encoded = self.encoded_nodata
+            if encoded is not None and not np.isnan(encoded):
+                out_image = out_image.astype(np.float64)
+                out_image[out_image == encoded] = np.nan
         height, width = out_image.shape[-2:]
         cropped = xarray.DataArray(
             name=self._obj.name,
@@ -1731,7 +1935,7 @@ class TerrioArray(XRasterBase):
             dims=self._obj.dims,
             attrs=self._obj.attrs,
         )
-        cropped.encoding = self._obj.encoding
+        cropped.encoding = self._obj.encoding.copy()
         return cropped
 
     # Filling.
@@ -1905,13 +2109,13 @@ class TerrioArray(XRasterBase):
         return _terrio.polygonize(_ops.to_raster(self._obj), **kwargs)
 
     def contour(self, **kwargs: Any) -> _terrio.Layer:
-        """Contour lines with `terrio.contour`.
+        """Contour lines, or polygons between levels, with `terrio.contour`.
 
         Args:
-            **kwargs: Options of `terrio.contour` (`interval`, `levels`, `offset`, ...).
+            **kwargs: Options of `terrio.contour` (`interval`, `levels`, `offset`, `polygons`, ...).
 
         Returns:
-            terrio.Layer: The contour lines.
+            terrio.Layer: The contour lines or polygons.
         """
         return _terrio.contour(_ops.to_raster(self._obj), **kwargs)
 
@@ -1972,13 +2176,27 @@ class TerrioArray(XRasterBase):
         recalc_transform: bool = True,
         lock: Any = None,
         compute: bool = True,
+        region: Mapping[Hashable, slice | Literal["auto"]] | Literal["auto"] | None = None,
         **profile_kwargs: Any,
     ) -> Any:
         """Writes the array to a raster file with terrio's writers.
 
         GeoTIFFs (`driver="COG"` for cloud-optimized ones), Zarr (GeoZarr, with `.zarr`),
         netCDF, PNG and the other formats terrio writes. Dask arrays are computed chunk by chunk
-        into the file's buffer, so they are never held twice in memory.
+        into the file's buffer, so they are never held twice in memory. A new Zarr store is not
+        buffered: each dask block is written to the store's chunks (whole chunks, so the dask
+        chunks are rounded to the store's) as it is computed, any other array a strip of rows at
+        a time, and a failed computation removes the store (at an `s3://` or `az://` path, its
+        objects are left, with a warning). Arrays with ground control points, RPCs, complex data
+        or a rotated transform are written whole.
+
+        With `region`, the array is written into the chunks of an existing local Zarr store,
+        block by block, as xarray's `to_zarr(region=...)` does: the store's metadata, coordinates
+        and other arrays are left as they are, and a failed computation leaves the chunks written
+        so far. The region must start and end on chunk boundaries (shard boundaries, in a sharded
+        store), its end at the array's, and the array must have the store's data type, nodata,
+        CRS and grid there. A store with overviews, or whose chunks are encoded otherwise than
+        by zlib, gzip, zstd, LZ4 or not at all, is refused.
 
         Args:
             raster_path: The output path.
@@ -1992,6 +2210,10 @@ class TerrioArray(XRasterBase):
             recalc_transform: Compute the transform from the coordinates.
             lock: Unused (writes are serialized by terrio).
             compute: For dask arrays, write now (else return a `dask.delayed` writing it).
+            region: Write into this region of an existing Zarr store: a mapping from dimension
+                names of the array to slices (a step of 1) of the store's dimensions, a dimension
+                left out being written whole, or `"auto"`: the region of the array's grid in the
+                store's.
             **profile_kwargs: Creation options (`compress`, `tiled`, `blockxsize`...).
 
         Returns:
@@ -2018,6 +2240,8 @@ class TerrioArray(XRasterBase):
             for key in ("blockxsize", "blockysize", "tiled", "interleave", "photometric"):
                 if key not in profile_kwargs:
                     out_profile.pop(key, None)
+        if region is not None and (profile_kwargs or tags is not None):
+            raise ValueError("region= writes pixels only: no tags or creation options")
         rio_nodata = self.encoded_nodata if self.encoded_nodata is not None else self.nodata
         from terrio.xarray._writer import write_raster
 
@@ -2037,6 +2261,7 @@ class TerrioArray(XRasterBase):
             nodata=rio_nodata,
             windowed=windowed,
             compute=compute,
+            region=region,
             **out_profile,
         )
 
@@ -2159,7 +2384,7 @@ class TerrioDataset(XRasterBase):
             transform: The target transform.
             resampling: The resampling method.
             nodata: The target nodata value.
-            **kwargs: Other options.
+            **kwargs: Other options of the DataArray method (`chunks`, `tolerance`...).
 
         Returns:
             xarray.Dataset: The reprojected Dataset.

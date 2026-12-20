@@ -15,8 +15,24 @@
 mod analysis;
 mod dataset_files;
 mod geojson;
+mod geometry;
 mod gpkg_maintenance;
+#[cfg(feature = "sqlite")]
+mod gpkg_tables;
 mod grid;
+#[cfg(feature = "hyperspectral")]
+mod hyperspectral;
+#[cfg(not(feature = "hyperspectral"))]
+mod hyperspectral {
+    use crate::{js_err, not_built};
+    use wasm_bindgen::prelude::*;
+
+    /// Hyperspectral reader stub for builds without the `hyperspectral` feature (`terrio-js/core`).
+    #[wasm_bindgen(js_name = openHyperspectral)]
+    pub fn open_hyperspectral(_bytes: Vec<u8>, _filename: &str, _options: JsValue) -> Result<JsValue, JsError> {
+        Err(js_err(not_built("hyperspectral")))
+    }
+}
 mod inspection;
 mod manage;
 mod multidim;
@@ -46,9 +62,9 @@ use std::rc::{Rc, Weak};
 use terrio::crs::{SpatialRef, TransformOptions, Transformer};
 use terrio::formats::{RasterDriver, VectorDriver};
 use terrio::ops::vector_filter::VectorTranslateOptions;
+use terrio::raster::RasterData;
 use terrio::{Layer, LazyRaster, RasterDataset, RasterWriteOptions, VectorWriteOptions, Window, WindowOptions};
 use wasm_bindgen::prelude::*;
-use wbraster::raster::RasterData;
 
 /// The allocator JPEG 2000 needs in WebAssembly: see [`terrio::NullSafeAllocator`].
 #[global_allocator]
@@ -77,9 +93,11 @@ const BUILD: &str = if cfg!(feature = "threads") {
 const FEATURES: &[(&str, bool)] = &[
     ("avif", cfg!(feature = "avif")),
     ("cad", cfg!(feature = "cad")),
+    ("crs-fallback", cfg!(feature = "crs-fallback")),
     ("flatgeobuf", cfg!(feature = "flatgeobuf")),
     ("grib", cfg!(feature = "grib")),
     ("hecras", cfg!(feature = "hecras")),
+    ("hyperspectral", cfg!(feature = "hyperspectral")),
     ("jp2", cfg!(feature = "jp2")),
     ("jxl", cfg!(feature = "jxl")),
     ("lerc", cfg!(feature = "lerc")),
@@ -90,6 +108,9 @@ const FEATURES: &[(&str, bool)] = &[
     ("pointcloud", cfg!(feature = "pointcloud")),
     ("sqlite", cfg!(feature = "sqlite")),
     ("tiles", cfg!(feature = "tiles")),
+    ("vector-ops", cfg!(feature = "vector-ops")),
+    ("webp", cfg!(feature = "webp")),
+    ("xlsx", cfg!(feature = "xlsx")),
     ("zarr", cfg!(feature = "zarr")),
 ];
 
@@ -117,24 +138,61 @@ pub(crate) fn not_built(feature: &str) -> terrio::Error {
     terrio::Error::Unsupported(format!("{NOT_BUILT}{feature}` feature"))
 }
 
-/// A JSON value as a JavaScript value.
-fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
-    let text = serde_json::to_string(value).map_err(|e| JsError::new(&e.to_string()))?;
-    js_sys::JSON::parse(&text).map_err(|_| JsError::new("invalid JSON"))
-}
+/// A serializable value as a JavaScript value, through JSON.
+pub(crate) use terrio_crs_js_bindings::to_js;
 
 /// A CRS as `EPSG:xxxx` (or `ESRI:xxxx`) when its code is known, otherwise its WKT.
 fn crs_string(crs: &SpatialRef) -> Option<String> {
     crs.authority_code().or_else(|| crs.to_wkt())
 }
 
-/// Parses an options object (`undefined` or `null` for the defaults).
+#[wasm_bindgen(inline_js = "export function stringifyOptions(value) {
+  return JSON.stringify(value, (_, v) =>
+    typeof v === 'number' && !Number.isFinite(v) ? (Number.isNaN(v) ? 'nan' : v > 0 ? 'inf' : '-inf') : v);
+}")]
+extern "C" {
+    /// `JSON.stringify` with non-finite numbers written as the strings `"nan"`, `"inf"` and
+    /// `"-inf"`, which JSON cannot hold and `JSON.stringify` would turn into `null`.
+    #[wasm_bindgen(catch, js_name = stringifyOptions)]
+    fn stringify_options(value: &JsValue) -> Result<JsValue, JsValue>;
+}
+
+/// Creation options as `(key, value)` text pairs: a string as it is, other JSON values (numbers,
+/// booleans) as JSON writes them. A `null` value is refused rather than written as `"null"`.
+fn creation_option_pairs(options: Option<std::collections::BTreeMap<String, serde_json::Value>>) -> Result<Vec<(String, String)>, JsError> {
+    options
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| match v {
+            serde_json::Value::Null => Err(JsError::new(&format!("creation option '{k}' is null: give it a value or leave it out"))),
+            serde_json::Value::String(s) => Ok((k, s)),
+            v => Ok((k, v.to_string())),
+        })
+        .collect()
+}
+
+/// Parses an options object (`undefined` or `null` for the defaults). Non-finite numbers
+/// (`NaN`, `Infinity`, `-Infinity`) reach the options as the strings `"nan"`, `"inf"` and
+/// `"-inf"`: a field taking a nodata value accepts them (see [`pixel::NodataValue`]), any other
+/// numeric field refuses them rather than reading them as unset. A string field receives the
+/// string itself (`layerName: NaN` names a layer `nan`), as `String(NaN)` would.
 pub(crate) fn parse_options<T: serde::de::DeserializeOwned + Default>(options: &JsValue) -> Result<T, JsError> {
     if options.is_undefined() || options.is_null() {
         return Ok(T::default());
     }
-    let text: String = js_sys::JSON::stringify(options).map_err(|_| JsError::new("invalid options"))?.into();
-    serde_json::from_str(&text).map_err(|e| JsError::new(&format!("options: {e}")))
+    let text = stringify_options(options).ok().and_then(|v| v.as_string()).ok_or_else(|| JsError::new("invalid options"))?;
+    serde_json::from_str(&text).map_err(|e| {
+        let e = e.to_string();
+        // A non-finite number reached a field that is not a nodata value: say so rather than
+        // only show the string it was encoded as. This matches serde's `invalid type` wording
+        // (serde::de::Unexpected::Str); should it change, the plain message below is shown,
+        // and the "only by nodata options" assertions in js/tests/node.test.mjs fail.
+        if ["\"nan\"", "\"inf\"", "\"-inf\""].iter().any(|v| e.starts_with(&format!("invalid type: string {v}"))) {
+            JsError::new(&format!("options: a non-finite number (NaN, Infinity) is accepted only by nodata options ({e})"))
+        } else {
+            JsError::new(&format!("options: {e}"))
+        }
+    })
 }
 
 /// The `overview` option of a resampled read: an overview number or `"AUTO"`, `"AUTO-n"`,
@@ -356,6 +414,9 @@ struct WriteOptions {
     select: Option<Vec<String>>,
     /// Keep at most this many features.
     limit: Option<usize>,
+    /// Convert geometries, as `ogr2ogr -nlt`: `PROMOTE_TO_MULTI`, `POINT`, `MULTIPOLYGON`...;
+    /// `NONE` drops them.
+    nlt: Option<String>,
     /// A raster window `[col_off, row_off, width, height]`.
     srcwin: Option<[usize; 4]>,
     /// A raster overview (0 is the largest).
@@ -377,7 +438,9 @@ struct WriteOptions {
     minzoom: Option<u8>,
     /// PMTiles, MBTiles: the highest zoom level written.
     maxzoom: Option<u8>,
-    /// Raster creation options, as GDAL's (`{ FORMAT: "NC4", MAX_Z_ERROR: "0.01" }`).
+    /// Creation options, as GDAL names them: raster creation options
+    /// (`{ FORMAT: "NC4", MAX_Z_ERROR: "0.01" }`), or a vector dataset's layer creation options,
+    /// as `terrio convert --lco` takes them (`{ GEOMETRY: "AS_XY", SEPARATOR: "SEMICOLON" }`).
     creation_options: Option<std::collections::BTreeMap<String, serde_json::Value>>,
 }
 
@@ -430,6 +493,9 @@ pub struct Dataset {
     inner: Rc<RefCell<Inner>>,
     /// The shared styles of a KML or KMZ document, by id.
     style_table: StyleTable,
+    /// The OGR types of the fields that hold lists, by layer name, then field name
+    /// (`terrio::VectorDataset::list_types`).
+    list_types: Rc<std::collections::BTreeMap<String, std::collections::BTreeMap<String, terrio::ops::vector_schema::OgrType>>>,
 }
 
 impl Drop for Dataset {
@@ -448,7 +514,7 @@ impl Dataset {
             h
         });
         DATASETS.with(|d| d.borrow_mut().insert(handle, Rc::downgrade(&inner)));
-        Self { handle, inner, style_table: Rc::default() }
+        Self { handle, inner, style_table: Rc::default(), list_types: Rc::default() }
     }
 
     /// A raster dataset in memory.
@@ -469,6 +535,7 @@ impl Dataset {
     /// A vector dataset as a driver read it, with its style table.
     pub(crate) fn from_vector(v: terrio::VectorDataset) -> Self {
         let mut ds = Self::from_layers(v.layers, v.driver);
+        ds.list_types = Rc::new(v.list_types);
         if !v.style_table.is_empty() {
             let table = Rc::new(v.style_table);
             STYLE_TABLES.with(|t| t.borrow_mut().insert(ds.handle, table.clone()));
@@ -586,7 +653,9 @@ struct VectorOpenOptions {
 /// (its extension tells the format when the content does not); `options` takes `layers` (names)
 /// `skipFeatures` and `maxFeatures` (a range per selected layer), and `openOptions`,
 /// the driver's open options by their GDAL names: the CSV and XLSX options, the
-/// tile archive options and those of the HECRAS driver for HEC-RAS geometry and plan HDF files
+/// Shapefile options (`ENCODING`, `ORGANIZE_POLYGONS`), the tile archive options, the GML options (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`,
+/// `GML_FIELDTYPES`; `XSD` needs a file system or the `remote` feature, which this build lacks)
+/// and those of the HECRAS driver for HEC-RAS geometry and plan HDF files
 /// (`CELL_SUMMARIES`, `TIME_STEP`, ...). A list option takes a comma-separated string or an
 /// array of names.
 ///
@@ -662,12 +731,12 @@ pub fn raster_from_array(
     nodata: Option<f64>,
 ) -> Result<Dataset, JsError> {
     let data = raster_data(&data)?;
-    let per_band = width * height;
+    let per_band = width.checked_mul(height).ok_or_else(|| JsError::new("width * height overflows"))?;
     if per_band == 0 || data.len() % per_band != 0 {
         return Err(JsError::new("the array length is not a multiple of width * height"));
     }
     let g = transform;
-    if g.len() != 6 || g[2] != 0.0 || g[4] != 0.0 || g[1] <= 0.0 || g[5] >= 0.0 {
+    if g.len() != 6 || !g.iter().all(|v| v.is_finite()) || g[2] != 0.0 || g[4] != 0.0 || g[1] <= 0.0 || g[5] >= 0.0 {
         return Err(JsError::new("transform must be a north-up GDAL geotransform of 6 numbers"));
     }
     let crs = crs.as_deref().map(SpatialRef::parse_literal).transpose().map_err(js_err)?.unwrap_or_default();
@@ -740,6 +809,34 @@ impl Dataset {
         js_sys::Object::from_entries(&entries).unwrap_or_else(|_| js_sys::Object::new())
     }
 
+    /// The fields that hold lists, by layer name, then field name, with their OGR list types:
+    /// `{ roads: { lanes: "IntegerList" } }`. A type is `"IntegerList"`, `"Integer64List"`,
+    /// `"RealList"` or `"StringList"`, with a subtype in parentheses (`"IntegerList(Boolean)"`,
+    /// `"RealList(Float32)"`); the values are JSON arrays of that type. Lists are typed as GDAL
+    /// types them when read from GeoJSON, GeoJSON text sequences, TopoJSON, GML, GeoParquet or OGC
+    /// API Features; other JSON fields, and layers without lists, are left out.
+    #[wasm_bindgen(getter, js_name = listTypes)]
+    pub fn list_types(&self) -> js_sys::Object {
+        let Inner::Vector(layers, _) = &*self.inner.borrow() else { return js_sys::Object::new() };
+        // `fromEntries` makes own properties, whatever the layer name (`__proto__` included).
+        let out = js_sys::Array::new();
+        for layer in layers {
+            let Some(types) = self.list_types.get(&layer.name) else { continue };
+            let entries = js_sys::Array::new();
+            for f in layer.schema.fields().iter().filter(|f| f.field_type == terrio::FieldType::Json) {
+                if let Some(t) = types.get(&f.name) {
+                    entries.push(&js_sys::Array::of2(&JsValue::from_str(&f.name), &JsValue::from_str(&t.to_string())));
+                }
+            }
+            if entries.length() > 0
+                && let Ok(fields) = js_sys::Object::from_entries(&entries)
+            {
+                out.push(&js_sys::Array::of2(&JsValue::from_str(&layer.name), &fields));
+            }
+        }
+        js_sys::Object::from_entries(&out).unwrap_or_else(|_| js_sys::Object::new())
+    }
+
     /// `"raster"` or `"vector"`.
     #[wasm_bindgen(getter)]
     pub fn kind(&self) -> String {
@@ -756,7 +853,8 @@ impl Dataset {
     }
 
     fn raster(&self) -> Result<std::cell::RefMut<'_, LazyRaster>, JsError> {
-        std::cell::RefMut::filter_map(self.inner.borrow_mut(), |i| match i {
+        let inner = self.inner.try_borrow_mut().map_err(|_| JsError::new("raster is already in use"))?;
+        std::cell::RefMut::filter_map(inner, |i| match i {
             Inner::Raster(r) => Some(r),
             Inner::Vector(..) => None,
         })
@@ -836,6 +934,41 @@ impl Dataset {
     #[wasm_bindgen(getter)]
     pub fn overviews(&self) -> Result<JsValue, JsError> {
         to_js(&self.raster()?.overviews())
+    }
+
+    /// The color table of band 1 as `[[r, g, b, a], ...]`, or `undefined` when the raster has none.
+    #[wasm_bindgen(getter, js_name = colorTable)]
+    pub fn color_table(&self) -> Result<JsValue, JsError> {
+        let r = self.raster()?;
+        let table = r.color_table();
+        if table.is_empty() { Ok(JsValue::UNDEFINED) } else { to_js(&table) }
+    }
+
+    /// The color table of a one-based band (default 1) as `[[r, g, b, a], ...]`, or `undefined`
+    /// when the band has none.
+    #[wasm_bindgen(js_name = bandColorTable)]
+    pub fn band_color_table(&self, band: Option<usize>) -> Result<JsValue, JsError> {
+        let r = self.raster()?;
+        let table = r.band_color_table(band.unwrap_or(1));
+        if table.is_empty() { Ok(JsValue::UNDEFINED) } else { to_js(&table) }
+    }
+
+    /// Category names of a one-based band (default 1), indexed from 0.
+    #[wasm_bindgen(js_name = bandCategories)]
+    pub fn band_categories(&self, band: Option<usize>) -> Result<JsValue, JsError> {
+        let r = self.raster()?;
+        to_js(&r.band_categories(band.unwrap_or(1)))
+    }
+
+    /// The raster attribute table of a one-based band (default 1) in `gdalinfo -json`'s `rat`
+    /// structure, or `undefined` when the band has none.
+    #[wasm_bindgen(js_name = bandRat)]
+    pub fn band_rat(&self, band: Option<usize>) -> Result<JsValue, JsError> {
+        let r = self.raster()?;
+        match r.band_rat(band.unwrap_or(1)).filter(|rat| !rat.is_empty()) {
+            Some(rat) => to_js(&rat),
+            None => Ok(JsValue::UNDEFINED),
+        }
     }
 
     /// Reads a band (numbered from 1) as a typed array of its own type (`Float32Array`,
@@ -964,6 +1097,9 @@ impl Dataset {
         let index = if let Some(name) = layer.as_string() {
             layers.iter().position(|l| l.name == name).ok_or_else(|| JsError::new(&format!("no layer named {name}")))?
         } else if let Some(i) = layer.as_f64() {
+            if !i.is_finite() || i < 0.0 || i.fract() != 0.0 || i > usize::MAX as f64 {
+                return Err(JsError::new(&format!("no layer {i}")));
+            }
             Some(i as usize).filter(|&i| i < layers.len()).ok_or_else(|| JsError::new(&format!("no layer {i}")))?
         } else if layers.is_empty() {
             return Err(JsError::new("no layers"));
@@ -1016,8 +1152,17 @@ impl Dataset {
 
     /// Writes the dataset in a format, to bytes: the format of `filename`'s extension, or
     /// `options.format`. Options: `format`, `tSrs` (reproject), and for vector datasets `layers`,
-    /// `where`, `select`, `limit` and `kmzResources` (files packed into a KMZ, such as icon images:
-    /// `{ "icons/pin.png": Uint8Array }`), for rasters `srcwin`, `overview`, `bands`, `compress`
+    /// `where`, `select`, `limit`, `nlt` (`ogr2ogr -nlt`: `PROMOTE_TO_MULTI`, `MULTIPOLYGON`...,
+    /// or `NONE` to drop the geometries), `kmzResources` (files packed into a KMZ, such as icon
+    /// images: `{ "icons/pin.png": Uint8Array }`) and `creationOptions` (layer creation options, as
+    /// `terrio convert --lco` takes them: CSV `GEOMETRY` and `SEPARATOR`, GeoJSON `RFC7946`, XLSX
+    /// `HEADER_STYLE`, GML `SRSNAME_FORMAT` and `COMPOUND_CURVE`, GeoParquet `COMPRESSION`
+    /// (`ZSTD` is compressed with `zrip`, which writes levels outside -7 to 4, the default 9
+    /// included, at the nearest), `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`,
+    /// `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX` and `COVERING_BBOX_NAME`, FlatGeobuf
+    /// `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION`, vector tile `MAXZOOM`...; a name no writer of
+    /// the output takes is an error, and outputs other than XLSX and vector tiles take both the CSV and
+    /// the GeoJSON names, each for its own format only), for rasters `srcwin`, `overview`, `bands`, `compress`
     /// (GeoTIFF/COG: `NONE`, `LZW`, `DEFLATE`, `PACKBITS`, `ZSTD`, `LERC`, `LERC_DEFLATE`,
     /// `LERC_ZSTD`, `JXL`, `JPEG`), `tileSize` and `creationOptions` (GDAL's: `MAX_Z_ERROR`,
     /// `JPEG_QUALITY`, `PREDICTOR`, `BIGTIFF=YES|NO|IF_NEEDED|IF_SAFER`, `FORMAT=NC4` for netCDF, `FORMAT=ZARR_V3` for Zarr...),
@@ -1025,7 +1170,8 @@ impl Dataset {
     /// `overviewData` (GeoTIFF/COG overviews written as they are, from the largest:
     /// `[{ width, height, data }]`, `data` a typed array of the raster's type with every band,
     /// each level smaller than the one before; as GDAL's COG driver writes a source's existing
-    /// overviews), and `metadata` (GeoTIFF/COG dataset items set over the raster's own). Zarr
+    /// overviews; a COG written from a GeoTIFF with overviews copies them as it does, unless
+    /// `creationOptions` has `OVERVIEWS=IGNORE_EXISTING` or `NONE`), and `metadata` (GeoTIFF/COG dataset items set over the raster's own). Zarr
     /// stores come back as a zip archive of their files. Shapefile output requires
     /// `roads.shp.zip` (MIME `application/zip`); `.shp` alone is refused. The ZIP holds
     /// `.shp`, `.shx`, `.dbf`, `.cpg` and, when a CRS is present, `.prj`.
@@ -1055,6 +1201,7 @@ impl Dataset {
                     || o.r#where.is_some()
                     || o.select.is_some()
                     || o.limit.is_some()
+                    || o.nlt.is_some()
                     || !resources.is_empty()
                     || o.preserve_declared_geometry_type
                     || o.preserve_fid
@@ -1063,7 +1210,7 @@ impl Dataset {
                     || o.citygml_lod0_surface.is_some()
                 {
                     return Err(JsError::new(
-                        "layers, where, select, limit, kmzResources, cityjsonVersion, citygmlVersion, preserveDeclaredGeometryType and preserveFid apply to vector datasets",
+                        "layers, where, select, limit, nlt, kmzResources, cityjsonVersion, citygmlVersion, preserveDeclaredGeometryType and preserveFid apply to vector datasets",
                     ));
                 }
                 let driver = o
@@ -1079,6 +1226,8 @@ impl Dataset {
                     }
                     (None, None) => Window::full(r.width(), r.height()),
                 };
+                // The whole raster as it is, which a COG gives the overviews the source has.
+                let whole = o.srcwin.is_none() && o.overview.is_none() && o.bands.is_none() && t_srs.is_none();
                 let opts = WindowOptions { bands: o.bands.unwrap_or_default(), overview: o.overview };
                 if t_srs.is_some() && r.has_mask() {
                     return Err(JsError::new("reprojected toBytes does not preserve dataset masks; use an explicit alpha band"));
@@ -1098,19 +1247,14 @@ impl Dataset {
                     };
                     ds = terrio::ops::warp::warp(&[&ds], &o).map_err(js_err)?;
                 }
-                let mut creation_options: Vec<(String, String)> = o
-                    .creation_options
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(k, v)| (k, v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
-                    .collect();
+                let mut creation_options: Vec<(String, String)> = creation_option_pairs(o.creation_options)?;
                 creation_options.extend(o.minzoom.map(|z| ("MINZOOM".to_string(), z.to_string())));
                 creation_options.extend(o.maxzoom.map(|z| ("MAXZOOM".to_string(), z.to_string())));
-                let options = RasterWriteOptions {
+                let mut options = RasterWriteOptions {
                     driver,
                     compression: o.compress,
                     tile_size: o.tile_size,
-                    mask,
+                    mask: None,
                     creation_options,
                     overviews: o.overviews,
                     overview_resampling: o.overview_resampling,
@@ -1118,6 +1262,13 @@ impl Dataset {
                     metadata: o.metadata.unwrap_or_default().into_iter().collect(),
                     ..Default::default()
                 };
+                // A COG written from a GeoTIFF with overviews copies them, as GDAL's COG driver does.
+                // Check before attaching the source's own mask so `copy_decision` does not mistake
+                // it for a caller-supplied destination mask (which would decline even `OVERVIEW_COUNT=0`).
+                if whole && options.overviews.is_empty() && options.overview_data.is_empty() {
+                    options = r.with_copied_overviews(filename, &options).map_err(js_err)?;
+                }
+                options.mask = mask;
                 terrio::memory::write_raster_bytes(&ds, filename, &options).map_err(js_err)
             }
             Inner::Vector(layers, _) => {
@@ -1131,13 +1282,10 @@ impl Dataset {
                     || o.bands.is_some()
                     || o.compress.is_some()
                     || o.tile_size.is_some()
-                    || o.creation_options.is_some()
                     || !supplied.is_empty()
                     || o.metadata.is_some()
                 {
-                    return Err(JsError::new(
-                        "srcwin, overview, bands, compress, tileSize, creationOptions, overviewData and metadata apply to rasters",
-                    ));
+                    return Err(JsError::new("srcwin, overview, bands, compress, tileSize, overviewData and metadata apply to rasters"));
                 }
                 let chosen: Vec<Layer> = match &o.layers {
                     Some(names) => layers.iter().filter(|l| names.contains(&l.name)).cloned().collect(),
@@ -1147,6 +1295,12 @@ impl Dataset {
                     where_clause: o.r#where,
                     select: o.select,
                     limit: o.limit,
+                    geometry_type: o
+                        .nlt
+                        .as_deref()
+                        .map(terrio::ops::vector_filter::GeometryConversion::parse)
+                        .transpose()
+                        .map_err(js_err)?,
                     dst_srs: t_srs,
                     transform_options,
                     ..Default::default()
@@ -1164,6 +1318,7 @@ impl Dataset {
                 options.citygml_version = o.citygml_version.as_deref().map(str::parse).transpose().map_err(js_err)?;
                 options.citygml_lod0_surface = o.citygml_lod0_surface.as_deref().map(str::parse).transpose().map_err(js_err)?;
                 options.kmz.resources = resources;
+                options.set_creation_options(filename, creation_option_pairs(o.creation_options)?).map_err(js_err)?;
                 // A KML or KMZ output holds the shared styles; elsewhere each feature gets its style.
                 let output = options.driver.or_else(|| VectorDriver::for_extension(filename));
                 let out = if output.is_some_and(|d| d.holds_style_table()) {
@@ -1178,18 +1333,56 @@ impl Dataset {
     }
 }
 
-/// Options for [`transform_points`], as a JavaScript object.
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-struct TransformPointsOptions {
-    allow_ballpark: Option<bool>,
-    only_best: bool,
-    /// Take the heights of 2D CRSs as ellipsoidal heights, as GDAL does after `PromoteTo3D`.
-    promote_to_3d: bool,
-    /// The coordinate epoch of the source coordinates (decimal year), for a dynamic source CRS.
-    s_coord_epoch: Option<f64>,
-    /// The coordinate epoch of the target coordinates, for a dynamic target CRS.
-    t_coord_epoch: Option<f64>,
+/// CRS backend for `terrio-js`: routes through `terrio::crs` so terrio's host hooks run and
+/// CRS warnings land in `terrio::warnings` alongside driver warnings.
+struct TerrioCrs;
+
+impl terrio_crs_js_bindings::CrsBackend for TerrioCrs {
+    type Transformer = Transformer;
+    type Error = terrio::Error;
+
+    fn parse_literal(crs: &str) -> Result<terrio_crs_js_bindings::SpatialRef, Self::Error> {
+        SpatialRef::parse_literal(crs).map(Into::into)
+    }
+
+    fn transformer(
+        src: &terrio_crs_js_bindings::SpatialRef,
+        dst: &terrio_crs_js_bindings::SpatialRef,
+        opts: &terrio_crs_js_bindings::TransformOptions,
+    ) -> Result<Self::Transformer, Self::Error> {
+        let src = SpatialRef::from(src.clone());
+        let dst = SpatialRef::from(dst.clone());
+        let opts = TransformOptions::from(opts.clone());
+        Transformer::with_options(&src, &dst, &opts)
+    }
+
+    fn transform(t: &Self::Transformer, x: f64, y: f64) -> Result<(f64, f64), Self::Error> {
+        t.transform(x, y)
+    }
+
+    fn transform_3d(t: &Self::Transformer, x: f64, y: f64, z: f64) -> Result<(f64, f64, f64), Self::Error> {
+        t.transform_3d(x, y, z)
+    }
+
+    fn register_grid(name: &str, bytes: Vec<u8>) {
+        terrio::crs::register_grid(name, bytes);
+    }
+
+    fn list_crs(query: &terrio_crs_js_bindings::CrsQuery) -> Vec<terrio_crs_js_bindings::CrsEntry> {
+        terrio::crs::list_crs(query)
+    }
+
+    fn is_same_definitions(a: &str, b: &str, ignore_axis_order: bool) -> Result<bool, Self::Error> {
+        SpatialRef::is_same_definitions(a, b, ignore_axis_order)
+    }
+
+    fn take_warnings() -> Vec<String> {
+        terrio::warnings::take()
+    }
+
+    fn map_error(e: Self::Error) -> JsError {
+        js_err(e)
+    }
 }
 
 /// Rasters gathered into one netCDF-4 file, each in its group: `add` them, then `toBytes`.
@@ -1257,43 +1450,7 @@ pub fn transform_points(
     zs: Option<Vec<f64>>,
     options: JsValue,
 ) -> Result<js_sys::Array, JsError> {
-    if xs.len() != ys.len() || zs.as_ref().is_some_and(|z| z.len() != xs.len()) {
-        return Err(JsError::new("xs, ys and zs differ in length"));
-    }
-    let o: TransformPointsOptions = parse_options(&options)?;
-    let src = SpatialRef::parse_literal(src_crs).map_err(js_err)?;
-    let dst = SpatialRef::parse_literal(dst_crs).map_err(js_err)?;
-    let opts = TransformOptions {
-        source_coordinate_epoch: o.s_coord_epoch,
-        target_coordinate_epoch: o.t_coord_epoch,
-        allow_ballpark: o.allow_ballpark,
-        only_best: o.only_best,
-        promote_to_3d: o.promote_to_3d,
-    };
-    let t = Transformer::with_options(&src, &dst, &opts).map_err(js_err)?;
-    let (mut ox, mut oy, mut oz) = (Vec::with_capacity(xs.len()), Vec::with_capacity(ys.len()), Vec::new());
-    for (i, (x, y)) in xs.iter().zip(&ys).enumerate() {
-        match &zs {
-            Some(z) => {
-                let (a, b, c) = t.transform_3d(*x, *y, z[i]).map_err(js_err)?;
-                ox.push(a);
-                oy.push(b);
-                oz.push(c);
-            }
-            None => {
-                let (a, b) = t.transform(*x, *y).map_err(js_err)?;
-                ox.push(a);
-                oy.push(b);
-            }
-        }
-    }
-    let out = js_sys::Array::new();
-    out.push(&js_sys::Float64Array::from(&ox[..]));
-    out.push(&js_sys::Float64Array::from(&oy[..]));
-    if zs.is_some() {
-        out.push(&js_sys::Float64Array::from(&oz[..]));
-    }
-    Ok(out)
+    terrio_crs_js_bindings::transform_points::<TerrioCrs>(xs, ys, src_crs, dst_crs, zs, options)
 }
 
 /// Makes a datum shift or geoid grid (NTv2 `.gsb`, GTX, or a PROJ GeoTIFF grid from
@@ -1301,51 +1458,14 @@ pub fn transform_points(
 /// for the transformations that use it.
 #[wasm_bindgen(js_name = registerGrid)]
 pub fn register_grid(name: &str, bytes: Vec<u8>) {
-    terrio::crs::register_grid(name, bytes);
+    terrio_crs_js_bindings::register_grid::<TerrioCrs>(name, bytes);
 }
 
-/// Describes a CRS: `{ epsg, esri, name, geographic, wkt }` (`esri`: the ESRI code of a CRS
-/// without EPSG code).
+/// Describes a CRS: `{ epsg, esri, authority, name, geographic, geocentric, wkt }` (`esri`: the
+/// ESRI code of a CRS without EPSG code; `authority`: `["EPSG", 4326]`).
 #[wasm_bindgen(js_name = describeCrs)]
 pub fn describe_crs(crs: &str) -> Result<JsValue, JsError> {
-    let s = SpatialRef::parse_literal(crs).map_err(js_err)?;
-    to_js(&serde_json::json!({
-        "epsg": s.epsg,
-        "esri": s.esri,
-        "authority": s.authority(),
-        "name": s.name(),
-        "geographic": s.is_geographic(),
-        "geocentric": s.is_geocentric(),
-        "wkt": s.to_wkt(),
-    }))
-}
-
-/// One string, or an array of them.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OneOrMany {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl OneOrMany {
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            OneOrMany::One(s) => vec![s],
-            OneOrMany::Many(v) => v,
-        }
-    }
-}
-
-/// Options for [`list_crs`], as a JavaScript object.
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-struct ListCrsOptions {
-    /// An authority (`"EPSG"`, `"ESRI"`, `"IAU_2015"`) or an array of them.
-    authority: Option<OneOrMany>,
-    /// A kind or an array of kinds.
-    kind: Option<OneOrMany>,
-    include_deprecated: bool,
+    terrio_crs_js_bindings::describe_crs::<TerrioCrs>(crs)
 }
 
 /// The CRSs of the registries terrio carries (EPSG, ESRI and IAU_2015), for searchable CRS
@@ -1364,20 +1484,13 @@ struct ListCrsOptions {
 /// array) and `includeDeprecated`.
 #[wasm_bindgen(js_name = listCrs)]
 pub fn list_crs(text: Option<String>, options: JsValue) -> Result<JsValue, JsError> {
-    let o: ListCrsOptions = parse_options(&options)?;
-    let kinds = o.kind.map(OneOrMany::into_vec).unwrap_or_default();
-    let kinds =
-        kinds.iter().map(|k| k.parse::<terrio::crs::CrsKind>()).collect::<Result<Vec<_>, _>>().map_err(|e| JsError::new(&e.to_string()))?;
-    let authorities = o.authority.map(OneOrMany::into_vec).unwrap_or_default();
-    terrio::crs::check_authorities(&authorities).map_err(|e| JsError::new(&e.to_string()))?;
-    let query = terrio::crs::CrsQuery { authorities, kinds, include_deprecated: o.include_deprecated, text };
-    to_js(&terrio::crs::list_crs(&query))
+    terrio_crs_js_bindings::list_crs::<TerrioCrs>(text, options)
 }
 
 /// The PROJJSON v0.7 of a CRS; throws for a CRS it would describe wrongly.
 #[wasm_bindgen(js_name = crsToProjjson)]
 pub fn crs_to_projjson(crs: &str) -> Result<String, JsError> {
-    SpatialRef::parse_literal(crs).and_then(|s| s.to_projjson()).map_err(js_err)
+    terrio_crs_js_bindings::crs_to_projjson::<TerrioCrs>(crs)
 }
 
 /// The PROJ string of a CRS as PROJ 9.9.0 writes it (`projinfo -o PROJ`), `undefined` for a CRS
@@ -1385,7 +1498,7 @@ pub fn crs_to_projjson(crs: &str) -> Result<String, JsError> {
 /// an EPSG CRS: keep the code or WKT to keep the CRS.
 #[wasm_bindgen(js_name = crsToProj4)]
 pub fn crs_to_proj4(crs: &str) -> Result<Option<String>, JsError> {
-    SpatialRef::parse_literal(crs).map(|s| s.to_proj4()).map_err(js_err)
+    terrio_crs_js_bindings::crs_to_proj4::<TerrioCrs>(crs)
 }
 
 /// The PROJ string GDAL 3.13.3 writes for a CRS (`OSRExportToProj4`): `crsToProj4`'s without
@@ -1396,7 +1509,7 @@ pub fn crs_to_proj4(crs: &str) -> Result<Option<String>, JsError> {
 /// `+init=epsg:N`, compound CRSs given by a definition). `undefined` where `crsToProj4` is.
 #[wasm_bindgen(js_name = crsToProj4Gdal)]
 pub fn crs_to_proj4_gdal(crs: &str) -> Result<Option<String>, JsError> {
-    SpatialRef::parse_literal(crs).map(|s| s.to_proj4_gdal()).map_err(js_err)
+    terrio_crs_js_bindings::crs_to_proj4_gdal::<TerrioCrs>(crs)
 }
 
 /// The WKT 1 of a CRS without GDAL's `EXTENSION["PROJ4", ...]`, for formats whose readers ignore
@@ -1404,7 +1517,14 @@ pub fn crs_to_proj4_gdal(crs: &str) -> Result<Option<String>, JsError> {
 /// extension (a datum grid) or PROJ writes no WKT 1 (a geographic 3D CRS).
 #[wasm_bindgen(js_name = crsToWkt1Strict)]
 pub fn crs_to_wkt1_strict(crs: &str) -> Result<Option<String>, JsError> {
-    SpatialRef::parse_literal(crs).map(|s| s.to_wkt1_strict()).map_err(js_err)
+    terrio_crs_js_bindings::crs_to_wkt1_strict::<TerrioCrs>(crs)
+}
+
+/// Whether two CRS definitions describe the same coordinate reference system, matching GDAL 3.12.1's
+/// `OSRIsSameEx` (`ignoreAxisOrder` defaults to `false`).
+#[wasm_bindgen(js_name = crsEquals)]
+pub fn crs_equals(a: &str, b: &str, ignore_axis_order: Option<bool>) -> Result<bool, JsError> {
+    terrio_crs_js_bindings::crs_equals::<TerrioCrs>(a, b, ignore_axis_order)
 }
 
 /// The formats terrio reads and writes: `[{ name, long_name, kind, extensions, read, write }]`.
@@ -1441,8 +1561,9 @@ pub fn features() -> Result<JsValue, JsError> {
     to_js(&serde_json::json!({ "build": BUILD, "features": built, "threads": threads, "memory": memory }))
 }
 
-/// The most bytes of decoded GeoTIFF/COG chunks the block cache keeps (GDAL's `GDALGetCacheMax64`):
-/// 64 MiB, since a module reads no environment variables; 0 means the cache is off.
+/// The most bytes of decoded GeoTIFF/COG, GRIB and Zarr chunks the block cache keeps (GDAL's
+/// `GDALGetCacheMax64`): 64 MiB, since a module reads no environment variables; 0 means the cache
+/// is off.
 #[wasm_bindgen(js_name = blockCacheMax)]
 pub fn block_cache_max() -> f64 {
     terrio::block_cache::max_bytes() as f64
@@ -1459,7 +1580,7 @@ pub fn set_block_cache_max(bytes: f64) -> Result<(), JsError> {
     Ok(())
 }
 
-/// Empties the block cache of decoded GeoTIFF/COG chunks, giving its memory back.
+/// Empties the block cache of decoded GeoTIFF/COG, GRIB and Zarr chunks, giving its memory back.
 #[wasm_bindgen(js_name = clearBlockCache)]
 pub fn clear_block_cache() {
     terrio::block_cache::clear();
@@ -1520,5 +1641,5 @@ mod getrandom_custom {
 /// Take coordinate-operation and driver warnings recorded since the previous call.
 #[wasm_bindgen(js_name = takeWarnings)]
 pub fn take_warnings() -> js_sys::Array {
-    terrio::warnings::take().into_iter().map(JsValue::from).collect()
+    terrio_crs_js_bindings::take_warnings::<TerrioCrs>()
 }

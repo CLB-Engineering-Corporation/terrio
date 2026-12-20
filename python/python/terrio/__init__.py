@@ -23,14 +23,18 @@ formats, local or remote, without GDAL::
 
 import sys as _sys
 from collections.abc import Iterator as _Iterator
+from contextlib import contextmanager as _contextmanager
 from typing import Any as _Any
 
+from terrio._cancel import CancelToken, cancel_scope
 from terrio._terrio import (
     ArrowArray,
     ArrowTable,
     DatasetIndex,
     FeatureStream,
+    Geometry,
     GeoTiffWriter,
+    GpkgTables,
     Layer,
     MultidimArray,
     MultidimDataset,
@@ -40,6 +44,9 @@ from terrio._terrio import (
     PointCloudFile,
     PointCloudWriter,
     Raster,
+    SpectralCube,
+    StoredRows,
+    Transformer,
     VectorDataset,
     ZonalReducer,
     ZonalStream,
@@ -52,6 +59,7 @@ from terrio._terrio import (
     blend,
     block_cache_max,
     buffer,
+    build_emit_quality_mask,
     calc,
     check_coverage,
     check_dataset,
@@ -81,6 +89,7 @@ from terrio._terrio import (
     dataset_rename,
     delete_overviews,
     dem,
+    detect_hyperspectral_sensor,
     dissolve,
     drivers,
     edit_raster,
@@ -90,15 +99,20 @@ from terrio._terrio import (
     export_schema,
     fill_nodata,
     footprint,
+    force_to_wkb,
     from_arrow,
     gdal_compat,
+    geojson_to_wkb,
     get_path_specific_option,
+    gml_to_wkb,
     gpkg_repack,
     gpkg_repack_bytes,
     grid_points,
     identify,
     identify_drivers,
+    import_interlis_gpkg,
     info,
+    is_curved_wkb,
     layer_algebra,
     lineref_coordinates,
     lineref_create,
@@ -108,6 +122,7 @@ from terrio._terrio import (
     list_layers,
     make_point,
     make_valid,
+    max_threads,
     merge_points,
     mosaic,
     mosaic_multidim,
@@ -119,6 +134,8 @@ from terrio._terrio import (
     open,
     open_bytes,
     open_catalog,
+    open_gpkg_tables,
+    open_hyperspectral,
     open_multidim,
     open_points,
     open_raster,
@@ -143,6 +160,7 @@ from terrio._terrio import (
     register_grid,
     rename_layer,
     render,
+    reproject_wkb,
     reset_network_stats,
     retile,
     rgb_to_palette,
@@ -154,6 +172,7 @@ from terrio._terrio import (
     set_field_type,
     set_geom_type,
     set_grid_search_paths,
+    set_max_threads,
     set_network_enabled,
     set_path_specific_option,
     sieve,
@@ -168,8 +187,13 @@ from terrio._terrio import (
     sozip_validate,
     sql,
     swap_xy,
+    to_curve_wkb,
+    to_linear_wkb,
+    to_multi_wkb,
+    to_single_wkb,
     transform_points,
     translate,
+    unpack_emit_band_mask,
     unscale,
     update_raster,
     update_vector,
@@ -187,6 +211,10 @@ from terrio._terrio import (
     vsi_sync,
     vsi_write,
     warp,
+    wkb_bounds,
+    wkb_to_ewkb,
+    wkb_to_geojson,
+    wkb_to_gml,
     write_geoparquet_layers,
     write_netcdf_groups,
     write_raster,
@@ -195,6 +223,7 @@ from terrio._terrio import (
     zonal_stats,
 )
 from terrio.errors import (
+    CancelledError,
     CRSError,
     InternalError,
     InvalidArgumentError,
@@ -219,9 +248,13 @@ __all__ = [
     "ArrowArray",
     "ArrowTable",
     "CRSError",
+    "CancelToken",
+    "CancelledError",
     "DatasetIndex",
     "FeatureStream",
     "GeoTiffWriter",
+    "Geometry",
+    "GpkgTables",
     "InternalError",
     "InvalidArgumentError",
     "InvalidDataError",
@@ -236,8 +269,11 @@ __all__ = [
     "PointCloudWriter",
     "Raster",
     "ResourceLimitError",
+    "SpectralCube",
+    "StoredRows",
     "TerrioError",
     "TerrioIOError",
+    "Transformer",
     "UnsupportedError",
     "VectorDataset",
     "ZonalReducer",
@@ -247,6 +283,7 @@ __all__ = [
     "append_points",
     "as_features",
     "calc",
+    "cancel_scope",
     "check_dataset",
     "check_coverage",
     "clean_coverage",
@@ -287,10 +324,12 @@ __all__ = [
     "gpkg_repack_bytes",
     "identify",
     "identify_drivers",
+    "import_interlis_gpkg",
     "info",
     "iter_features",
     "list_layers",
     "make_point",
+    "max_threads",
     "merge_points",
     "mosaic",
     "network_stats",
@@ -300,11 +339,16 @@ __all__ = [
     "open",
     "open_bytes",
     "open_catalog",
+    "open_hyperspectral",
+    "detect_hyperspectral_sensor",
+    "unpack_emit_band_mask",
+    "build_emit_quality_mask",
     "open_points",
     "open_raster",
     "open_multidim",
     "mosaic_multidim",
     "open_vrt",
+    "open_gpkg_tables",
     "open_stream",
     "open_vector",
     "pansharpen",
@@ -335,6 +379,19 @@ __all__ = [
     "simplify",
     "simplify_coverage",
     "simplify_wkb",
+    "gml_to_wkb",
+    "wkb_to_gml",
+    "geojson_to_wkb",
+    "wkb_to_geojson",
+    "reproject_wkb",
+    "to_linear_wkb",
+    "to_curve_wkb",
+    "is_curved_wkb",
+    "wkb_bounds",
+    "to_multi_wkb",
+    "to_single_wkb",
+    "force_to_wkb",
+    "wkb_to_ewkb",
     "sort",
     "sozip_create",
     "sozip_list",
@@ -345,9 +402,11 @@ __all__ = [
     "fill_nodata",
     "transform_points",
     "set_grid_search_paths",
+    "set_max_threads",
     "confine_grid_search_paths",
     "register_grid",
     "set_network_enabled",
+    "thread_limit",
     "list_crs",
     "translate",
     "vector_grid",
@@ -391,7 +450,10 @@ if _sys.platform == "emscripten":
     # Native filesystem partitioning is absent from the Pyodide extension.
     __all__ = [name for name in __all__ if name != "partition"]
 else:
+    from terrio._terrio import NetcdfWriter as NetcdfWriter
     from terrio._terrio import partition as partition
+
+    __all__.append("NetcdfWriter")
 
 
 def iter_features(
@@ -423,3 +485,29 @@ def iter_features(
     """
     for chunk in open_stream(path, layer, batch_size=batch_size, bbox=bbox):
         yield from chunk.__geo_interface__["features"]
+
+
+@_contextmanager
+def thread_limit(threads: int) -> _Iterator[None]:
+    """Limits the native worker threads used by terrio operations in this block.
+
+    Applies only to the calling thread and composes with nested ``thread_limit`` blocks
+    and any process-wide cap set by ``set_max_threads`` by taking the minimum. The
+    previous limit is always restored on exit, including after exceptions.
+
+    Args:
+        threads: Maximum number of worker threads (at least 1).
+
+    Yields:
+        None
+
+    Raises:
+        InvalidArgumentError: If ``threads`` is not a positive integer.
+    """
+    from terrio import _terrio
+
+    previous = _terrio._enter_thread_limit(threads)
+    try:
+        yield
+    finally:
+        _terrio._exit_thread_limit(previous)

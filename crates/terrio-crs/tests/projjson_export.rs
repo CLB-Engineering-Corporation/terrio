@@ -179,7 +179,7 @@ fn datum_shifts_are_bound_as_proj_binds_them() {
 fn what_would_be_written_wrongly_is_refused() {
     let refusal = |d: &str| SpatialRef::parse(d).unwrap().to_projjson().unwrap_err().to_string();
     assert!(SpatialRef::from_epsg(9000).unwrap().to_projjson().unwrap_err().to_string().contains("dynamic"));
-    assert!(refusal("+proj=robin +datum=WGS84").contains("+proj=robin"));
+    assert!(refusal("+proj=moll +datum=WGS84").contains("+proj=moll"));
     assert!(refusal("+proj=ob_tran +o_proj=moll +o_lat_p=45 +lon_0=147 +R=6371000").contains("ob_tran"));
     // UTM zones are 1 to 60 (terrio refuses others before writing, as PROJ does).
     assert!(SpatialRef::parse("+proj=utm +zone=61 +datum=WGS84").and_then(|s| s.to_projjson()).is_err());
@@ -310,4 +310,223 @@ fn export_report() {
         out.push('\n');
     }
     std::fs::write(report, out).unwrap();
+}
+
+/// A WKT 2 datum's `ANCHOREPOCH` is written as `anchor_epoch`, as PROJ 9.9.0 writes it, and read
+/// back (#1012 item 65); a WKT 2 without one is written without it, as PROJ leaves it.
+#[test]
+fn a_datum_anchor_epoch_is_written_and_read_back() {
+    let wkt = |anchor: &str| {
+        format!(
+            r#"GEOGCRS["CHTRS95",DATUM["Swiss Terrestrial Reference System 1995",ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]]{anchor}],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["geodetic latitude (Lat)",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["geodetic longitude (Lon)",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]]]"#
+        )
+    };
+    let with = SpatialRef::from_wkt(&wkt(",ANCHOREPOCH[1993]"));
+    let json: Value = serde_json::from_str(&with.to_projjson().unwrap()).unwrap();
+    assert_eq!(json["datum"]["anchor_epoch"], json!(1993.0), "{json}");
+    let back = SpatialRef::from_projjson(&with.to_projjson().unwrap()).unwrap();
+    let again: Value = serde_json::from_str(&back.to_projjson().unwrap()).unwrap();
+    assert_eq!(again["datum"]["anchor_epoch"], json!(1993.0), "{again}");
+    let without: Value = serde_json::from_str(&SpatialRef::from_wkt(&wkt("")).to_projjson().unwrap()).unwrap();
+    assert!(without["datum"].get("anchor_epoch").is_none(), "{without}");
+}
+
+/// A WKT 2 compound CRS's vertical datum `ANCHOREPOCH` is written as the vertical reference
+/// frame's `anchor_epoch` (CGVD2013a epoch 2010, EPSG datum 1256, 2010 in PROJ 9.9.0's database)
+/// and read back; another epoch (2011) is written as given, as PROJ 9.9.0 writes it.
+#[test]
+fn a_vertical_datum_anchor_epoch_is_written_and_read_back() {
+    let deg = r#"ANGLEUNIT["degree",0.0174532925199433]"#;
+    let wkt = format!(
+        r#"COMPOUNDCRS["NAD83(CSRS) + CGVD2013a(2010) height",GEOGCRS["NAD83(CSRS)",DATUM["North American Datum of 1983 (CSRS)",ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,{deg}],CS[ellipsoidal,2],AXIS["geodetic latitude (Lat)",north,ORDER[1],{deg}],AXIS["geodetic longitude (Lon)",east,ORDER[2],{deg}],ID["EPSG",4617]],VERTCRS["CGVD2013a(2010) height",VDATUM["Canadian Geodetic Vertical Datum of 2013 (CGG2013a) epoch 2010",ANCHOREPOCH[2010]],CS[vertical,1],AXIS["gravity-related height (H)",up,LENGTHUNIT["metre",1]],ID["EPSG",9245]]]"#
+    );
+    let vertical_epoch = |text: &str| {
+        let json: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(json["type"], "CompoundCRS", "{json}");
+        json["components"][1]["datum"]["anchor_epoch"].clone()
+    };
+    let written = SpatialRef::from_wkt(&wkt).to_projjson().unwrap();
+    assert_eq!(vertical_epoch(&written), json!(2010.0), "{written}");
+    let again = SpatialRef::from_projjson(&written).unwrap().to_projjson().unwrap();
+    assert_eq!(vertical_epoch(&again), json!(2010.0), "{again}");
+    // Another epoch than the registry's is the WKT's, as PROJ 9.9.0 writes it.
+    let other = SpatialRef::from_wkt(&wkt.replace("ANCHOREPOCH[2010]", "ANCHOREPOCH[2011]")).to_projjson().unwrap();
+    assert_eq!(vertical_epoch(&other), json!(2011.0), "{other}");
+    // One that is not a number is the registry's, not a `null` the reader refuses.
+    let nan = SpatialRef::from_wkt(&wkt.replace("ANCHOREPOCH[2010]", "ANCHOREPOCH[\"nan\"]")).to_projjson().unwrap();
+    assert_eq!(vertical_epoch(&nan), json!(2010.0), "{nan}");
+    assert!(SpatialRef::from_projjson(&nan).is_ok(), "{nan}");
+}
+
+/// `ESRI:54030` (World Robinson), `ESRI:53030` (Sphere Robinson), WKT 1 `PROJECTION["Robinson"]`,
+/// and `+proj=robin` strings write PROJ 9.9.0's PROJJSON (method `Robinson` without an EPSG
+/// method code, parameters 8802/8806/8807, metre/custom axes, declared ESRI id only) and
+/// round-trip through `SpatialRef::parse` / `SpatialRef::from_projjson` to PROJ 9.9.0 coordinates.
+#[test]
+fn robinson_exports_and_round_trips_as_proj() {
+    terrio_crs::set_grid_search_paths(Some(Vec::new()));
+    terrio_crs::set_network_enabled(Some(false));
+    let wgs84 = SpatialRef::from_epsg(4326).unwrap();
+
+    // ESRI:54030 (World Robinson on WGS 84): matches `projinfo ESRI:54030 -o PROJJSON -q`.
+    let esri54030 = SpatialRef::parse("ESRI:54030").unwrap();
+    let text = esri54030.to_projjson().unwrap();
+    assert!(
+        text.starts_with(
+            r#"{"$schema":"https://proj.org/schemas/v0.7/projjson.schema.json","type":"ProjectedCRS","name":"World_Robinson""#
+        ),
+        "{text}"
+    );
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["type"], "ProjectedCRS");
+    assert_eq!(v["name"], "World_Robinson");
+    assert_eq!(v["id"], json!({"authority": "ESRI", "code": 54030}));
+    assert_eq!(v["base_crs"]["name"], "WGS 84");
+    assert_eq!(v["base_crs"]["datum"]["name"], "World Geodetic System 1984");
+    assert_eq!(v["base_crs"]["datum"]["ellipsoid"]["semi_major_axis"].as_f64(), Some(6378137.0));
+    assert_eq!(v["base_crs"]["datum"]["ellipsoid"]["inverse_flattening"].as_f64(), Some(298.257223563));
+    assert_eq!(directions(&v["base_crs"]["coordinate_system"]), ["east", "north"]);
+    assert_eq!(v["conversion"]["name"], "unknown");
+    assert_eq!(v["conversion"]["method"], json!({"name": "Robinson"}));
+    assert_eq!(
+        v["conversion"]["parameters"],
+        json!([
+            {"name": "Longitude of natural origin", "value": 0.0, "unit": "degree", "id": {"authority": "EPSG", "code": 8802}},
+            {"name": "False easting", "value": 0.0, "unit": "metre", "id": {"authority": "EPSG", "code": 8806}},
+            {"name": "False northing", "value": 0.0, "unit": "metre", "id": {"authority": "EPSG", "code": 8807}},
+        ])
+    );
+    assert_eq!(v["coordinate_system"]["subtype"], "Cartesian");
+    assert_eq!(directions(&v["coordinate_system"]), ["east", "north"]);
+    assert_eq!(v["coordinate_system"]["axis"][0]["unit"], "metre");
+    assert_eq!(v["coordinate_system"]["axis"][1]["unit"], "metre");
+
+    // Round-trip via `SpatialRef::parse` and `SpatialRef::from_projjson` matches PROJ 9.9.0.
+    for back in [SpatialRef::parse(&text).unwrap(), SpatialRef::from_projjson(&text).unwrap()] {
+        for ((lon, lat), (ex, ey)) in [
+            ((10.0, 40.0), (870_698.651_566_267_4, 4_276_351.583_838_239)),
+            ((-75.0, -30.0), (-6_802_333.180_166_094, -3_208_557.611_503_893_5)),
+        ] {
+            let (x, y) = Transformer::new(&wgs84, &back).unwrap().transform(lon, lat).unwrap();
+            assert!((x - ex).abs() < 1e-6 && (y - ey).abs() < 1e-6, "({lon}, {lat}): ({x}, {y}) vs ({ex}, {ey})");
+            let orig_inv = Transformer::new(&esri54030, &wgs84).unwrap().transform(x, y).unwrap();
+            let back_inv = Transformer::new(&back, &wgs84).unwrap().transform(x, y).unwrap();
+            assert!(
+                (back_inv.0 - orig_inv.0).abs() < 1e-12 && (back_inv.1 - orig_inv.1).abs() < 1e-12,
+                "inv ({x}, {y}): {back_inv:?} vs {orig_inv:?}"
+            );
+        }
+    }
+
+    // PROJ 9.9.0's own `projinfo ESRI:54030 -o PROJJSON -q` output parses cleanly too.
+    let proj_output = r#"{
+      "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+      "type": "ProjectedCRS",
+      "name": "World_Robinson",
+      "base_crs": {
+        "type": "GeographicCRS",
+        "name": "WGS 84",
+        "datum": {
+          "type": "GeodeticReferenceFrame",
+          "name": "World Geodetic System 1984",
+          "ellipsoid": {"name": "WGS 84", "semi_major_axis": 6378137, "inverse_flattening": 298.257223563}
+        },
+        "coordinate_system": {
+          "subtype": "ellipsoidal",
+          "axis": [
+            {"name": "Longitude", "abbreviation": "lon", "direction": "east", "unit": {"type": "AngularUnit", "name": "Degree", "conversion_factor": 0.0174532925199433}},
+            {"name": "Latitude", "abbreviation": "lat", "direction": "north", "unit": {"type": "AngularUnit", "name": "Degree", "conversion_factor": 0.0174532925199433}}
+          ]
+        }
+      },
+      "conversion": {
+        "name": "unknown",
+        "method": {"name": "Robinson"},
+        "parameters": [
+          {"name": "Longitude of natural origin", "value": 0, "unit": {"type": "AngularUnit", "name": "Degree", "conversion_factor": 0.0174532925199433}, "id": {"authority": "EPSG", "code": 8802}},
+          {"name": "False easting", "value": 0, "unit": "metre", "id": {"authority": "EPSG", "code": 8806}},
+          {"name": "False northing", "value": 0, "unit": "metre", "id": {"authority": "EPSG", "code": 8807}}
+        ]
+      },
+      "coordinate_system": {
+        "subtype": "Cartesian",
+        "axis": [
+          {"name": "Easting", "abbreviation": "E", "direction": "east", "unit": "metre"},
+          {"name": "Northing", "abbreviation": "N", "direction": "north", "unit": "metre"}
+        ]
+      },
+      "scope": "Not known.",
+      "area": "World.",
+      "bbox": {"south_latitude": -90, "west_longitude": -180, "north_latitude": 90, "east_longitude": 180},
+      "id": {"authority": "ESRI", "code": 54030}
+    }"#;
+    let from_proj = SpatialRef::parse(proj_output).unwrap();
+    let (px, py) = Transformer::new(&wgs84, &from_proj).unwrap().transform(10.0, 40.0).unwrap();
+    assert!((px - 870_698.651_566_267_4).abs() < 1e-6 && (py - 4_276_351.583_838_239).abs() < 1e-6);
+
+    // ESRI:53030 (Sphere Robinson): sphere radius and ESRI id.
+    let sphere_text = SpatialRef::parse("ESRI:53030").unwrap().to_projjson().unwrap();
+    let sphere: Value = serde_json::from_str(&sphere_text).unwrap();
+    assert_eq!(sphere["name"], "Sphere_Robinson");
+    assert_eq!(sphere["id"], json!({"authority": "ESRI", "code": 53030}));
+    assert_eq!(sphere["base_crs"]["datum"]["ellipsoid"]["radius"].as_f64(), Some(6_371_000.0));
+    assert_eq!(sphere["conversion"]["method"], json!({"name": "Robinson"}));
+    let sphere_back = SpatialRef::from_projjson(&sphere_text).unwrap();
+    let (sx, sy) = Transformer::new(&wgs84, &sphere_back).unwrap().transform(10.0, 40.0).unwrap();
+    assert!((sx - 869_724.358_245_784).abs() < 1e-6 && (sy - 4_271_566.437_132_571).abs() < 1e-6);
+
+    // WKT 1 PROJECTION["Robinson"] without AUTHORITY: no root id (as PROJ writes it), custom
+    // central meridian / false easting / false northing, metres and feet.
+    let wkt1_no_id = r#"PROJCS["World_Robinson",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["Degree",0.0174532925199433]],PROJECTION["Robinson"],PARAMETER["longitude_of_center",0],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+    let no_id: Value = serde_json::from_str(&SpatialRef::from_wkt(wkt1_no_id).to_projjson().unwrap()).unwrap();
+    assert!(no_id.get("id").is_none(), "undeclared WKT 1 must not emit an id: {no_id}");
+    assert_eq!(no_id["conversion"]["method"], json!({"name": "Robinson"}));
+
+    let wkt1_custom = r#"PROJCS["Custom_Robinson",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Robinson"],PARAMETER["longitude_of_center",15],PARAMETER["false_easting",500000],PARAMETER["false_northing",-100000],UNIT["metre",1]]"#;
+    let custom_text = SpatialRef::from_wkt(wkt1_custom).to_projjson().unwrap();
+    let custom: Value = serde_json::from_str(&custom_text).unwrap();
+    assert_eq!(custom["name"], "Custom_Robinson");
+    assert!(custom.get("id").is_none());
+    assert_eq!(custom["conversion"]["method"], json!({"name": "Robinson"}));
+    assert_eq!(
+        custom["conversion"]["parameters"],
+        json!([
+            {"name": "Longitude of natural origin", "value": 15.0, "unit": "degree", "id": {"authority": "EPSG", "code": 8802}},
+            {"name": "False easting", "value": 500000.0, "unit": "metre", "id": {"authority": "EPSG", "code": 8806}},
+            {"name": "False northing", "value": -100000.0, "unit": "metre", "id": {"authority": "EPSG", "code": 8807}},
+        ])
+    );
+    let custom_back = SpatialRef::from_projjson(&custom_text).unwrap();
+    let (cx, cy) = Transformer::new(&wgs84, &custom_back).unwrap().transform(10.0, 40.0).unwrap();
+    assert!((cx - 64_650.674_216_866_38).abs() < 1e-6 && (cy - 4_176_351.583_838_239).abs() < 1e-6);
+
+    // WKT 1 PROJECTION["Robinson"] in feet: parameters in metres, axes in feet, round-trips to
+    // PROJ 9.9.0 coordinates in feet.
+    let wkt1_feet = r#"PROJCS["Custom_Robinson_Feet",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Robinson"],PARAMETER["longitude_of_center",-90],PARAMETER["false_easting",1000],PARAMETER["false_northing",2000],UNIT["foot",0.3048]]"#;
+    let feet_text = SpatialRef::from_wkt(wkt1_feet).to_projjson().unwrap();
+    let feet: Value = serde_json::from_str(&feet_text).unwrap();
+    assert_eq!(feet["coordinate_system"]["axis"][0]["unit"]["conversion_factor"].as_f64(), Some(0.3048));
+    let feet_back = SpatialRef::from_projjson(&feet_text).unwrap();
+    let (fx, fy) = Transformer::new(&wgs84, &feet_back).unwrap().transform(10.0, 40.0).unwrap();
+    assert!((fx - 28_567_228.725_927_41).abs() < 1e-5 && (fy - 14_032_024.881_359_05).abs() < 1e-5);
+
+    // PROJ string with custom parameters, default unwritten params allowed, nonzero unwritten refused.
+    let proj_custom = export("+proj=robin +lon_0=15 +x_0=500000 +y_0=-100000 +datum=WGS84");
+    assert_eq!(proj_custom["conversion"]["method"], json!({"name": "Robinson"}));
+    assert_eq!(proj_custom["conversion"]["parameters"][0]["value"].as_f64(), Some(15.0));
+    assert!(SpatialRef::parse("+proj=robin +lat_0=0 +k_0=1 +datum=WGS84").unwrap().to_projjson().is_ok());
+    assert!(SpatialRef::parse("+proj=robin +lat_0=10 +datum=WGS84").unwrap().to_projjson().is_err());
+    assert!(SpatialRef::parse("+proj=robin +k_0=0.9 +datum=WGS84").unwrap().to_projjson().is_err());
+
+    // Editing a `from_esri` CRS's WKT so its parameters no longer match ESRI:54030 drops the
+    // stale `ESRI:54030` id even when the WKT still declares `AUTHORITY["ESRI","54030"]`.
+    let mut edited = SpatialRef::from_esri(54030).unwrap();
+    let edited_wkt =
+        edited.wkt.as_deref().unwrap().replace(r#"PARAMETER["longitude_of_center",0]"#, r#"PARAMETER["longitude_of_center",15]"#);
+    assert!(edited_wkt.contains(r#"PARAMETER["longitude_of_center",15]"#));
+    assert!(edited_wkt.contains(r#"AUTHORITY["ESRI","54030"]"#));
+    edited.wkt = Some(edited_wkt);
+    let edited_json: Value = serde_json::from_str(&edited.to_projjson().unwrap()).unwrap();
+    assert!(edited_json.get("id").is_none(), "mismatched WKT must not emit stale ESRI id: {edited_json}");
+    assert_eq!(edited_json["conversion"]["parameters"][0]["value"].as_f64(), Some(15.0));
 }

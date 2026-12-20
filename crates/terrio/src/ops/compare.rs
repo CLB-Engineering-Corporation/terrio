@@ -28,11 +28,11 @@
 //! ```
 
 use crate::crs::SpatialRef;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, Result, Window, WindowOptions};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// Which optional comparisons [`compare`] skips, as GDAL's `--skip-*` options. Sizes, band counts,
 /// band descriptions, data types, color interpretations, nodata values and pixels are always
@@ -365,6 +365,17 @@ fn open_bytes(path: &str, which: &str) -> Result<Option<Bytes>> {
             let f = std::fs::File::open(local.path())?;
             Ok(Some(Bytes { len: f.metadata()?.len(), reader: Box::new(f) }))
         }
+        #[cfg(not(target_family = "wasm"))]
+        Location::Subfile { .. } => match loc.open_subfile_reader(path)? {
+            Some(r) => Ok(Some(Bytes { len: r.len()?, reader: Box::new(r) })),
+            None => {
+                crate::warnings::warn(format!(
+                    "{which} dataset '{}' is not a file. Skipping binary file comparison",
+                    crate::vsi::redact_diagnostic_location(path)
+                ));
+                Ok(None)
+            }
+        },
         _ => {
             crate::warnings::warn(format!(
                 "{which} dataset '{}' is not a file. Skipping binary file comparison",
@@ -1103,7 +1114,7 @@ fn level_mask_flags(r: &mut LazyRaster, band: usize, level: Level) -> u32 {
 mod tests {
     use super::*;
     use crate::RasterDataset;
-    use wbraster::{Raster, RasterConfig};
+    use crate::raster::{Raster, RasterConfig};
 
     #[cfg(remote)]
     #[test]

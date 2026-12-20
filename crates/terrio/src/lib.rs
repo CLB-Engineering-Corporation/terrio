@@ -2,10 +2,10 @@
 //!
 //! terrio opens rasters, vector datasets and point clouds in many formats through one API,
 //! converts between them, reprojects, and runs GDAL-style operations, without C dependencies: it
-//! builds anywhere Rust does, WebAssembly included. Format codecs come from the `wbraster`,
-//! `wbvector`, `wbprojection` and `laz` crates; terrio adds format detection, remote and archived
-//! inputs, its own drivers where those libraries are wrong or missing, and the operations. Results
-//! are compared with GDAL's on real-world files.
+//! builds anywhere Rust does, WebAssembly included. Format codecs build on terrio's own pure-Rust
+//! raster and vector models (adapted from `wbraster` and `wbvector`), `wbprojection` (the
+//! `crs-fallback` feature) and `laz`; terrio adds format detection, remote and archived inputs, native drivers and GDAL-style
+//! operations. Results are compared with GDAL's on real-world files.
 //!
 //! # A tour
 //!
@@ -119,13 +119,12 @@
 //!
 //! # The data model
 //!
-//! Rasters are [`wbraster::Raster`]s (re-exported as [`Raster`]): band-major typed pixels with
+//! Rasters are [`crate::raster::Raster`]s (re-exported as [`Raster`]): band-major typed pixels with
 //! georeferencing and a CRS, wrapped in a [`RasterDataset`] that records the driver and whether
-//! the nodata value is declared. Vector layers are [`wbvector::Layer`]s (re-exported as
+//! the nodata value is declared. Vector layers are [`crate::vector::Layer`]s (re-exported as
 //! [`Layer`]), with [`Feature`]s, a field schema and [`Geometry`]s. These types belong to
-//! terrio's public API: use them through terrio's re-exports (here, [`raster`] and [`vector`])
-//! rather than depending on `wbraster` or `wbvector` directly, so that the versions always match.
-//! A breaking release of either crate that terrio adopts is a breaking release of terrio.
+//! terrio's public API: import them from terrio (`terrio::raster` and `terrio::vector`, or the
+//! crate-root re-exports).
 //!
 //! ## Raster buffer layout
 //!
@@ -174,8 +173,9 @@
 //!
 //! Every driver is on by default. With `default-features = false`, terrio keeps its core: GeoTIFF
 //! and COG, the raw and ASCII rasters, PNG, JPEG, VRT, STAC, GeoJSON, TopoJSON, Shapefile,
-//! KML/KMZ, GML, GPX, CSV and MapInfo, the CRS engine, the operations and the streams. The other
-//! drivers are features:
+//! KML/KMZ, GML, GPX, CSV and MapInfo, the CRS engine, the raster operations and the streams
+//! (planar vector geometry operations require `vector-ops`). The other drivers and optional
+//! operation sets are features:
 //!
 //! - `geotiff`: GeoTIFF and COG, always built (the feature names what a build needs:
 //!   `features = ["geotiff"]` is a COG reader and writer);
@@ -191,7 +191,15 @@
 //!   `OpenFileGDB` vector driver and the [`filegdb`] module, which writes them too;
 //! - `cad`: DWG and DXF drawings, in pure Rust;
 //! - `hecras`: HEC-RAS geometry and plan HDF5 files as vector layers (needs `netcdf-hdf5`);
+//! - `hyperspectral`: hyperspectral sensor I/O (EMIT, PACE, NEON, PRISMA, Tanager, AVIRIS, EnMAP,
+//!   DESIS, Wyvern), GLT orthorectification and spectral extraction ([`hyperspectral`], needs
+//!   `netcdf-hdf5`);
 //! - `pointcloud`: LAS, LAZ, COPC, EPT, PLY and E57 ([`pointcloud`]);
+//! - `vector-ops`: planar vector geometry operations through `geo`, `rstar` and `spade`: topology
+//!   (buffer, overlay, dissolve, validity, repair, clean), polygon clipping, layer algebra,
+//!   coverage validation, cleaning and simplification, convex and concave hulls,
+//!   topology-preserving simplification, point gridding, spatial SQL (`ST_Area`, `ST_Centroid`,
+//!   `ST_Intersects`, `ST_Buffer`), and fractional zonal statistics;
 //! - `lerc` and `lzma`: GeoTIFFs with those compressions.
 //!
 //! The drivers a build leaves out stay in [`formats::RasterDriver`] and
@@ -235,10 +243,14 @@
         feature = "jp2",
         feature = "lerc",
         feature = "jxl",
+        feature = "webp",
+        feature = "crs-fallback",
+        feature = "vector-ops",
         feature = "pointcloud",
         feature = "tiles",
         feature = "zarr",
-        feature = "sqlite"
+        feature = "sqlite",
+        feature = "hyperspectral"
     )),
     allow(dead_code)
 )]
@@ -249,11 +261,13 @@ pub mod arrow;
 #[cfg(feature = "avif")]
 mod avif;
 pub mod block_cache;
+mod box_tree;
 mod civil_time;
 mod cog;
 mod cog_validate;
 pub mod config;
 pub mod crs;
+mod crs_fallback;
 mod dataset;
 pub mod dataset_files;
 mod declared;
@@ -278,14 +292,30 @@ pub mod gdal_backend;
 pub mod geoparquet;
 mod geotiff;
 pub mod gpkg_maintenance;
+#[cfg(feature = "sqlite")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sqlite")))]
+pub mod gpkg_tables;
 mod gpkg_validate;
 #[cfg(feature = "sqlite")]
 mod gpkg_validation;
 pub use gpkg_validate::{GpkgRequirement, GpkgValidation, GpkgValidationOptions, GpkgViolation, validate_gpkg, validate_gpkg_bytes};
 mod histogram;
+#[cfg(all(feature = "sqlite", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub use drivers::vector::ili2db::import_interlis_ili2db;
+#[cfg(feature = "sqlite")]
+pub use drivers::vector::ili2db::import_interlis_ili2db_bytes;
+#[cfg(all(feature = "sqlite", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub use drivers::vector::interlis_gpkg::import_interlis_gpkg;
+#[cfg(feature = "sqlite")]
+pub use drivers::vector::interlis_gpkg::{ColumnType, InterlisImport, TextColumn, UnknownField, import_interlis_gpkg_bytes};
+mod hugepage_alloc;
+pub use hugepage_alloc::HugePageAllocator;
 #[cfg(remote)]
 #[cfg_attr(docsrs, doc(cfg(feature = "remote")))]
 pub mod http;
+#[cfg(feature = "hyperspectral")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hyperspectral")))]
+pub mod hyperspectral;
 pub mod info;
 pub mod inspection;
 mod jpeg;
@@ -301,6 +331,7 @@ mod pixel;
 #[cfg(feature = "pointcloud")]
 #[cfg_attr(docsrs, doc(cfg(feature = "pointcloud")))]
 pub mod pointcloud;
+mod rat;
 mod resampled_read;
 #[cfg(remote)]
 #[cfg_attr(docsrs, doc(cfg(feature = "remote")))]
@@ -312,18 +343,17 @@ pub mod tiles;
 pub mod vector;
 mod zstandard;
 
-/// Raster types from `wbraster`, terrio's raster data model: pixel storage, CRS records and
-/// reprojection options.
-pub mod raster {
-    pub use wbraster::raster::{BandView, RasterData};
-    pub use wbraster::{CrsInfo, RasterError, ReprojectOptions, ResampleMethod};
-}
+pub mod cancel;
 pub mod catalog;
 pub mod check;
+/// In-memory raster data model: pixel storage, georeferencing, CRS records and raster errors.
+pub mod raster;
 pub mod stac;
 mod stacta;
 pub mod stream;
 mod tiff_mask;
+#[cfg(fs)]
+mod update_lock;
 pub mod vfs;
 pub mod vsi;
 pub mod warnings;
@@ -335,7 +365,8 @@ pub mod xlsx {
     };
 }
 
-pub use cog::{LazyRaster, TiffReadLimits, TiffSample, Window, WindowOptions, open_raster_lazy};
+pub use cancel::{CancelToken, Cancellation};
+pub use cog::{LazyRaster, TiffReadLimits, TiffSample, Window, WindowOptions, open_raster_by_window, open_raster_lazy};
 pub use cog_validate::{
     CogValidation, CogValidationOptions, CogValidationProfile, gdal_infers_cog_layout, validate_cog, validate_cog_bytes,
     validate_cog_with_options,
@@ -352,20 +383,26 @@ pub use drivers::gtiff_write::{CompressedTile, GeoTiffWriter, TileEncoder, TileG
 pub use drivers::vector::citygml_write::{CityGmlLod0Surface, CityGmlVersion};
 pub use drivers::vector::cityjson_write::CityJsonVersion;
 pub use drivers::vector::csv::{CsvGeometry, CsvOptions};
-pub use drivers::vector::geojson::{GeoJsonIdType, GeoJsonOptions};
+pub use drivers::vector::geojson::{GeoJsonGeometryOptions, GeoJsonIdType, GeoJsonOptions};
+pub use drivers::vector::gml::{
+    GmlCompoundCurve, GmlFieldTypes, GmlGeometryOptions, GmlGeometryReadOptions, GmlOpenOptions, GmlSrsNameFormat, GmlSwapCoordinates,
+    GmlWriteOptions,
+};
 pub use drivers::vector::hecras_options::HecRasOpenOptions;
 pub use drivers::vector::kml::KmzOptions;
 pub use drivers::vector::shapefile::{OrganizePolygons, ShapefileOptions};
-pub use drivers::vector::wfs::WfsOpenOptions;
+pub use drivers::vector::wfs::{WfsOpenOptions, is_service as is_wfs_service};
 pub use drivers::vector::xlsx_options::{XlsxColumnWidth, XlsxFieldTypes, XlsxHeaders, XlsxOptions};
 #[cfg(feature = "zarr")]
-pub use drivers::zarr::ZarrArray;
+pub use drivers::zarr::{ZarrArray, ZarrWriter};
 pub use error::{Error, Result};
 pub use float_read::FloatReadOptions;
 /// The `ndarray` crate, of the version terrio's array views of raster pixels use.
 #[cfg(feature = "ndarray")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ndarray")))]
 pub use ndarray;
+pub use ops::translate::open_raster_lazy_or_whole;
+pub use rat::{RasterAttributeTable, RatColumn, RatFieldType, RatFieldUsage, RatLinearBinning, RatTableType, RatValue};
 pub use resampled_read::{ResampledReadOptions, WindowSampling};
 // Raster pixels as `ndarray` arrays, without copying them.
 #[cfg(feature = "ndarray")]
@@ -373,11 +410,11 @@ pub use resampled_read::{ResampledReadOptions, WindowSampling};
 pub use ndarray_ext::{ArrayError, BandLayout, FloatElement, RasterArrayExt};
 
 /// The raster type: pixels, georeferencing and CRS, in memory.
-pub use wbraster::{DataType, Raster, RasterConfig};
+pub use raster::{DataType, Raster, RasterConfig};
 // Building a `Raster` from its pixels without a nodata fill.
 pub use pixel::{RasterElement, complex_components_from_iter, raster_from_data};
 /// The vector types: layers of features with geometries and attributes.
-pub use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
+pub use vector::{Curve, CurveSegment, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Surface, WkbReadOptions};
 
 /// A feature's ID as the signed 64-bit integer of its source.
 ///
@@ -486,6 +523,30 @@ fn grow_heap_ahead(pages_before: usize) {
 
 /// The version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub use par::with_thread_limit;
+#[cfg(not(target_family = "wasm"))]
+pub use par::{max_threads, set_max_threads};
+
+/// Internal hooks for workspace bindings and tests. Not part of the public API.
+#[doc(hidden)]
+pub mod __private {
+    /// Enters a scoped thread limit on the calling thread and returns an opaque token for
+    /// [`exit_thread_limit`].
+    pub fn enter_thread_limit(limit: usize) -> usize {
+        crate::par::enter_thread_limit(limit)
+    }
+
+    /// Restores the scoped thread limit saved by [`enter_thread_limit`].
+    pub fn exit_thread_limit(previous: usize) {
+        crate::par::exit_thread_limit(previous);
+    }
+
+    /// Returns the active scoped thread limit on the calling thread, if any.
+    pub fn scoped_thread_limit() -> Option<usize> {
+        crate::par::scoped_thread_limit()
+    }
+}
 
 /// The thread pool of WebAssembly builds with threads: see [`par::set_thread_pool`].
 #[cfg(all(threads, target_family = "wasm"))]

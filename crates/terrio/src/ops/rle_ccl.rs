@@ -227,7 +227,7 @@ fn label_in_strips<K: PartialEq + Copy + Send + Sync>(
 #[cfg(test)]
 pub(crate) mod testing {
     use crate::RasterDataset;
-    use wbraster::DataType;
+    use crate::raster::DataType;
 
     pub(crate) fn splitmix(state: &mut u64) -> u64 {
         *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -260,8 +260,8 @@ pub(crate) mod testing {
             .collect()
     }
 
-    fn typed(dt: DataType, v: Vec<f64>) -> wbraster::raster::RasterData {
-        use wbraster::raster::RasterData as D;
+    fn typed(dt: DataType, v: Vec<f64>) -> crate::raster::RasterData {
+        use crate::raster::RasterData as D;
         match dt {
             DataType::U8 => D::U8(v.iter().map(|x| *x as u8).collect()),
             DataType::I8 => D::I8(v.iter().map(|x| *x as i8).collect()),
@@ -305,7 +305,7 @@ pub(crate) mod testing {
                 }
             }
         }
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: w,
             rows: h,
             bands: 1,
@@ -319,7 +319,7 @@ pub(crate) mod testing {
         let mut data = typed(dt, v);
         // Signaling NaNs of both signs, which conversions through `f64` quiet.
         match &mut data {
-            wbraster::raster::RasterData::F32(d) => {
+            crate::raster::RasterData::F32(d) => {
                 for x in d.iter_mut() {
                     match splitmix(state) % 24 {
                         0 => *x = f32::from_bits(0x7f80_0001),
@@ -328,7 +328,7 @@ pub(crate) mod testing {
                     }
                 }
             }
-            wbraster::raster::RasterData::F64(d) => {
+            crate::raster::RasterData::F64(d) => {
                 for x in d.iter_mut() {
                     if splitmix(state).is_multiple_of(24) {
                         *x = f64::from_bits(0x7ff0_0000_0000_0001);
@@ -337,7 +337,7 @@ pub(crate) mod testing {
             }
             _ => {}
         }
-        let raster = wbraster::Raster::from_data_native(cfg, data).unwrap();
+        let raster = crate::raster::Raster::from_data_native(cfg, data).unwrap();
         let mut ds = RasterDataset::new(raster, nodata.is_some());
         let gts = [[100.0, 10.0, 0.0, 200.0, 0.0, -10.0], [100.0, 10.0, 0.0, 200.0, 0.0, 10.0], [5.0, 2.0, 0.5, 9.0, 0.25, -3.0]];
         ds.set_geo_transform(gts[(splitmix(state) % 3) as usize]);
@@ -348,8 +348,8 @@ pub(crate) mod testing {
                 let choices = [0.0, 1.0, f64::NAN, 0.4, -0.0, 2.5];
                 (DataType::F32, (0..w * h).map(|_| choices[(splitmix(state) % 6) as usize]).collect())
             };
-            let cfg = wbraster::RasterConfig { cols: w, rows: h, bands: 1, data_type: mdt, ..Default::default() };
-            RasterDataset::new(wbraster::Raster::from_data_native(cfg, typed(mdt, values)).unwrap(), false)
+            let cfg = crate::raster::RasterConfig { cols: w, rows: h, bands: 1, data_type: mdt, ..Default::default() };
+            RasterDataset::new(crate::raster::Raster::from_data_native(cfg, typed(mdt, values)).unwrap(), false)
         });
         (ds, mask)
     }

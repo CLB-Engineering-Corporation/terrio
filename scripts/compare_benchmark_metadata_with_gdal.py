@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+import numpy as np
 from osgeo import gdal, ogr, osr
 
 from benchmark_validation import compare_rasters, compare_vectors
@@ -53,7 +54,51 @@ def main():
             outputSRS=source.GetProjection(),
         )
         source = None
+        # The SRTM values in a Zarr store without georeferencing: GDAL copies it to a GeoTIFF
+        # without a geotransform.
+        srtm = gdal.Open(str(args.data / "srtm90.tif"))
+        plain = gdal.GetDriverByName("MEM").Create(
+            "", srtm.RasterXSize, srtm.RasterYSize, 1, srtm.GetRasterBand(1).DataType
+        )
+        plain.GetRasterBand(1).WriteArray(srtm.GetRasterBand(1).ReadAsArray())
+        unreferenced = tmp / "plain.zarr"
+        gdal.Translate(str(unreferenced), plain, format="Zarr", creationOptions=["FORMAT=ZARR_V3"])
+        srtm = plain = None
+        # Zarr stores without color interpretations (every band Undefined, as GDAL reads them):
+        # GDAL's GeoTIFF and COG have a gray first band Gray, but three or four Byte bands, which
+        # it writes as RGB samples, keep every Undefined.
+        for name, bands, data_type in (("gray-u16", 1, gdal.GDT_UInt16), ("three-u16", 3, gdal.GDT_UInt16), ("three-u8", 3, gdal.GDT_Byte), ("four-u8", 4, gdal.GDT_Byte)):
+            plain = gdal.GetDriverByName("MEM").Create("", 40, 30, bands, data_type)
+            for band in range(bands):
+                plain.GetRasterBand(band + 1).WriteArray(
+                    (np.arange(1200).reshape(30, 40) * (band + 1) % 251).astype("uint8" if data_type == gdal.GDT_Byte else "uint16")
+                )
+            gdal.Translate(str(tmp / f"{name}.zarr"), plain, format="Zarr", creationOptions=["FORMAT=ZARR_V3"])
+            plain = None
+            store = gdal.Open(str(tmp / f"{name}.zarr"))
+            # MEM bands are Undefined by default; the premise of these cases is checked, not assumed.
+            assert all(
+                store.GetRasterBand(band + 1).GetColorInterpretation() == gdal.GCI_Undefined
+                for band in range(bands)
+            ), f"{name}: GDAL does not read Undefined bands"
+            store = None
         cases = [
+            (
+                "Zarr without georeferencing to GeoTIFF: no geotransform, every pixel",
+                "unreferenced",
+                ["convert", unreferenced, tmp / "t-plain.tif"],
+                ["gdal_translate", "-q", unreferenced, tmp / "g-plain.tif"],
+            ),
+            *(
+                (
+                    f"Zarr {name} color interpretation to {driver}: each band, every pixel",
+                    "colors",
+                    ["convert", "-f", driver, tmp / f"{name}.zarr", tmp / f"t-{name}-{driver}.tif"],
+                    ["gdal_translate", "-q", "-of", driver, tmp / f"{name}.zarr", tmp / f"g-{name}-{driver}.tif"],
+                )
+                for name in ("gray-u16", "three-u16", "three-u8", "four-u8")
+                for driver in ("GTiff", "COG")
+            ),
             (
                 "COG GCP-only georeferencing and every pixel",
                 "gcps",
@@ -155,7 +200,34 @@ def main():
                     results.append(record)
                     continue
                 tpath, gpath = terrio[-1], reference[-1]
-                if kind == "vector":
+                if kind == "unreferenced":
+                    t, g = (gdal.Open(str(path)) for path in (tpath, gpath))
+                    differences = [
+                        "a geotransform is written"
+                        for dataset in (t, g)
+                        if dataset.GetGeoTransform(can_return_null=True) is not None
+                    ]
+
+                    def shape(d):
+                        band = d.GetRasterBand(1)
+                        return (
+                            d.RasterXSize,
+                            d.RasterYSize,
+                            d.RasterCount,
+                            band.DataType,
+                            band.GetNoDataValue(),
+                            d.GetProjection(),
+                        )
+
+                    if shape(t) != shape(g):
+                        differences.append("grid, type, nodata or CRS differs")
+                    elif t.GetRasterBand(1).GetColorInterpretation() != g.GetRasterBand(1).GetColorInterpretation():
+                        differences.append("color interpretation differs")
+                    elif (t.ReadAsArray() != g.ReadAsArray()).any():
+                        differences.append("pixels differ")
+                elif kind == "colors":
+                    differences = compare_rasters(gdal.Open(str(tpath)), gdal.Open(str(gpath)))
+                elif kind == "vector":
                     gpath = tmp / "g.gpkg"
                     differences = compare_vectors(
                         ogr.Open(str(tpath)), ogr.Open(str(gpath))

@@ -14,10 +14,10 @@
 
 use super::{MAX_GM, TileArchive, TileFormat, TileWriteOptions, lonlat_to_mercator, mercator_to_lonlat};
 use crate::crs::SpatialRef;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
 use std::collections::HashMap;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// The resolution of zoom level `z` with tiles of `ts` pixels.
 fn resolution(z: u8, ts: usize) -> f64 {
@@ -34,59 +34,6 @@ pub(crate) struct Image {
     pub data: Vec<u8>,
     /// Whether it had a palette (GDAL reads those as RGB).
     pub palette: bool,
-}
-
-/// Verifies embedded VP8, VP8L, and ANMF frame headers (including sub-chunks inside ANMF)
-/// stay within the declared WebP canvas dimensions before `image-webp` allocates frame planes.
-fn validate_webp_frames(b: &[u8], canvas_w: u32, canvas_h: u32) -> Result<()> {
-    validate_webp_chunks(b.get(12..).unwrap_or(&[]), canvas_w, canvas_h, true)
-}
-
-fn validate_webp_chunks(chunks: &[u8], canvas_w: u32, canvas_h: u32, allow_anmf: bool) -> Result<()> {
-    let mut off = 0usize;
-    while off + 8 <= chunks.len() {
-        let tag = &chunks[off..off + 4];
-        let len = u32::from_le_bytes([chunks[off + 4], chunks[off + 5], chunks[off + 6], chunks[off + 7]]) as usize;
-        let Some(end) = off.checked_add(8).and_then(|s| s.checked_add(len)) else {
-            return Err(Error::InvalidData("tile image: WebP chunk length overflows".into()));
-        };
-        if end > chunks.len() {
-            break;
-        }
-        let payload = &chunks[off + 8..end];
-        let check = |fw: u32, fh: u32| -> Result<()> {
-            if fw == 0 || fh == 0 || fw > canvas_w || fh > canvas_h {
-                return Err(Error::ResourceLimit(format!(
-                    "tile image: WebP embedded frame {fw}x{fh} exceeds canvas {canvas_w}x{canvas_h}"
-                )));
-            }
-            Ok(())
-        };
-        match tag {
-            b"VP8 " if payload.len() >= 10 && payload[3..6] == [0x9d, 0x01, 0x2a] => {
-                let fw = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3fff);
-                let fh = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3fff);
-                check(fw, fh)?;
-            }
-            b"VP8L" if payload.len() >= 5 && payload[0] == 0x2f => {
-                let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
-                check((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)?;
-            }
-            b"ANMF" if allow_anmf && payload.len() >= 16 => {
-                let fw = (u32::from(payload[6]) | (u32::from(payload[7]) << 8) | (u32::from(payload[8]) << 16)) + 1;
-                let fh = (u32::from(payload[9]) | (u32::from(payload[10]) << 8) | (u32::from(payload[11]) << 16)) + 1;
-                check(fw, fh)?;
-                validate_webp_chunks(&payload[16..], canvas_w, canvas_h, false)?;
-            }
-            _ => {}
-        }
-        let padded = len.saturating_add(len & 1);
-        let Some(next) = off.checked_add(8).and_then(|s| s.checked_add(padded)) else {
-            break;
-        };
-        off = next;
-    }
-    Ok(())
 }
 
 /// Decodes a PNG, JPEG, WebP or AVIF tile to 8-bit samples.
@@ -119,6 +66,11 @@ pub(crate) fn decode_image(b: &[u8]) -> Result<Image> {
             .map_err(|e| if crate::jpeg::is_resource_refusal(&e) { Error::ResourceLimit(e.to_string()) } else { err(&e) })?;
         return Ok(Image { w: img.width, h: img.height, channels: img.components, data: img.data, palette: false });
     }
+    #[cfg(not(feature = "webp"))]
+    if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        return Err(Error::disabled("webp"));
+    }
+    #[cfg(feature = "webp")]
     if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
         let mut d = image_webp::WebPDecoder::new(std::io::Cursor::new(b)).map_err(|e| err(&e))?;
         let (w, h) = d.dimensions();
@@ -127,7 +79,7 @@ pub(crate) fn decode_image(b: &[u8]) -> Result<Image> {
         if out_size > (64 << 20) {
             return Err(Error::ResourceLimit(format!("WebP tile decoded size {out_size} exceeds 64 MiB limit")));
         }
-        validate_webp_frames(b, w, h)?;
+        crate::drivers::webp::validate_frames(b, w, h)?;
         let mut data = crate::dataset::fallible::filled_now(out_size, 0u8, "a WebP tile")?;
         d.read_image(&mut data).map_err(|e| err(&e))?;
         return Ok(Image { w: w as usize, h: h as usize, channels, data, palette: false });
@@ -166,32 +118,28 @@ fn pixel(img: &Image, i: usize, bands: usize, out: &mut [u8]) {
 }
 
 fn encode_png(w: usize, h: usize, channels: usize, data: &[u8]) -> Result<Vec<u8>> {
-    let err = |e: png::EncodingError| Error::InvalidData(format!("PNG tile: {e}"));
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
-        enc.set_color(match channels {
-            1 => png::ColorType::Grayscale,
-            2 => png::ColorType::GrayscaleAlpha,
-            3 => png::ColorType::Rgb,
-            _ => png::ColorType::Rgba,
-        });
-        enc.set_depth(png::BitDepth::Eight);
-        let mut wr = enc.write_header().map_err(err)?;
-        wr.write_image_data(data).map_err(err)?;
-        wr.finish().map_err(err)?;
-    }
-    Ok(out)
+    let color = match channels {
+        1 => png::ColorType::Grayscale,
+        2 => png::ColorType::GrayscaleAlpha,
+        3 => png::ColorType::Rgb,
+        _ => png::ColorType::Rgba,
+    };
+    crate::drivers::png::encode_png_bytes(w, h, color, png::BitDepth::Eight, data, |e| Error::InvalidData(format!("PNG tile: {e}")))
 }
 
 fn encode_jpeg(w: usize, h: usize, channels: usize, data: &[u8], quality: u8) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let enc = jpeg_encoder::Encoder::new(&mut out, quality);
-    let color = if channels == 1 { jpeg_encoder::ColorType::Luma } else { jpeg_encoder::ColorType::Rgb };
-    enc.encode(data, w as u16, h as u16, color).map_err(|e| Error::InvalidData(format!("JPEG tile: {e}")))?;
-    Ok(out)
+    let input =
+        if channels == 1 { crate::jpeg::encode::EncodeInput::Gray(data) } else { crate::jpeg::encode::EncodeInput::RgbInterleaved(data) };
+    let options = crate::jpeg::encode::EncodeOptions { quality: quality.clamp(1, 100), ..Default::default() };
+    crate::jpeg::encode::encode(input, w as u16, h as u16, options).map_err(|e| e.into_error("JPEG tile"))
 }
 
+#[cfg(not(feature = "webp"))]
+fn encode_webp(_w: usize, _h: usize, _channels: usize, _data: &[u8]) -> Result<Vec<u8>> {
+    Err(Error::disabled("webp"))
+}
+
+#[cfg(feature = "webp")]
 fn encode_webp(w: usize, h: usize, channels: usize, data: &[u8]) -> Result<Vec<u8>> {
     // The lossless encoder takes RGB(A): gray tiles are expanded.
     let (rgb, color): (std::borrow::Cow<[u8]>, _) = match channels {
@@ -437,7 +385,7 @@ impl TileRaster {
         let gt = self.geo_transform();
         let (w, h) = (self.width(), self.height());
         let crs = SpatialRef::from_epsg(3857).map(|s| s.to_crs_info()).unwrap_or_default();
-        let raster = wbraster::Raster {
+        let raster = crate::raster::Raster {
             cols: w,
             rows: h,
             bands: self.bands,
@@ -486,7 +434,9 @@ impl crate::cog::WindowSource for TileRaster {
 /// does not name a tile archive.
 pub(crate) fn open_lazy(path: &str) -> Result<Option<TileRaster>> {
     let loc = crate::vfs::Location::parse(path);
-    if matches!(loc, crate::vfs::Location::Zip { .. }) || super::archive_kind(&loc.file_name()).is_none() {
+    if matches!(loc, crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. })
+        || super::archive_kind(&loc.file_name()).is_none()
+    {
         return Ok(None);
     }
     let archive = TileArchive::open_named(path)?;
@@ -699,7 +649,10 @@ fn tile_format(o: &TileWriteOptions) -> Result<TileFormat> {
     Ok(match o.tile_format.as_deref().map(str::to_ascii_uppercase).as_deref() {
         None | Some("PNG") | Some("PNG8") => TileFormat::Png,
         Some("JPEG") | Some("JPG") => TileFormat::Jpeg,
-        Some("WEBP") => TileFormat::Webp,
+        // Fails in a build without the `webp` feature, before any tile is written.
+        Some("WEBP") => crate::formats::RasterDriver::WEBP.ensure_built().map(|()| TileFormat::Webp)?,
+        #[cfg(test)]
+        Some("RAW") => TileFormat::Unknown,
         Some(f) => return Err(Error::InvalidArgument(format!("unknown tile format '{f}' (PNG, JPEG, WEBP)"))),
     })
 }
@@ -871,6 +824,10 @@ fn level_warp_options(
         src_nodata: crate::ops::warp::Nodata::None,
         dst_nodata: crate::ops::warp::Nodata::None,
         output_type: Some(DataType::U8),
+        // The level's alpha band is warped on its own (see `warp_level`): no band of the rasters
+        // warped is an alpha band, whatever its color interpretation.
+        src_alpha: crate::ops::warp::AlphaBand::None,
+        dst_alpha: crate::ops::warp::AlphaBand::None,
         ..Default::default()
     };
     #[cfg(test)]
@@ -1543,7 +1500,8 @@ pub(crate) fn update_tiles(archive: TileArchive, ds: &RasterDataset, o: &TileWri
 }
 
 /// Encodes a 256-pixel tile of `bands` data bands and an alpha band, pixel-interleaved (the alpha
-/// band is dropped from JPEG tiles).
+/// band is dropped from JPEG tiles). Tests take the pixels themselves as `Unknown` tiles: compressing
+/// them is most of the time of a pyramid in a build without optimizations.
 pub(crate) fn encode_tile(px: &[u8], bands: usize, format: TileFormat, quality: u8) -> Result<Vec<u8>> {
     let ch = bands + 1;
     let (channels, samples): (usize, std::borrow::Cow<[u8]>) = if format == TileFormat::Jpeg {
@@ -1553,6 +1511,8 @@ pub(crate) fn encode_tile(px: &[u8], bands: usize, format: TileFormat, quality: 
     };
     let t = 256;
     match format {
+        #[cfg(test)]
+        TileFormat::Unknown => Ok(samples.into_owned()),
         TileFormat::Jpeg => encode_jpeg(t, t, channels, &samples, quality),
         TileFormat::Webp => encode_webp(t, t, channels, &samples),
         _ => encode_png(t, t, channels, &samples),
@@ -1789,28 +1749,37 @@ mod tests {
     /// The pyramid built a tile row at a time is the one built from whole levels, tile for tile
     /// and byte for byte: every overview method, tile format, band count, level size and
     /// position on the tile grid (tiles straddling the level's edges, levels whose size is not a
-    /// power of two, so that overviews are not exact halves).
+    /// power of two, so that overviews are not exact halves). Every combination is compared as
+    /// pixels; the encoded tiles, on the smaller levels only, with a method that changes with the
+    /// level, the band count and the format, so that each format meets every method.
     #[test]
     fn streamed_pyramids_are_the_in_memory_ones() {
         let res0 = 2.0 * MAX_GM / 256.0;
         let cases: &[(usize, usize, u8, i64, i64)] = &[
-            (700, 530, 10, 300 * 256 + 37, 400 * 256 + 211),
-            (513, 1029, 11, 1000 * 256, 900 * 256 + 255),
+            (700, 330, 10, 300 * 256 + 37, 400 * 256 + 211),
+            (513, 785, 11, 1000 * 256, 900 * 256 + 255),
             (300, 40, 9, 100 * 256 + 250, 200 * 256 + 3),
             (1, 1, 8, 77 * 256 + 5, 66 * 256 + 9),
-            (1100, 900, 12, 2000 * 256 + 129, 1500 * 256 + 64),
+            (900, 450, 12, 2000 * 256 + 129, 1500 * 256 + 64),
         ];
         let mut checked = 0;
         for (k, &(w, h, zoom, gx, gy)) in cases.iter().enumerate() {
             let r = res0 / (1u64 << zoom) as f64;
             let (minx, maxy) = (-MAX_GM + gx as f64 * r, MAX_GM - gy as f64 * r);
             for bands in [1, 3] {
-                for method in ["near", "average", "bilinear", "cubic"] {
-                    for (format, min_zoom) in
-                        [(TileFormat::Png, None), (TileFormat::Jpeg, None), (TileFormat::Webp, Some(zoom.saturating_sub(1)))]
-                    {
-                        // The slower encoders on the smaller levels only.
-                        if format != TileFormat::Png && w * h > 400_000 {
+                for (m, method) in ["near", "average", "bilinear", "cubic"].into_iter().enumerate() {
+                    let formats = [
+                        (TileFormat::Unknown, None),
+                        (TileFormat::Png, None),
+                        (TileFormat::Jpeg, None),
+                        (TileFormat::Webp, Some(zoom.saturating_sub(1))),
+                    ];
+                    for (f, (format, min_zoom)) in formats.into_iter().enumerate() {
+                        if format == TileFormat::Webp && !cfg!(feature = "webp") {
+                            continue;
+                        }
+                        // Encoding is slow: the smaller levels only, with one method, in turn.
+                        if format != TileFormat::Unknown && (w * h > 400_000 || m != (k + bands + f) % 4) {
                             continue;
                         }
                         let o = TileWriteOptions { resampling: Some(method.into()), min_zoom, ..Default::default() };
@@ -1830,13 +1799,16 @@ mod tests {
                 }
             }
         }
-        assert!(checked > 60);
+        // 5 levels, 2 band counts and 4 methods as pixels; 3 levels, 2 band counts and the
+        // encoded formats (PNG, JPEG, and WebP with the `webp` feature).
+        let encoded_formats = if cfg!(feature = "webp") { 3 } else { 2 };
+        assert_eq!(checked, 5 * 2 * 4 + 3 * 2 * encoded_formats);
     }
 
-    /// A raster in EPSG:3857 on its zoom level's grid, written as a GeoTIFF.
-    fn aligned_raster(dir: &std::path::Path, name: &str, bands: usize, zoom: u8) -> (String, RasterDataset) {
+    /// A raster of `w` by 520 pixels in EPSG:3857 on its zoom level's grid, written as a GeoTIFF.
+    fn aligned_raster(dir: &std::path::Path, name: &str, w: usize, bands: usize, zoom: u8) -> (String, RasterDataset) {
         let res = resolution(zoom, 256);
-        let (w, h) = (900, 520);
+        let h = 520;
         let level = test_level(w, h, bands.clamp(1, 3), bands as u64);
         let data_bands = if matches!(bands, 2 | 4) { bands - 1 } else { bands };
         let n = w * h;
@@ -1859,23 +1831,33 @@ mod tests {
 
     /// A raster already on its zoom level's pixel grid is read a strip at a time, and gives the
     /// tiles (and the archive, byte for byte) the in-memory writer gives: gray, gray and alpha,
-    /// RGB and RGBA, every overview method, PMTiles and MBTiles.
-    #[test]
-    fn aligned_rasters_stream_as_the_in_memory_writer_writes_them() {
+    /// RGB and RGBA, every overview method, PMTiles and MBTiles. Every band count and method is
+    /// compared as pixels; the archives of encoded tiles, with another method for each band count.
+    /// In two tests, as one of all the band counts takes more than 30 s on a slow CI runner.
+    fn aligned_rasters_stream_as_the_in_memory_writer_writes_them(band_counts: std::ops::RangeInclusive<usize>) {
         let dir = tempfile::tempdir().unwrap();
-        for bands in 1..=4 {
-            let (path, ds) = aligned_raster(dir.path(), &format!("a{bands}.tif"), bands, 13);
-            for method in ["near", "average", "bilinear", "cubic"] {
-                let o = TileWriteOptions { resampling: Some(method.into()), max_zoom: Some(13), ..Default::default() };
+        for bands in band_counts {
+            // 500 pixels from column 210 of a tile: three columns of tiles, the middle one whole.
+            let (path, ds) = aligned_raster(dir.path(), &format!("a{bands}.tif"), 500, bands, 13);
+            for (m, method) in ["near", "average", "bilinear", "cubic"].into_iter().enumerate() {
                 // The previous writer: the level warped whole, the pyramid of whole levels.
-                let w = warp_level(&ds, &o, None).unwrap();
-                let reference = pyramid_reference(w.level, w.zoom, w.minx, w.maxy, &o, TileFormat::Png, None).unwrap();
+                let previous = |o: &TileWriteOptions| {
+                    let w = warp_level(&ds, o, None).unwrap();
+                    pyramid_reference(w.level, w.zoom, w.minx, w.maxy, o, tile_format(o).unwrap(), None).unwrap()
+                };
+                let o = TileWriteOptions { resampling: Some(method.into()), max_zoom: Some(13), ..Default::default() };
+                let raw = TileWriteOptions { tile_format: Some("RAW".into()), ..o.clone() };
+                let reference = previous(&raw);
                 let mut lazy = crate::open_raster_lazy(&path).unwrap();
                 assert!(aligned_level(&lazy.header(), &o).unwrap().is_some(), "{bands} band(s) aligned");
                 let mut tiles = Vec::new();
-                let s = make_tiles_streamed(&mut lazy, &o, &mut tiles).unwrap();
+                let s = make_tiles_streamed(&mut lazy, &raw, &mut tiles).unwrap();
                 assert_eq!((s.min_zoom, s.max_zoom, s.bounds), (reference.min_zoom, reference.max_zoom, reference.bounds));
-                assert!(sorted(tiles) == sorted(reference.tiles.clone()), "{bands} band(s) {method}");
+                assert!(sorted(tiles) == sorted(reference.tiles), "{bands} band(s) {method}");
+                if m + 1 != bands {
+                    continue;
+                }
+                let reference = previous(&o);
                 // Archives: written from the raster read by window, and from the raster in memory.
                 let options = crate::RasterWriteOptions {
                     creation_options: vec![("RESAMPLING".into(), method.into()), ("MAXZOOM".into(), "13".into())],
@@ -1957,7 +1939,7 @@ mod tests {
     #[test]
     fn overview_resampling_is_independent_and_lazy_matches_eager() {
         let dir = tempfile::tempdir().unwrap();
-        let (path, ds) = aligned_raster(dir.path(), "rgba.tif", 4, 13);
+        let (path, ds) = aligned_raster(dir.path(), "rgba.tif", 900, 4, 13);
         let alpha = &ds.raster.data.to_f64_vec()[3 * 900 * 520..];
         assert!(alpha.iter().any(|&v| v > 0.0 && v < 255.0));
         for zoom in [13, 12] {
@@ -2004,6 +1986,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn aligned_gray_rasters_stream_as_the_in_memory_writer_writes_them() {
+        aligned_rasters_stream_as_the_in_memory_writer_writes_them(1..=2);
+    }
+
+    #[test]
+    fn aligned_rgb_rasters_stream_as_the_in_memory_writer_writes_them() {
+        aligned_rasters_stream_as_the_in_memory_writer_writes_them(3..=4);
+    }
+
     /// Rasters on the grids of zoom 19 and 20 are still read a strip at a time, and give the
     /// in-memory tiles: at these zooms the rounding of coordinates near 2e7 m is about the size
     /// of the alignment tolerance.
@@ -2011,7 +2003,7 @@ mod tests {
     fn aligned_rasters_at_high_zooms_stream_as_the_in_memory_writer_writes_them() {
         let dir = tempfile::tempdir().unwrap();
         for zoom in [19, 20] {
-            let (path, ds) = aligned_raster(dir.path(), &format!("z{zoom}.tif"), 3, zoom);
+            let (path, ds) = aligned_raster(dir.path(), &format!("z{zoom}.tif"), 900, 3, zoom);
             let o = TileWriteOptions { resampling: Some("near".into()), max_zoom: Some(zoom), ..Default::default() };
             let mut lazy = crate::open_raster_lazy(&path).unwrap();
             assert!(aligned_level(&lazy.header(), &o).unwrap().is_some(), "zoom {zoom} aligned");
@@ -2028,7 +2020,7 @@ mod tests {
     #[test]
     fn other_rasters_are_warped_then_streamed() {
         let dir = tempfile::tempdir().unwrap();
-        let (path, ds) = aligned_raster(dir.path(), "a.tif", 4, 13);
+        let (path, ds) = aligned_raster(dir.path(), "a.tif", 900, 4, 13);
         // Zoom 12 is not the raster's resolution: it is resampled.
         let o = TileWriteOptions { resampling: Some("bilinear".into()), max_zoom: Some(12), ..Default::default() };
         let mut lazy = crate::open_raster_lazy(&path).unwrap();
@@ -2060,7 +2052,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut checked = 0;
         for bands in 1..=4 {
-            let (path, ds) = aligned_raster(dir.path(), &format!("a{bands}.tif"), bands, 13);
+            let (path, ds) = aligned_raster(dir.path(), &format!("a{bands}.tif"), 900, bands, 13);
             // The same pixels in UTM, where the warp adds an alpha band to gray and RGB.
             let mut utm = ds.clone();
             utm.raster.crs = SpatialRef::from_epsg(32618).unwrap().to_crs_info();
@@ -2105,7 +2097,7 @@ mod tests {
         }
         assert_eq!(checked, 16);
         // A geographic raster whose latitudes are cut to Web Mercator's is warped whole.
-        let mut geo = aligned_raster(dir.path(), "g.tif", 1, 13).1;
+        let mut geo = aligned_raster(dir.path(), "g.tif", 900, 1, 13).1;
         geo.raster.crs = SpatialRef::from_epsg(4326).unwrap().to_crs_info();
         geo.set_geo_transform([10.0, 0.01, 0.0, 87.0, 0.0, -0.01]);
         let geo_path = dir.path().join("geo.tif").to_str().unwrap().to_string();
@@ -2120,6 +2112,7 @@ mod tests {
         assert!(sorted(tiles) == sorted(pyramid_reference(w.level, w.zoom, w.minx, w.maxy, &o, TileFormat::Png, None).unwrap().tiles));
     }
 
+    #[cfg(feature = "webp")]
     #[test]
     fn webp_embedded_frame_exceeding_vp8x_canvas_is_rejected() {
         // Minimal RIFF WEBP with a 1x1 VP8X canvas and an embedded 16383x16383 VP8 keyframe header.
@@ -2160,7 +2153,7 @@ mod tests {
         let mut anim_webp = b"RIFF".to_vec();
         anim_webp.extend_from_slice(&(anim_body.len() as u32).to_le_bytes());
         anim_webp.extend_from_slice(&anim_body);
-        let Err(err) = validate_webp_frames(&anim_webp, 1, 1) else { panic!("expected ResourceLimit") };
+        let Err(err) = crate::drivers::webp::validate_frames(&anim_webp, 1, 1) else { panic!("expected ResourceLimit") };
         assert!(matches!(err, Error::ResourceLimit(_)), "got: {err:?}");
     }
 }

@@ -12,24 +12,30 @@ Suites:
     summaries         ``terrio info`` and the pixels of every file vs GDAL (compare_with_gdal.py)
     subdatasets       netCDF groups and HDF5 datasets, one subdataset at a time (compare_with_gdal.py)
     histograms        ``terrio info --hist`` vs ``gdalinfo -hist`` (compare_hist_with_gdal.py)
+    vector-cursor     byte-bounded feature scans and named-layer rereads against OGR
     vector-roundtrip  vector files converted by terrio, read back by GDAL (compare_with_gdal.py)
     raster-roundtrip  raster drivers, GDAL writing and terrio reading and back (raster_roundtrip.py)
     windows           windowed and overview reads of GeoTIFFs, JPEG 2000 and raw-layout rasters
                       (compare_windows_with_gdal.py)
     ops               translate, warp, mosaic vs GDAL's tools (compare_ops_with_gdal.py)
     raster-masks      per-dataset masks in convert/warp, including COG overviews
+    integer-nodata-masks  exact signed and unsigned 64-bit TIFF nodata masks
     parquet-zstd      Zstandard GeoParquet pages read without the zstd C library vs GDAL
     catalogs          indexed real DEM mosaics and HTTP window I/O vs GDAL GTI
                       (compare_catalogs_with_gdal.py)
     stac-metadata     local STAC mosaic band fields vs GDAL and declared raster metadata
     vrt               serialized warped/derived/kernel VRTs, masks and lazy windows
     jp2-colors        JPEG 2000 component roles and masks on real Landsat data
+    pam-metadata      band descriptions, metadata, scales, offsets and units from .aux.xml
+                      sidecars vs gdalinfo -json (compare_pam_metadata_with_gdal.py)
     overviews         source overview selection and HTTP COG bytes vs gdalwarp -ovr
     bigtiff           BIGTIFF=YES/NO/IF_NEEDED/IF_SAFER at GDAL's thresholds (compare_bigtiff_with_gdal.py)
     supplied-overviews  COG overviews supplied as arrays vs GDAL's OVERVIEWS=FORCE_USE_EXISTING copy
                       (compare_supplied_overviews_with_gdal.py)
     tiled-writes      GeoTIFF tiles written in any order, and SPARSE_OK, vs GDAL's GTiff driver
                       (compare_tiled_writes_with_gdal.py)
+    cog-copy-overviews  COG written from a GeoTIFF with overviews vs gdal_translate -of COG, which
+                      copies them (compare_cog_copy_overviews_with_gdal.py)
     warp-grid         aligned warp tiles and windows on real terrain
     sum-overviews     extensive sum estimates and exact NONE controls vs GDAL
     cog-area-matched  area-matched COG overviews read and validated by GDAL, beside GDAL's
@@ -58,10 +64,18 @@ Suites:
     coverage-simplify shared-edge topology-preserving coverage simplification
     vector-dataset    concat, partition, set-field-type, make-point, create, export-schema, rename-layer, edit, update
     schema-dimensions declared Z and M of generated empty FlatGeobuf layers, export-schema vs GDAL (osgeo)
+    flatgeobuf-output fixed-schema writes, unindexed order and spatial filters vs GDAL (osgeo)
     vector-geom       simplify, segmentize, hulls, swap-xy, set-geom-type, combine and sort vs
                       gdal vector and GEOS (compare_vector_geom_with_gdal.py)
+    curves            RFC 49 circular-arc curves in GML/XPlanGML, GeoPackage, GeoParquet,
+                      INTERLIS, reprojection and set-geom-type vs GDAL 3.13.3
+                      (compare_curves_with_gdal.py)
     arrow             Arrow and GeoArrow export and import (compare_arrow_with_gdal.py)
     gpkg              GeoPackage updates and R-tree filters (compare_gpkg_with_gdal.py)
+    gpkg-tiles        GeoPackage PNG, JPEG and WebP tile pyramids by window and overview
+                      (compare_gpkg_tiles_with_gdal.py)
+    png-jpeg-reads    lazy PNG and JPEG reads by window, band and DCT-scaled overview, progressive
+                      smoothing and .ovr/.msk sidecars (compare_png_jpeg_with_gdal.py)
     streams           streamed vector conversions vs whole ones and ogr2ogr
                       (compare_streams_with_gdal.py)
     tiles             PMTiles, MBTiles and MVT read and written vs GDAL (compare_tiles_with_gdal.py)
@@ -81,15 +95,16 @@ Suites:
     transform-batches  mixed-validity Python batches and Natural Earth points vs GDAL
 
 Usage:
-    python scripts/conformance.py ../terrio-data [--output docs/conformance.md] [--json FILE]
+    python scripts/conformance.py ../terrio-data [--output target/conformance-current.md] [--json FILE]
         [--only SUITE,...] [--skip SUITE,...] [--terrio target/release/terrio] [--jobs N]
         [--remote] [--strict] [--hecras-data DIR]
 
 Needs a release build of the command-line tool (``cargo build --release``), GDAL's command-line
 tools and Python bindings (``osgeo``) with NumPy; the point cloud suite needs the terrio Python
 package, laspy (with lazrs) and PDAL; the Arrow suite pyarrow, GeoPandas and Shapely; the CRS
-suite needs cargo. The XLSX workbook suite needs openpyxl and
-``cargo build --release -p terrio --example xlsx_workbook``. Missing Python dependencies
+suite needs cargo. The XLSX workbook, shapefile and FlatGeobuf suites need
+``cargo build --release -p terrio --example xlsx_workbook --example shapefile_rows --example flatgeobuf_output``
+(with openpyxl for XLSX). Missing Python dependencies
 are reported as skipped; a missing workbook example is an error. Exits non-zero when a suite
 cannot run, and with ``--strict`` when any case differs.
 """
@@ -100,8 +115,10 @@ import argparse
 import concurrent.futures
 import dataclasses
 import datetime
+import functools
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -137,6 +154,7 @@ GDAL_FREE_SUITES = frozenset(
         "jp2-writer",
         "lerc-writer",
         "longitude-period",
+        "netcdf-incremental",
         "pointclouds",
         "pyogrio-buffers",
         "tiff-read-into",
@@ -190,6 +208,20 @@ class Suite:
     seconds: float = 0.0
 
 
+@functools.cache
+def default_gdal_compat():
+    """Return ``"3.13"`` when installed ``osgeo.gdal`` is 3.13+ and unset in env."""
+    try:
+        from osgeo import gdal
+
+        parts = [int(p) for p in re.findall(r"\d+", gdal.__version__)[:2]]
+        if len(parts) == 2 and tuple(parts) >= (3, 13):
+            return "3.13"
+    except Exception:  # noqa: BLE001 - optional reference binding
+        return None
+    return None
+
+
 def run(cmd, env=None, timeout=7200):
     """Runs a command and returns its exit code and output.
 
@@ -202,6 +234,10 @@ def run(cmd, env=None, timeout=7200):
         A ``(returncode, stdout, stderr)`` tuple.
     """
     full_env = dict(os.environ)
+    if not full_env.get("TERRIO_GDAL_COMPAT", "").strip():
+        compat = default_gdal_compat()
+        if compat is not None:
+            full_env["TERRIO_GDAL_COMPAT"] = compat
     full_env.update(env or {})
     p = subprocess.run(cmd, check=False, capture_output=True, text=True, env=full_env, timeout=timeout, cwd=ROOT)
     return p.returncode, p.stdout, p.stderr
@@ -276,16 +312,16 @@ def suite_summaries(ctx):
         "Dataset summaries and pixels",
         "GDAL (`gdalinfo`, `ogrinfo`, Python bindings)",
         "Every raster and vector file of the test data: size, type, CRS, geotransform, nodata, band "
-        "statistics, layers, fields, feature counts and extents as GDAL reports them (numbers within "
+        "statistics, layers, fields, feature counts, ordered FIDs and extents as GDAL reports them (FIDs exact, other numbers within "
         "1e-6 relative, statistics within 1e-4), and every raster pixel exactly.",
     )
-    _code, out, err = run([sys.executable, str(SCRIPTS / "compare_with_gdal.py"), "--pixels", ctx.data], {"TERRIO_BIN": ctx.terrio})
+    _code, out, err = run([sys.executable, str(SCRIPTS / "compare_with_gdal.py"), "--pixels", "--fids", ctx.data], {"TERRIO_BIN": ctx.terrio})
     for line in out.splitlines():
-        m = re.match(r"^(OK|DIFF|FAIL)\s+([^:]+?)(?::\s*(.*))?$", line)
+        m = re.match(r"^(OK|DIFF|FAIL|SKIP)\s+([^:]+?)(?::\s*(.*))?$", line)
         if m:
-            status = IDENTICAL if m[1] == "OK" else DIFFERS
+            status = {"OK": IDENTICAL, "SKIP": NOT_COMPARED}.get(m[1], DIFFERS)
             s.cases.append(Case(group_of_file(m[2], ctx.names), m[2], status, m[3] or ""))
-    if not s.cases:
+    if not any(case.status != NOT_COMPARED for case in s.cases):
         s.error = tail(err or out)
     return s
 
@@ -409,6 +445,56 @@ def suite_pyogrio_buffers(ctx):
     return suite
 
 
+def vector_file_fid_cases(data):
+    """Check file drivers outside the round-trip matrix and top-level summary inputs.
+
+    Args:
+        data: Directory containing the real-world conformance fixtures.
+
+    Yields:
+        Case recording each driver's ordered FID comparison or unavailable fixture.
+    """
+    missing = missing_modules("terrio", "pyarrow")
+    if missing:
+        yield Case("FIDs", "supplemental file FIDs", NOT_COMPARED, "needs " + ", ".join(missing))
+        return
+
+    import sqlite3
+    from contextlib import closing
+
+    from osgeo import gdal
+    from compare_with_gdal import compare_vector_fids
+
+    data = Path(data)
+    paths = {
+        "KMZ": data / "ne_places.kmz",
+        "DXF": data / "cad/3dface.dxf",
+        "DWG": data / "cad/Line.dwg",
+        "MBTiles": data / "countries_mvt.mbtiles",
+        "PMTiles": data / "countries_mvt.pmtiles",
+    }
+    with tempfile.TemporaryDirectory() as directory:
+        places = data / "ne_places/ne_10m_populated_places_simple.shp"
+        paths.update(GeoJSONSeq=Path(directory, "places.geojsonl"), XLSX=Path(directory, "places.xlsx"),
+                     MVT=Path(directory, "countries.mvt"))
+        for driver, path in paths.items():
+            try:
+                if driver in ("GeoJSONSeq", "XLSX") and places.is_file():
+                    gdal.VectorTranslate(str(path), str(places), format=driver, options=["-limit", "2"]).Close()
+                if driver == "MVT" and paths["MBTiles"].is_file():
+                    with closing(sqlite3.connect(paths["MBTiles"])) as database:
+                        tile = database.execute("SELECT tile_data FROM tiles WHERE zoom_level = 0").fetchone()
+                    if tile:
+                        path.write_bytes(tile[0])
+                if not path.is_file():
+                    yield Case(driver, f"{path.name} FIDs", NOT_COMPARED, "fixture unavailable")
+                    continue
+                differences = compare_vector_fids(str(path))
+                yield Case(driver, f"{path.name} FIDs", DIFFERS if differences else IDENTICAL, "; ".join(differences))
+            except Exception as error:
+                yield Case(driver, f"{path.name} FIDs", DIFFERS, str(error))
+
+
 def suite_vector_roundtrip(ctx):
     """Vector files converted by terrio into each format, read back by GDAL."""
     s = Suite(
@@ -420,17 +506,24 @@ def suite_vector_roundtrip(ctx):
         "reads from the original, but for the differences GDAL's reading of `ogr2ogr`'s own "
         "conversion into that format has too (KML naming the `name` field `Name`, shapefiles "
         "truncating field names, MapInfo rounding coordinates to its grid, CSV files without a "
-        "CRS).",
+        "CRS). For every source and output, both readers must return exactly the same FIDs in each layer. "
+        "Known differences: the countries MBTiles and PMTiles fixtures start at FID 0 in Terrio "
+        "and at 32 and 8 respectively in GDAL; their archive FID mappings are reported as differences. "
+        "The standalone MVT fixture's 176 FIDs match exactly.",
     )
     errors = []
     for src, exts in VECTOR_ROUNDTRIPS:
         if not os.path.exists(os.path.join(ctx.data, src)):
             continue
         _code, out, err = run(
-            [sys.executable, str(SCRIPTS / "compare_with_gdal.py"), "--roundtrip", ctx.data, src, *exts], {"TERRIO_BIN": ctx.terrio}
+            [sys.executable, str(SCRIPTS / "compare_with_gdal.py"), "--roundtrip", "--fids", ctx.data, src, *exts], {"TERRIO_BIN": ctx.terrio}
         )
         found = False
         for line in out.splitlines():
+            skipped = re.match(r"^SKIP\s+ordered FIDs:\s*(.*)$", line)
+            if skipped:
+                s.cases.append(Case("FIDs", f"{src} ordered FIDs", NOT_COMPARED, skipped[1]))
+                continue
             m = re.match(r"^(OK|DIFF|FAIL)\s+(\S+) -> (\S+?)(?::\s*(.*))?$", line)
             if m:
                 found = True
@@ -438,7 +531,8 @@ def suite_vector_roundtrip(ctx):
                 s.cases.append(Case(group, f"{m[2]} to {m[3]}", IDENTICAL if m[1] == "OK" else DIFFERS, m[4] or ""))
         if not found:
             errors.append(f"{src}: {tail(err or out, 5)}")
-    s.error = "\n".join(errors) if not s.cases else ""
+    s.error = "\n".join(errors) if not any(case.status != NOT_COMPARED for case in s.cases) else ""
+    s.cases.extend(vector_file_fid_cases(ctx.data))
     return s
 
 
@@ -546,14 +640,28 @@ def classify_raster(r):
     same = [k for k in ("same_type", "same_crs", "same_nodata", "same_metadata") if r.get(k) is False]
     if same:
         return DIFFERS, ", ".join(k.replace("same_", "") + " differs" for k in same)
+    extra_diffs = r.get("extra_diffs") or []
+    if extra_diffs:
+        return DIFFERS, "; ".join(extra_diffs)
     if r.get("same_georeferencing") is False and not r.get("accepted_georeferencing_difference"):
         return DIFFERS, "georeferencing differs"
+    georeferencing_detail = r.get("accepted_georeferencing_difference") if r.get("same_georeferencing") is False else ""
+    displacement = r.get("gt_diff_px")
+    if displacement is not None:
+        if not math.isfinite(displacement) or displacement < 0:
+            return DIFFERS, "invalid geotransform displacement"
+        if displacement:
+            # Explicit flags carry the caller's tolerance; unannotated shifts are failures.
+            if r.get("same_georeferencing") is True:
+                georeferencing_detail = f"geotransform differs by {displacement:.3g} pixels (within suite tolerance)"
+            elif not georeferencing_detail:
+                return DIFFERS, "georeferencing differs"
     if r.get("valid_mismatch"):
         return DIFFERS, f"{r['valid_mismatch']} pixels valid in one output only"
     n = r.get("differing", 0)
     if n == 0:
-        if r.get("same_georeferencing") is False:
-            return TOLERANCE, r["accepted_georeferencing_difference"]
+        if georeferencing_detail:
+            return TOLERANCE, georeferencing_detail
         return IDENTICAL, ""
     detail = f"{n} pixels differ ({100 * (1 - r['exact']):.4g} %)"
     if r.get("max_diff") == float("inf") or r.get("inf_diff"):
@@ -561,11 +669,13 @@ def classify_raster(r):
     else:
         detail += f", max difference {r['max_diff']:.3g}"
     if r.get("within_tol") == 1.0:
+        if georeferencing_detail:
+            detail += f", {georeferencing_detail}"
         return TOLERANCE, detail
     return DIFFERS, detail
 
 
-def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, extra=(), warp_grid="GDAL"):
+def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, extra=(), warp_grid="GDAL", classify=None):
     """A suite of raster operations from a comparison script's JSON output.
 
     Args:
@@ -578,6 +688,7 @@ def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, ex
         group_words: How many words of a case's name name its operation.
         extra: Optional arguments passed to the comparison script.
         warp_grid: GDAL sampling for pixel references; None tests the unconfigured default.
+        classify: How one result is classified, :func:`classify_raster` when None.
 
     Returns:
         The suite.
@@ -594,7 +705,7 @@ def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, ex
         s.error = tail(err or out)
         return s
     for r in results:
-        status, detail = classify_raster(r)
+        status, detail = (classify or classify_raster)(r)
         words = r["name"].split()
         s.cases.append(Case(" ".join(words[:group_words]), r["name"], status, detail))
     return s
@@ -643,7 +754,7 @@ def suite_bigtiff(ctx):
     statuses = {"identical": IDENTICAL, "not compared": NOT_COMPARED}
     for row in rows:
         suite.cases.append(Case("BIGTIFF", row["name"], statuses.get(row["status"], DIFFERS), row["detail"]))
-    if len(rows) < 33 or code and not any(case.status == DIFFERS for case in suite.cases):
+    if len(rows) < 33 or (code and not any(case.status == DIFFERS for case in suite.cases)):
         suite.error = tail(err or out) or "incomplete BIGTIFF comparisons"
     return suite
 
@@ -696,8 +807,34 @@ def suite_tiled_writes(ctx):
     for row in rows:
         group = "SPARSE_OK" if "SPARSE_OK" in row["name"] else "Tile order"
         suite.cases.append(Case(group, row["name"], IDENTICAL if row["status"] == "identical" else DIFFERS, row["detail"]))
-    if len(rows) < 49 or code and not any(case.status == DIFFERS for case in suite.cases):
+    if len(rows) < 49 or (code and not any(case.status == DIFFERS for case in suite.cases)):
         suite.error = tail(err or out) or "incomplete tiled-write comparisons"
+    return suite
+
+
+def suite_cog_copy_overviews(ctx):
+    """A COG written from a GeoTIFF with overviews against GDAL's COG driver, which copies them."""
+    suite = Suite("cog-copy-overviews", "COG copies of source overviews", "GDAL COG driver, OVERVIEWS=AUTO",
+                  "GeoTIFFs built by GDAL with overviews at gdaladdo's sizes (including factors 3 and 9, more levels than a COG "
+                  "computes, masks and an external .ovr), converted by GDAL and by terrio (convert and Raster.write): level "
+                  "sizes, every sample, masks, nodata, georeferencing, metadata and the recorded overview resampling exact, with "
+                  "OVERVIEW_COUNT and OVERVIEWS=FORCE_USE_EXISTING, IGNORE_EXISTING and NONE. Resized, windowed and retyped "
+                  "translations copy the virtual overviews of GDAL's VRT: level sizes and every sample exact, except a size within a pixel of a source overview's, whose first copied level differs in its samples "
+                  "(GDAL stretches the VRT's window by half a pixel).")
+    missing = missing_modules("terrio", "numpy", "osgeo")
+    if missing:
+        suite.skipped = "needs " + ", ".join(missing)
+        return suite
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_cog_copy_overviews_with_gdal.py"), "--terrio", ctx.terrio, "--json"])
+    try:
+        rows = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out)
+        return suite
+    for row in rows:
+        suite.cases.append(Case("COG copy", row["name"], IDENTICAL if row["status"] == "identical" else DIFFERS, row["detail"]))
+    if len(rows) < 26 or code and not any(case.status == DIFFERS for case in suite.cases):
+        suite.error = tail(err or out) or "incomplete COG overview-copy comparisons"
     return suite
 
 
@@ -801,10 +938,14 @@ def suite_raster_manage(ctx):
                   "external, exact; real and complex height-only levels check cascade scheduling, "
                   "exact Landsat Byte/UInt16/Float32 mode on uneven levels, "
                   "internal mask overviews added, refreshed (whole and over an extent) and added again over "
-                  "gdaladdo's, and real DEM subset updates: masks, mask blocks, type, nodata, CRS and "
+                  "gdaladdo's, external average overviews of masked rasters in several compressed levels and "
+                  "rebuilt over levels the .ovr had (levels compared by size, as GDAL appends them), "
+                  "and real DEM subset updates: masks, mask blocks, type, nodata, CRS and "
                   "geotransform exact; "
                   "pixel values exact or within 2e-7 relative and 1e-6 absolute tolerance. "
-                  "EHdr external overview round trips with exact nodata and a 4e-6 Float32 value tolerance.")
+                  "EHdr external overview round trips with exact nodata and a 4e-6 Float32 value tolerance; "
+                  "non-GeoTIFF external overviews across VRT, PNG, JPEG, JP2, Imagine and ENVI with exact "
+                  "integer samples and masks and a 1e-4 Float32 absolute tolerance.")
     missing = missing_modules("osgeo", "numpy")
     if missing:
         suite.skipped = "needs the Python modules " + ", ".join(missing)
@@ -830,9 +971,101 @@ def suite_raster_manage(ctx):
         suite.cases.append(Case("raster management", "EHdr external overview round trips", TOLERANCE if code == 0 else DIFFERS,
                                 "Exact dimensions, data types, nodata, validity and integer samples; Float32 absolute tolerance 4e-6"
                                 if code == 0 else tail(out or err)))
+        code, out, err = run([
+            "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
+            "gdal_parity_for_external_overviews_across_formats", "--", "--ignored", "--exact",
+        ])
+        suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", TOLERANCE if code == 0 else DIFFERS,
+                                "Exact dimensions, band counts, masks and integer samples across VRT, PNG, JPEG, JP2, Imagine and ENVI; Float32 absolute tolerance 1e-4"
+                                if code == 0 else tail(out or err)))
+        # The reference needs GDAL's GTiff JPEG XL codec and its JP2OpenJPEG driver, probed with the
+        # gdalinfo the tests run (TERRIO_GDAL_BIN, else PATH).
+        gdal_bin = os.environ.get("TERRIO_GDAL_BIN", "")
+        gdalinfo = os.path.join(gdal_bin, "gdalinfo") if gdal_bin else "gdalinfo"
+        if shutil.which(gdalinfo):
+            gtiff_code, gtiff_info, gtiff_err = run([gdalinfo, "--format", "GTiff"])
+            formats_code, formats, formats_err = run([gdalinfo, "--formats"])
+        else:
+            gtiff_code, gtiff_info, gtiff_err = 127, "", f"{gdalinfo} not found\n"
+            formats_code, formats, formats_err = 127, "", ""
+        probe_failed = gtiff_code != 0 or formats_code != 0
+        missing = [name for name, found in (("GTiff JPEG XL compression", "JXL" in gtiff_info),
+                                            ("the JP2OpenJPEG driver", "JP2OpenJPEG" in formats)) if not found]
+        if probe_failed:
+            suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000", NOT_COMPARED,
+                                    "gdalinfo could not list GDAL's codecs: " + tail(gtiff_err + formats_err)))
+        elif missing:
+            suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000", NOT_COMPARED,
+                                    "GDAL lacks " + " and ".join(missing)))
+        else:
+            # The test runs the interpreter whose osgeo and numpy the suite checked.
+            code, out, err = run([
+                "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
+                "gdal_parity_for_interleaved_jpeg_and_jpeg_xl_overviews_of_jpeg_2000", "--", "--ignored", "--exact",
+            ], env={"TERRIO_PYTHON": sys.executable})
+            suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000",
+                                    TOLERANCE if code == 0 else DIFFERS,
+                                    "2-, 4- and 5-band JP2 .ovr against gdaladdo -ro: pixel-interleaved, the codec asked for (JPEG XL as 50002, GDAL 52546), "
+                                    "same photometric and extra samples; JPEG XL levels identical; JPEG mean absolute error against "
+                                    "the exact levels at most 0.25 above GDAL's (5-band JPEG: GDAL fails, Terrio band-separate)"
+                                    if code == 0 else tail(out + err)))
+        # GDAL reading Terrio's interleaved JPEG and JPEG XL GeoTIFF tiles needs only its GTiff codecs.
+        if probe_failed:
+            suite.cases.append(Case("raster management", "GDAL reads interleaved JPEG and JPEG XL GeoTIFF tiles", NOT_COMPARED,
+                                    "gdalinfo could not list GDAL's codecs: " + tail(gtiff_err + formats_err)))
+        elif "JXL" not in gtiff_info:
+            suite.cases.append(Case("raster management", "GDAL reads interleaved JPEG and JPEG XL GeoTIFF tiles", NOT_COMPARED,
+                                    "GDAL lacks GTiff JPEG XL compression"))
+        else:
+            code, out, err = run([
+                "cargo", "test", "--release", "-p", "terrio", "--lib",
+                "drivers::gtiff_write::tests::gdal_reads_interleaved_jpeg_and_jpeg_xl_tiles_of_two_bands_or_more",
+                "--", "--ignored", "--exact",
+            ], env={"TERRIO_PYTHON": sys.executable})
+            suite.cases.append(Case("raster management", "GDAL reads interleaved JPEG and JPEG XL GeoTIFF tiles",
+                                    IDENTICAL if code == 0 else DIFFERS,
+                                    "2- to 5-band Byte and UInt16 JPEG XL and 2- and 4-band JPEG tiles: GDAL reports INTERLEAVE=PIXEL "
+                                    "and reads the samples Terrio decodes"
+                                    if code == 0 else tail(out + err)))
+        # The comparison also builds VRTs with gdalbuildvrt and fixtures with osgeo and numpy (checked
+        # for the whole suite above): it runs the GDAL tools from TERRIO_GDAL_BIN (else PATH) and,
+        # given here, this interpreter.
+        if shutil.which(os.path.join(gdal_bin, "gdalbuildvrt") if gdal_bin else "gdalbuildvrt"):
+            code, out, err = run([
+                "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
+                "gdal_parity_for_partial_external_refreshes_of_vrt_and_png", "--", "--ignored", "--exact", "--nocapture",
+            ], env={"TERRIO_PYTHON": sys.executable})
+            # The test prints a `PARITY OK: <ovr> <method> ...` line for each source and method that
+            # agrees, so each method's case stands on its own lines (a failure stops the test).
+            agreed = re.findall(r"PARITY OK: \S+\s+(\w+) partial refresh", out + err)
+            reference = ("VRT and PNG .ovr refreshed over an extent after the source changed, against gdaladdo "
+                         "--partial-refresh-from-projwin (GDAL refuses it under -ro; the PNG's reference is a VRT over it)")
+            suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG (average)",
+                                    IDENTICAL if agreed.count("average") == 2 else DIFFERS,
+                                    f"{reference}: both levels identical, every band"
+                                    if agreed.count("average") == 2 else tail(out + err)))
+            # Only the first nearest level is compared, so the case names it.
+            suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG (nearest, first level)",
+                                    IDENTICAL if agreed.count("nearest") == 2 else DIFFERS,
+                                    f"{reference}: first level identical; the second level is not compared, as GDAL's differs over "
+                                    "the extent from its own whole refresh (also for GeoTIFF), while Terrio's equals its whole refresh"
+                                    if agreed.count("nearest") == 2 else tail(out + err)))
+        else:
+            for method in ("average", "nearest, first level"):
+                suite.cases.append(Case("raster management", f"Partial external refreshes of VRT and PNG ({method})", NOT_COMPARED,
+                                        "Needs gdalbuildvrt"))
     else:
         suite.cases.append(Case("raster management", "EHdr external overview round trips", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
+        suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", NOT_COMPARED,
+                                "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
+        suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000", NOT_COMPARED,
+                                "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
+        suite.cases.append(Case("raster management", "GDAL reads interleaved JPEG and JPEG XL GeoTIFF tiles", NOT_COMPARED,
+                                "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
+        for method in ("average", "nearest, first level"):
+            suite.cases.append(Case("raster management", f"Partial external refreshes of VRT and PNG ({method})", NOT_COMPARED,
+                                    "Needs cargo, gdaladdo, gdalbuildvrt and GDAL Python bindings"))
     return suite
 
 
@@ -910,6 +1143,31 @@ def suite_shapefile_rings(ctx):
         suite.cases.append(Case("Shapefile rings", result["name"], result["status"], result["detail"]))
     if code and not any(case.status == DIFFERS for case in suite.cases):
         suite.error = tail(err or out) or f"exit {code}"
+    return suite
+
+
+def suite_shapefile_multipatch(ctx):
+    """Compare Shapefile MultiPatch (shape type 31) decoding against live GDAL/OGR (#1619)."""
+    suite = Suite(
+        "shapefile-multipatch",
+        "Shapefile MultiPatch records",
+        "GDAL/OGR",
+        "OGR-authored MultiPatch shapefiles (3D PolyhedralSurface with vertical wall hole and TIN "
+        "TriangleStrip) plus generated records covering all 6 ESRI part types and unknown part skipping: "
+        "exact 3D MultiPolygon rings and XYZ coordinates against GDAL/OGR ForceToMultiPolygon "
+        "(unordered polygon set for mixed ring + triangle records, where GDAL places TINs before rings).",
+    )
+    missing = missing_modules("terrio", "pytest", "osgeo")
+    if missing:
+        suite.skipped = "needs the Python modules " + ", ".join(missing)
+        return suite
+    code, version, _ = run([sys.executable, "-c", "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
+    if code == 0 and version.strip():
+        suite.reference = f"GDAL {version.strip()} (ESRI Shapefile driver)"
+    complete, detail = _pytest_module_conformance(
+        ctx, "test_shapefile_multipatch.py", selection="gdal", expected_count=2
+    )
+    suite.cases.append(Case("Shapefile MultiPatch", "OGR-authored and part-type parity", IDENTICAL if complete else DIFFERS, detail))
     return suite
 
 
@@ -1151,6 +1409,37 @@ def suite_raster_masks(ctx):
     return suite
 
 
+def suite_integer_nodata_masks(ctx):
+    """Compare exact native TIFF integer masks with the GDAL mask band."""
+    suite = Suite("integer-nodata-masks", "Native integer nodata masks", "GDAL GetMaskBand",
+                  "Synthetic signed and unsigned 64-bit GeoTIFFs and real Landsat samples. "
+                  "Exact native pixels and masks for base resolution, windows, overviews and "
+                  "nearest reads, with an Average case checking nodata weights.")
+    missing = missing_modules("pytest", "terrio")
+    if missing:
+        suite.skipped = "needs the Python modules " + ", ".join(missing)
+        return suite
+    code, version, err = run([sys.executable, "-c",
+                             "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
+    if code:
+        suite.error = tail(err)
+        return suite
+    suite.reference = "GDAL " + version.strip() + " GetMaskBand"
+    module = "test_integer_nodata_masks.py"
+    complete, detail = _pytest_module_conformance(
+        ctx, module, selection="test_native_integer_nodata_masks_match_gdal", expected_count=4)
+    suite.cases.append(Case("Synthetic GeoTIFF", "Native Int64/UInt64 samples and masks",
+                            IDENTICAL if complete else DIFFERS, detail))
+    if (Path(ctx.data) / "landsat7.tif").is_file():
+        complete, detail = _pytest_module_conformance(
+            ctx, module, selection="test_native_integer_nodata_masks_on_landsat_samples", expected_count=1)
+        status = IDENTICAL if complete else DIFFERS
+    else:
+        status, detail = NOT_COMPARED, "needs landsat7.tif"
+    suite.cases.append(Case("landsat7.tif", "UInt64 derivative of Landsat samples", status, detail))
+    return suite
+
+
 def suite_benchmark_metadata(ctx):
     """Full real-data regressions for the metadata/schema defects from #253."""
     return suite_json_ops(
@@ -1161,7 +1450,9 @@ def suite_benchmark_metadata(ctx):
         "GDAL Zarr, gdalbuildvrt and ogr2ogr",
         "GCP-only COGs retain 1,599 points and their CRS without an invented affine. "
         "Real SRTM Zarr, four-tile USGS base-resolution VRT and Natural Earth places "
-        "GeoPackage: exact color interpretation, schemas, pixels, masks and normalized features.",
+        "GeoPackage: exact color interpretation, schemas, pixels, masks and normalized features. "
+        "Zarr stores without color interpretations copied to GeoTIFF and COG (1, 3 and 4 bands): "
+        "exact band color interpretations, as gdal_translate writes them.",
         1,
     )
 
@@ -1173,7 +1464,8 @@ def suite_benchmark_compat(ctx):
         "Benchmark compatibility and codec roundtrips", "Installed GDAL independent decoder",
         "GDAL 3.13 recursive COG pyramids, versioned slope/hillshade, the bilinear NAD83 to UTM warp "
         "and counties to Conus Albers match exactly on glibc Linux. "
-        "WebP lossless pixels/masks and JPEG XL Byte/UInt16 layouts roundtrip exactly; "
+        "WebP lossless pixels/masks, JPEG XL Byte/UInt16 layouts and JPEG XL tiles of noise over a "
+        "uniform run roundtrip exactly; "
         "lossy WebP quality must change valid decoded output, with no cross-encoder pixel equality claim.", 1,
     )
 
@@ -1248,10 +1540,12 @@ def suite_vrt(ctx):
     return suite_json_ops(
         ctx, "vrt", "compare_vrt_with_gdal.py", "VRT interoperability",
         "GDAL VRT driver, gdalwarp and gdal_translate",
-        "Real USGS pixels through derived bands, kernel filters, masks and warped VRTs, "
+        "Real USGS pixels through derived bands, kernel filters, masks, source-aware resampling and warped VRTs, "
         "including polynomial GCPs, TPS, homographies and RPCs. Whole and cropped reads "
         "must preserve types, nodata, georeferencing and values; Terrio-authored warped "
-        "descriptions are also read by GDAL. Datum grid availability is matched.",
+        "descriptions are also read by GDAL. The band descriptions and default-domain items "
+        "a VRT declares are compared in `info`; a GeoTIFF written by convert must also keep "
+        "its scales, offsets and units. Datum grid availability is matched.",
         2,
     )
 
@@ -1280,6 +1574,47 @@ def suite_packed_tiff(ctx):
     ):
         suite.error = tail(err or out) or "incomplete packed TIFF comparisons"
     return suite
+
+
+def classify_metadata(r):
+    """Classifies a metadata-only comparison, which compares no pixels.
+
+    Args:
+        r: One result, with ``same_metadata`` and optionally ``error`` and ``differences``, or
+            ``not_compared`` giving why a case did not run.
+
+    Returns:
+        A ``(status, detail)`` tuple.
+    """
+    if "error" in r:
+        return DIFFERS, f"error: {r['error']}"
+    if "not_compared" in r:
+        return NOT_COMPARED, r["not_compared"]
+    if r.get("same_metadata") is not True:
+        return DIFFERS, f"metadata differs: {json.dumps(r.get('differences'))}"
+    return IDENTICAL, ""
+
+
+def suite_pam_metadata(ctx):
+    """Band descriptions, metadata, scales, offsets and units from PAM sidecars."""
+    return suite_json_ops(
+        ctx, "pam-metadata", "compare_pam_metadata_with_gdal.py", "PAM band metadata",
+        "gdalinfo -json",
+        "Dataset items and band descriptions, offsets, scales, units and items read from GDAL-written "
+        ".aux.xml sidecars (GeoTIFF, PNG, EHdr, JPEG), a sidecar overriding a GeoTIFF's GDAL_METADATA, "
+        "a PNG copy terrio writes, and the real files with sidecars; and, with sidecars off, the items an "
+        "ERDAS Imagine file holds itself, a JPEG 2000 file's GDAL metadata box (its named domains too) "
+        "and GeoTIFF and JPEG 2000 copies of them: exactly equal, but for AREA_OR_POINT=Area, which "
+        "gdal_translate's GeoTIFF copy of a JPEG 2000 file declares and terrio's does not: a known "
+        "difference, compared in a case of its own, which reports it as differing, so that the copy's "
+        "other items are compared exactly. The dataset items terrio translate copies from VRT, ERDAS Imagine "
+        "and JPEG 2000 files to GeoTIFF and ERMapper (sidecar) outputs, for each option that changes which "
+        "items gdal_translate copies (-ot, -scale, -a_nodata, -srcwin, -projwin, -outsize, -tr, -a_ullr, -a_srs, -ovr NONE, -b), "
+        "both outputs read by GDAL: exactly equal, AREA_OR_POINT of a JPEG 2000 source aside.", 3,
+        # No warp output is compared; the script's records, not its exit code, judge each case.
+        warp_grid=None, classify=classify_metadata,
+    )
+
 
 def suite_jp2_colors(ctx):
     """Real Landsat component values, channel roles and masks through each writer."""
@@ -1351,7 +1686,9 @@ def suite_translate_overviews(ctx):
         "NONE and forced levels; real USGS "
         "terrain (Float32, nodata) and Landsat RGB (Byte, internal mask) check every resampling. Pixels, "
         "types, nodata and geotransforms must match; differences of one value are reported within "
-        "tolerance (arm64 GDAL builds round fused multiply-adds). A real COG served over HTTP must "
+        "tolerance (arm64 GDAL builds round fused multiply-adds). OPERA palette Average and RMS "
+        "compare exact indices, color entries, masks, nodata, type, CRS and geotransform at integer "
+        "and fractional windows. A real COG served over HTTP must "
         "transfer less than half as many raster bytes with AUTO as NONE.",
         2,
     )
@@ -1517,6 +1854,37 @@ def suite_multidim(ctx):
     return suite
 
 
+def suite_incremental_netcdf(ctx):
+    """Synthetic incremental NetCDF-4 fixtures against independent native libraries."""
+    suite = Suite(
+        "netcdf-incremental", "Incremental NetCDF-4 writes", "netCDF-C and HDF5 through netCDF4/h5py",
+        "Numeric schema without payloads; compressed arbitrary windows, typed fill/attributes, "
+        "physical dimension scales, streamed copies and native-file batch appends across reopens. "
+        "Input refusal must precede mutation. No crash atomicity is claimed.",
+    )
+    if missing_modules("numpy", "h5py", "netCDF4"):
+        suite.skipped = "needs numpy, h5py and netCDF4"
+        return suite
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_incremental_netcdf.py"), "--terrio", ctx.terrio, "--json"])
+    try:
+        results = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out)
+        return suite
+    # Harness faults are suite errors, not format divergences.
+    faults = [result for result in results if result["status"] == "error"]
+    for result in results:
+        if result["status"] != "error":
+            suite.cases.append(Case(result["operation"], result["name"],
+                                    IDENTICAL if result["status"] == "identical" else DIFFERS,
+                                    result.get("detail", "")))
+    if faults:
+        suite.error = "; ".join(f"{result['name']}: {result['detail']}" for result in faults)
+    elif code and not any(result["status"] != "identical" for result in results):
+        suite.error = tail(err or out)
+    return suite
+
+
 def suite_gpkg_validate(ctx):
     suite = Suite("gpkg-validate", "GeoPackage specification validation", "GDAL 3.13.3",
                   "Natural Earth vector and USGS raster derivatives: valid/invalid verdicts, core requirement diagnostics, default and full checks. Incomplete SQL/codec checks must never report validity; diagnostic wording is not compared.")
@@ -1557,6 +1925,22 @@ def suite_gpkg_repack(ctx):
         return suite
     for result in results:
         suite.cases.append(Case("GeoPackage repack",result["name"],IDENTICAL if result["status"] == "identical" else DIFFERS,result["detail"]))
+    if code and not any(case.status == DIFFERS for case in suite.cases):
+        suite.error = tail(err or out)
+    return suite
+
+
+def suite_gpkg_tables(ctx):
+    suite = Suite("gpkg-tables", "GeoPackage stored tables", "SQLite (Python sqlite3) / GDAL 3.13.3 SQL",
+                  "Natural Earth countries and SQLite-written fixtures (UTF-8, UTF-16le/be, defaults, REAL affinity, kinds): every table of the schema, and the rowid, storage class and value of every row of every rowid table, reals by their bits, compared with sqlite3 and with typeof() queries run through GDAL where GDAL opens the file.")
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_gpkg_tables.py"), ctx.data, "--terrio", ctx.terrio, "--json"])
+    try:
+        results = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out)
+        return suite
+    for result in results:
+        suite.cases.append(Case("GeoPackage stored tables", result["name"], IDENTICAL if result["status"] == "identical" else DIFFERS, result["detail"]))
     if code and not any(case.status == DIFFERS for case in suite.cases):
         suite.error = tail(err or out)
     return suite
@@ -2022,10 +2406,9 @@ def suite_vector_ops(ctx):
         "Vector operations",
         "`ogr2ogr`, `gdal_rasterize`, `gdal_polygonize.py`",
         "Conversions with `ogr2ogr`'s options (where, spat, select, sql, nlt...) compared feature "
-        "by feature; rasterized pixels compared exactly, including edits over existing raster "
-        "pixels, nodata backgrounds, masks, "
-        "types and CRSs (ENVI uses a GDAL-converted GeoTIFF reference); polygons compared by count, holes and "
-        "validity, and by rasterizing them back.",
+        "by feature. Exact rasterized pixels include polygon edges at pixel centers and edits over existing rasters. "
+        "Nodata backgrounds, masks, types and CRSs are checked (ENVI uses a GDAL-converted GeoTIFF reference). "
+        "Polygons are compared by count, holes and validity, and by rasterizing them back.",
     )
     _code, out, err = run([sys.executable, str(SCRIPTS / "compare_vector_ops_with_gdal.py"), ctx.data, "--terrio", ctx.terrio])
     section = None
@@ -2599,11 +2982,14 @@ def suite_transform_batches(ctx):
         Suite: Batch policy regressions and real point comparisons within 1e-7 metres.
     """
     suite = Suite("transform-batches", "Mixed-validity coordinate batches", "GDAL via rasterio",
-                  "22 Python checks: one native call for mixed-validity coordinate/geometry batches, "
-                  "strict native defaults, optional infinite failed ordinates and empty/setup controls. "
-                  "Two sets of 1,000 Natural Earth populated places retain successful Mercator "
-                  "coordinates within 1e-7 metres of GDAL after inserting one NaN. "
-                  "Failed points follow Terrio's existing infinity policy; rasterio raises on these batches. "
+                  "61 Python checks across test_rio_transform_batch.py (22) and "
+                  "test_rio_warp_domain_errors.py (39): one native call raising TransformError for "
+                  "mixed-validity, out-of-domain, and non-finite rio coordinate/geometry batches "
+                  "(matching rasterio on non-identity CRSs), strict native defaults, optional "
+                  "infinite failed ordinates (errcheck=False), and empty/setup controls. "
+                  "Two sets of 1,000 Natural Earth populated places match GDAL within 1e-7 metres, "
+                  "raise in both terrio.rio and rasterio when a NaN is inserted, and preserve the "
+                  "valid points under native errcheck=False. "
                   "Timing is measured separately, not asserted in conformance.")
     missing = missing_modules("terrio", "pytest", "numpy", "rasterio", "osgeo")
     if missing:
@@ -2616,6 +3002,8 @@ def suite_transform_batches(ctx):
     suite.reference = f"GDAL {rasterio.__gdal_version__} / PROJ {rasterio.__proj_version__} via rasterio {rasterio.__version__}"
     complete, detail = _pytest_module_conformance(ctx, "test_rio_transform_batch.py", expected_count=22)
     suite.cases.append(Case("Coordinate batches", "failure policy and real places", TOLERANCE if complete else DIFFERS, detail))
+    domain_ok, domain_detail = _pytest_module_conformance(ctx, "test_rio_warp_domain_errors.py", expected_count=39)
+    suite.cases.append(Case("Domain errors", "transform and transform_geom raising", TOLERANCE if domain_ok else DIFFERS, domain_detail))
     return suite
 
 
@@ -2930,8 +3318,65 @@ PROJ_CASES = {
     },
     "geokeys_read_gdal": {
         "user_defined_geokeys_are_read_as_gdal_reads_them": (
-            "GeoKeys of user-defined projected CRSs as other writers write them (10 cases)", IDENTICAL,
-            "GDAL 3.12.2 (libgeotiff GTIFFetchProjParms): within 1 mm",
+            "GeoKeys as other writers write them: user-defined projected CRSs, a projected code alone or with its unit, "
+            "ellipsoids, datums and prime meridians by code (28 cases)", TOLERANCE,
+            "GDAL 3.12.2 (libgeotiff GTIFFetchProjParms, GTIFGetDefn): within 1 mm",
+        ),
+    },
+    "operation_names": {
+        "registered_concatenations_are_named_as_proj_names_them": (
+            "operation_at names of registered concatenations (NTF (Paris), Greek, MGI (Ferro)...)", IDENTICAL,
+            "PROJ 9.9.0 (pyproj 3.8.0, get_last_used_operation): the same names, both ways",
+        ),
+        "ballparks_are_named_as_proj_names_them": (
+            "operation_at names of ballparks, between CRSs of one or of different prime meridians", IDENTICAL,
+            "PROJ 9.9.0 (pyproj 3.8.0, get_last_used_operation): the same names, both ways",
+        ),
+        "ballparks_keep_crs_names_that_hold_a_plus_whole": (
+            "operation_at names of ballparks between CRSs whose names hold ' + '", IDENTICAL,
+            "PROJ 9.9.0 (pyproj 3.8.0): the same names, the inverted step quoted",
+        ),
+        "a_vertical_ballpark_of_an_empty_name_follows_the_horizontal_step": (
+            "operation_at name of a ballpark vertical transformation of an empty-named vertical CRS",
+            IDENTICAL,
+            "PROJ 9.9.0 (pyproj 3.8.0): the same name, after the horizontal ballpark",
+        ),
+        "vertical_ballparks_are_named_as_proj_names_them": (
+            "operation_at names of ballpark vertical transformations, between vertical CRSs or to"
+            " and from geographic 3D CRSs, and their order",
+            IDENTICAL,
+            "PROJ 9.9.0 (pyproj 3.8.0, get_last_used_operation): the same names, in the same order",
+        ),
+    },
+    "proj_edge_values": {
+        "longitudes_beyond_ten_radians_are_refused_into_a_shift_or_projection": (
+            "Longitudes beyond 10 radians", TOLERANCE, "PROJ 9.9.0: refused into a shift or projection, kept through a ballpark",
+        ),
+        "conversion_parameters_near_an_integer_are_that_integer": (
+            "Conversion parameters within 1e-8 of an integer", TOLERANCE, "PROJ 9.9.0: within 1e-9 m",
+        ),
+        "krovak_refuses_another_cone_axis": (
+            "Krovak's +alpha (co-latitude of the cone axis)", TOLERANCE, "PROJ 9.9.0: within 1 mm; another refused",
+        ),
+        "the_ellipsoidal_cea_inverse_fails_past_the_pole_line": (
+            "Ellipsoidal cea inverse past the pole line", TOLERANCE, "PROJ 9.9.0: refused (NaN); within 1e-9 degrees",
+        ),
+        "polar_laea_has_polar_axes_and_a_vertical_crs_no_body": (
+            "Polar LAEA axis order, vertical CRS body", IDENTICAL, "PROJ 9.9.0 (pyproj 3.8.0)",
+        ),
+        "over_keeps_longitudes_past_the_antimeridian": (
+            "+over in Eckert IV and Van der Grinten", TOLERANCE, "PROJ 9.9.0: within 1e-9",
+        ),
+    },
+    "wkt_axes_and_units": {
+        "a_wkt1_geographic_crs_follows_its_axis_directions": (
+            "WKT 1 GEOGCS AXIS directions (west, south, in their order)", TOLERANCE, "PROJ 9.9.0 (always_xy): within 1e-9 degrees",
+        ),
+        "wkt2_parameters_without_a_unit_are_in_degrees_and_metres": (
+            "WKT 2 conversion parameters without a unit", TOLERANCE, "PROJ 9.9.0: within 1e-9 degrees",
+        ),
+        "south_orientated_transverse_mercator_in_wkt1_is_westing_first": (
+            "South-orientated Transverse Mercator in WKT 1, whatever its AXIS", TOLERANCE, "PROJ 9.9.0 (always_xy): within 1 mm",
         ),
     },
     "wkt1_axes": {
@@ -2955,7 +3400,7 @@ PROJ_CASES = {
             "PROJ 9.8.1 (pyproj 3.8.0): within 1 mm, or refused as PROJ refuses",
         ),
         "a_wkt_proj4_extension_is_read_as_a_pipeline_step": (
-            "WKT PROJ4 extensions with unreadable values, angle prefixes, fractions and unknown names (11 cases)", TOLERANCE,
+            "WKT PROJ4 extensions with unreadable values, angle prefixes, fractions and unknown names (14 cases: 9 read, 5 refused)", TOLERANCE,
             "PROJ 9.8.1 (pyproj 3.8.0): within 1 mm",
         ),
         "an_overflowing_angle_is_refused_and_a_fraction_reads_beside_a_geoid": (
@@ -3013,6 +3458,10 @@ PROJ_CASES = {
         ),
     },
     "south_orientated_offsets": {
+        "a_negative_transverse_mercator_scale_without_offsets_is_south_orientated": (
+            "ESRI's Lo zones and other negative Transverse Mercator scales without offsets, ESRI and GDAL WKT 1", TOLERANCE,
+            "PROJ 9.9.0 (pyproj 3.8.0): within 1 mm; refused with offsets or north-east axes, as PROJ refuses them",
+        ),
         "south_orientated_transverse_mercator_subtracts_its_offsets": (
             "South-orientated Transverse Mercator with a false easting and northing", NOT_COMPARED,
             (
@@ -3050,7 +3499,12 @@ PROJ_CASES = {
         ),
         "an_exact_or_evaluation_point_shift_to_an_unread_target_is_left_out": (
             "WKT 2 BOUNDCRS: a full-matrix or evaluation-point shift to a target terrio cannot convert", NOT_COMPARED,
-            "left out with its target, as a `+towgs84` one is: placed as the source CRS alone (PROJ 9.8.1 reads a WKT 1 target)",
+            "left out with its WKT 1 target, as PROJ 9.9.0 leaves it out: placed as the source CRS alone",
+        ),
+        "a_wkt1_target_is_chained_through_its_own_transformations": (
+            "WKT 2 BOUNDCRS to a WKT 1 GEOGCS target (ESRI's D_Monte_Mario, or with its codes)", TOLERANCE,
+            "PROJ 9.9.0 (no grids): within 1 mm; the shift then Monte Mario to WGS 84 (4), and back; with a TOWGS84 on the "
+            "target, its ballpark",
         ),
         "an_unapplied_transformation_method_is_refused": (
             "WKT 2 BOUNDCRS: a transformation method terrio does not apply", EXPECTED_REJECTION,
@@ -3127,9 +3581,9 @@ PROJ_CASES = {
             "WKTs PROJ does not resolve to their EPSG CRS: ESRI, renamed, on a renamed datum, WKT 2 without IDs (1,120 cases)", IDENTICAL,
             "PROJ 9.8.1 (pyproj 3.8.0, no grids): within 1 mm",
         ),
-        "a_crs_with_an_unknown_authority_is_placed_by_the_code": (
-            "ONGD14 renamed with an ID of an authority PROJ does not know (AUTHORITY[\"LOCAL\",\"1\"])", NOT_COMPARED,
-            "known difference, placed by the code until terrio follows PROJ's datum pivot for it (opengeos/terrio#1012, item 7)",
+        "a_crs_with_an_unknown_authority_is_placed_by_its_datum_pivot": (
+            "ONGD14 renamed with an ID of an authority PROJ does not know (AUTHORITY[\"LOCAL\",\"1\"])", TOLERANCE,
+            "PROJ 9.9.0 (pyproj 3.8.0, no grids): within 1 mm, by the first CRS of its datum with transformations (opengeos/terrio#1012, item 7)",
         ),
         "transformations_framed_by_the_ballpark_are_refused_with_it": (
             "renamed Monte Mario (Rome), Tokyo 1892 and Georgia Geodetic Datum with ALLOW_BALLPARK=NO", IDENTICAL,
@@ -3139,7 +3593,7 @@ PROJ_CASES = {
     "compound_heights": {
         "compound_crss_are_placed_as_proj_places_them": (
             "EPSG compound CRSs to and from WGS 84 (3D, geocentric, 2D) and between compound CRSs of one horizontal CRS, without grids (1,766 cases)",
-            IDENTICAL, "PROJ 9.9.0 (pyproj, no grids): within 1 mm, heights too; 2 cases pending: Belfast height to Malin Head height (1) outside its area, which PROJ runs as the only operation (opengeos/terrio#1012)",
+            TOLERANCE, "PROJ 9.9.0 (pyproj, no grids): within 1 mm, heights too, Belfast height to Malin Head height (1) outside its area, which PROJ runs as the only operation",
         ),
         "heights_through_the_ballpark_make_every_transformation_of_unknown_accuracy": (
             "EPSG:7405 from WGS 84 (3D) and (2D): the point, in 2D too, and the operation's accuracy and ballpark flag", IDENTICAL,
@@ -3161,10 +3615,31 @@ PROJ_CASES = {
             "WGS 84 (3D) to British National Grid + Fao height retains the ballpark-height ordering with ONLY_BEST=YES", IDENTICAL,
             "PROJ 9.7.1, no grids: OSGB36 to WGS 84 (3), within 1 mm, with or without ONLY_BEST=YES",
         ),
+        "ballpark_heights_list_the_geographic_ballpark_too": (
+            "NTF (Paris), NTF, DHDN and WGS 72 compound CRSs to and from WGS 84 (3D), geocentric and ED50 + EGM2008,"
+            " outside and inside their transformations' areas",
+            TOLERANCE, "PROJ 9.9.0 (pyproj, no grids): within 1 mm, PROJ's geographic ballpark outside the areas",
+        ),
     },
     "null_transformations": {
+        "geographic_null_operations_preserve_coordinate_bits": (
+            "SIRGAS 2000 and WGS 84: exact longitude and latitude in both directions",
+            IDENTICAL, "GDAL 3.13.3 / PROJ 9.9.0 (offline): bit for bit, including negative zero and strict operation selection",
+        ),
+        "geographic_datum_shifts_still_change_coordinates": (
+            "ED50 to WGS 84: datum shift at 10° E, 45° N",
+            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): within 1e-10 degrees",
+        ),
+        "geographic_null_operations_preserve_horizontal_bits_in_3d": (
+            "SIRGAS 2000 3D to WGS 84 2D and 3D, and NAVD88 metres to US survey feet",
+            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): horizontal bits and unchanged height exact, converted height within 1e-10 US survey feet",
+        ),
+        "geographic_null_operations_still_convert_units_meridians_and_axes": (
+            "WGS 84 with grads, the Paris prime meridian, or a west-positive axis to EPSG:4326",
+            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): within 1e-10 degrees",
+        ),
         "null_transformations_are_named_not_ballparks": (
-            "EPSG null transformations (SWEREF99, ETRS89, NZGD2000, REGVEN to WGS 84) and their concatenations: name, accuracy, ballpark flag",
+            "EPSG null transformations (SWEREF99, ETRS89, NZGD2000, REGVEN, SIRGAS 2000 to WGS 84) and their concatenations: name, accuracy, ballpark flag",
             IDENTICAL, "PROJ 9.8.1 (pyproj 3.8.0): proj_trans_get_last_used_operation's name and accuracy",
         ),
         "a_wkt2_projected_crs_on_a_null_transformation_datum_is_not_a_ballpark": (
@@ -3201,6 +3676,25 @@ PROJ_CASES = {
             "EPSG and ESRI registry PROJ strings keep their WKT's ellipsoid", IDENTICAL, "within 1e-6 m",
         ),
     },
+    "vertical_axis": {
+        "codes_give_their_vertical_crs_axis_as_proj": (
+            "Vertical CRS unit, direction and code of EPSG codes and A+B compounds (heights in metres,"
+            " US survey and international feet, depths)", TOLERANCE,
+            "PROJ 9.9.0 (pyproj axis_info): same code and direction, unit within 1e-12; None without a vertical CRS",
+        ),
+        "wkt_gives_its_vertical_crs_axis_as_proj": (
+            "Vertical axis of WKT 1, WKT 2 and ESRI VERTCS (alone and after a horizontal CRS)", TOLERANCE,
+            "PROJ 9.9.0: same code and direction, unit within 1e-12, also through PROJJSON",
+        ),
+        "geoid_grid_proj_strings_give_their_vertical_unit_as_proj": (
+            "Vertical unit of PROJ strings with +geoidgrids and +vunits", TOLERANCE,
+            "PROJ 9.9.0: unit within 1e-12, up, no code",
+        ),
+        "a_proj_string_beside_a_vertical_wkt_gives_its_axis": (
+            "A PROJ string beside a vertical WKT defines the vertical axis", IDENTICAL,
+            "PROJ 9.9.0 reading of the PROJ string: metres, up, no code",
+        ),
+    },
     "geodetic_3d": {
         "custom_shift_beside_geocentric_keeps_chain_height": (
             "Custom 2D datum shift through WGS 84 into PZ-90 and PZ-90.11, forward and reverse", TOLERANCE,
@@ -3222,6 +3716,11 @@ PROJ_CASES = {
         "heights_beside_wgs_84_2d_are_kept_through_the_shift": (
             "Heights beside a CRS without heights kept through the datum shift (PZ-90, WGS 72BE, PZ-90.11, chains from OSGB36)", TOLERANCE,
             "PROJ 9.9.0 (no grids): within 1 mm",
+        ),
+        "heights_are_kept_through_a_prime_meridian_chain": (
+            "ETRS89 (3D) to and from NTF (Paris), Lambert zone II, S-JTSK (Ferro), MGI (Ferro),"
+            " Monte Mario (Rome) and NTF (Paris) + EGM96: heights through a prime meridian chain",
+            TOLERANCE, "PROJ 9.9.0 (pyproj, no grids): within 1 mm, heights kept",
         ),
     },
     "epsg_deprecated": {
@@ -3376,12 +3875,84 @@ def suite_gpkg_paging(ctx):
         suite.cases.append(Case("GeoPackage page", row["name"], status, row.get("detail", "missing comparison detail")))
     if code:
         errors = [f"{row['name']}: {row.get('detail', '')}" for row in rows if row.get("status") == "error"]
-        suite.error = tail(err) or "; ".join(errors) or "GeoPackage paging comparisons failed"
+        if code != 1 or err.strip() or errors or not any(c.status == DIFFERS for c in suite.cases):
+            suite.error = tail(err) or "; ".join(errors) or f"GeoPackage paging comparisons failed (exit {code})"
+    return suite
+
+
+def suite_gpkg_tiles(ctx):
+    """GeoPackage tile pyramids GDAL writes from real imagery, read by window and overview."""
+    suite = Suite("gpkg-tiles", "GeoPackage tile pyramids", "GDAL 3.13.3",
+                  "Exact size, bands, geotransform, overview sizes, nodata and every sample of the whole raster, a window "
+                  "across partial tiles, each overview and a nearest read decimated by 8, for PNG, JPEG, lossy and "
+                  "lossless WebP tiles, a GoogleMapsCompatible tiling and an RGBA pyramid with missing tiles. "
+                  "Lossy tiles are compared through each reader's own decoder (image-webp and terrio's JPEG decoder "
+                  "against libwebp and libjpeg): identical on these fixtures, not a decoder equality claim.")
+    missing = missing_modules("terrio", "numpy", "osgeo")
+    if missing:
+        suite.error = "missing modules: " + ", ".join(missing)
+        return suite
+    if not (Path(ctx.data) / "landsat7.tif").exists():
+        suite.error = "needs landsat7.tif from scripts/fetch_test_data.sh"
+        return suite
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_gpkg_tiles_with_gdal.py"), ctx.data, "--json"])
+    try:
+        rows = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out)
+        return suite
+    for row in rows:
+        status = IDENTICAL if row.get("status") == "identical" else DIFFERS
+        suite.cases.append(Case("GeoPackage tiles", row["name"], status, row.get("detail", "missing comparison detail")))
+    # A difference is a DIFFERS case; a fixture that could not be compared, or a failure no case
+    # explains, is a suite error.
+    errors = [f"{row['name']}: {row.get('detail', '')}" for row in rows if row.get("status") == "error"]
+    if errors or (code and not any(case.status == DIFFERS for case in suite.cases)):
+        suite.error = "; ".join(errors) or tail(err) or "GeoPackage tile comparisons failed"
+    return suite
+
+
+def suite_png_jpeg_reads(ctx):
+    """Lazy PNG and JPEG reads (windows, bands, DCT-scaled overviews, sidecars) vs GDAL's."""
+    suite = Suite("png-jpeg-reads", "PNG and JPEG reads", "GDAL",
+                  "Tolerance 0: size, bands, type, overview sizes, nodata, colour table, file set, laziness, "
+                  "masks and every sample of the whole raster, a forward and a backward window on one open "
+                  "raster, a single-band window, every overview (GetOverview) and a window of the first, "
+                  "for baseline and progressive grayscale, 4:2:0, 4:2:2, 4:4:0, 4:4:4 and restart-interval "
+                  "JPEGs (odd, threshold and strip sizes), progressive JPEGs with omitted or unrefined scans "
+                  "(libjpeg block smoothing), restart intervals cut short by a following SOS, DHT or EOI and "
+                  "restart markers renumbered ahead or behind (libjpeg's resynchronization, with its warning "
+                  "required), 1 to 16-bit gray, gray+alpha, RGB, RGBA, palette+tRNS and Adam7 "
+                  "PNGs, a PNG with .ovr and .msk and a JPEG with .ovr. GDAL writes the inputs except the "
+                  "committed cjpeg/jpegtran fixtures and the Adam7 PNG; the file set is compared as a set.")
+    missing = missing_modules("terrio", "numpy", "osgeo")
+    if missing:
+        suite.skipped = "needs the Python modules " + ", ".join(missing)
+        return suite
+    code, version, err = run([sys.executable, "-c", "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
+    if code:
+        suite.error = tail(err)
+        return suite
+    suite.reference = "GDAL " + version.strip()
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_png_jpeg_with_gdal.py"), "--json"])
+    try:
+        rows = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out)
+        return suite
+    for row in rows:
+        status = IDENTICAL if row.get("status") == "identical" else DIFFERS
+        suite.cases.append(Case(row["group"], row["name"], status, row.get("detail", "missing comparison detail")))
+    # A difference is a DIFFERS case; a file that could not be compared, or a failure no case
+    # explains, is a suite error.
+    errors = [f"{row['name']}: {row.get('detail', '')}" for row in rows if row.get("status") == "error"]
+    if errors or (code and not any(case.status == DIFFERS for case in suite.cases)):
+        suite.error = "; ".join(errors) or tail(err) or "PNG and JPEG comparisons failed"
     return suite
 
 
 def suite_gpkg(ctx):
-    """GeoPackage updates (append, overwrite, added layers) and R-tree spatial filters vs ogr2ogr."""
+    """GeoPackage updates, FID column collisions and spatial filters vs ogr2ogr."""
     s = Suite(
         "gpkg",
         "GeoPackage updates and spatial filters",
@@ -3392,7 +3963,8 @@ def suite_gpkg(ctx):
         "to a file of 200,000 points compared with `ogr2ogr -append`, and terrio killed while it "
         "commits an append (SQLite must then find the file intact, with all or none of the new "
         "features). `--preserve-fid` compared with `ogr2ogr -preserve_fid`, including "
-        "the SQLite primary keys from the #1220 fixture.",
+        "the SQLite primary keys from the #1220 fixture. Non-integer and duplicate fid fields "
+        "are refused by both tools; FID=gpkg_fid preserves their names and values.",
     )
     _code, out, err = run(
         [sys.executable, str(SCRIPTS / "compare_gpkg_with_gdal.py"), ctx.data, "--terrio", ctx.terrio, "--points", "200000"]
@@ -3408,6 +3980,62 @@ def suite_gpkg(ctx):
     if not s.cases:
         s.error = tail(err or out)
     return s
+
+
+def suite_vector_cursor(ctx):
+    """Compare Rust feature cursors with GDAL/OGR on real FlatGeobuf and GeoPackage files.
+
+    Args:
+        ctx: Conformance execution context.
+
+    Returns:
+        Suite: Declared field, CRS, native ID, value and ISO WKB comparisons.
+    """
+    suite = Suite("vector-cursor", "Declared vector feature cursors", "GDAL/OGR 3.12.1",
+                  "Real county and Natural Earth data. Field names and types, authority code, native IDs, "
+                  "values and ISO WKB checked on indexed/unindexed FlatGeobuf and GeoPackage.")
+    if missing_modules("osgeo"):
+        suite.skipped = "needs osgeo"
+        return suite
+    needed = ("UScounties.fgb", "countries.gpkg", "countries.geojson")
+    if missing := [name for name in needed if not os.path.isfile(os.path.join(ctx.data, name))]:
+        suite.skipped = "needs " + ", ".join(missing)
+        return suite
+    # Cargo runs the test from the package directory, so a relative data path would not resolve.
+    env = {"TERRIO_TEST_DATA": os.path.abspath(ctx.data), "GDAL_PYTHON": sys.executable}
+    code, out, err = run(["cargo", "test", "--locked", "-p", "terrio", "--test", "vector_cursor_reference",
+                          "--", "--ignored", "--nocapture"], env)
+    for name, label in (("UScounties.fgb", "Indexed FlatGeobuf"), ("countries.gpkg", "GeoPackage"),
+                        ("unindexed.fgb", "Unindexed FlatGeobuf")):
+        matched = next((line for line in out.splitlines() if f"{name}:" in line and "matched OGR" in line), None)
+        detail = matched.rsplit(": ", 1)[-1] if matched else tail(err or out, 5)
+        suite.cases.append(Case("Feature cursors", label, IDENTICAL if matched else DIFFERS, detail))
+    if code and all(case.status == IDENTICAL for case in suite.cases):
+        suite.error = tail(err or out)
+    return suite
+
+
+def suite_ring_vertices(ctx):
+    """Verify repeated ring vertices in stored GeoPackage and FlatGeobuf geometries.
+
+    Args:
+        ctx: Conformance execution context.
+
+    Returns:
+        Suite: Exact coordinate comparisons independently decoded by GDAL/OGR.
+    """
+    suite = Suite("ring-vertices", "Repeated polygon ring vertices", "GDAL/OGR",
+                  "Exact XYZ coordinates and point counts for repeated terminal and interior vertices, "
+                  "including degenerate rings, holes and MultiPolygons; whole writes, streamed conversions "
+                  "and read/write cycles. GeoPackage SQLite integrity is also checked.")
+    missing = missing_modules("terrio", "pytest", "osgeo")
+    if missing:
+        suite.skipped = "needs " + ", ".join(missing)
+        return suite
+    complete, detail = _pytest_module_conformance(
+        ctx, "test_vertical_ring_closure.py", selection="repeated_closing_vertices", expected_count=4)
+    suite.cases.append(Case("ring sequences", "GeoPackage and FlatGeobuf", IDENTICAL if complete else DIFFERS, detail))
+    return suite
 
 
 def suite_vector_ranges(ctx):
@@ -3766,7 +4394,7 @@ def suite_zonal_bindings(ctx):
 def suite_analysis_bindings(ctx):
     """Real-data analysis results through the installed Python and optional Node APIs."""
     suite = Suite("analysis-bindings", "Analysis language bindings", "GDAL 3.13.3 / OGR / GEOS",
-                  "Real DEM contours (levels, counts, Z, relative length and pixel-scaled Hausdorff distance); imagery footprints; county/road buffers; grouped dissolve; invalid-county diagnostics and repair. Attributes/CRS and valid polygon output are checked. Geometry tolerances and diagnostic wording limits are explicit per case.")
+                  "Real DEM contour lines (GDAL's line order, IDs, elevations, Z, direction and vertex order, pixel-scaled vertex distance) and contour polygons (bands, attributes, rings and vertex order, Z, pixel-scaled vertex distance and relative area 1e-10), on a crop and on the whole DEM read by window in strips; imagery footprints; county/road buffers; grouped dissolve; invalid-county diagnostics and repair. Attributes/CRS are checked, and footprint, buffer, dissolve and repair output must be valid polygons; contour polygons are compared ring by ring with GDAL's, whose bands can hold a degenerate hole. Geometry tolerances and diagnostic wording limits are explicit per case.")
     if missing_modules("osgeo", "numpy", "shapely", "terrio"):
         suite.skipped = "needs current terrio Python bindings, GDAL 3.13, NumPy and Shapely"
         return suite
@@ -3786,7 +4414,7 @@ def suite_analysis_bindings(ctx):
     except json.JSONDecodeError:
         suite.error = tail(err or out)
         return suite
-    expected = 16 if node else 8
+    expected = 24 if node else 12
     if len(results) != expected:
         suite.cases.append(Case("Analysis bindings", "case count", DIFFERS, f"expected {expected} results, got {len(results)}"))
     for result in results:
@@ -4035,6 +4663,107 @@ def suite_schema_dimensions(ctx):
     return suite
 
 
+def suite_flatgeobuf_output(ctx):
+    """Read Terrio's fixed-schema FlatGeobuf files in GDAL/OGR."""
+    suite = Suite(
+        "flatgeobuf-output",
+        "Declared FlatGeobuf output",
+        "GDAL/OGR FlatGeobuf",
+        "Empty and populated Polygon ZM declarations, Int16, Float32 and Boolean subtypes, exact values and "
+        "coordinate bits. GDAL may expose native FlatGeobuf JSON as plain strings (for example, GDAL 3.10.3); "
+        "either String subtype is accepted if the JSON text is exact. The Rust tests assert the native JSON "
+        "column type. Ordered US county attributes and geometry, and indexed US county attributes and a spatial filter.",
+    )
+    if missing_modules("osgeo"):
+        suite.skipped = "needs GDAL Python bindings"
+        return suite
+    from osgeo import gdal, ogr
+
+    source = Path(ctx.data).resolve() / "UScounties.fgb"
+    if not source.is_file():
+        suite.skipped = "needs UScounties.fgb (scripts/fetch_test_data.sh)"
+        return suite
+    suite.reference = f"GDAL {gdal.__version__} (FlatGeobuf)"
+    # Prefer Cargo, which rebuilds the example when the source changed; a prebuilt example may be stale.
+    probe = Path(ctx.terrio).parent / "examples" / ("flatgeobuf_output.exe" if os.name == "nt" else "flatgeobuf_output")
+    if shutil.which("cargo"):
+        cmd = ["cargo", "run", "--release", "--locked", "-p", "terrio", "--example", "flatgeobuf_output", "--"]
+    elif probe.is_file():
+        cmd = [str(probe)]
+    else:
+        suite.skipped = "needs the flatgeobuf_output Rust example or Cargo"
+        return suite
+
+    def compare(group, case, actual, expected):
+        detail = "" if actual == expected else "GDAL-read result differs from the reference"
+        suite.cases.append(Case(group, case, IDENTICAL if not detail else DIFFERS, detail))
+
+    def read(layer):
+        layer.ResetReading()
+        return [(tuple(f.items().values()), bytes(f.GetGeometryRef().ExportToIsoWkb())) for f in layer]
+
+    with tempfile.TemporaryDirectory(prefix="terrio-fgb-output-") as tmp:
+        code, out, err = run([*cmd, str(source), tmp])
+        if code:
+            suite.error = tail(err or out)
+            return suite
+        try:
+            expected_fields = [
+                ("rank", ogr.OFTInteger, {ogr.OFSTInt16}, False),
+                ("level", ogr.OFTReal, {ogr.OFSTFloat32}, True),
+                ("active", ogr.OFTInteger, {ogr.OFSTBoolean}, True),
+                ("details", ogr.OFTString, {ogr.OFSTNone, ogr.OFSTJSON}, True),
+            ]
+            for name, count in (("empty.fgb", 0), ("outlets.fgb", 4)):
+                data = ogr.Open(str(Path(tmp, name)))
+                layer = data.GetLayer(0)
+                definition = layer.GetLayerDefn()
+                fields = [definition.GetFieldDefn(i) for i in range(definition.GetFieldCount())]
+                declarations = [
+                    (f.GetName(), f.GetType(), f.GetSubType() in subtypes, bool(f.IsNullable()))
+                    for f, (_, _, subtypes, _) in zip(fields, expected_fields)
+                ]
+                expected = [(n, t, True, nullable) for n, t, _, nullable in expected_fields]
+                compare("Declared schema", name,
+                        (layer.GetGeomType(), declarations, len(fields), layer.GetFeatureCount()),
+                        (ogr.wkbPolygonZM, expected, len(expected_fields), count))
+                if not count:
+                    continue
+                actual = [
+                    (f["rank"], f["level"], f["active"], f["details"],
+                     [struct.pack("<4d", *ring.GetPointZM(i)) for i in range(ring.GetPointCount())])
+                    for f in layer for ring in [f.GetGeometryRef().GetGeometryRef(0)]
+                ]
+                expected = []
+                for i in (2, 0, 9, 1):
+                    x = float(i) if i else -0.0
+                    points = [(x, 0.0, 5.0, -0.0), (x + 0.5, 0.0, 6.0, 2.0), (x + 0.5, 1.0, 7.0, 3.0), (x, 0.0, 5.0, 4.0)]
+                    expected.append((i - 32768, float(i) + 0.25 if i else -0.0, i % 2 == 0,
+                                     f'{{ "rank": {i} }}' if i != 9 else None,
+                                     [struct.pack("<4d", *p) for p in points]))
+                compare("Declared schema", "unindexed feature order, attributes and ZM coordinate bits", actual, expected)
+                compare("Declared schema", "Float32 negative zero", struct.pack("<d", actual[1][1]), struct.pack("<d", -0.0))
+
+            orig = ogr.Open(str(source))
+            ordered = ogr.Open(str(Path(tmp, "counties-ordered.fgb")))
+            indexed = ogr.Open(str(Path(tmp, "counties-indexed.fgb")))
+            orig_layer, ordered_layer, indexed_layer = [d.GetLayer(0) for d in (orig, ordered, indexed)]
+            expected = read(orig_layer)
+            compare("US counties", "unindexed feature order, attributes and geometry", read(ordered_layer), expected)
+            compare("US counties", "indexed attributes and geometry", sorted(read(indexed_layer), key=repr), sorted(expected, key=repr))
+            compare("US counties", "CRS", bool(indexed_layer.GetSpatialRef().IsSame(orig_layer.GetSpatialRef())), True)
+            for layer in (orig_layer, indexed_layer):
+                layer.SetSpatialFilterRect(-85.0, 35.0, -84.0, 36.0)
+            control = read(orig_layer)
+            if not control or len(control) == len(expected):
+                suite.error = "county spatial-filter comparison selected an empty or complete layer"
+            else:
+                compare("US counties", "indexed spatial filter", sorted(read(indexed_layer), key=repr), sorted(control, key=repr))
+        except (AttributeError, IndexError, RuntimeError, TypeError, ValueError) as exc:
+            suite.error = f"GDAL could not read the FlatGeobuf output: {exc}"
+    return suite
+
+
 def suite_vector_dataset(ctx):
     """Dataset-level vector commands against GDAL's gdal vector commands."""
     s = Suite(
@@ -4043,7 +4772,8 @@ def suite_vector_dataset(ctx):
         "GDAL vector concat, partition, set-field-type, make-point, create, export-schema, rename-layer, edit and update",
         "Natural Earth countries and places, US and Tennessee counties, Las Vegas roads and "
         "a GPS trace: OGR_SCHEMA members, created schemas, field type conversions, "
-        "GeoJSON list properties (types, and values converted and read back by GDAL), "
+        "GeoJSON and TopoJSON list properties (types, and values converted and read back by GDAL), "
+        "Parquet list column types, "
         "concatenated, partitioned and point layers read back by GDAL. Values exact; "
         "coordinates of layers reprojected to a common CRS within 1e-9 (degrees) or 1e-6 "
         "(metres). Int16, Float32 and JSON subtypes stored without the subtype are within "
@@ -4265,6 +4995,84 @@ def suite_vector_geom(ctx):
     return s
 
 
+def suite_curves(ctx):
+    """RFC 49 circular-arc curves in GML/XPlanGML, GeoPackage, GeoParquet, INTERLIS and set-geom-type."""
+    s = Suite(
+        "curves",
+        "Curved geometries (RFC 49)",
+        "GDAL 3.13.3 (OGR, ogr2ogr, gdal vector)",
+        "GML 3.2 / XPlanGML curves (Arc, ArcString, Circle, CircleByCenterPoint, ArcByCenterPoint, "
+        "CompositeCurve, Polygon/Ring, Surface/PolygonPatch, MultiCurve, MultiSurface), GeoPackage "
+        "round-trips with gpkg_extensions registration and exact arc R-tree envelopes, GML export "
+        "read back by GDAL, set-geom-type (--linear, --curve, --multi, --single, --geometry-type), "
+        "EPSG:25832 -> EPSG:4326 control-point reprojection, GeoParquet WKB round-trips, GeoJSON "
+        "linearization and INTERLIS 2.3 ARC import. Exact ISO WKB for lossless round-trips; "
+        "<= 1e-6 m for linearized UTM arcs (GDAL's unshifted circumcenter rounds ~2e-7 m at 5700 km) "
+        "and trig-derived GML center-point arcs; <= 1e-8 deg for reprojected control points.",
+    )
+    if missing_modules("osgeo"):
+        s.skipped = "needs osgeo"
+        return s
+    if not shutil.which("gdal") or not shutil.which("ogr2ogr"):
+        s.skipped = "needs gdal and ogr2ogr (GDAL >= 3.12)"
+        return s
+    from osgeo import gdal
+
+    if int(gdal.VersionInfo("VERSION_NUM")) < 3120000:
+        s.skipped = "needs GDAL >= 3.12 for gdal vector set-geom-type"
+        return s
+    with tempfile.TemporaryDirectory(prefix="terrio-curves-") as tmp:
+        report = os.path.join(tmp, "report.json")
+        code, out, err = run(
+            [
+                sys.executable,
+                str(SCRIPTS / "compare_curves_with_gdal.py"),
+                "--terrio",
+                ctx.terrio,
+                "--work-dir",
+                os.path.join(tmp, "outputs"),
+                "--json",
+                report,
+            ]
+        )
+        if code != 0 and not os.path.isfile(report):
+            s.error = tail(err or out)
+            return s
+        try:
+            results = json.loads(Path(report).read_text())["cases"]
+        except (OSError, KeyError, json.JSONDecodeError) as e:
+            s.error = str(e)
+            return s
+        for r in results:
+            name = r["name"]
+            group = next(
+                (
+                    g
+                    for g in (
+                        "gml-read",
+                        "gml-write",
+                        "gpkg",
+                        "set-geom-type",
+                        "reproject",
+                        "geoparquet",
+                        "geojson",
+                        "interlis",
+                    )
+                    if name.startswith(g)
+                ),
+                "curves",
+            )
+            detail = ""
+            if r["status"] != IDENTICAL:
+                detail = ", ".join(
+                    f"{k} {v:.3g}" if isinstance(v, float) else f"{k} {v}"
+                    for k, v in r.items()
+                    if k not in ("name", "status")
+                )
+            s.cases.append(Case(group, name, r["status"], detail))
+    return s
+
+
 def suite_vector_clip(ctx):
     """Vector clipping on real county, road and place features."""
     suite = Suite("vector-clip", "Vector clipping", "GDAL 3.13.3 gdal vector clip",
@@ -4340,8 +5148,8 @@ def suite_coverage_simplify(ctx):
     except (ValueError, KeyError, TypeError) as error:
         suite.error = f"{error}: {tail(err or out)}"
         return suite
-    if code:
-        suite.error = tail(err or "coverage simplification comparison process failed")
+    if code and (code != 1 or err.strip() or not any(c.status == DIFFERS for c in suite.cases)):
+        suite.error = tail(err or f"coverage simplification comparison process failed (exit {code})")
     return suite
 
 
@@ -4490,7 +5298,9 @@ def suite_wfs(ctx):
                   "Local GML EPSG/ESRI/IAU authority exports and northing-first/easting-first/geographic controls with URN/URL/legacy names and reprojection. "
                   "Public WFS 1.0/1.1/2.0 catalogs; selected complete layers and opaque GetFeature URLs. "
                   "Exact field names, attributes, source IDs and CRS; field types checked, with direct GML integer inference differences reported. "
-                  "Every linear geometry vertex within 1e-8 CRS units. Unavailable reference services are not compared. Generated numeric FIDs are ignored.")
+                  "Every linear geometry vertex within 1e-8 CRS units. Unavailable reference services are not compared. Generated numeric FIDs are ignored. "
+                  "GML open options on northing-first EPSG:2180 parcels: exact coordinates, CRS, field names, types and values, "
+                  "with GDAL's dropped leading spaces and its schema types under GML_FIELDTYPES=ALWAYS_STRING reported as known differences.")
     if missing_modules("osgeo"):
         suite.skipped = "needs GDAL Python bindings"
         return suite
@@ -4508,6 +5318,17 @@ def suite_wfs(ctx):
     complete, detail = _pytest_module_conformance(
         ctx, "test_vector_export_crs_loss.py", selection="named_gml_coordinates_agree_with_gdal", expected_count=3)
     suite.cases.append(Case("GML", "EPSG, ESRI and IAU authority-order exports", IDENTICAL if complete else DIFFERS, detail))
+    complete, detail = _pytest_module_conformance(
+        ctx, "test_gml_open_options.py", selection="agree_with_gdal", expected_count=12)
+    suite.cases.append(Case("GML", "SWAP_COORDINATES, INVERT_AXIS_ORDER_IF_LAT_LONG, GML_FIELDTYPES and XSD open options "
+                            "(coordinates, CRS, field names and types, values other than surrounding spaces)",
+                            IDENTICAL if complete else DIFFERS, detail))
+    # Documented differences stay DIFFERS whether or not their tests confirm them.
+    confirmed, detail = _pytest_module_conformance(
+        ctx, "test_gml_open_options.py", selection="differ_from_gdal or differs_from_gdal", expected_count=4)
+    suite.cases.append(Case("GML", "GML open options: known differences (GDAL drops leading spaces; "
+                            "GDAL keeps schema types under GML_FIELDTYPES=ALWAYS_STRING)", DIFFERS,
+                            ("Documented differences confirmed. " if confirmed else "Documented differences not confirmed. ") + detail))
     return suite
 
 
@@ -4683,6 +5504,7 @@ SUITES = OrderedDict(
         ("subdatasets", suite_subdatasets),
         ("histograms", suite_histograms),
         ("vector-roundtrip", suite_vector_roundtrip),
+        ("vector-cursor", suite_vector_cursor),
         ("pyogrio-buffers", suite_pyogrio_buffers),
         ("cad", suite_cad),
         ("cityjson", suite_cityjson),
@@ -4693,6 +5515,7 @@ SUITES = OrderedDict(
         ("vsi", suite_vsi),
         ("vector-byte-packaging", suite_vector_byte_packaging),
         ("shapefile-rings", suite_shapefile_rings),
+        ("shapefile-multipatch", suite_shapefile_multipatch),
         ("shapefile-deleted", suite_shapefile_deleted),
         ("raster-roundtrip", suite_raster_roundtrip),
         ("complex-writes", suite_complex_writes),
@@ -4703,9 +5526,11 @@ SUITES = OrderedDict(
         ("bigtiff", suite_bigtiff),
         ("supplied-overviews", suite_supplied_overviews),
         ("tiled-writes", suite_tiled_writes),
+        ("cog-copy-overviews", suite_cog_copy_overviews),
         ("windows", suite_windows),
         ("ops", suite_ops),
         ("raster-masks", suite_raster_masks),
+        ("integer-nodata-masks", suite_integer_nodata_masks),
         ("warp-policy", suite_warp_policy),
         ("benchmark-metadata", suite_benchmark_metadata),
         ("benchmark-compat", suite_benchmark_compat),
@@ -4713,6 +5538,7 @@ SUITES = OrderedDict(
         ("stac-metadata", suite_stac_metadata),
         ("vrt", suite_vrt),
         ("jp2-colors", suite_jp2_colors),
+        ("pam-metadata", suite_pam_metadata),
         ("overviews", suite_overviews),
         ("packed-tiff", suite_packed_tiff),
         ("warp-grid", suite_warp_grid),
@@ -4727,6 +5553,7 @@ SUITES = OrderedDict(
         ("fractional-zonal", suite_fractional_zonal),
         ("gpkg-repack", suite_gpkg_repack),
         ("gpkg-validate", suite_gpkg_validate),
+        ("gpkg-tables", suite_gpkg_tables),
         ("pansharpen", suite_pansharpen),
         ("vector-grid", suite_vector_grid),
         ("lineref", suite_lineref),
@@ -4750,6 +5577,7 @@ SUITES = OrderedDict(
         ("vector-ops", suite_vector_ops),
         ("grouped-spatial-sql", suite_grouped_spatial_sql),
         ("multidim", suite_multidim),
+        ("netcdf-incremental", suite_incremental_netcdf),
         ("mdmosaic", suite_mdmosaic),
         ("topology", suite_topology),
         ("layer-algebra", suite_layer_algebra),
@@ -4758,9 +5586,11 @@ SUITES = OrderedDict(
         ("coverage-simplify", suite_coverage_simplify),
         ("coverage-clean", suite_coverage_clean),
         ("vector-geom", suite_vector_geom),
+        ("curves", suite_curves),
         ("vector-clip", suite_vector_clip),
         ("vector-dataset", suite_vector_dataset),
         ("schema-dimensions", suite_schema_dimensions),
+        ("flatgeobuf-output", suite_flatgeobuf_output),
         ("xlsx", suite_xlsx),
         ("xlsx-layout", suite_xlsx_layout),
         ("xlsx-workbook", suite_xlsx_workbook),
@@ -4773,8 +5603,11 @@ SUITES = OrderedDict(
         ("arrow", suite_arrow),
         ("gpkg", suite_gpkg),
         ("gpkg-paging", suite_gpkg_paging),
+        ("gpkg-tiles", suite_gpkg_tiles),
+        ("png-jpeg-reads", suite_png_jpeg_reads),
         ("streams", suite_streams),
         ("vector-ranges", suite_vector_ranges),
+        ("ring-vertices", suite_ring_vertices),
         ("wfs", suite_wfs),
         ("oapif", suite_oapif),
         ("tiles", suite_tiles),
@@ -4906,16 +5739,13 @@ def markdown(suites, ctx, vers):
             "ECOSTRESS and OPERA, OpenStreetMap and more, with copies GDAL derives in other formats), and "
             "synthetic rasters for the driver round trips. Each case is **identical** to the reference, "
             "**within tolerance** (the suite says which), an **expected rejection**, **not compared**, "
-            "or **differs**. Regenerate this page with:"
+            "or **differs**."
         ),
         "",
         "Warp reference comparisons select `TERRIO_WARP_GRID=GDAL`; the separate warp-grid suite checks the default stable policy.",
         "",
-        "```sh",
-        "cargo build --release",
-        "cargo build --release -p terrio --example xlsx_workbook",
-        "python scripts/conformance.py ../terrio-data --output docs/conformance.md",
-        "```",
+        "See https://terrio.dev/testing/#the-conformance-suite for reference environment and build setup.",
+        "Write fresh reports under the build directory; docs/conformance.md retains a historical snapshot.",
         "",
         f"Generated on {datetime.date.today().isoformat()} with " + ", ".join(f"{name} {v}" for name, v in vers) + ".",
         "",
@@ -4962,6 +5792,188 @@ def markdown(suites, ctx, vers):
     return "\n".join(lines) + "\n"
 
 
+def load_baseline(path):
+    """Load and validate a conformance baseline JSON file.
+
+    Args:
+        path: Path to the baseline JSON document.
+
+    Returns:
+        A normalized dict with ``allowed_skips`` (suite -> reason) and
+        ``allowed_diffs`` (suite -> {case_name: reason}).
+    """
+    raw = json.loads(Path(path).read_text())
+    if not isinstance(raw, dict):
+        raise ValueError("conformance baseline must be a JSON object")
+    if raw.get("schema_version") != 1:
+        raise ValueError(f"unsupported baseline schema_version: {raw.get('schema_version')!r}")
+    allowed_skips = raw.get("allowed_skips", {})
+    allowed_diffs = raw.get("allowed_diffs", {})
+    if not isinstance(allowed_skips, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in allowed_skips.items()):
+        raise ValueError("baseline allowed_skips must map suite names to reason strings")
+    if not isinstance(allowed_diffs, dict):
+        raise ValueError("baseline allowed_diffs must map suite names to case-name dicts")
+    normalized_diffs = {}
+    for suite_key, cases in allowed_diffs.items():
+        if not isinstance(suite_key, str) or not isinstance(cases, dict):
+            raise ValueError(f"baseline allowed_diffs[{suite_key!r}] must be an object")
+        if not all(isinstance(name, str) and isinstance(reason, str) for name, reason in cases.items()):
+            raise ValueError(f"baseline allowed_diffs[{suite_key!r}] entries must map case names to reason strings")
+        normalized_diffs[suite_key] = dict(cases)
+    return {
+        "schema_version": 1,
+        "description": str(raw.get("description", "")),
+        "allowed_skips": dict(allowed_skips),
+        "allowed_diffs": normalized_diffs,
+    }
+
+
+def baseline_case_key(case):
+    """Return the stable baseline key for a case, scoping by group when present."""
+    return f"{case.group}::{case.name}" if case.group else case.name
+
+
+def evaluate_baseline(suites, baseline):
+    """Compare executed suites against a ratcheted baseline.
+
+    Only suites present in ``suites`` are checked, so ``--only`` subsets reuse
+    the repository-wide baseline without flagging unexecuted suites.
+
+    Args:
+        suites: Executed ``Suite`` objects.
+        baseline: Normalized dict from :func:`load_baseline`.
+
+    Returns:
+        A dict with ``errors``, ``unexpected_skips``, ``unexpected_diffs``,
+        ``resolved_skips`` and ``resolved_diffs``.
+    """
+    allowed_skips = baseline["allowed_skips"]
+    allowed_diffs = baseline["allowed_diffs"]
+    errors = []
+    unexpected_skips = []
+    unexpected_diffs = []
+    resolved_skips = []
+    resolved_diffs = []
+
+    for s in suites:
+        if s.error:
+            errors.append((s.key, s.error))
+            continue
+        if s.skipped:
+            if s.key not in allowed_skips:
+                unexpected_skips.append((s.key, s.skipped))
+            continue
+        if s.key in allowed_skips:
+            resolved_skips.append(s.key)
+
+        suite_allowed = allowed_diffs.get(s.key, {})
+        actual_diffs = {}
+        duplicate_diff_keys = []
+        for c in s.cases:
+            if c.status == DIFFERS:
+                key = baseline_case_key(c)
+                if key in actual_diffs:
+                    duplicate_diff_keys.append(key)
+                    continue
+                actual_diffs[key] = c.detail
+                if key not in suite_allowed:
+                    unexpected_diffs.append((s.key, c.group, c.name, c.detail))
+        if duplicate_diff_keys:
+            errors.append((s.key, f"duplicate differing case key(s): {', '.join(sorted(set(duplicate_diff_keys)))}"))
+        for key in sorted(suite_allowed):
+            if key not in actual_diffs:
+                resolved_diffs.append((s.key, key))
+
+    return {
+        "errors": errors,
+        "unexpected_skips": unexpected_skips,
+        "unexpected_diffs": unexpected_diffs,
+        "resolved_skips": resolved_skips,
+        "resolved_diffs": resolved_diffs,
+    }
+
+
+def write_baseline(suites, path, existing=None):
+    """Write a baseline JSON file from executed suites.
+
+    Preserves existing reasons for matching entries and keeps unexecuted suites
+    from ``existing`` so partial ``--only`` updates remain safe.
+    """
+    allowed_skips = dict(existing["allowed_skips"]) if existing else {}
+    allowed_diffs = {k: dict(v) for k, v in existing["allowed_diffs"].items()} if existing else {}
+    added_diffs = []
+    for s in suites:
+        if s.error:
+            continue
+        if s.skipped:
+            allowed_skips.setdefault(s.key, s.skipped)
+            continue
+        allowed_skips.pop(s.key, None)
+        prior = allowed_diffs.get(s.key, {})
+        diffs = {}
+        for c in s.cases:
+            if c.status == DIFFERS:
+                key = baseline_case_key(c)
+                if key in diffs:
+                    raise ValueError(f"suite {s.key!r} has duplicate differing case key {key!r}")
+                if key not in prior:
+                    added_diffs.append((s.key, key))
+                diffs[key] = prior.get(key, c.detail[:200] or "known difference")
+        if diffs:
+            allowed_diffs[s.key] = dict(sorted(diffs.items()))
+        else:
+            allowed_diffs.pop(s.key, None)
+    if added_diffs:
+        print(
+            f"Note: --write-baseline recorded {len(added_diffs)} new differing case(s); review each reason before committing:",
+            file=sys.stderr,
+        )
+        for suite_key, case_key in sorted(added_diffs):
+            print(f"  + {suite_key} / {case_key}", file=sys.stderr)
+    payload = {
+        "schema_version": 1,
+        "description": (
+            "Explicitly documented known conformance differences and CI skips. "
+            "Any new differs case, errored suite, or unlisted skipped suite fails CI."
+        ),
+        "allowed_skips": dict(sorted(allowed_skips.items())),
+        "allowed_diffs": dict(sorted(allowed_diffs.items())),
+    }
+    Path(path).write_text(json.dumps(payload, indent=2) + "\n")
+
+
+def baseline_markdown(check):
+    """Render baseline check results as a Markdown section."""
+    lines = ["", "## Baseline check", ""]
+    if not (check["errors"] or check["unexpected_skips"] or check["unexpected_diffs"]):
+        lines.append("Baseline check passed: zero suite errors, zero unexpected skips, zero new differences.")
+    else:
+        lines.append(
+            f"Baseline check failed: {len(check['errors'])} suite error(s), "
+            f"{len(check['unexpected_skips'])} unexpected skip(s), "
+            f"{len(check['unexpected_diffs'])} new difference(s)."
+        )
+    if check["errors"]:
+        lines += ["", "Suite errors:", ""]
+        for suite_key, error in check["errors"]:
+            lines.append(f"- `{suite_key}`: {md_escape(error)}")
+    if check["unexpected_skips"]:
+        lines += ["", "Unexpected skipped suites:", ""]
+        for suite_key, reason in check["unexpected_skips"]:
+            lines.append(f"- `{suite_key}`: {md_escape(reason)}")
+    if check["unexpected_diffs"]:
+        lines += ["", "New differences not in baseline:", "", "| Suite | Group | Case | Details |", "|---|---|---|---|"]
+        for suite_key, group, name, detail in check["unexpected_diffs"]:
+            lines.append(f"| `{suite_key}` | {md_escape(group)} | {md_escape(name)} | {md_escape(detail)[:300]} |")
+    if check["resolved_skips"] or check["resolved_diffs"]:
+        lines += ["", "Improvements (baseline entries now passing that can be removed):", ""]
+        for suite_key in check["resolved_skips"]:
+            lines.append(f"- Skip resolved: `{suite_key}`")
+        for suite_key, name in check["resolved_diffs"]:
+            lines.append(f"- Difference resolved: `{suite_key}` / `{name}`")
+    return "\n".join(lines) + "\n"
+
+
 def main():
     """Runs the suites and writes the report.
 
@@ -4981,6 +5993,8 @@ def main():
     ap.add_argument("--remote", action="store_true", help="also compare windowed reads of public COGs over HTTP")
     ap.add_argument("--max-details", type=int, default=60, help="non-identical cases listed per suite (default 60)")
     ap.add_argument("--strict", action="store_true", help="exit non-zero when any case differs")
+    ap.add_argument("--baseline", help="JSON baseline of allowed skips/diffs; fail on any new difference, skip or error")
+    ap.add_argument("--write-baseline", help="write/update a baseline JSON file from this run's results")
     ap.add_argument("--hecras-data", help="the HEC-RAS corpus directory (default: hecras/ in the test data)")
     a = ap.parse_args()
 
@@ -4994,6 +6008,7 @@ def main():
         ap.error(f"unknown suite(s) {', '.join(unknown)} (suites: {', '.join(SUITES)})")
     if not os.path.isdir(a.data):
         ap.error(f"{a.data} is not a directory")
+    baseline = load_baseline(a.baseline) if a.baseline else None
     # The HEC-RAS suite runs the library's tests through Cargo, not the CLI.
     hecras_only = names == ["hecras"]
     if not hecras_only and not os.path.exists(a.terrio):
@@ -5030,7 +6045,16 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as pool:
         suites = list(pool.map(go, names))
 
+    if a.write_baseline:
+        existing = load_baseline(a.write_baseline) if Path(a.write_baseline).is_file() else baseline
+        write_baseline(suites, a.write_baseline, existing=existing)
+        if a.baseline and Path(a.write_baseline).resolve() == Path(a.baseline).resolve():
+            baseline = load_baseline(a.baseline)
+
+    baseline_check = evaluate_baseline(suites, baseline) if baseline is not None else None
     report = markdown(suites, ctx, versions(ctx))
+    if baseline_check is not None:
+        report += baseline_markdown(baseline_check)
     if a.output:
         Path(a.output).write_text(report)
     else:
@@ -5050,6 +6074,12 @@ def main():
         Path(a.json).write_text(json.dumps(data, indent=1))
     if any(s.error for s in suites):
         return 2
+    if baseline_check is not None:
+        if baseline_check["errors"] or baseline_check["unexpected_skips"] or baseline_check["unexpected_diffs"]:
+            print(baseline_markdown(baseline_check), file=sys.stderr)
+            return 1
+        if baseline_check["resolved_skips"] or baseline_check["resolved_diffs"]:
+            print(baseline_markdown(baseline_check), file=sys.stderr)
     if a.strict and any(c.status == DIFFERS for s in suites for c in s.cases):
         return 1
     return 0

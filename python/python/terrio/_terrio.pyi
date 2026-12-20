@@ -29,8 +29,13 @@ __all__ = [
     "__version__",
     "gpkg_repack",
     "gpkg_repack_bytes",
+    "import_interlis_gpkg",
+    "GpkgTables",
+    "StoredRows",
+    "open_gpkg_tables",
     "Raster",
     "GeoTiffWriter",
+    "Geometry",
     "Layer",
     "VectorDataset",
     "ArrowArray",
@@ -77,9 +82,15 @@ __all__ = [
     "warp",
     "mosaic",
     "MultidimDataset",
+    "NetcdfWriter",
     "MultidimArray",
     "open_multidim",
     "mosaic_multidim",
+    "SpectralCube",
+    "open_hyperspectral",
+    "detect_hyperspectral_sensor",
+    "unpack_emit_band_mask",
+    "build_emit_quality_mask",
     "dem",
     "calc",
     "proximity",
@@ -139,16 +150,32 @@ __all__ = [
     "crs_to_proj4",
     "crs_to_proj4_gdal",
     "crs_to_wkt1_strict",
+    "crs_equals",
     "suggested_grid",
     "warped_vrt_type",
     "gcp_transform",
+    "write_copy_vrt",
     "RpcTransformer",
+    "Transformer",
     "FeatureStream",
     "open_stream",
     "check_coverage",
     "clean_coverage",
     "simplify",
     "simplify_wkb",
+    "gml_to_wkb",
+    "wkb_to_gml",
+    "geojson_to_wkb",
+    "wkb_to_geojson",
+    "reproject_wkb",
+    "to_linear_wkb",
+    "to_curve_wkb",
+    "is_curved_wkb",
+    "wkb_bounds",
+    "to_multi_wkb",
+    "to_single_wkb",
+    "force_to_wkb",
+    "wkb_to_ewkb",
     "simplify_coverage",
     "segmentize",
     "convex_hull",
@@ -181,6 +208,7 @@ __all__ = [
     "update_vector",
     "cli_main",
     "CogWriter",
+    "ZarrWriter",
     "_panic_for_tests",
     "_redact_diagnostic_location",
     "usable_memory",
@@ -211,10 +239,17 @@ __all__ = [
     "set_block_cache_max",
     "clear_block_cache",
     "config_options",
+    "set_max_threads",
+    "max_threads",
+    "_enter_thread_limit",
+    "_exit_thread_limit",
+    "_scoped_thread_limit",
     "pyogrio_read",
     "resampled_region",
     "resampled_read",
     "crs_projjson",
+    "CancelToken",
+    "_CancelScope",
 ]
 
 __version__: str
@@ -275,12 +310,23 @@ class GeoTiffWriter:
     @property
     def rows_written(self) -> int: ...
     @property
+    def block_shape(self) -> tuple[int, int]: ...
+    @property
+    def planes(self) -> int: ...
+    @property
     def tile_grid(self) -> tuple[int, int, int, int] | None: ...
     @property
     def tiles_written(self) -> int: ...
     def write(self, array: NDArray[Any], mask: NDArray[Any] | None = None) -> None: ...
     def write_tile(self, col: int, row: int, array: NDArray[Any]) -> None: ...
+    def write_fill(self, rows: int, mask: NDArray[Any] | None = None) -> None: ...
+    def write_block_row(
+        self,
+        blocks: Sequence[tuple[int, int, NDArray[Any]]],
+        mask: NDArray[Any] | None = None,
+    ) -> None: ...
     def close(self) -> None: ...
+    def _discard(self) -> None: ...
 
 @final
 class CogWriter:
@@ -310,6 +356,38 @@ class CogWriter:
     def rows_written(self) -> int: ...
     def write(self, array: NDArray[Any], mask: NDArray[Any] | None = None) -> None: ...
     def close(self) -> None: ...
+    def _discard(self) -> None: ...
+
+@final
+class ZarrWriter:
+    def __new__(
+        cls,
+        path: str,
+        width: int,
+        height: int,
+        count: int,
+        dtype: str,
+        transform: Sequence[float],
+        crs: str | None = None,
+        nodata: float | None = None,
+        *,
+        compress: str | None = None,
+        options: Mapping[str, str] | None = None,
+        band_metadata: Sequence[Mapping[str, Any]] | None = None,
+    ) -> ZarrWriter: ...
+    @staticmethod
+    def open(path: str) -> ZarrWriter: ...
+    @property
+    def zarr_format(self) -> int: ...
+    @property
+    def attributes(self) -> str: ...
+    @property
+    def chunk_shape(self) -> tuple[int, int, int]: ...
+    @property
+    def block_shape(self) -> tuple[int, int, int]: ...
+    def write_block(self, array: NDArray[Any], band: int, row: int, column: int) -> None: ...
+    def finish(self) -> None: ...
+    def remove(self) -> None: ...
 
 @final
 class Raster:
@@ -332,6 +410,9 @@ class Raster:
     def geolocation(self) -> list[tuple[str, str]] | None: ...
     @property
     def band_metadata(self) -> list[dict[str, Any]]: ...
+    def band_color_table(self, band: int = 1) -> list[tuple[int, int, int, int]] | None: ...
+    def band_categories(self, band: int = 1) -> list[str]: ...
+    def band_rat(self, band: int = 1) -> dict[str, Any] | None: ...
     @property
     def band_nodata(self) -> list[float | None]: ...
     @property
@@ -351,7 +432,9 @@ class Raster:
     @property
     def transform(self) -> tuple[float, float, float, float, float, float]: ...
     @property
-    def has_transform(self) -> bool | None: ...
+    def has_transform(self) -> bool: ...
+    @property
+    def gcps(self) -> list[tuple[float, float, float, float, float]]: ...
     @property
     def res(self) -> tuple[float, float]: ...
     @property
@@ -472,6 +555,85 @@ class Raster:
     ) -> NDArray[Any]: ...
 
 @final
+class Geometry:
+    """A single vector geometry (OGC Simple Features and ISO SQL/MM circular-arc curve types)."""
+
+    @staticmethod
+    def from_gml(
+        gml: str,
+        *,
+        swap_coordinates: Literal["auto", "yes", "no"] | str = "auto",
+        invert_axis_order_if_lat_long: bool = True,
+        accept_unclosed_ring: bool = True,
+    ) -> Geometry: ...
+    @staticmethod
+    def from_geojson(geojson: str) -> Geometry: ...
+    @staticmethod
+    def from_wkb(
+        data: bytes | bytearray | memoryview,
+        *,
+        warn_unclosed_ring: bool = True,
+    ) -> Geometry: ...
+    @staticmethod
+    def from_ewkb(
+        data: bytes | bytearray | memoryview,
+        *,
+        warn_unclosed_ring: bool = True,
+    ) -> tuple[Geometry, int | None]: ...
+    @staticmethod
+    def from_wkt(wkt: str) -> Geometry: ...
+    def to_gml(
+        self,
+        *,
+        crs: str | None = None,
+        srs_name_format: Literal["short", "ogc_urn", "ogc_url"] | str = "ogc_urn",
+        gml_id: str | None = None,
+        namespace_decl: bool = False,
+        compound_curve: Literal["composite_curve", "curve"] | str = "composite_curve",
+    ) -> str: ...
+    def to_geojson(
+        self,
+        *,
+        allow_curve: bool = False,
+        rfc7946: bool = False,
+        max_angle_step_deg: float | None = None,
+    ) -> str: ...
+    def to_jsonfg(self) -> str: ...
+    def to_wkb(self) -> bytes: ...
+    def to_ewkb(self, srid: int | None = None) -> bytes: ...
+    def to_wkt(self) -> str: ...
+    def to_linear(self, max_angle_step_deg: float | None = None) -> Geometry: ...
+    def to_curve(self) -> Geometry: ...
+    def to_multi(self) -> Geometry: ...
+    def to_single(self) -> Geometry: ...
+    def force_to(self, geometry_type: str) -> Geometry: ...
+    def reproject(
+        self,
+        src_crs: str,
+        dst_crs: str,
+        *,
+        s_coord_epoch: float | None = None,
+        t_coord_epoch: float | None = None,
+        allow_ballpark: bool | None = None,
+        only_best: bool = False,
+        promote_to_3d: bool = False,
+    ) -> Geometry: ...
+    @property
+    def geometry_type(self) -> str: ...
+    @property
+    def is_curved(self) -> bool: ...
+    @property
+    def has_arcs(self) -> bool: ...
+    @property
+    def is_empty(self) -> bool: ...
+    @property
+    def has_z(self) -> bool: ...
+    @property
+    def has_m(self) -> bool: ...
+    @property
+    def bounds(self) -> _Bounds | None: ...
+
+@final
 class Layer:
     """A vector layer: features with geometries and attributes, in memory."""
 
@@ -487,6 +649,8 @@ class Layer:
     def geometry_type(self) -> str: ...
     @property
     def fields(self) -> dict[str, str]: ...
+    @property
+    def list_types(self) -> dict[str, str]: ...
     @property
     def bounds(self) -> _Bounds | None: ...
     @property
@@ -527,6 +691,7 @@ class Layer:
         cityjson_version: Literal["1.1", "2.0"] | None = None,
         citygml_version: Literal["2.0", "3.0"] | None = None,
         citygml_lod0_surface: Literal["footprint", "roof-edge"] | None = None,
+        options: Mapping[str, str] | None = None,
     ) -> None: ...
     def to_bytes(
         self,
@@ -540,6 +705,7 @@ class Layer:
         cityjson_version: Literal["1.1", "2.0"] | None = None,
         citygml_version: Literal["2.0", "3.0"] | None = None,
         citygml_lod0_surface: Literal["footprint", "roof-edge"] | None = None,
+        options: Mapping[str, str] | None = None,
     ) -> bytes: ...
 
 @final
@@ -554,6 +720,8 @@ class VectorDataset:
     def driver(self) -> str: ...
     @property
     def style_table(self) -> list[tuple[str, str]]: ...
+    @property
+    def list_types(self) -> dict[str, dict[str, str]]: ...
     def __len__(self) -> int: ...
     def __getitem__(self, key: int | str, /) -> Layer: ...
     def __iter__(self) -> Iterator[Layer]: ...
@@ -568,6 +736,7 @@ class VectorDataset:
         cityjson_version: Literal["1.1", "2.0"] | None = None,
         citygml_version: Literal["2.0", "3.0"] | None = None,
         citygml_lod0_surface: Literal["footprint", "roof-edge"] | None = None,
+        options: Mapping[str, str] | None = None,
     ) -> None: ...
 
 @final
@@ -962,6 +1131,7 @@ def pyogrio_read(
     max_features: int | None = None,
     read_geometry: bool = True,
     layer: str | None = None,
+    encoding: str | None = None,
 ) -> dict[str, Any]: ...
 def open_bytes(
     data: bytes | bytearray, filename: str, lazy: bool = False
@@ -1053,6 +1223,7 @@ def write_vector(
     cityjson_version: Literal["1.1", "2.0"] | None = None,
     citygml_version: Literal["2.0", "3.0"] | None = None,
     citygml_lod0_surface: Literal["footprint", "roof-edge"] | None = None,
+    options: Mapping[str, str] | None = None,
 ) -> None: ...
 @final
 class FeatureStream:
@@ -1080,6 +1251,7 @@ def open_stream(
     batch_size: int = 65536,
     bbox: _Bounds | None = None,
     columns: Sequence[str] | None = None,
+    options: Mapping[str, str] | None = None,
 ) -> FeatureStream: ...
 def convert(
     src: str,
@@ -1261,6 +1433,11 @@ def block_cache_max() -> int: ...
 def set_block_cache_max(nbytes: int) -> None: ...
 def clear_block_cache() -> None: ...
 def config_options() -> dict[str, str | None]: ...
+def set_max_threads(threads: int) -> None: ...
+def max_threads() -> int | None: ...
+def _enter_thread_limit(threads: int) -> int: ...
+def _exit_thread_limit(previous: int) -> None: ...
+def _scoped_thread_limit() -> int | None: ...
 def set_grid_search_paths(paths: Sequence[str | os.PathLike[str]] | None) -> None: ...
 def confine_grid_search_paths() -> None: ...
 def register_grid(name: str, data: bytes) -> None: ...
@@ -1327,6 +1504,8 @@ def warp(
     overview: int | str | None = None,
     srcnodata: _Nodata | None = None,
     dstnodata: _Nodata | None = None,
+    src_alpha: bool | int | str | None = None,
+    dst_alpha: bool | int | str | None = None,
     ot: str | None = None,
     cutline: _VectorSource | None = None,
     crop_to_cutline: bool = False,
@@ -1350,6 +1529,7 @@ def warp(
     init: Raster | None = None,
     _sum_scale: float = 1.0,
     periodic_longitude: bool | None = None,
+    progress: Callable[[float], object] | None = None,
 ) -> Raster: ...
 def mosaic(
     srcs: _RasterSource | Sequence[_RasterSource],
@@ -1879,6 +2059,7 @@ def crs_to_projjson(crs: str) -> str: ...
 def crs_to_proj4(crs: str) -> str | None: ...
 def crs_to_proj4_gdal(crs: str) -> str | None: ...
 def crs_to_wkt1_strict(crs: str) -> str | None: ...
+def crs_equals(a: str, b: str, ignore_axis_order: bool = False) -> bool: ...
 def crs_projjson(crs: str, database: bool) -> str: ...
 def gcp_transform(
     gcps: Sequence[tuple[float, float, float, float, float]],
@@ -1888,6 +2069,7 @@ def gcp_transform(
     method: str = "polynomial",
     order: int = 0,
 ) -> tuple[list[float], list[float]]: ...
+def write_copy_vrt(dst_path: str, spec: Mapping[str, Any]) -> None: ...
 def suggested_grid(
     width: int,
     height: int,
@@ -1908,6 +2090,24 @@ def warped_vrt_type(
 ) -> tuple[str, list[float | None]]: ...
 def _check_sum_window(pixels: int, pixel_bytes: int) -> None: ...
 def _window_converts(src: str, work: str) -> bool: ...
+@final
+class CancelToken:
+    def __new__(cls) -> CancelToken: ...
+    def cancel(self) -> None: ...
+    @property
+    def cancelled(self) -> bool: ...
+
+@final
+class _CancelScope:
+    def __new__(
+        cls,
+        token: CancelToken,
+        timeout_secs: float | None = None,
+        deadline: float | None = None,
+        parent: _CancelScope | None = None,
+    ) -> _CancelScope: ...
+    def is_cancelled(self) -> bool: ...
+
 @final
 class RegionWarp:
     def __new__(
@@ -1931,6 +2131,9 @@ class RegionWarp:
         sum_scale: float = 1.0,
         grid_invariant: bool | None = None,
         periodic_longitude: bool | None = None,
+        source_extra: int | None = None,
+        sample_steps_all: bool = False,
+        resolve_working_type: bool = False,
     ) -> RegionWarp: ...
     def source_window(self, region: _Window) -> _Window | None: ...
     def warp(
@@ -1941,6 +2144,9 @@ class RegionWarp:
         mask: NDArray[Any] | None = None,
         init: float = 0.0,
         padded_scale: bool = False,
+        src_nodata: Sequence[float | None] | None = None,
+        *,
+        progress: Callable[[float], object] | None = None,
     ) -> tuple[NDArray[Any], NDArray[np.bool_]]: ...
     def _warp_from(
         self,
@@ -1954,6 +2160,9 @@ class RegionWarp:
         dtype: str | None = None,
         alpha: int | None = None,
         dataset_mask: bool = False,
+        src_nodata: Sequence[float | None] | None = None,
+        *,
+        progress: Callable[[float], object] | None = None,
     ) -> tuple[NDArray[Any], NDArray[np.bool_]]: ...
 
 @final
@@ -1980,6 +2189,8 @@ class MultidimDataset:
     def info(self) -> dict[str, Any]: ...
     def array(self, name: str) -> MultidimArray: ...
     def __getitem__(self, key: str, /) -> MultidimArray: ...
+    def read_strings(self, name: str) -> list[str]: ...
+    def read_string(self, name: str) -> str: ...
     def write(self, destination: str | os.PathLike[str], *, deflate: int | None = None) -> None: ...
     def to_bytes(self, *, deflate: int | None = None) -> bytes: ...
     def to_zarr_store(self) -> dict[str, bytes]: ...
@@ -2047,10 +2258,14 @@ def pansharpen(
     """Weighted Brovey pansharpening; persistent inputs and a .vrt destination create a lazy VRT."""
     ...
 
-def sql(src: Any, query: str, *, layers: list[str] | None = None) -> Layer:
+def sql(src: Any, query: str, *, layers: list[str] | None = None, nlt: str | None = None) -> Layer:
     """Run the documented SQL subset with grouped summaries and spatial functions.
 
-    DISTINCT, GROUP BY and summaries discard geometry.
+    As in GDAL's OGR SQL, the result keeps the geometry without the query naming it;
+    DISTINCT, GROUP BY and summaries discard it. ``nlt`` converts the result's geometries
+    as ``ogr2ogr -sql ... -nlt`` does: ``"NONE"`` drops them, and a single-layer query of a
+    GeoParquet path then leaves its geometry column unread unless it uses it (joins and WHERE
+    clauses with spatial functions read the layer whole).
     """
     ...
 
@@ -2081,6 +2296,242 @@ def simplify_wkb(
     collapse: str = "keep",
     stats: Literal[True],
 ) -> tuple[Any, dict[str, int | float]]: ...
+@overload
+def gml_to_wkb(  # type: ignore[overload-overlap]
+    gml: str,
+    *,
+    swap_coordinates: Literal["auto", "yes", "no"] | str = "auto",
+    invert_axis_order_if_lat_long: bool = True,
+    accept_unclosed_ring: bool = True,
+    srid: int | None = None,
+) -> bytes: ...
+@overload
+def gml_to_wkb(
+    gml: Iterable[str | None],
+    *,
+    swap_coordinates: Literal["auto", "yes", "no"] | str = "auto",
+    invert_axis_order_if_lat_long: bool = True,
+    accept_unclosed_ring: bool = True,
+    srid: int | None = None,
+) -> list[bytes | None]: ...
+@overload
+def wkb_to_gml(
+    wkb: bytes | bytearray | memoryview,
+    *,
+    crs: str | None = None,
+    srs_name_format: Literal["short", "ogc_urn", "ogc_url"] | str = "ogc_urn",
+    gml_id: str | None = None,
+    namespace_decl: bool = False,
+    compound_curve: Literal["composite_curve", "curve"] | str = "composite_curve",
+    warn_unclosed_ring: bool = True,
+) -> str: ...
+@overload
+def wkb_to_gml(
+    wkb: Any,
+    *,
+    crs: str | None = None,
+    srs_name_format: Literal["short", "ogc_urn", "ogc_url"] | str = "ogc_urn",
+    gml_id: str | None = None,
+    namespace_decl: bool = False,
+    compound_curve: Literal["composite_curve", "curve"] | str = "composite_curve",
+    warn_unclosed_ring: bool = True,
+) -> list[str | None]: ...
+@overload
+def geojson_to_wkb(geojson: str, *, srid: int | None = None) -> bytes: ...  # type: ignore[overload-overlap]
+@overload
+def geojson_to_wkb(
+    geojson: Iterable[str | None], *, srid: int | None = None
+) -> list[bytes | None]: ...
+@overload
+def wkb_to_geojson(
+    wkb: bytes | bytearray | memoryview,
+    *,
+    allow_curve: bool = False,
+    rfc7946: bool = False,
+    max_angle_step_deg: float | None = None,
+    warn_unclosed_ring: bool = True,
+) -> str: ...
+@overload
+def wkb_to_geojson(
+    wkb: Any,
+    *,
+    allow_curve: bool = False,
+    rfc7946: bool = False,
+    max_angle_step_deg: float | None = None,
+    warn_unclosed_ring: bool = True,
+) -> list[str | None]: ...
+@final
+class Transformer:
+    def __new__(
+        cls,
+        src_crs: str,
+        dst_crs: str,
+        *,
+        s_coord_epoch: float | None = None,
+        t_coord_epoch: float | None = None,
+        allow_ballpark: bool | None = None,
+        only_best: bool = False,
+        promote_to_3d: bool = False,
+    ) -> Transformer: ...
+    @property
+    def src_crs(self) -> str: ...
+    @property
+    def dst_crs(self) -> str: ...
+    @property
+    def is_identity(self) -> bool: ...
+    def inverse(self) -> Transformer: ...
+    def transform_geometry(self, geometry: Geometry) -> Geometry: ...
+    @overload
+    def transform_wkb(
+        self,
+        wkb: bytes | bytearray | memoryview,
+        *,
+        srid: int | None = None,
+        warn_unclosed_ring: bool = True,
+    ) -> bytes: ...
+    @overload
+    def transform_wkb(
+        self, wkb: Any, *, srid: int | None = None, warn_unclosed_ring: bool = True
+    ) -> Any: ...
+
+@overload
+def reproject_wkb(
+    wkb: bytes | bytearray | memoryview,
+    src_crs: str,
+    dst_crs: str,
+    *,
+    s_coord_epoch: float | None = None,
+    t_coord_epoch: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool = False,
+    promote_to_3d: bool = False,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> bytes: ...
+@overload
+def reproject_wkb(
+    wkb: Any,
+    src_crs: str,
+    dst_crs: str,
+    *,
+    s_coord_epoch: float | None = None,
+    t_coord_epoch: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool = False,
+    promote_to_3d: bool = False,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> Any: ...
+@overload
+def to_linear_wkb(
+    wkb: bytes | bytearray | memoryview,
+    max_angle_step_deg: float | None = None,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> bytes: ...
+@overload
+def to_linear_wkb(
+    wkb: Any,
+    max_angle_step_deg: float | None = None,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> Any: ...
+@overload
+def to_curve_wkb(
+    wkb: bytes | bytearray | memoryview,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> bytes: ...
+@overload
+def to_curve_wkb(
+    wkb: Any,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> Any: ...
+@overload
+def is_curved_wkb(
+    wkb: bytes | bytearray | memoryview,
+    *,
+    arcs_only: bool = False,
+    warn_unclosed_ring: bool = True,
+) -> bool: ...
+@overload
+def is_curved_wkb(
+    wkb: Any,
+    *,
+    arcs_only: bool = False,
+    warn_unclosed_ring: bool = True,
+) -> list[bool | None]: ...
+@overload
+def wkb_bounds(
+    wkb: bytes | bytearray | memoryview,
+    *,
+    warn_unclosed_ring: bool = True,
+) -> _Bounds | None: ...
+@overload
+def wkb_bounds(wkb: Any, *, warn_unclosed_ring: bool = True) -> list[_Bounds | None]: ...
+@overload
+def to_multi_wkb(
+    wkb: bytes | bytearray | memoryview,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> bytes: ...
+@overload
+def to_multi_wkb(
+    wkb: Any,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> Any: ...
+@overload
+def to_single_wkb(
+    wkb: bytes | bytearray | memoryview,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> bytes: ...
+@overload
+def to_single_wkb(
+    wkb: Any,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> Any: ...
+@overload
+def force_to_wkb(
+    wkb: bytes | bytearray | memoryview,
+    geometry_type: str,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> bytes: ...
+@overload
+def force_to_wkb(
+    wkb: Any,
+    geometry_type: str,
+    *,
+    srid: int | None = None,
+    warn_unclosed_ring: bool = True,
+) -> Any: ...
+@overload
+def wkb_to_ewkb(
+    wkb: bytes | bytearray | memoryview,
+    srid: int | None = None,
+    *,
+    warn_unclosed_ring: bool = True,
+) -> bytes: ...
+@overload
+def wkb_to_ewkb(
+    wkb: Any,
+    srid: int | None = None,
+    *,
+    warn_unclosed_ring: bool = True,
+) -> Any: ...
 def segmentize(src: Any, max_length: float, *, layer: str | None = None) -> Layer:
     """Add vertices so that no segment is longer than ``max_length`` (OGR segmentize)."""
     ...
@@ -2111,6 +2562,7 @@ def set_geom_type(
     multi: bool = False,
     single: bool = False,
     linear: bool = False,
+    curve: bool = False,
     dim: str | None = None,
     layer_only: bool = False,
     feature_only: bool = False,
@@ -2473,6 +2925,56 @@ def blend(
 
 def gpkg_repack(path: str | os.PathLike[str]) -> dict[str, Any]: ...
 def gpkg_repack_bytes(data: bytes) -> bytes: ...
+def import_interlis_gpkg(
+    src: str | os.PathLike[str],
+    dst: str | os.PathLike[str],
+    *,
+    epsg: int | None = None,
+    models: Sequence[str | os.PathLike[str]] | None = None,
+    ili2db: bool = False,
+) -> dict[str, Any]:
+    """Import an INTERLIS 2.3 (XTF) file as a GeoPackage with Related Tables relations.
+
+    `models` are INTERLIS model files (`.ili`) or directories of them: with them the columns take
+    the types of the model. `ili2db` writes the layout of ili2gpkg instead.
+    """
+
+class _StoredTable(TypedDict):
+    name: str
+    kind: Literal["rowid", "without rowid", "virtual"]
+    columns: list[tuple[str, str]]
+    rowid_column: str | None
+    sql: str
+
+_StoredValue: TypeAlias = int | float | str | bytes | None
+
+@final
+class GpkgTables:
+    """A GeoPackage or SQLite database opened to read its stored tables."""
+
+    @property
+    def encoding(self) -> Literal["UTF-8", "UTF-16le", "UTF-16be"]: ...
+    def tables(self) -> list[_StoredTable]: ...
+    def rows(self, table: str) -> StoredRows: ...
+
+@final
+class StoredRows:
+    """The rows of a stored table: `(rowid, values)` tuples, in rowid order."""
+
+    @property
+    def table(self) -> str: ...
+    def __iter__(self) -> StoredRows: ...
+    def __next__(self) -> tuple[int, tuple[_StoredValue, ...]]: ...
+
+def open_gpkg_tables(
+    source: str | os.PathLike[str] | bytes,
+    *,
+    max_rows: int | None = None,
+    max_record_bytes: int | None = None,
+    max_row_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+    max_schema_bytes: int | None = None,
+) -> GpkgTables: ...
 def mosaic_multidim(
     sources: Sequence[MultidimDataset | str | os.PathLike[str] | bytes | dict[str, bytes]],
     dst: str | os.PathLike[str] | None = None,
@@ -2708,6 +3210,7 @@ def pipeline(
     write: bool = False,
     base_file: str | None = None,
     input_kind: Literal["auto", "raster", "vector"] | None = None,
+    allow_saved_outputs: bool = False,
 ) -> PipelineResult: ...
 @overload
 def clean_coverage(
@@ -2759,14 +3262,22 @@ def contour(
     band: int = 1,
     interval: float | None = None,
     offset: float = 0.0,
-    levels: Sequence[float] | None = None,
+    exp_base: float | None = None,
+    levels: Sequence[float | str] | None = None,
     nodata: float | None = None,
     ignore_nodata: bool = False,
     with_z: bool = False,
     field_name: str = "ELEV",
+    polygons: bool = False,
+    min_field_name: str = "ELEV_MIN",
+    max_field_name: str = "ELEV_MAX",
     layer_name: str = "contour",
 ) -> Layer:
-    """Extract contours, materializing source pixels; options match the shared engine."""
+    """Extract contour lines, or polygons between levels, reading the raster in strips of rows.
+
+    Options match the shared engine; `polygons=True` writes the bands between consecutive levels
+    (`gdal_contour -p`). Fixed `levels` may start with "min" and end with "max" for the range.
+    """
     ...
 
 def footprint(
@@ -2906,3 +3417,119 @@ class ZonalStream:
 def singlepart(src: Any, *, layer: str | None = None) -> Layer:
     """Split multipart/collection geometry recursively; output IDs start at one."""
     ...
+@final
+class SpectralCube:
+    """A lazy hyperspectral data cube with wavelengths, georeferencing and sensor metadata."""
+
+    def info(self) -> dict[str, Any]: ...
+    @property
+    def sensor(self) -> str: ...
+    @property
+    def variable(self) -> str: ...
+    @property
+    def shape(self) -> tuple[int, int, int]: ...
+    @property
+    def bands(self) -> int: ...
+    @property
+    def rows(self) -> int: ...
+    @property
+    def cols(self) -> int: ...
+    @property
+    def wavelengths_nm(self) -> list[float]: ...
+    @property
+    def fwhm_nm(self) -> list[float] | None: ...
+    @property
+    def good_wavelengths(self) -> list[bool] | None: ...
+    @property
+    def crs(self) -> str | None: ...
+    @property
+    def geo_transform(self) -> tuple[float, float, float, float, float, float] | None: ...
+    @property
+    def has_swath_coords(self) -> bool: ...
+    @property
+    def orthorectified(self) -> bool: ...
+    @property
+    def nodata(self) -> float | None: ...
+    @property
+    def attributes(self) -> dict[str, Any]: ...
+    def x_coords(self) -> NDArray[np.float64] | None: ...
+    def y_coords(self) -> NDArray[np.float64] | None: ...
+    def swath_coords(self) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None: ...
+    def elevation(self) -> NDArray[np.float32] | None: ...
+    def select_band_indices(self, indices: Sequence[int]) -> SpectralCube: ...
+    def select_wavelengths(
+        self, wavelengths: Sequence[float], method: str = "nearest"
+    ) -> SpectralCube: ...
+    def select_wavelength_range(self, min_nm: float, max_nm: float) -> SpectralCube: ...
+    def crop_bbox(self, xmin: float, ymin: float, xmax: float, ymax: float) -> SpectralCube: ...
+    def read(self) -> NDArray[np.float32]: ...
+    def read_band(self, index: int) -> NDArray[np.float32]: ...
+    def extract_pixel(self, row: int, col: int) -> dict[str, Any]: ...
+    def extract_point(self, lat: float, lon: float) -> dict[str, Any]: ...
+    def to_raster(self) -> Raster: ...
+    def write_raster(
+        self,
+        dst: str | os.PathLike[str],
+        *,
+        driver: str | None = None,
+        compress: str | None = None,
+        tile_size: int | None = None,
+        bigtiff: bool = False,
+    ) -> None: ...
+    def to_multidim(self) -> MultidimDataset: ...
+    def write_netcdf(self, dst: str | os.PathLike[str]) -> None: ...
+    def write_zarr(self, dst: str | os.PathLike[str]) -> None: ...
+    def to_netcdf_bytes(self) -> bytes: ...
+
+def open_hyperspectral(
+    src: str | os.PathLike[str] | bytes,
+    *,
+    sensor: str | None = None,
+    ortho: bool = True,
+    variable: str | None = None,
+    product: str | None = None,
+    group: str | None = None,
+    wavelengths: Sequence[float] | None = None,
+    fwhm: Sequence[float] | None = None,
+    stac_item_json: str | None = None,
+    stac_url: str | None = None,
+    metadata_xml: str | None = None,
+    filename: str | None = None,
+) -> SpectralCube:
+    """Open a hyperspectral scene from a local path, remote URL, or in-memory bytes."""
+    ...
+
+def detect_hyperspectral_sensor(src: str | os.PathLike[str]) -> str:
+    """Auto-detect the hyperspectral sensor name from a file path or URL."""
+    ...
+
+def unpack_emit_band_mask(packed: NDArray[np.uint8], out_bands: int = 285) -> NDArray[np.uint8]:
+    """Unpack a bit-packed EMIT L2A band mask into (rows, cols, out_bands)."""
+    ...
+
+def build_emit_quality_mask(
+    mask: NDArray[np.float32], quality_bands: Sequence[int]
+) -> NDArray[np.bool_]:
+    """Build a boolean quality mask from an EMIT L2A mask cube.
+
+    Flags a pixel (``True``) when any selected band is strictly positive (``> 0.0``); fill values
+    (such as ``-9999.0`` or ``NaN``) neither set nor clear other selected flags,
+    and pixels whose selected bands are all ``0.0`` or fill return ``False``.
+    """
+    ...
+@final
+class NetcdfWriter:
+    @staticmethod
+    def create(
+        destination: str | os.PathLike[str],
+        schema: MultidimDataset | dict[str, Any],
+        *,
+        deflate: int | None = None,
+    ) -> NetcdfWriter: ...
+    @staticmethod
+    def open_update(source: str | os.PathLike[str]) -> NetcdfWriter: ...
+    def write_window(self, array: str, start: Sequence[int], data: Any) -> None: ...
+    def append(self, dimension: str, batches: dict[str, Any]) -> None: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> NetcdfWriter: ...
+    def __exit__(self, exception_type: Any, _exception: Any, _traceback: Any) -> None: ...

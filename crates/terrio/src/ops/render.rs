@@ -20,8 +20,8 @@
 //! The colormap stops are sampled from matplotlib's viridis, magma, inferno and plasma (CC0) and
 //! ColorBrewer's RdBu and RdYlGn (Apache-2.0). See `NOTICE`.
 
+use crate::vector::{Geometry, Layer};
 use crate::{DataType, Error, FloatReadOptions, LazyRaster, Result, Window};
-use wbvector::{Geometry, Layer};
 
 /// The longest side of an image when no size is asked for, by default.
 pub const DEFAULT_MAX_SIZE: usize = 1024;
@@ -209,15 +209,9 @@ impl Image {
     ///
     /// When encoding fails.
     pub fn to_png(&self) -> Result<Vec<u8>> {
-        let bad = |e: png::EncodingError| Error::InvalidData(format!("cannot encode the PNG: {e}"));
-        let mut out = Vec::new();
-        let mut encoder = png::Encoder::new(&mut out, self.width as u32, self.height as u32);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().map_err(bad)?;
-        writer.write_image_data(&self.rgba).map_err(bad)?;
-        writer.finish().map_err(bad)?;
-        Ok(out)
+        crate::drivers::png::encode_png_bytes(self.width, self.height, png::ColorType::Rgba, png::BitDepth::Eight, &self.rgba, |e| {
+            Error::InvalidData(format!("cannot encode the PNG: {e}"))
+        })
     }
 }
 
@@ -285,18 +279,12 @@ fn plan(source: &LazyRaster, options: &RenderOptions) -> Result<Plan> {
     if count == 0 {
         return Err(Error::InvalidArgument("the raster has no bands".into()));
     }
-    // A GeoTIFF's band color interpretations, with those of its `.aux.xml` sidecar, and its
-    // palette are in its header, not in `LazyRaster::band_metadata` and `color_table`.
     let header = source.header();
     let band_with = |name: &str| -> Option<usize> {
         header.band_metadata.iter().position(|m| m.color_interp.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name))).map(|i| i + 1)
     };
     let byte = source.data_type() == DataType::U8;
-    let palette = if source.color_table().is_empty() {
-        crate::ops::palette::color_table(&header).unwrap_or_default()
-    } else {
-        source.color_table().to_vec()
-    };
+    let palette = crate::ops::palette::color_table(&header).unwrap_or_default();
     let mut bands = options.bands.clone();
     if let Some(b) = bands.iter().find(|b| **b == 0 || **b > count) {
         return Err(Error::InvalidArgument(format!("no band {b}: the raster has {count} band(s)")));
@@ -321,7 +309,10 @@ fn plan(source: &LazyRaster, options: &RenderOptions) -> Result<Plan> {
     let colors = bands.len();
     let alpha = band_with("Alpha").filter(|a| !bands.contains(a));
     bands.extend(alpha);
-    let alpha_max = alpha.map_or(255.0, |band| alpha_max(source.band_data_type(band), source.sample_bits()));
+    let alpha_max = alpha.map_or(255.0, |band| {
+        let bits = source.band_metadata_item(band, "NBITS", "IMAGE_STRUCTURE").and_then(|value| value.parse().ok());
+        alpha_max(source.band_data_type(band), bits)
+    });
     Ok(Plan { bands, colors, alpha_max, mode })
 }
 
@@ -943,12 +934,12 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbraster::RasterConfig;
-    use wbvector::{Feature, FieldDef, FieldType, FieldValue};
+    use crate::raster::RasterConfig;
+    use crate::vector::{Feature, FieldDef, FieldType, FieldValue};
 
     fn raster(cols: usize, rows: usize, bands: usize, nodata: f64, values: Vec<f64>) -> LazyRaster {
         let config = RasterConfig { cols, rows, bands, data_type: DataType::F64, nodata, ..Default::default() };
-        let raster = crate::pixel::raster_from_data(config, wbraster::raster::RasterData::F64(values)).unwrap();
+        let raster = crate::pixel::raster_from_data(config, crate::raster::RasterData::F64(values)).unwrap();
         LazyRaster::from(crate::RasterDataset::new(raster, true))
     }
 
@@ -1010,7 +1001,7 @@ mod tests {
     fn a_palette_colors_its_indices_without_averaging_them() {
         let config = RasterConfig { cols: 2, rows: 1, bands: 1, data_type: DataType::U8, nodata: 9.0, ..Default::default() };
         let mut dataset =
-            crate::RasterDataset::new(crate::pixel::raster_from_data(config, wbraster::raster::RasterData::U8(vec![0, 2])).unwrap(), true);
+            crate::RasterDataset::new(crate::pixel::raster_from_data(config, crate::raster::RasterData::U8(vec![0, 2])).unwrap(), true);
         dataset.color_table = vec![[10, 20, 30, 255], [0, 0, 0, 255], [200, 100, 50, 255]];
         let mut source = LazyRaster::from(dataset);
         let image = render_raster(&mut source, &RenderOptions::default()).unwrap();
@@ -1024,7 +1015,7 @@ mod tests {
     fn shrinking_weights_colors_by_alpha() {
         let config = RasterConfig { cols: 2, rows: 1, bands: 4, data_type: DataType::U8, nodata: -1.0, ..Default::default() };
         // A faint red pixel beside an opaque blue one.
-        let data = wbraster::raster::RasterData::U8(vec![255, 0, 0, 0, 0, 255, 10, 255]);
+        let data = crate::raster::RasterData::U8(vec![255, 0, 0, 0, 0, 255, 10, 255]);
         let mut dataset = crate::RasterDataset::new(crate::pixel::raster_from_data(config, data).unwrap(), false);
         dataset.band_metadata = ["Red", "Green", "Blue", "Alpha"]
             .iter()
@@ -1058,7 +1049,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rgba.tif").to_str().unwrap().to_string();
         let config = RasterConfig { cols: 2, rows: 1, bands: 4, data_type: DataType::U8, ..Default::default() };
-        let data = wbraster::raster::RasterData::U8(vec![200, 200, 10, 10, 10, 10, 255, 0]);
+        let data = crate::raster::RasterData::U8(vec![200, 200, 10, 10, 10, 10, 255, 0]);
         let dataset = crate::RasterDataset::with_driver(
             crate::pixel::raster_from_data(config, data).unwrap(),
             crate::formats::RasterDriver::GTiff,
@@ -1227,10 +1218,10 @@ mod tests {
         fn block_size(&self) -> Option<(usize, usize)> {
             Some((3000, 512))
         }
-        fn read(&mut self, _: usize, window: Window, bands: &[usize]) -> Result<wbraster::raster::RasterData> {
+        fn read(&mut self, _: usize, window: Window, bands: &[usize]) -> Result<crate::raster::RasterData> {
             self.0.lock().unwrap().push(window);
             let rows = (0..window.height).flat_map(|r| std::iter::repeat_n(((window.y + r) % 251) as u8, window.width));
-            Ok(wbraster::raster::RasterData::U8(rows.cycle().take(window.width * window.height * bands.len()).collect()))
+            Ok(crate::raster::RasterData::U8(rows.cycle().take(window.width * window.height * bands.len()).collect()))
         }
     }
 
@@ -1240,7 +1231,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let config = RasterConfig { cols: 3000, rows: 3000, bands, data_type: DataType::U8, ..Default::default() };
         let header = LazyRaster::from(crate::RasterDataset::new(
-            crate::pixel::raster_from_data(config, wbraster::raster::RasterData::U8(vec![0; 3000 * 3000 * bands])).unwrap(),
+            crate::pixel::raster_from_data(config, crate::raster::RasterData::U8(vec![0; 3000 * 3000 * bands])).unwrap(),
             false,
         ))
         .header();
@@ -1283,8 +1274,8 @@ mod tests {
         assert!(renderer.region(Window::new(3, 0, 2, 1), 2, 1).is_err());
     }
 
-    fn ring(points: &[(f64, f64)]) -> Vec<wbvector::Coord> {
-        points.iter().map(|&(x, y)| wbvector::Coord::xy(x, y)).collect()
+    fn ring(points: &[(f64, f64)]) -> Vec<crate::vector::Coord> {
+        points.iter().map(|&(x, y)| crate::vector::Coord::xy(x, y)).collect()
     }
 
     fn square_layer() -> Layer {
@@ -1330,5 +1321,50 @@ mod tests {
         let opaque = image.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).count();
         assert!(opaque >= 6, "{opaque}");
         assert!(render_vector(vec![Layer::new("empty")], &RenderOptions::default()).is_err());
+    }
+
+    /// An alpha band stored packed (`NBITS` narrower than its type) scales to `2^bits - 1`, as
+    /// GDAL's `SRC_ALPHA_MAX` does (GDAL 3.13.3); without a stored width, the container's.
+    #[test]
+    fn alpha_max_uses_packed_nbits_when_present() {
+        assert_eq!(alpha_max(DataType::U16, Some(12)), 4095.0);
+        assert_eq!(alpha_max(DataType::U16, None), 65535.0);
+        assert_eq!(alpha_max(DataType::U16, Some(16)), 65535.0, "full width: the container's max");
+        assert_eq!(alpha_max(DataType::U8, None), 255.0);
+        assert_eq!(alpha_max(DataType::I16, None), 32767.0);
+    }
+
+    #[test]
+    fn alpha_scaling_uses_the_alpha_bands_own_nbits() {
+        let cfg = crate::raster::RasterConfig { cols: 1, rows: 1, bands: 2, data_type: DataType::U16, ..Default::default() };
+        let mut ds = crate::RasterDataset::new(
+            crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U16(vec![100, 2000])).unwrap(),
+            false,
+        );
+        ds.band_metadata = vec![
+            crate::BandMetadata { color_interp: Some("Gray".into()), ..Default::default() },
+            crate::BandMetadata { color_interp: Some("Alpha".into()), ..Default::default() },
+        ];
+        ds.metadata_domains = vec![(Some(0), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "9".into())])];
+        let source = LazyRaster::from(ds.clone());
+        assert_eq!(plan(&source, &RenderOptions::default()).unwrap().alpha_max, 65535.0);
+        ds.metadata_domains.push((Some(1), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "12".into())]));
+        let source = LazyRaster::from(ds);
+        assert_eq!(plan(&source, &RenderOptions::default()).unwrap().alpha_max, 4095.0);
+    }
+
+    #[test]
+    fn memory_palette_with_nodata_renders_nodata_index_transparent() {
+        let cfg = crate::raster::RasterConfig { cols: 2, rows: 1, bands: 1, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
+        let mut ds = crate::RasterDataset::new(
+            crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(vec![0, 1])).unwrap(),
+            true,
+        );
+        ds.color_table = vec![[255, 0, 0, 255], [0, 255, 0, 255]];
+        ds.band_metadata = vec![crate::BandMetadata { color_interp: Some("Palette".into()), ..Default::default() }];
+        let mut source = LazyRaster::from(ds);
+        let image = render_raster(&mut source, &RenderOptions::default()).unwrap();
+        assert_eq!(pixel(&image, 0, 0)[3], 0);
+        assert_eq!(pixel(&image, 1, 0), [0, 255, 0, 255]);
     }
 }

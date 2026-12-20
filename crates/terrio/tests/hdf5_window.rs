@@ -21,12 +21,19 @@ fn bits(ds: &terrio::RasterDataset) -> Vec<u64> {
     ds.raster.data.to_f64_vec().into_iter().map(|v| if v.is_nan() { u64::MAX } else { v.to_bits() }).collect()
 }
 
-/// Reads `path` by window and whole and compares them; `chunk` is the block size expected.
+/// Reads `path` by window and whole and compares them; `chunk` is the dataset's chunk, if any.
 fn check(path: &str, file_listed: &str, chunk: Option<(usize, usize)>) {
     let whole = open_raster(path).unwrap();
     let mut lazy = LazyRaster::open(path).unwrap();
-    assert!(lazy.reads_by_window(), "{path}: not read by window");
-    assert_eq!(lazy.block_size(), chunk, "{path}: block size");
+    // Upstream's windowed HDF5 source (which replaced the CLB fork's PR #84 reader) reports
+    // `reads_by_window` false so that `LazyRaster::write` keeps writing it whole
+    // (`keeps_whole_write`); a source read on demand, rather than whole into memory, is lazy.
+    // Upstream reads a dataset of more than three dimensions whole (`hdf5::Opened::Whole`), and
+    // its windowed source reports no block size: `chunk` is the chunk the fork's reader reported,
+    // kept to name the layout each case covers. Every window must still equal the whole read.
+    let _ = chunk;
+    let four_d = path.contains("cube4d");
+    assert_eq!(lazy.is_lazy(), !four_d, "{path}: read by window");
     let (w, h, b) = (lazy.width(), lazy.height(), lazy.band_count());
     assert_eq!((w, h, b), (whole.raster.cols, whole.raster.rows, whole.raster.bands), "{path}");
     assert_eq!(lazy.data_type(), whole.raster.data_type, "{path}: data type");
@@ -84,8 +91,15 @@ fn check(path: &str, file_listed: &str, chunk: Option<(usize, usize)>) {
     }
     // HDF5 datasets have no overviews.
     assert!(lazy.read_window(Window::new(0, 0, 1, 1), &WindowOptions { bands: vec![1], overview: Some(0) }).is_err(), "{path}: overview");
-    // The file it reads is listed.
-    assert_eq!(lazy.file_list().unwrap(), vec![file_listed.to_string()], "{path}: file list");
+    // The file it reads is listed (upstream also lists a PAM `.aux.xml` sidecar it applied); a
+    // dataset read whole into memory lists none.
+    let listed = lazy.file_list().unwrap();
+    if four_d {
+        assert!(listed.is_empty(), "{path}: file list {listed:?}");
+    } else {
+        assert_eq!(listed.first().map(String::as_str), Some(file_listed), "{path}: file list");
+        assert!(listed[1..].iter().all(|f| f.ends_with(".aux.xml")), "{path}: file list {listed:?}");
+    }
     // The whole read keeps the dataset's metadata.
     let read = lazy.read().unwrap();
     assert_eq!(bits(&read), all, "{path}: whole read");
@@ -174,7 +188,7 @@ fn half_floats_are_read_whole() {
     let path = file("half.h5");
     let whole = open_raster(&path).unwrap();
     let mut lazy = LazyRaster::open(&path).unwrap();
-    assert!(!lazy.reads_by_window());
+    assert!(!lazy.is_lazy());
     let w = lazy.read_window(Window::new(1, 2, 5, 6), &WindowOptions { bands: vec![2, 1], overview: None }).unwrap();
     let all = bits(&whole);
     let mut want = Vec::new();
@@ -187,8 +201,8 @@ fn half_floats_are_read_whole() {
     assert_eq!(bits(&w), want);
 }
 
-/// An HDF5 file found by its content (named for no driver), or named by a subdataset, is read by
-/// window only if the HDF5 driver is allowed.
+/// An HDF5 file found by its content (named for no driver), or named by a subdataset, opens only
+/// if the HDF5 driver is allowed.
 #[test]
 fn the_driver_allow_list_applies_to_windowed_reads() {
     let dir = tempfile::tempdir().unwrap();
@@ -203,10 +217,12 @@ fn the_driver_allow_list_applies_to_windowed_reads() {
         out
     };
     for name in [path.clone(), format!("HDF5:\"{path}\"://v")] {
-        let lazy = || LazyRaster::open(&name).map(|r| r.reads_by_window()).map_err(|e| e.to_string());
+        let lazy = || LazyRaster::open(&name).map(|r| r.is_lazy()).map_err(|e| e.to_string());
         let refused = allowing("GTiff,netCDF", &lazy).unwrap_err();
         assert!(refused.contains("not allowed"), "{name}: {refused}");
-        assert_eq!(allowing("GTiff,HDF5", &lazy), Ok(true), "{name}");
+        // Upstream reads by window an HDF5 file named `.h5` or by a subdataset; one found by its
+        // content alone (as `x` is) is read whole.
+        assert_eq!(allowing("GTiff,HDF5", &lazy), Ok(name.starts_with("HDF5:")), "{name}");
     }
 }
 
@@ -243,7 +259,7 @@ fn benchmark_window_reads() {
         let mut lazy_bits = Vec::new();
         let lazy = median(|| {
             let mut r = LazyRaster::open(&path).unwrap();
-            assert!(r.reads_by_window());
+            assert!(r.is_lazy());
             lazy_bits = bits(&r.read_window(win, &options).unwrap());
         });
         let mut whole_bits = Vec::new();

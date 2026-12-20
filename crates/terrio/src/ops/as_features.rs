@@ -11,8 +11,8 @@
 //! pixel squares (rings from the top-left corner down the left edge, as GDAL draws them), in the
 //! raster's CRS, or none.
 
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, RasterDataset, Result};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 /// The geometry of each feature.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -130,7 +130,7 @@ pub fn as_features(ds: &RasterDataset, o: &AsFeaturesOptions) -> Result<Layer> {
                 let v = views[0].get(i);
                 // GDAL's feature iterator compares exactly in the source type,
                 // unlike its tolerance-based nodata mask (nearby floats stay valid).
-                let typed_nd = if r.data_type == wbraster::DataType::F32 { nd as f32 as f64 } else { nd };
+                let typed_nd = if r.data_type == crate::raster::DataType::F32 { nd as f32 as f64 } else { nd };
                 if super::is_nodata(v, typed_nd) {
                     continue;
                 }
@@ -165,7 +165,7 @@ pub fn as_features(ds: &RasterDataset, o: &AsFeaturesOptions) -> Result<Layer> {
 mod tests {
     use super::*;
     use crate::ops::{Grid, build_raster, convert_value};
-    use wbraster::DataType;
+    use crate::raster::DataType;
 
     #[test]
     fn one_feature_per_pixel() {

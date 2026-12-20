@@ -17,13 +17,13 @@
 //! - the `map_*`, `for_each_owned*` and `chunks_mut*` functions, for data parallelism;
 //! - `spawn`, for work in the background (native builds);
 //! - `with_waiting_workers`, for scoped native I/O workers, cancelled and joined before a fork;
-//! - [`install`], around rayon code that cannot be written with the functions above, and around
+//! - `install`, around rayon code that cannot be written with the functions above, and around
 //!   a call into a dependency that parallelizes with rayon by itself (`jpeg-decoder`,
 //!   `jxl-oxide`): rayon's free functions and parallel iterators run on the pool of the thread
-//!   that calls them, so inside [`install`] they run on this one.
+//!   that calls them, so inside `install` they run on this one.
 //!
 //! Nothing else may use rayon's global pool (`rayon::spawn`, `rayon::join`, `rayon::scope`, a
-//! parallel iterator outside [`install`]) or start a pool of its own. The reason is `fork()`,
+//! parallel iterator outside `install`) or start a pool of its own. The reason is `fork()`,
 //! which Python's `multiprocessing` uses on Linux: the child has only the thread that called it.
 //! A pool started before the fork exists in the child without its threads, so work given to it
 //! waits forever; rayon's global pool cannot be started again. This one is per process: a
@@ -39,6 +39,11 @@
 //! Thread-local configuration and warnings stay on their originating thread. Contention can
 //! select serial execution on that thread instead of a worker, so closures that consult thread
 //! locals can observe different state; placement does not promise to propagate those locals.
+//!
+//! In native builds, a worker of another rayon pool (a pool of the caller's own) that waits on this
+//! one does so from a thread of its own: waiting through rayon, it would run its own pool's other
+//! jobs on its stack meanwhile, nested in its call (see `without_stealing`). A fork waits for that
+//! thread, as for `map_waiting`'s, until the call it waits for has ended.
 
 // The one place rayon is called directly: the methods clippy.toml disallows elsewhere.
 #![allow(clippy::disallowed_methods)]
@@ -49,7 +54,7 @@ use rayon::prelude::*;
 /// The pool of native builds, one per process (see the module's documentation).
 #[cfg(not(target_family = "wasm"))]
 mod native {
-    use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
     /// A pool, with the number of forks of the process that started it.
     struct Started {
@@ -63,11 +68,36 @@ mod native {
     /// This process's pool, once started. A pool is never freed once published, so references to
     /// it stay valid; the one a child replaces is its parent's, whose threads it does not have.
     static POOL: AtomicPtr<Started> = AtomicPtr::new(std::ptr::null_mut());
+    /// Zero before configuration or first use, then either an explicit cap or the default
+    /// sentinel. The first pool startup and the setter compete for the same initial state.
+    static THREAD_LIMIT: AtomicUsize = AtomicUsize::new(0);
+    const DEFAULT_THREADS: usize = usize::MAX;
+
+    pub(super) fn set_max_threads(threads: usize) -> crate::Result<()> {
+        let max = rayon::max_num_threads().min(DEFAULT_THREADS - 1);
+        if !(1..=max).contains(&threads) {
+            return Err(crate::Error::InvalidArgument(format!("thread limit must be between 1 and {max}")));
+        }
+        THREAD_LIMIT.compare_exchange(0, threads, Ordering::Relaxed, Ordering::Relaxed).map_err(|state| {
+            crate::Error::InvalidArgument(if state == DEFAULT_THREADS {
+                "terrio's native thread pool has already started".into()
+            } else {
+                "terrio's native thread limit has already been set".into()
+            })
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn explicit_thread_limit() -> Option<usize> {
+        match THREAD_LIMIT.load(Ordering::Relaxed) {
+            0 | DEFAULT_THREADS => None,
+            threads => Some(threads),
+        }
+    }
     /// The forks this process descends from, counted in each child by `child` (Unix).
     static FORKS: AtomicU64 = AtomicU64::new(0);
 
     /// The generation of guards belonging to this process, advanced in the child after a fork.
-    #[cfg(threads)]
     pub(super) fn fork_generation() -> u64 {
         FORKS.load(Ordering::Acquire)
     }
@@ -87,21 +117,21 @@ mod native {
     /// How long a fork sleeps between checks for the background jobs running.
     #[cfg(unix)]
     const NAP: std::time::Duration = std::time::Duration::from_micros(50);
-    /// Active I/O batches whose reads must stop before a fork can copy thread state. Entries
+    /// Active waiting batches whose workers must stop before a fork can copy thread state. Entries
     /// are added after Running::enter and removed before its guard drops. The registry itself
     /// is held across fork too, because another forking thread may inspect it without a job.
-    #[cfg(all(unix, remote))]
+    #[cfg(unix)]
     static CANCELLATIONS: std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>> = std::sync::Mutex::new(Vec::new());
 
-    #[cfg(all(unix, remote))]
+    #[cfg(unix)]
     fn cancellations() -> std::sync::MutexGuard<'static, Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>> {
         CANCELLATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    #[cfg(all(unix, remote))]
+    #[cfg(unix)]
     pub(super) struct CancelOnFork(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
-    #[cfg(all(unix, remote))]
+    #[cfg(unix)]
     pub(super) fn cancel_on_fork(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> CancelOnFork {
         cancellations().push(flag.clone());
         // A fork may have inspected the registry after this job was counted but before its
@@ -112,7 +142,7 @@ mod native {
         CancelOnFork(flag)
     }
 
-    #[cfg(all(unix, remote))]
+    #[cfg(unix)]
     impl Drop for CancelOnFork {
         fn drop(&mut self) {
             let mut active = cancellations();
@@ -122,9 +152,15 @@ mod native {
         }
     }
 
-    #[cfg(all(unix, remote))]
+    #[cfg(unix)]
     pub(super) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
         held.push(Box::new(cancellations()));
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn all_cancellations_signaled() -> bool {
+        let active = cancellations();
+        !active.is_empty() && active.iter().all(|flag| flag.load(Ordering::SeqCst))
     }
 
     /// The background jobs held back by the forks in progress, newest first (see [`submit`]).
@@ -134,6 +170,12 @@ mod native {
     struct HeldBack {
         job: Box<dyn FnOnce() + Send>,
         next: *mut HeldBack,
+    }
+
+    /// The pool of this process, if started, without starting it.
+    pub(super) fn started() -> Option<&'static rayon::ThreadPool> {
+        // SAFETY: a published pool is never freed.
+        unsafe { POOL.load(Ordering::Acquire).as_ref() }.filter(|s| s.forks == FORKS.load(Ordering::Acquire)).map(|s| &s.pool)
     }
 
     /// The pool of this process, started on first use.
@@ -163,7 +205,9 @@ mod native {
         // an uninitialized value (computed again on its own thread). Under memory pressure, a
         // decoder that panics on a failed allocation (`ruzstd`'s ring buffer did, in the EPSG table
         // `crs::prefetch` loads) thus no longer aborts a process that would answer.
+        let _ = THREAD_LIMIT.compare_exchange(0, DEFAULT_THREADS, Ordering::Relaxed, Ordering::Relaxed);
         let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(explicit_thread_limit().unwrap_or(0))
             .thread_name(|i| format!("terrio-par-{i}"))
             .panic_handler(|_| {})
             .build()
@@ -179,8 +223,10 @@ mod native {
         // queue of broadcasts, which it does once started, and which uses the collector.
         let warmed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let w = warmed.clone();
-        pool.broadcast(move |_| {
-            w.fetch_add(1, Ordering::AcqRel);
+        super::without_stealing(|| {
+            pool.broadcast(move |_| {
+                w.fetch_add(1, Ordering::AcqRel);
+            })
         });
         let new = Box::into_raw(Box::new(Started { forks, pool, warmed }));
         loop {
@@ -279,7 +325,8 @@ mod native {
     }
 
     /// A background job running, counted in [`GATE`] while it lives (also the threads of a
-    /// [`super::map_waiting`]).
+    /// [`super::map_waiting`], and the thread a worker of another pool waits from in
+    /// [`super::without_stealing`]).
     pub(super) struct Running;
 
     impl Running {
@@ -309,7 +356,6 @@ mod native {
     #[cfg(unix)]
     pub(super) fn begin_fork() {
         GATE.fetch_add(FORK, Ordering::SeqCst);
-        #[cfg(remote)]
         for flag in cancellations().iter() {
             flag.store(true, Ordering::SeqCst);
         }
@@ -365,7 +411,8 @@ mod native {
     /// jobs held back are the parent's, like its pool: left alone, neither run nor dropped.
     /// Besides unlocking (atomics, a futex wake) and freeing the guards (glibc's malloc is usable
     /// in the child once `fork` returns), only atomics here, as a child of a process with threads
-    /// may only call async-signal-safe functions until `exec`.
+    /// may only call async-signal-safe functions until `exec`. The one lock taken, of the files of
+    /// a memory limit's budget, is among those just let go, and is only tried.
     #[cfg(unix)]
     extern "C" fn child() {
         release_locks();
@@ -373,11 +420,15 @@ mod native {
         GATE.store(0, Ordering::SeqCst);
         // Other threads' guards are gone; surviving caller guards belong to the old generation.
         super::OUTSIDE_ON_POOL.store(false, Ordering::SeqCst);
+        super::OUTSIDE_CALLERS.store(0, Ordering::SeqCst);
+        crate::geotiff::reset_decode_workers_after_fork();
+        #[cfg(remote)]
+        crate::http::budget_after_fork();
         FORKS.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Whether a fork is waiting for the background work running.
-    #[cfg(all(test, unix))]
+    #[cfg(unix)]
     pub(super) fn fork_in_progress() -> bool {
         GATE.load(Ordering::SeqCst) >= FORK
     }
@@ -393,11 +444,11 @@ mod native {
 }
 
 /// Takes the process-wide locks of terrio's modules, for a fork (`native::prepare`): the decoded
-/// chunks' cache, the spare TIFF decoders, the remote files' cache, the request statistics, path
-/// options and retry warnings, the process's HTTP agent, the STAC tokens, the allow-list, the files
-/// in memory, the grids' caches and the warper's nodata warnings. Each is held for map operations
-/// (the agent while one is built) only, never while another is taken, so any order is free of
-/// deadlocks.
+/// chunks' cache, the spare TIFF decoders, the remote files' cache, the requests in flight, the
+/// request statistics, path options and retry warnings, the process's HTTP agent, the STAC
+/// tokens, the allow-list, the files in memory, the grids' caches, the warper's nodata warnings
+/// and the open Zarr arrays' shared chunk handles. Each is held for map operations (the agent while
+/// one is built) only, never while another is taken, so any order is free of deadlocks.
 #[cfg(all(unix, not(target_family = "wasm")))]
 fn hold_locks(held: &mut Vec<Box<dyn std::any::Any>>) {
     crate::block_cache::hold_for_fork(held);
@@ -406,9 +457,11 @@ fn hold_locks(held: &mut Vec<Box<dyn std::any::Any>>) {
     crate::memfs::hold_for_fork(held);
     crate::crs::hold_for_fork(held);
     crate::ops::warp::hold_for_fork(held);
+    #[cfg(feature = "zarr")]
+    crate::drivers::zarr::hold_for_fork(held);
+    native::hold_for_fork(held);
     #[cfg(remote)]
     {
-        native::hold_for_fork(held);
         crate::stac::hold_for_fork(held);
         crate::http::hold_for_fork(held);
     }
@@ -423,13 +476,221 @@ pub(crate) fn fork_safe() {
     native::register();
 }
 
+/// Sets the worker limit for terrio's native CPU pool and built-in GeoTIFF chunk decoding.
+///
+/// Call once, before any terrio operation starts the pool. The positive limit overrides
+/// `RAYON_NUM_THREADS`, and child processes created by `fork()` inherit the setting and start
+/// their own pool when needed. Without this call, terrio uses its usual thread settings.
+///
+/// During GeoTIFF chunk decoding, the limit includes the calling thread when it places chunks
+/// alongside decoder workers. Band-copy workers of pixel-interleaved windows share this budget
+/// with decoders. Other application threads, including concurrent terrio callers,
+/// can run independently. I/O and streaming workers and external backends have separate thread
+/// policies. This API is available on native targets.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::InvalidArgument`] if the count is zero or exceeds the pool's
+/// supported limit, if the limit has already been set, or if pool startup has begun.
+///
+/// ```no_run
+/// fn main() -> terrio::Result<()> {
+///     terrio::set_max_threads(2)?;
+///     let _raster = terrio::open_raster("terrain.tif")?;
+///     Ok(())
+/// }
+/// ```
+#[cfg(not(target_family = "wasm"))]
+pub fn set_max_threads(threads: usize) -> crate::Result<()> {
+    native::set_max_threads(threads)
+}
+
+/// Returns the explicit process-wide worker limit set by [`set_max_threads`], if any.
+///
+/// Does not initialize the native thread pool. Returns `None` when no explicit limit has been set
+/// (the default `RAYON_NUM_THREADS` / core-count policy applies).
+#[cfg(not(target_family = "wasm"))]
+pub fn max_threads() -> Option<usize> {
+    native::explicit_thread_limit()
+}
+
+/// The application-configured cap, if any. Before choosing between the default and capped
+/// worker paths, use `threads()` to settle a possible race between initialization and setting it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn explicit_thread_limit() -> Option<usize> {
+    native::explicit_thread_limit()
+}
+
+thread_local! {
+    /// Per-thread scoped concurrency cap set by [`with_thread_limit`].
+    /// `0` means no scoped limit is active on this thread.
+    static SCOPED_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Restores the calling thread's previous scoped thread limit on drop (including unwind). Not
+/// `Send`: it restores the thread that entered.
+pub(crate) struct ScopedLimitGuard(usize, std::marker::PhantomData<*const ()>);
+
+impl ScopedLimitGuard {
+    #[inline]
+    pub(crate) fn enter(limit: usize) -> Self {
+        Self(enter_thread_limit(limit), std::marker::PhantomData)
+    }
+}
+
+impl Drop for ScopedLimitGuard {
+    #[inline]
+    fn drop(&mut self) {
+        exit_thread_limit(self.0);
+    }
+}
+
+/// Runs `f` with a per-thread concurrency limit of at most `limit` threads on the calling thread.
+///
+/// The scoped cap applies to terrio's data-parallel operations (such as overview building,
+/// reprojection, rasterization, and vector/point-cloud processing) as well as built-in GeoTIFF
+/// chunk decoding and band-copy workers initiated on the calling thread. A limit of `0` is
+/// treated as `1` (run on the calling thread).
+///
+/// Nested calls compose by taking the minimum of the outer and inner limits, and the previous
+/// limit is always restored when `f` returns or unwinds. The effective budget is also bounded by
+/// any process-wide cap configured with `set_max_threads`. Other threads are unaffected, and
+/// fork safety and serialization of overlapping outside pool calls are preserved.
+///
+/// Third-party codecs that parallelize internally on the shared pool (`jpeg-decoder`, `jxl-oxide`),
+/// network I/O workers, and external backends follow their own policies or the process-wide pool
+/// size set by `set_max_threads`. On single-threaded WebAssembly builds, `f` runs directly on the
+/// calling thread.
+///
+/// ```
+/// let sum: usize = terrio::with_thread_limit(2, || (0..10).sum());
+/// assert_eq!(sum, 45);
+/// ```
+pub fn with_thread_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
+    let _guard = ScopedLimitGuard::enter(limit);
+    f()
+}
+
+/// Runs `f` with this thread's `par::` calls bounded to at most `max_threads` worker threads,
+/// without altering terrio's shared thread pool: the fork's per-call form of
+/// [`with_thread_limit`], on which it is built. `Some(1)` (or `Some(0)`) runs this thread's
+/// parallel work serially on the calling thread; `None` keeps the enclosing bound (or the pool's
+/// default). Nested bounds compose by their minimum and the previous one is restored on return
+/// or unwind, as for [`with_thread_limit`].
+pub(crate) fn with_max_threads<R>(max_threads: Option<usize>, f: impl FnOnce() -> R) -> R {
+    match max_threads {
+        Some(limit) => with_thread_limit(limit, f),
+        None => f(),
+    }
+}
+
+/// Returns the active scoped thread limit on the calling thread, if any.
+#[inline]
+pub(crate) fn scoped_thread_limit() -> Option<usize> {
+    let limit = SCOPED_LIMIT.with(std::cell::Cell::get);
+    (limit > 0).then_some(limit)
+}
+
+/// What a thread set for its own calls, for a thread that does part of its work: its thread limit, its
+/// configuration scopes (such as the credentials and HTTP headers of remote files), and the policy of
+/// the remote document it reads, which limits where those credentials go. All are thread-local.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct CallerSettings {
+    limit: Option<usize>,
+    context: crate::stac::AssetReadContext,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl CallerSettings {
+    /// Those of the calling thread.
+    pub(crate) fn capture() -> Self {
+        let policy = crate::stac::AssetReadPolicy::current();
+        Self { limit: scoped_thread_limit(), context: crate::stac::AssetReadContext::capture(policy) }
+    }
+
+    /// Runs `f`, on the thread started for the caller, with them. An error, `f` not run, when the
+    /// policy no longer allows reads.
+    pub(crate) fn run<R>(&self, f: impl FnOnce() -> crate::Result<R>) -> crate::Result<R> {
+        let _context = self.context.enter()?;
+        match self.limit {
+            Some(limit) => with_thread_limit(limit, f),
+            None => f(),
+        }
+    }
+}
+
+/// Enters a scoped thread limit on the calling thread and returns an opaque token to pass to
+/// [`exit_thread_limit`]. Shared by [`ScopedLimitGuard`] and language bindings implementing
+/// context managers.
+#[inline]
+pub(crate) fn enter_thread_limit(limit: usize) -> usize {
+    let limit = limit.max(1);
+    SCOPED_LIMIT.with(|cell| {
+        let prev = cell.get();
+        let effective = if prev == 0 { limit } else { prev.min(limit) };
+        cell.set(effective);
+        prev
+    })
+}
+
+/// Restores the scoped thread limit saved by [`enter_thread_limit`].
+#[inline]
+pub(crate) fn exit_thread_limit(previous: usize) {
+    SCOPED_LIMIT.with(|cell| cell.set(previous));
+}
+
+/// Count a scoped native worker batch until all its threads have joined. When a fork is
+/// already in progress the caller must do its work serially.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn count_scoped_workers() -> Option<impl Drop> {
+    fork_safe();
+    native::Running::enter()
+}
+
+/// The fork generation of this process, incremented in each child after `fork()`.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn fork_generation() -> u64 {
+    native::fork_generation()
+}
+
+/// Whether a fork is waiting for the background work running: work waiting on another thread
+/// stops waiting then, as the fork cancels I/O batches (see [`with_waiting_workers`]), and a
+/// GRIB reader waiting for a band another reader decodes ([`crate::block_cache::wait_decoded`])
+/// stops waiting and decodes it itself. A thread helping a call ([`map_range_helped`]) leaves it.
+#[cfg(any(remote, feature = "grib", all(threads, not(target_family = "wasm"))))]
+pub(crate) fn fork_pending() -> bool {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    return native::fork_in_progress();
+    #[cfg(not(all(unix, not(target_family = "wasm"))))]
+    false
+}
+
+/// A fork in progress in this process, for tests of work that must notice one; it ends when
+/// dropped.
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+pub(crate) struct ForkInProgress;
+
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+impl ForkInProgress {
+    pub(crate) fn begin() -> Self {
+        native::begin_fork();
+        Self
+    }
+}
+
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+impl Drop for ForkInProgress {
+    fn drop(&mut self) {
+        native::end_fork();
+    }
+}
+
 /// Runs a native I/O batch with its worker threads counted until they have joined. A fork
 /// cancels the batch before waiting for its threads. When a fork already holds background
 /// work back, `work(false)` runs without worker threads instead, as map_waiting's fallback does.
 #[cfg(remote)]
 pub(crate) fn with_waiting_workers<R>(cancel: std::sync::Arc<std::sync::atomic::AtomicBool>, work: impl FnOnce(bool) -> R) -> R {
-    fork_safe();
-    if let Some(_running) = native::Running::enter() {
+    if let Some(_running) = count_scoped_workers() {
         #[cfg(unix)]
         let _cancel = native::cancel_on_fork(cancel);
         #[cfg(not(unix))]
@@ -450,6 +711,67 @@ struct Pool(&'static rayon::ThreadPool);
 /// [`Pool::enter`]). A fork clears it; surviving guards must not change the child's.
 #[cfg(all(threads, not(target_family = "wasm")))]
 static OUTSIDE_ON_POOL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Outside caller threads currently executing inside [`Pool::run`] (either on the pool or on the
+/// serial fallback). Used together with active GeoTIFF decode workers so concurrent outside callers
+/// do not oversubscribe the machine by waking the full Rayon pool on top of already-busy cores.
+#[cfg(all(threads, not(target_family = "wasm")))]
+static OUTSIDE_CALLERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(threads, not(target_family = "wasm")))]
+thread_local! {
+    /// Nesting depth of active [`OutsideCallerGuard`]s on the calling thread so nested `par`
+    /// calls from serial outside work never double-count the calling thread in [`OUTSIDE_CALLERS`].
+    static OUTSIDE_CALLER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(threads, not(target_family = "wasm")))]
+struct OutsideCallerGuard {
+    forks: u64,
+    counted: bool,
+}
+
+#[cfg(all(threads, not(target_family = "wasm")))]
+impl OutsideCallerGuard {
+    fn enter() -> Self {
+        let forks = native::fork_generation();
+        let counted = OUTSIDE_CALLER_DEPTH.with(|depth| {
+            let prev = depth.get();
+            depth.set(prev + 1);
+            prev == 0
+        });
+        if counted {
+            OUTSIDE_CALLERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        Self { forks, counted }
+    }
+}
+
+#[cfg(all(threads, not(target_family = "wasm")))]
+impl Drop for OutsideCallerGuard {
+    fn drop(&mut self) {
+        OUTSIDE_CALLER_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        if self.counted && self.forks == native::fork_generation() {
+            OUTSIDE_CALLERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+/// GeoTIFF decode workers reserved by reads other than this thread's own (a read that reserves
+/// workers and runs them on this pool does not count them against itself).
+#[cfg(all(threads, not(target_family = "wasm")))]
+fn decode_workers_elsewhere() -> usize {
+    crate::geotiff::active_decode_workers().saturating_sub(crate::geotiff::own_decode_workers())
+}
+
+/// Number of *other* outside caller threads currently inside [`Pool::run`], excluding the calling
+/// thread whether it is entering an outermost call or a nested `par` call from serial work.
+#[cfg(all(threads, not(target_family = "wasm")))]
+#[inline]
+fn other_outside_callers() -> usize {
+    let self_counted = usize::from(OUTSIDE_CALLER_DEPTH.with(std::cell::Cell::get) > 0);
+    OUTSIDE_CALLERS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(self_counted)
+}
 
 /// How a [`Pool`] call runs: on the pool, or serially on the calling thread (see [`Pool::enter`]).
 /// In WebAssembly `enter` only returns `Pool`, so the serial variant is never built there.
@@ -483,11 +805,27 @@ impl Drop for OutsideGuard {
 #[cfg(threads)]
 impl Pool {
     fn install<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
-        self.0.install(f)
+        without_stealing(|| self.0.install(f))
+    }
+
+    /// Whether an outside call now would not work on the pool: another holds it, or the outside
+    /// callers and decode workers leave it fewer than two threads (as [`pool_for`] counts them).
+    fn contended(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let busy = other_outside_callers().saturating_add(decode_workers_elsewhere());
+            busy.saturating_add(1) >= self.0.current_num_threads() || OUTSIDE_ON_POOL.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            false
+        }
     }
 
     /// Applies placement; a call on the pool keeps its outside guard until it returns or unwinds.
     fn run<R: Send>(&self, f: impl FnOnce(bool) -> R + Send) -> R {
+        #[cfg(not(target_family = "wasm"))]
+        let _caller = self.0.current_thread_index().is_none().then(OutsideCallerGuard::enter);
         match self.enter() {
             Enter::Serial => f(false),
             Enter::Pool(_outside) => self.install(|| f(true)),
@@ -509,6 +847,13 @@ impl Pool {
         {
             if self.0.current_thread_index().is_none() {
                 use std::sync::atomic::Ordering::Relaxed;
+                // When other outside callers and active GeoTIFF decode workers already occupy
+                // every slot of the pool, keep this call on the calling thread instead of waking
+                // Rayon workers into an oversubscribed machine.
+                let busy = other_outside_callers().saturating_add(decode_workers_elsewhere());
+                if busy >= self.0.current_num_threads() {
+                    return Enter::Serial;
+                }
                 return match OUTSIDE_ON_POOL.compare_exchange(false, true, Relaxed, Relaxed) {
                     Ok(_) => Enter::Pool(Some(OutsideGuard { forks: native::fork_generation() })),
                     Err(_) => Enter::Serial,
@@ -537,78 +882,103 @@ pub fn set_thread_pool(pool: rayon::ThreadPool) -> Result<(), rayon::ThreadPool>
     POOL.set(pool)
 }
 
-thread_local! {
-    /// Optional per-call upper bound on worker threads for this thread's `par::` calls.
-    static MAX_THREADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+/// Worker-task cap returned by [`pool_for`].
+///
+/// `propagate_scoped` is `true` only when the cap came from [`with_thread_limit`]: concurrency
+/// coordination caps limit the number of worker tasks without installing `SCOPED_LIMIT` on worker
+/// threads (which would alter `par::threads()` observed inside un-scoped closures).
+#[cfg(threads)]
+#[derive(Clone, Copy)]
+struct TaskCap {
+    limit: usize,
+    propagate_scoped: bool,
 }
 
-struct MaxThreadsGuard(Option<usize>);
-
-impl Drop for MaxThreadsGuard {
-    fn drop(&mut self) {
-        MAX_THREADS.with(|cell| cell.set(self.0));
-    }
-}
-
-/// Runs `f` with this thread's `par::` calls bounded to at most `max_threads` worker threads
-/// without altering terrio's shared thread pool. `Some(1)` guarantees strictly serial execution on
-/// the calling thread; `None` keeps the enclosing bound (or the pool's default).
-pub(crate) fn with_max_threads<R>(max_threads: Option<usize>, f: impl FnOnce() -> R) -> R {
-    let prev = MAX_THREADS.with(|cell| cell.get());
-    let next = match (prev, max_threads.map(|n| n.max(1))) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    MAX_THREADS.with(|cell| cell.set(next));
-    let _guard = MaxThreadsGuard(prev);
-    f()
-}
-
-#[inline]
-fn thread_cap() -> Option<usize> {
-    MAX_THREADS.with(|cell| cell.get())
-}
-
-/// The pool to run `pieces` pieces of work on, if any: for `coarse` work, or any work natively.
+/// The pool to run `pieces` pieces of work on, if any, along with an optional worker-task cap
+/// when a tighter [`with_thread_limit`] or concurrent outside/decode activity is present.
 /// Natively, work that rayon would not split, fewer than `split` pieces, runs on the calling
 /// thread, as it did on rayon's global pool: in the same thread as the code around it.
 #[cfg(threads)]
-fn pool_for(coarse: bool, pieces: usize, split: usize) -> Option<Pool> {
-    if thread_cap() == Some(1) {
+fn pool_for(coarse: bool, pieces: usize, split: usize) -> Option<(Pool, Option<TaskCap>)> {
+    let scoped = scoped_thread_limit();
+    if scoped == Some(1) {
         return None;
     }
     #[cfg(not(target_family = "wasm"))]
     {
         let _ = coarse;
-        (pieces >= split).then(|| Pool(native::pool()))
+        if pieces < split || explicit_thread_limit() == Some(1) {
+            return None;
+        }
+        let pool = native::pool();
+        let pool_n = pool.current_num_threads();
+        if pool_n <= 1 {
+            return None;
+        }
+        let mut cap = scoped.filter(|&limit| limit < pool_n).map(|limit| TaskCap { limit, propagate_scoped: true });
+        if pool.current_thread_index().is_none() {
+            let busy = other_outside_callers().saturating_add(decode_workers_elsewhere());
+            if busy > 0 {
+                let avail = pool_n.saturating_sub(busy);
+                if avail <= 1 {
+                    return None;
+                }
+                cap = Some(match cap {
+                    Some(existing) => TaskCap { limit: existing.limit.min(avail), propagate_scoped: existing.propagate_scoped },
+                    None => TaskCap { limit: avail, propagate_scoped: false },
+                });
+            }
+        }
+        Some((Pool(pool), cap))
     }
     #[cfg(target_family = "wasm")]
     {
         let _ = (pieces, split);
-        POOL.get().filter(|_| coarse).map(Pool)
+        let pool = POOL.get().filter(|_| coarse)?;
+        let cap = scoped.filter(|&limit| limit < pool.current_num_threads()).map(|limit| TaskCap { limit, propagate_scoped: true });
+        Some((Pool(pool), cap))
     }
 }
 
-/// The number of threads parallel work runs on.
+/// Whether the calling thread may block until another thread ends work it does for it too (a
+/// decode another reader of a file started): natively, a thread of no rayon pool. A worker of a
+/// pool must not: while it waits for work of its own further up its stack, it may have taken a job
+/// that waits for that very work. In WebAssembly, no thread blocks.
+#[cfg(feature = "grib")]
+pub(crate) fn may_wait_for_others() -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        rayon::current_thread_index().is_none()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        false
+    }
+}
+
+/// The number of threads in terrio's pool, ignoring any per-thread scoped limit.
+pub(crate) fn pool_threads() -> usize {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        native::pool().current_num_threads()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        #[cfg(threads)]
+        if let Some(p) = POOL.get() {
+            return p.current_num_threads();
+        }
+        1
+    }
+}
+
+/// The number of threads parallel work runs on, respecting any active [`with_thread_limit`].
 pub(crate) fn threads() -> usize {
-    let available = {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            native::pool().current_num_threads()
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            #[cfg(threads)]
-            {
-                POOL.get().map_or(1, |p| p.current_num_threads())
-            }
-            #[cfg(not(threads))]
-            {
-                1
-            }
-        }
-    };
-    thread_cap().map_or(available, |cap| cap.max(1).min(available))
+    match scoped_thread_limit() {
+        None => pool_threads(),
+        Some(1) => 1,
+        Some(limit) => pool_threads().min(limit),
+    }
 }
 
 /// Runs `f` on terrio's thread pool natively, and returns its result; in WebAssembly, on the
@@ -617,17 +987,51 @@ pub(crate) fn threads() -> usize {
 /// never on rayon's global pool (see the module's documentation). `f` runs on a thread of the
 /// pool, so it does not see the calling thread's thread-local state (`config`, `warnings`).
 pub(crate) fn install<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    if thread_cap() == Some(1) {
-        return f();
-    }
     #[cfg(not(target_family = "wasm"))]
     {
-        native::pool().install(f)
+        without_stealing(|| native::pool().install(f))
     }
     #[cfg(target_family = "wasm")]
     {
         f()
     }
+}
+
+/// Runs `wait`, which waits on terrio's pool, so that the calling thread runs nothing else in the
+/// meantime. A worker of another rayon pool (a pool of the caller's own) waiting on this one through
+/// rayon runs jobs of its own pool while it waits, nested on its stack: as many as that pool has
+/// queued, such as reads of the VRT the waiting read is reading. Such a worker waits on a thread of
+/// its own instead, which runs nothing else, counted as background work for the fork protocol from
+/// before it starts until it has ended (see [`map_waiting`]). When a fork is in progress, or the OS
+/// refuses the thread, the worker waits itself.
+#[cfg(not(target_family = "wasm"))]
+fn without_stealing<R: Send>(wait: impl FnOnce() -> R + Send) -> R {
+    if rayon::current_thread_index().is_none() || native::started().is_some_and(|p| p.current_thread_index().is_some()) {
+        return wait();
+    }
+    #[cfg(unix)]
+    native::register();
+    let Some(running) = native::Running::enter() else {
+        return wait();
+    };
+    let wait = std::sync::Mutex::new(Some(wait));
+    let take = || wait.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().expect("the wait runs once");
+    let waited = std::thread::scope(|s| {
+        std::thread::Builder::new().name("terrio-wait".into()).spawn_scoped(s, || take()()).ok().map(|waiter| waiter.join())
+    });
+    drop(running);
+    match waited {
+        Some(waited) => waited.unwrap_or_else(|p| std::panic::resume_unwind(p)),
+        // Without its waiting thread, this worker waits itself and may run its pool's other jobs:
+        // this wait no longer counts for a fork.
+        None => take()(),
+    }
+}
+
+/// Runs `wait`: WebAssembly has no thread of its own to wait from.
+#[cfg(all(threads, target_family = "wasm"))]
+fn without_stealing<R: Send>(wait: impl FnOnce() -> R + Send) -> R {
+    wait()
 }
 
 /// Runs `f` in the background on terrio's thread pool (native builds). A fork waits for the
@@ -639,31 +1043,169 @@ pub(crate) fn spawn(f: impl FnOnce() + Send + 'static) {
     native::spawn(f);
 }
 
+/// Runs `tasks` bounded worker closures on the active Rayon pool, installing `sub_limit` on each
+/// worker when `cap.propagate_scoped` is set so nested `par` calls stay within an enclosing
+/// [`with_thread_limit`]. Non-generic (`&dyn Fn() + Sync`) and `#[cold]` so monomorphized callers
+/// pay zero code-size or inlining overhead on the default path.
+#[cfg(threads)]
+#[cold]
+#[inline(never)]
+fn run_bounded_tasks(tasks: usize, cap: TaskCap, work: &(dyn Fn() + Sync)) {
+    let sub_limit = (cap.limit / tasks).max(1);
+    (0..tasks).into_par_iter().for_each(|_| {
+        let _guard = cap.propagate_scoped.then(|| ScopedLimitGuard::enter(sub_limit));
+        work();
+    });
+}
+
+/// Collects `(index, value)` buckets from bounded parallel workers back into index order.
+#[cfg(threads)]
+#[cold]
+#[inline(never)]
+fn gather_indexed<R>(n: usize, buckets: Vec<Vec<(usize, R)>>) -> Vec<R> {
+    let mut slots: Vec<Option<R>> = std::iter::repeat_with(|| None).take(n).collect();
+    for bucket in buckets {
+        for (i, value) in bucket {
+            slots[i] = Some(value);
+        }
+    }
+    slots.into_iter().map(|v| v.expect("every index visited once")).collect()
+}
+
+#[cfg(threads)]
+#[cold]
+#[inline(never)]
+fn map_range_bounded<R: Send>(n: usize, cap: TaskCap, f: &(dyn Fn(usize) -> R + Sync)) -> Vec<R> {
+    let tasks = cap.limit.min(n);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let buckets: std::sync::Mutex<Vec<Vec<(usize, R)>>> = std::sync::Mutex::new(Vec::with_capacity(tasks));
+    run_bounded_tasks(tasks, cap, &|| {
+        let mut local = Vec::new();
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            local.push((i, f(i)));
+        }
+        buckets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(local);
+    });
+    gather_indexed(n, buckets.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+#[cfg(threads)]
+#[cold]
+#[inline(never)]
+fn map_init_bounded<T: Sync, S, R: Send>(
+    items: &[T],
+    cap: TaskCap,
+    init: &(dyn Fn() -> S + Sync),
+    f: &(dyn Fn(&mut S, &T) -> R + Sync),
+) -> Vec<R> {
+    let n = items.len();
+    let tasks = cap.limit.min(n);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let buckets: std::sync::Mutex<Vec<Vec<(usize, R)>>> = std::sync::Mutex::new(Vec::with_capacity(tasks));
+    run_bounded_tasks(tasks, cap, &|| {
+        let mut s = init();
+        let mut local = Vec::new();
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            local.push((i, f(&mut s, &items[i])));
+        }
+        buckets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(local);
+    });
+    gather_indexed(n, buckets.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+#[cfg(threads)]
+#[cold]
+#[inline(never)]
+fn map_range_init_bounded<S, R: Send>(
+    n: usize,
+    cap: TaskCap,
+    init: &(dyn Fn() -> S + Sync),
+    f: &(dyn Fn(&mut S, usize) -> R + Sync),
+) -> Vec<R> {
+    let tasks = cap.limit.min(n);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let buckets: std::sync::Mutex<Vec<Vec<(usize, R)>>> = std::sync::Mutex::new(Vec::with_capacity(tasks));
+    run_bounded_tasks(tasks, cap, &|| {
+        let mut scratch = init();
+        let mut local = Vec::new();
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            local.push((i, f(&mut scratch, i)));
+        }
+        buckets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(local);
+    });
+    gather_indexed(n, buckets.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+#[cfg(threads)]
+#[cold]
+#[inline(never)]
+fn for_each_owned_bounded<T: Send>(items: Vec<T>, cap: TaskCap, f: &(dyn Fn(usize, T) + Sync)) {
+    let n = items.len();
+    let tasks = cap.limit.min(n);
+    let batch = (n / (tasks * 16)).clamp(1, 64);
+    let queue = std::sync::Mutex::new(items.into_iter().enumerate());
+    run_bounded_tasks(tasks, cap, &|| {
+        let mut mine = Vec::with_capacity(batch);
+        loop {
+            {
+                let mut iter = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                mine.extend(iter.by_ref().take(batch));
+            }
+            if mine.is_empty() {
+                break;
+            }
+            for (i, t) in mine.drain(..) {
+                f(i, t);
+            }
+        }
+    });
+}
+
+#[cfg(threads)]
+#[cold]
+#[inline(never)]
+fn chunks_mut_bounded<T: Send>(data: &mut [T], size: usize, cap: TaskCap, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
+    let total = data.len().div_ceil(size);
+    let tasks = cap.limit.min(total);
+    let batch = (total / (tasks * 16)).clamp(1, 64);
+    let queue = std::sync::Mutex::new(data.chunks_mut(size).enumerate());
+    run_bounded_tasks(tasks, cap, &|| {
+        let mut mine = Vec::with_capacity(batch);
+        loop {
+            {
+                let mut iter = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                mine.extend(iter.by_ref().take(batch));
+            }
+            if mine.is_empty() {
+                break;
+            }
+            for (i, c) in mine.drain(..) {
+                f(i, c);
+            }
+        }
+    });
+}
+
 /// Maps `f` over `0..n`, in parallel, keeping the order.
 fn map_range_on<const COARSE: bool, R: Send>(n: usize, f: impl Fn(usize) -> R + Sync + Send) -> Vec<R> {
     #[cfg(threads)]
-    if let Some(p) = pool_for(COARSE, n, 2) {
-        let cap = thread_cap();
-        return p.run(|parallel| {
-            if !parallel {
-                (0..n).map(&f).collect()
-            } else if let Some(limit) = cap {
-                let per = n.div_ceil(limit).max(1);
-                let groups = n.div_ceil(per);
-                let parts: Vec<Vec<R>> = (0..groups)
-                    .into_par_iter()
-                    .map(|g| {
-                        with_max_threads(Some(1), || {
-                            let start = g * per;
-                            let end = (start + per).min(n);
-                            (start..end).map(&f).collect()
-                        })
-                    })
-                    .collect();
-                parts.into_iter().flatten().collect()
-            } else {
-                (0..n).into_par_iter().map(f).collect()
-            }
+    if let Some((p, cap)) = pool_for(COARSE, n, 2) {
+        return p.run(|parallel| match (parallel, cap) {
+            (true, None) => (0..n).into_par_iter().map(&f).collect(),
+            (true, Some(limit)) if n > 1 => map_range_bounded(n, limit, &f),
+            _ => (0..n).map(&f).collect(),
         });
     }
     (0..n).map(f).collect()
@@ -678,26 +1220,13 @@ pub(crate) fn map_init<T: Sync, S, R: Send>(
     f: impl Fn(&mut S, &T) -> R + Sync + Send,
 ) -> Vec<R> {
     #[cfg(threads)]
-    if let Some(p) = pool_for(true, items.len(), 4) {
-        let cap = thread_cap();
-        return p.run(|parallel| {
-            if !parallel {
+    if let Some((p, cap)) = pool_for(true, items.len(), 4) {
+        return p.run(|parallel| match (parallel, cap) {
+            (true, None) => items.par_iter().with_min_len(2).map_init(&init, |s, t| f(s, t)).collect(),
+            (true, Some(limit)) if items.len() > 1 => map_init_bounded(items, limit, &init, &f),
+            _ => {
                 let mut s = init();
                 items.iter().map(|t| f(&mut s, t)).collect()
-            } else if let Some(limit) = cap {
-                let per = items.len().div_ceil(limit).max(1);
-                let parts: Vec<Vec<R>> = items
-                    .par_chunks(per)
-                    .map(|chunk| {
-                        with_max_threads(Some(1), || {
-                            let mut s = init();
-                            chunk.iter().map(|t| f(&mut s, t)).collect()
-                        })
-                    })
-                    .collect();
-                parts.into_iter().flatten().collect()
-            } else {
-                items.par_iter().with_min_len(2).map_init(init, |s, t| f(s, t)).collect()
             }
         });
     }
@@ -707,7 +1236,8 @@ pub(crate) fn map_init<T: Sync, S, R: Send>(
 
 /// Processes disjoint jobs with scratch reused within each group of jobs. A call already on a
 /// Rayon worker keeps its work on that worker, so nested callers need no second pool. Ordinary
-/// callers use the configured Terrio pool, with the same contention guard as other coarse work.
+/// callers use the configured Terrio pool, with the same contention guard and scoped thread
+/// limit ([`with_thread_limit`]) as other coarse work. Stops at the first error.
 pub(crate) fn try_for_each_owned_init<T: Send, S, E: Send>(
     items: Vec<T>,
     init: impl Fn() -> S + Sync + Send,
@@ -719,20 +1249,20 @@ pub(crate) fn try_for_each_owned_init<T: Send, S, E: Send>(
     };
     #[cfg(threads)]
     if rayon::current_thread_index().is_none()
-        && let Some(pool) = pool_for(true, items.len(), 2)
-        && pool.0.current_num_threads() > 1
+        && let Some((pool, cap)) = pool_for(true, items.len(), 2)
     {
-        let cap = thread_cap();
-        let workers = cap.map_or(pool.0.current_num_threads(), |limit| limit.min(pool.0.current_num_threads()));
+        let pool_n = pool.0.current_num_threads();
+        let workers = cap.map_or(pool_n, |c| c.limit.min(pool_n));
+        // A scoped limit follows the work onto the pool's threads, split between the groups.
+        let sub_limit = cap.filter(|c| c.propagate_scoped).map(|c| (c.limit / workers.max(1)).max(1));
         return pool.run(|parallel| {
             if parallel && workers > 1 {
                 // Bound scratch allocations to one per group, at most the worker count.
                 let per_group = items.len().div_ceil(workers);
                 items.into_par_iter().enumerate().chunks(per_group).try_for_each(|group| {
-                    with_max_threads(cap.map(|_| 1), || {
-                        let mut scratch = init();
-                        group.into_iter().try_for_each(|(i, item)| f(&mut scratch, i, item))
-                    })
+                    let _guard = sub_limit.map(ScopedLimitGuard::enter);
+                    let mut scratch = init();
+                    group.into_iter().try_for_each(|(i, item)| f(&mut scratch, i, item))
                 })
             } else {
                 serial(items)
@@ -745,21 +1275,11 @@ pub(crate) fn try_for_each_owned_init<T: Send, S, E: Send>(
 /// Calls `f` on each item of an owned list with its index, in parallel.
 fn for_each_owned_on<const COARSE: bool, T: Send>(items: Vec<T>, f: impl Fn(usize, T) + Sync + Send) {
     #[cfg(threads)]
-    if let Some(p) = pool_for(COARSE, items.len(), 2) {
-        let cap = thread_cap();
-        return p.run(|parallel| {
-            if !parallel {
-                items.into_iter().enumerate().for_each(|(i, t)| f(i, t));
-            } else if let Some(limit) = cap {
-                let per = items.len().div_ceil(limit).max(1);
-                items.into_par_iter().enumerate().chunks(per).for_each(|group| {
-                    with_max_threads(Some(1), || {
-                        group.into_iter().for_each(|(i, t)| f(i, t));
-                    });
-                });
-            } else {
-                items.into_par_iter().enumerate().for_each(|(i, t)| f(i, t));
-            }
+    if let Some((p, cap)) = pool_for(COARSE, items.len(), 2) {
+        return p.run(|parallel| match (parallel, cap) {
+            (true, None) => items.into_par_iter().enumerate().for_each(|(i, t)| f(i, t)),
+            (true, Some(limit)) if items.len() > 1 => for_each_owned_bounded(items, limit, &f),
+            _ => items.into_iter().enumerate().for_each(|(i, t)| f(i, t)),
         });
     }
     items.into_iter().enumerate().for_each(|(i, t)| f(i, t));
@@ -770,24 +1290,11 @@ fn for_each_owned_on<const COARSE: bool, T: Send>(items: Vec<T>, f: impl Fn(usiz
 fn chunks_mut_on<const COARSE: bool, T: Send>(data: &mut [T], size: usize, f: impl Fn(usize, &mut [T]) + Sync + Send) {
     let size = size.max(1);
     #[cfg(threads)]
-    if let Some(p) = pool_for(COARSE, data.len().div_ceil(size), 2) {
-        let cap = thread_cap();
-        return p.run(|parallel| {
-            if !parallel {
-                data.chunks_mut(size).enumerate().for_each(|(i, c)| f(i, c));
-            } else if let Some(limit) = cap {
-                let total = data.len().div_ceil(size);
-                let per = total.div_ceil(limit).max(1);
-                data.par_chunks_mut(per * size).enumerate().for_each(|(g, group)| {
-                    with_max_threads(Some(1), || {
-                        for (k, c) in group.chunks_mut(size).enumerate() {
-                            f(g * per + k, c);
-                        }
-                    });
-                });
-            } else {
-                data.par_chunks_mut(size).enumerate().for_each(|(i, c)| f(i, c));
-            }
+    if let Some((p, cap)) = pool_for(COARSE, data.len().div_ceil(size), 2) {
+        return p.run(|parallel| match (parallel, cap) {
+            (true, None) => data.par_chunks_mut(size).enumerate().for_each(|(i, c)| f(i, c)),
+            (true, Some(limit)) if data.len().div_ceil(size) > 1 => chunks_mut_bounded(data, size, limit, &f),
+            _ => data.chunks_mut(size).enumerate().for_each(|(i, c)| f(i, c)),
         });
     }
     data.chunks_mut(size).enumerate().for_each(|(i, c)| f(i, c));
@@ -817,10 +1324,16 @@ pub(crate) fn map_range_coarse<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync 
 /// ([`crate::stac::AssetReadContext`]), which a new thread would not have. They count as
 /// background work for the fork protocol (see the module's documentation) from before the first
 /// starts until the last has ended (joined): a fork waits for them, so that a child never copies a
-/// thread starting, ending or half way through an initialization. When a fork is already in
-/// progress, the calls run one after another on the calling thread instead of waiting for it,
-/// so that a call nested in work the fork waits for cannot deadlock. One call at a time, and in
-/// WebAssembly, on the calling thread.
+/// thread starting, ending or half way through an initialization. On Unix, a fork in progress also
+/// cancels unclaimed items in active `map_waiting` batches so `fork()` does not stall behind a
+/// long queue, surfacing `Error::Io(ErrorKind::Interrupted)` instead of returning partial results
+/// if any item did not run (local CPU-parallel decodes use `map_range*` / `for_each_owned*` on the
+/// rayon pool rather than `map_waiting`). Requests in flight are abandoned too, except those sent
+/// within `http::answered_within`, such as the parts of an upload whose abort must follow them: the
+/// fork waits for their answers up to their grace. When a fork is already in progress, the calls run one
+/// after another on the calling thread instead of waiting for it, so that a call nested in work
+/// the fork waits for cannot deadlock. One call at a time, and in WebAssembly, on the calling
+/// thread.
 pub(crate) fn map_waiting<R: Send>(n: usize, at_once: usize, f: impl Fn(usize) -> crate::Result<R> + Sync) -> crate::Result<Vec<R>> {
     // The fork handlers, registered before the threads are counted: the pool may not be started.
     #[cfg(all(unix, not(target_family = "wasm")))]
@@ -834,6 +1347,9 @@ pub(crate) fn map_waiting<R: Send>(n: usize, at_once: usize, f: impl Fn(usize) -
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
         let (next, failed) = (AtomicUsize::new(0), std::sync::Arc::new(AtomicBool::new(false)));
+        // Declared after `_running` so cancellation is unregistered before a fork can proceed.
+        #[cfg(unix)]
+        let _cancel = native::cancel_on_fork(failed.clone());
         #[cfg(remote)]
         let cancellation = crate::http::ReadCancellation::capture_with(failed.clone());
         // A worker that cannot enter the context (consent revoked since the read began) claims no
@@ -885,9 +1401,14 @@ pub(crate) fn map_waiting<R: Send>(n: usize, at_once: usize, f: impl Fn(usize) -
         });
         done.sort_by_key(|(i, _)| *i);
         // Record an error before publishing cancellation, so that a lower-index cancelled
-        // request cannot hide the actual failure.
+        // request cannot hide the actual failure. When a fork cancelled the batch before all
+        // items were claimed and no worker recorded an error, report the interruption instead of
+        // returning partial results.
         return match failure.into_inner().unwrap() {
             Some(e) => Err(e),
+            None if done.len() != n => {
+                Err(crate::Error::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "parallel wait cancelled by fork")))
+            }
             None => Ok(done.into_iter().map(|(_, value)| value).collect()),
         };
     }
@@ -896,39 +1417,152 @@ pub(crate) fn map_waiting<R: Send>(n: usize, at_once: usize, f: impl Fn(usize) -
     (0..n).map(f).collect()
 }
 
+/// [`map_range_coarse`], shared with the pool when another outside call works on it: the calling
+/// thread does the pieces itself, and the pool's threads that come free join it, where
+/// [`map_range_coarse`] would leave it alone to the end. It never waits for a thread of the pool to
+/// come: they may all be waiting for a lock the caller holds. `f` runs alone on a thread that joins:
+/// parallel work in it would run other jobs of the pool meanwhile, such as one waiting for that lock.
+pub(crate) fn map_range_helped<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync + Send) -> Vec<R> {
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    if n > 1
+        && scoped_thread_limit().is_none()
+        && explicit_thread_limit() != Some(1)
+        && rayon::current_thread_index().is_none()
+        && Pool(native::pool()).contended()
+    {
+        let _caller = OutsideCallerGuard::enter();
+        let done = std::sync::Mutex::new(Vec::with_capacity(n));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = |helping: bool| {
+            // A fork waits for the helpers: they leave the pieces left to the caller.
+            while !(helping && fork_pending()) {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let r = f(i);
+                done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, r));
+            }
+        };
+        helped(pool_threads().min(n) - 1, &work);
+        return gather_indexed(n, vec![done.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)]);
+    }
+    map_range_coarse(n, f)
+}
+
+/// Runs `work(false)` on the calling thread, and `work(true)` on up to `helpers` threads of the pool,
+/// those that come before the caller's own call ends. Returns when every call that began has ended; a job that
+/// begins later does nothing. A panic in any of them is resumed here.
+#[cfg(all(threads, not(target_family = "wasm")))]
+fn helped(helpers: usize, work: &(dyn Fn(bool) + Sync)) {
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    /// What the jobs share with the caller.
+    struct State {
+        /// The work, until the caller takes it back.
+        work: Option<&'static (dyn Fn(bool) + Sync)>,
+        /// How many jobs are in it.
+        running: usize,
+        /// The first panic of a job.
+        panic: Option<Box<dyn std::any::Any + Send>>,
+    }
+    struct Shared {
+        state: Mutex<State>,
+        left: Condvar,
+    }
+    /// Takes `work` back and waits for the jobs in it, also when the caller's own call panics.
+    struct TakeBack(Arc<Shared>);
+    impl Drop for TakeBack {
+        fn drop(&mut self) {
+            let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.work = None;
+            while state.running > 0 {
+                state = self.0.left.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+    // SAFETY: only the lifetime changes. A job takes the reference from `state` and is counted there
+    // under one lock, and `TakeBack`, dropped before this function returns or unwinds, removes it
+    // and waits for the count to be zero: no job uses `work` after the borrow ends.
+    let lent = unsafe { std::mem::transmute::<&(dyn Fn(bool) + Sync), &'static (dyn Fn(bool) + Sync)>(work) };
+    let shared = Arc::new(Shared { state: Mutex::new(State { work: Some(lent), running: 0, panic: None }), left: Condvar::new() });
+    let back = TakeBack(shared.clone());
+    for _ in 0..helpers {
+        let shared = shared.clone();
+        spawn(move || {
+            let work = {
+                let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(work) = state.work else { return };
+                state.running += 1;
+                work
+            };
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_thread_limit(1, || work(true))));
+            let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.running -= 1;
+            if let Err(panic) = ended {
+                state.panic.get_or_insert(panic);
+            }
+            shared.left.notify_all();
+        });
+    }
+    work(false);
+    drop(back);
+    let panic = shared.state.lock().unwrap_or_else(PoisonError::into_inner).panic.take();
+    if let Some(panic) = panic {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// Maps a coarse range in order with scratch owned by each Rayon work piece.
-/// The serial fallback reuses one scratch value; no state outlives this call.
+/// The serial fallback reuses one scratch value per serial stretch; no state outlives this call.
 pub(crate) fn map_range_init_coarse<S, R: Send>(
     n: usize,
     init: impl Fn() -> S + Sync + Send,
     f: impl Fn(&mut S, usize) -> R + Sync + Send,
 ) -> Vec<R> {
+    // The pool is asked for again after each piece done serially, not once for the call: another
+    // outside call, or a read's decode workers, may hold it when this call starts and let go soon
+    // after, and a call of many pieces should not stay on its thread to the end.
     #[cfg(threads)]
-    if let Some(p) = pool_for(true, n, 2) {
-        let cap = thread_cap();
-        return p.run(|parallel| {
-            if !parallel {
-                let mut scratch = init();
-                (0..n).map(|i| f(&mut scratch, i)).collect()
-            } else if let Some(limit) = cap {
-                let per = n.div_ceil(limit).max(1);
-                let groups = n.div_ceil(per);
-                let parts: Vec<Vec<R>> = (0..groups)
-                    .into_par_iter()
-                    .map(|g| {
-                        with_max_threads(Some(1), || {
-                            let mut scratch = init();
-                            let start = g * per;
-                            let end = (start + per).min(n);
-                            (start..end).map(|i| f(&mut scratch, i)).collect()
-                        })
-                    })
-                    .collect();
-                parts.into_iter().flatten().collect()
+    if n > 1 {
+        let mut done: Vec<R> = Vec::new();
+        let mut scratch = None;
+        while done.len() < n {
+            let (start, rest) = (done.len(), n - done.len());
+            let Some((p, cap)) = pool_for(true, rest, 2) else {
+                let scratch = scratch.get_or_insert_with(&init);
+                done.push(f(scratch, start));
+                continue;
+            };
+            // The serial stretch's scratch is dropped before the pool's threads make theirs.
+            scratch = None;
+            let part = p.run(|parallel| match (parallel, cap) {
+                (true, None) => (start..n).into_par_iter().map_init(&init, &f).collect(),
+                (true, Some(limit)) if rest > 1 => map_range_init_bounded(rest, limit, &init, &|s, i| f(s, start + i)),
+                (true, _) => {
+                    let mut scratch = init();
+                    (start..n).map(|i| f(&mut scratch, i)).collect()
+                }
+                // Another outside caller holds the pool: work serially until it lets go.
+                (false, _) => {
+                    let mut scratch = init();
+                    let mut part = Vec::new();
+                    for i in start..n {
+                        part.push(f(&mut scratch, i));
+                        if !p.contended() {
+                            break;
+                        }
+                    }
+                    part
+                }
+            });
+            // The first pool result is the accumulator, as it was the whole result before.
+            if done.is_empty() {
+                done = part;
             } else {
-                (0..n).into_par_iter().map_init(init, f).collect()
+                done.extend(part);
             }
-        });
+        }
+        return done;
     }
     let mut scratch = init();
     (0..n).map(|i| f(&mut scratch, i)).collect()
@@ -1018,9 +1652,9 @@ pub(crate) fn in_child(secs: u64, child: impl FnOnce() -> bool) -> Option<i32> {
     }
 }
 
-/// Runs a fork test's `scenario` in a process of its own, where it must return true: this test
-/// binary started again for this one test (`--exact`), killed when still running after `secs`
-/// seconds. A fork copies every thread's state, and the test binary runs other tests on other
+/// Runs a fork test's `scenario`, or one that needs terrio's pool not started yet, in a process of
+/// its own, where it must return true: this test binary started again for this one test
+/// (`--exact`), killed when still running after `secs` seconds. A fork copies every thread's state, and the test binary runs other tests on other
 /// threads, which hold locks of their own when the fork comes (the standard library's, for one,
 /// while a thread starts or ends): a child forked from the test process may wait for them
 /// forever. In a process of its own, a scenario's forks copy only the scenario's threads.
@@ -1087,6 +1721,301 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn explicit_native_thread_limit_bounds_nested_work_and_keeps_outside_calls_serial() {
+        alone(30, || {
+            use std::sync::mpsc;
+            use std::time::Duration;
+            for invalid in [0, usize::MAX] {
+                assert!(matches!(crate::set_max_threads(invalid), Err(crate::Error::InvalidArgument(_))));
+            }
+            crate::set_max_threads(2).unwrap();
+            assert!(native::started().is_none(), "setting the limit is lazy");
+            assert!(crate::set_max_threads(1).is_err());
+            assert_eq!(native::pool().broadcast(|ctx| (ctx.index(), threads())), [(0, 2), (1, 2)]);
+
+            let (entered, wait) = mpsc::channel();
+            let (release, done) = mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                Pool(native::pool()).run(move |parallel| {
+                    assert!(parallel);
+                    assert_eq!(install(|| rayon::join(threads, threads)), (2, 2));
+                    entered.send(()).unwrap();
+                    done.recv_timeout(Duration::from_secs(10)).unwrap();
+                });
+            });
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            let caller = std::thread::current().id();
+            assert_eq!(map_range(32, |_| std::thread::current().id()), vec![caller; 32]);
+            release.send(()).unwrap();
+            holder.join().unwrap();
+            assert!(crate::set_max_threads(2).is_err());
+            true
+        });
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn unset_native_thread_limit_uses_rayons_default_and_rejects_late_setting() {
+        alone(30, || {
+            let threads = threads();
+            assert_eq!(explicit_thread_limit(), None);
+            if let Some(expected) = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<std::num::NonZeroUsize>().ok()) {
+                assert_eq!(threads, expected.get().min(rayon::max_num_threads()));
+            }
+            assert!(matches!(crate::set_max_threads(2), Err(crate::Error::InvalidArgument(_))));
+            assert_eq!(native::pool().current_num_threads(), threads);
+            true
+        });
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn native_thread_limit_races_with_first_use() {
+        alone(30, || {
+            let gate = std::sync::Barrier::new(3);
+            let (set, observed) = std::thread::scope(|scope| {
+                let first_use = || {
+                    gate.wait();
+                    threads()
+                };
+                let first = scope.spawn(first_use);
+                let second = scope.spawn(first_use);
+                gate.wait();
+                let set = crate::set_max_threads(2);
+                (set, [first.join().unwrap(), second.join().unwrap()])
+            });
+            assert_eq!(observed[0], observed[1]);
+            if set.is_ok() {
+                assert_eq!(observed, [2, 2]);
+                assert_eq!(explicit_thread_limit(), Some(2));
+                assert_eq!(crate::max_threads(), Some(2));
+            } else {
+                assert_eq!(explicit_thread_limit(), None);
+                assert_eq!(crate::max_threads(), None);
+            }
+            true
+        });
+    }
+
+    #[test]
+    fn scoped_thread_limit_nests_and_restores_after_panic() {
+        assert_eq!(scoped_thread_limit(), None);
+        let out = crate::with_thread_limit(4, || {
+            assert_eq!(scoped_thread_limit(), Some(4));
+            crate::with_thread_limit(2, || {
+                assert_eq!(scoped_thread_limit(), Some(2));
+                // Inner scopes narrow but never widen an enclosing cap.
+                crate::with_thread_limit(8, || {
+                    assert_eq!(scoped_thread_limit(), Some(2));
+                });
+                assert_eq!(scoped_thread_limit(), Some(2));
+            });
+            assert_eq!(scoped_thread_limit(), Some(4));
+            // Zero clamps to 1.
+            crate::with_thread_limit(0, || {
+                assert_eq!(scoped_thread_limit(), Some(1));
+                assert_eq!(threads(), 1);
+            });
+            assert_eq!(scoped_thread_limit(), Some(4));
+            // Panic unwind restores the outer scope.
+            let caught = std::panic::catch_unwind(|| {
+                crate::with_thread_limit(1, || {
+                    assert_eq!(scoped_thread_limit(), Some(1));
+                    panic!("unwind inside scoped limit");
+                });
+            });
+            assert!(caught.is_err());
+            assert_eq!(scoped_thread_limit(), Some(4));
+            42
+        });
+        assert_eq!(out, 42);
+        assert_eq!(scoped_thread_limit(), None);
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn scoped_thread_limit_is_isolated_to_calling_thread() {
+        alone(30, || {
+            let full = threads();
+            let entered = std::sync::Barrier::new(2);
+            let release = std::sync::Barrier::new(2);
+            let other = std::thread::scope(|scope| {
+                let handle = scope.spawn(|| {
+                    entered.wait();
+                    let before = (scoped_thread_limit(), threads());
+                    let inside = crate::with_thread_limit(2, || (scoped_thread_limit(), threads()));
+                    let after = (scoped_thread_limit(), threads());
+                    release.wait();
+                    (before, inside, after)
+                });
+                crate::with_thread_limit(1, || {
+                    assert_eq!(scoped_thread_limit(), Some(1));
+                    assert_eq!(threads(), 1);
+                    entered.wait();
+                    release.wait();
+                    assert_eq!(scoped_thread_limit(), Some(1));
+                });
+                handle.join().unwrap()
+            });
+            assert_eq!(other.0, (None, full));
+            assert_eq!(other.1, (Some(2), full.min(2)));
+            assert_eq!(other.2, (None, full));
+            assert_eq!(scoped_thread_limit(), None);
+            true
+        });
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn scoped_thread_limit_caps_peak_concurrency_across_par_helpers() {
+        alone(30, || {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::time::Duration;
+
+            // Ensure a pool with at least 4 threads so limit=2 and limit=3 are genuinely bounded.
+            crate::set_max_threads(4).unwrap();
+            assert_eq!(crate::max_threads(), Some(4));
+            assert_eq!(threads(), 4);
+
+            // Limit 1 runs everything on the calling thread.
+            let caller = std::thread::current().id();
+            let ids = crate::with_thread_limit(1, || map_range(64, |_| std::thread::current().id()));
+            assert_eq!(ids, vec![caller; 64]);
+            let ids0 = crate::with_thread_limit(0, || map_range(64, |_| std::thread::current().id()));
+            assert_eq!(ids0, vec![caller; 64]);
+
+            // Limit 2 bounds peak active workers <= 2 across map_range, map_init,
+            // map_range_init_coarse, for_each_owned, chunks_mut, and nested map_range.
+            for limit in [1usize, 2, 3] {
+                let live = AtomicUsize::new(0);
+                let peak = AtomicUsize::new(0);
+                let track = || {
+                    let cur = live.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(cur, Ordering::AcqRel);
+                    std::thread::sleep(Duration::from_millis(2));
+                    live.fetch_sub(1, Ordering::AcqRel);
+                };
+
+                let mapped = crate::with_thread_limit(limit, || {
+                    map_range(24, |i| {
+                        track();
+                        i * 3
+                    })
+                });
+                assert_eq!(mapped, (0..24).map(|i| i * 3).collect::<Vec<_>>());
+                assert!(peak.load(Ordering::Acquire) <= limit, "map_range peak {} > {limit}", peak.load(Ordering::Acquire));
+
+                peak.store(0, Ordering::Release);
+                let items: Vec<usize> = (0..24).collect();
+                let init_mapped = crate::with_thread_limit(limit, || {
+                    map_init(
+                        &items,
+                        || 10usize,
+                        |s, &x| {
+                            track();
+                            *s + x
+                        },
+                    )
+                });
+                assert_eq!(init_mapped, (0..24).map(|x| x + 10).collect::<Vec<_>>());
+                assert!(peak.load(Ordering::Acquire) <= limit, "map_init peak {} > {limit}", peak.load(Ordering::Acquire));
+
+                peak.store(0, Ordering::Release);
+                let range_init = crate::with_thread_limit(limit, || {
+                    map_range_init_coarse(
+                        24,
+                        || 5usize,
+                        |s, i| {
+                            track();
+                            *s + i
+                        },
+                    )
+                });
+                assert_eq!(range_init, (0..24).map(|i| i + 5).collect::<Vec<_>>());
+                assert!(peak.load(Ordering::Acquire) <= limit, "map_range_init_coarse peak {} > {limit}", peak.load(Ordering::Acquire));
+
+                peak.store(0, Ordering::Release);
+                let visited = AtomicUsize::new(0);
+                crate::with_thread_limit(limit, || {
+                    for_each_owned((0..24).collect(), |i, v| {
+                        assert_eq!(i, v);
+                        track();
+                        visited.fetch_add(1, Ordering::Relaxed);
+                    });
+                });
+                assert_eq!(visited.load(Ordering::Acquire), 24);
+                assert!(peak.load(Ordering::Acquire) <= limit, "for_each_owned peak {} > {limit}", peak.load(Ordering::Acquire));
+
+                peak.store(0, Ordering::Release);
+                let mut buf = vec![0usize; 48];
+                crate::with_thread_limit(limit, || {
+                    chunks_mut(&mut buf, 2, |i, chunk| {
+                        track();
+                        chunk.fill(i + 1);
+                    });
+                });
+                assert!(buf.chunks(2).enumerate().all(|(i, c)| c == [i + 1, i + 1]));
+                assert!(peak.load(Ordering::Acquire) <= limit, "chunks_mut peak {} > {limit}", peak.load(Ordering::Acquire));
+
+                // Nested par::map_range inside a scoped limit must not fan out beyond `limit`.
+                peak.store(0, Ordering::Release);
+                let nested = crate::with_thread_limit(limit, || {
+                    map_range(8, |outer| {
+                        map_range(4, |inner| {
+                            track();
+                            outer * 10 + inner
+                        })
+                    })
+                });
+                assert_eq!(nested.len(), 8);
+                assert!(peak.load(Ordering::Acquire) <= limit, "nested map_range peak {} > {limit}", peak.load(Ordering::Acquire));
+            }
+
+            // Effective budget composes with global set_max_threads(4).
+            assert_eq!(crate::with_thread_limit(8, threads), 4);
+            assert_eq!(crate::with_thread_limit(2, threads), 2);
+            assert_eq!(threads(), 4);
+            true
+        });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn scoped_thread_limit_survives_fork() {
+        alone(30, || {
+            let expected: Vec<usize> = (0..128).map(|i| i * 2).collect();
+            let got = crate::with_thread_limit(2, || map_range(128, |i| i * 2));
+            assert_eq!(got, expected);
+            let exit = crate::with_thread_limit(2, || {
+                in_child(15, || scoped_thread_limit() == Some(2) && threads() <= 2 && map_range(128, |i| i * 2) == expected)
+            });
+            assert_eq!(exit, Some(0));
+            true
+        });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn bounded_background_work_and_pool_survive_fork() {
+        alone(30, || {
+            use std::sync::mpsc;
+            use std::time::Duration;
+            crate::set_max_threads(2).unwrap();
+            let check = || {
+                let (send, recv) = mpsc::channel();
+                spawn(move || send.send(install(|| rayon::join(threads, threads))).unwrap());
+                assert_eq!(recv.recv_timeout(Duration::from_secs(10)), Ok((2, 2)));
+                assert_eq!(native::threads_warmed(), (2, 2));
+                true
+            };
+            assert!(check());
+            assert_eq!(in_child(15, check), Some(0));
+            true
+        });
+    }
 
     // Linux only: on macOS the forked child of a multi-threaded test process dies of SIGTRAP.
     #[test]
@@ -1278,6 +2207,121 @@ mod tests {
             release.store(true, Ordering::SeqCst);
             h.join().unwrap() && serial
         });
+    }
+
+    /// A fork waits for the pieces the helping threads are in, not for the rest of the call: they leave
+    /// it to the caller, which does every piece left.
+    #[test]
+    #[cfg(all(threads, unix, not(target_family = "wasm")))]
+    fn a_fork_does_not_wait_for_the_end_of_helped_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        alone(60, || {
+            crate::set_max_threads(4).unwrap();
+            let (held, release, done) = (AtomicUsize::new(0), std::sync::atomic::AtomicBool::new(false), AtomicUsize::new(0));
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    map_range_coarse(2, |_| {
+                        held.fetch_add(1, Ordering::SeqCst);
+                        assert!(wait_for(&release, 50), "the first call was not released");
+                    })
+                });
+                while held.load(Ordering::SeqCst) < 2 {
+                    std::thread::yield_now();
+                }
+                let helped = s.spawn(|| {
+                    map_range_helped(100, |i| {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        done.fetch_add(1, Ordering::SeqCst);
+                        i
+                    })
+                });
+                while done.load(Ordering::SeqCst) < 6 {
+                    std::thread::yield_now();
+                }
+                let fork = ForkInProgress::begin();
+                let before = done.load(Ordering::SeqCst);
+                drop(fork);
+                release.store(true, Ordering::SeqCst);
+                helped.join().unwrap() == (0..100).collect::<Vec<_>>() && before < 50
+            })
+        });
+    }
+
+    /// A piece that panics, on the caller's thread or on one that helps it, panics in the caller, once
+    /// no thread is in the borrowed work any more; the jobs left do nothing, and the pool goes on.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn a_panic_in_helped_work_reaches_the_caller_after_every_helper_left() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        alone(30, || {
+            crate::set_max_threads(4).unwrap();
+            let caller = std::thread::current().id();
+            (0..200).all(|k| {
+                let (begun, ended) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    helped(3, &|_| {
+                        let first = begun.fetch_add(1, Ordering::SeqCst) == 0;
+                        std::thread::yield_now();
+                        ended.fetch_add(1, Ordering::SeqCst);
+                        assert!(!(first || k % 2 == 0 && std::thread::current().id() == caller), "a piece failed");
+                    })
+                }));
+                panicked.is_err() && begun.load(Ordering::SeqCst) == ended.load(Ordering::SeqCst)
+            }) && map_range_coarse(8, |i| i) == (0..8).collect::<Vec<_>>()
+        });
+    }
+
+    /// A long coarse call that starts while another outside call holds the pool works serially only
+    /// until the pool is free: the pieces after it run on the pool's threads, in order. (Compressing
+    /// a strip's tiles in a writer thread, while the reader's call held the pool, took the whole
+    /// strip on the writer's thread.) With a pool of 4 threads the call enters it serially; with 2,
+    /// the holder leaves it no second thread and the call does not enter it at all.
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn a_coarse_call_that_began_serially_goes_on_the_pool_when_it_is_free(threads: usize) -> bool {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        crate::set_max_threads(threads).unwrap();
+        let (busy, release) = (std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(AtomicBool::new(false)));
+        let (b, done) = (busy.clone(), release.clone());
+        let holder = std::thread::spawn(move || {
+            Pool(native::pool()).run(|_| {
+                b.store(true, Ordering::SeqCst);
+                assert!(wait_for(&done, 10), "the first call was not released");
+            })
+        });
+        assert!(wait_for(&busy, 10), "the first outside call did not start");
+        let caller = std::thread::current().id();
+        let ran = map_range_init_coarse(
+            64,
+            || (),
+            |_, i| {
+                if i == 0 {
+                    // The pool is held: this piece runs serially, then the holder ends.
+                    release.store(true, Ordering::SeqCst);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    // The holder's whole call has ended: its pool flag is clear and its guard has left
+                    // the count of outside callers (which this thread is in, when inside a call).
+                    while (OUTSIDE_ON_POOL.load(Ordering::Acquire) || other_outside_callers() > 0) && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                (i, std::thread::current().id())
+            },
+        );
+        holder.join().unwrap();
+        ran.iter().enumerate().all(|(k, (i, _))| *i == k) && ran[0].1 == caller && ran[1..].iter().any(|(_, id)| *id != caller)
+    }
+
+    /// Alone, so that no other test's call holds the pool.
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn a_coarse_call_that_began_serially_goes_on_the_pool_when_it_is_free_of_four_threads() {
+        alone(30, || a_coarse_call_that_began_serially_goes_on_the_pool_when_it_is_free(4));
+    }
+
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn a_coarse_call_that_did_not_enter_the_pool_goes_on_it_when_it_is_free_of_two_threads() {
+        alone(30, || a_coarse_call_that_began_serially_goes_on_the_pool_when_it_is_free(2));
     }
 
     /// An outside call that enters while only a serial outside call is still in flight (the
@@ -1833,6 +2877,107 @@ mod tests {
         });
     }
 
+    /// A fork cancels an active `map_waiting` batch so workers stop claiming remaining items and
+    /// surfaces an `Interrupted` error instead of returning a truncated result when no item failed.
+    #[test]
+    #[cfg(unix)]
+    fn map_waiting_cancels_on_fork_and_reports_interruption_when_incomplete() {
+        alone(30, || {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::time::{Duration, Instant};
+            let (started, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+            let reader = {
+                let (started, release) = (started.clone(), release.clone());
+                std::thread::spawn(move || {
+                    map_waiting(8, 2, |i| {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        while !release.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Ok(i)
+                    })
+                })
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while started.load(Ordering::SeqCst) < 2 {
+                assert!(Instant::now() < deadline, "workers did not start");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (forked, fork_done) = std::sync::mpsc::channel();
+            let forking = std::thread::spawn(move || {
+                native::begin_fork();
+                let _ = forked.send(());
+                native::end_fork();
+            });
+            while !native::all_cancellations_signaled() {
+                assert!(Instant::now() < deadline, "fork cancellation was not published");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            release.store(true, Ordering::SeqCst);
+            fork_done.recv_timeout(Duration::from_secs(10)).unwrap();
+            forking.join().unwrap();
+            let result = reader.join().unwrap();
+            let interrupted = matches!(result, Err(crate::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::Interrupted);
+            interrupted && started.load(Ordering::SeqCst) < 8
+        });
+    }
+
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn explicit_thread_limit_of_one_runs_on_calling_thread_without_starting_pool() {
+        alone(30, || {
+            crate::set_max_threads(1).unwrap();
+            assert!(native::started().is_none());
+            let caller = std::thread::current().id();
+            let ids = map_range(64, |_| std::thread::current().id());
+            ids == vec![caller; 64] && native::started().is_none()
+        });
+    }
+
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn nested_par_call_from_serial_outside_work_does_not_double_count_caller() {
+        alone(30, || {
+            crate::set_max_threads(2).unwrap();
+            let _outer = OutsideCallerGuard::enter();
+            assert_eq!(other_outside_callers(), 0);
+            let _nested = OutsideCallerGuard::enter();
+            assert_eq!(other_outside_callers(), 0);
+            let entered = Pool(native::pool()).enter();
+            let on_pool = matches!(entered, Enter::Pool(_));
+            drop(entered);
+            on_pool && pool_for(false, 64, 2).is_some()
+        });
+    }
+
+    #[test]
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    fn concurrency_coordination_cap_preserves_par_threads_inside_workers() {
+        alone(30, || {
+            use std::sync::{Arc, Barrier};
+            crate::set_max_threads(4).unwrap();
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let (e, r) = (entered.clone(), release.clone());
+            let other = std::thread::spawn(move || {
+                let _caller = OutsideCallerGuard::enter();
+                e.wait();
+                r.wait();
+            });
+            entered.wait();
+            assert_eq!(other_outside_callers(), 1);
+            let (_, cap) = pool_for(false, 32, 2).expect("3 available threads should still use pool");
+            let cap = cap.expect("other outside caller should install a concurrency cap");
+            assert_eq!(cap.limit, 3);
+            assert!(!cap.propagate_scoped);
+            let observed = map_range(32, |_| (threads(), scoped_thread_limit()));
+            release.wait();
+            other.join().unwrap();
+            observed.into_iter().all(|(t, scoped)| t == 4 && scoped.is_none())
+        });
+    }
+
     #[test]
     fn with_max_threads_one_runs_strictly_on_calling_thread_and_preserves_order() {
         let caller = std::thread::current().id();
@@ -1860,7 +3005,7 @@ mod tests {
             });
             assert_eq!(buf, (0..64).map(|i| i / 4 + 1).collect::<Vec<_>>());
         });
-        // Bounded parallelism (> 1) keeps exact input order and restores the cap afterwards.
+        // Bounded parallelism (> 1) keeps exact input order and restores the bound afterwards.
         with_max_threads(Some(2), || {
             assert!(threads() <= 2);
             let mapped = map_range_init_coarse(100, || 7usize, |s, i| i + *s);
@@ -1869,6 +3014,8 @@ mod tests {
             chunks_mut_coarse(&mut buf, 5, |idx, chunk| chunk.fill(idx));
             assert_eq!(buf, (0..37).map(|i| i / 5).collect::<Vec<_>>());
         });
-        assert_eq!(thread_cap(), None);
+        // `None` keeps the enclosing bound.
+        with_max_threads(Some(3), || with_max_threads(None, || assert_eq!(scoped_thread_limit(), Some(3))));
+        assert_eq!(scoped_thread_limit(), None);
     }
 }

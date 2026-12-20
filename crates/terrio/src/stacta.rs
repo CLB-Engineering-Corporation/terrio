@@ -42,12 +42,12 @@ use crate::cog::{LazyRaster, Window, WindowOptions, WindowSource};
 use crate::crs::SpatialRef;
 use crate::formats::RasterDriver;
 use crate::info::{Info, InfoOptions};
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 fn bad(msg: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("STACTA: {msg}"))
@@ -205,7 +205,8 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<LazyRaster>> {
     }
     let base = path.split(['?', '#']).next().unwrap_or(path).to_ascii_lowercase();
     let loc = crate::vfs::Location::parse(path);
-    if !base.ends_with(".json") || loc.is_local() || matches!(loc, crate::vfs::Location::Zip { .. }) {
+    if !base.ends_with(".json") || loc.is_local() || matches!(loc, crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. })
+    {
         return None;
     }
     #[cfg(remote)]
@@ -690,7 +691,7 @@ fn open_item_native(item: &Item, asset: Option<&str>, tms: Option<&str>, extra: 
     };
     let mut metadata = item.metadata.clone();
     metadata.extend(extra);
-    let raster = wbraster::Raster {
+    let raster = crate::raster::Raster {
         cols: first.width,
         rows: first.height,
         bands: band_count,

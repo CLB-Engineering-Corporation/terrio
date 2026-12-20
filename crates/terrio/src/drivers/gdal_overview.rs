@@ -31,7 +31,8 @@
 //     gcore/gdal_cpp_functions.h
 //     gcore/gdalsse_priv.h
 //   GDAL v3.13.3, for resampled reads (`ResampledRead`) and mode nodata:
-//     gcore/overview.cpp (GDALResampleConvolutionHorizontalWithMask: NaN values carry no weight)
+//     gcore/overview.cpp (GDALResampleConvolutionHorizontalWithMask, palette branch of
+//       GDALResampleChunk_AverageOrRMS_T, BestColorEntry)
 //     gcore/rasterio.cpp (GDALRasterBand::RasterIOResampled: the NBITS clamp)
 //     gcore/gdal_misc.cpp (GDALIsValueInRange)
 
@@ -49,8 +50,8 @@
 //! module follows each, function by function.
 
 use crate::pixel::Pixel;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 
 /// Runtime AVX2 dispatch toggle for overview and TIFF predictor kernels.
 ///
@@ -154,6 +155,23 @@ pub(crate) fn ovr_block(source_block: Option<(usize, usize)>) -> usize {
     }
 }
 
+/// The smallest block [`memory_block`] shrinks to.
+const OVR_BLOCK_MIN: usize = 32;
+
+/// The block height to compute overviews in: `block`, or under a memory limit (`usable` bytes) the
+/// largest power-of-two fraction of it, down to [`OVR_BLOCK_MIN`], whose block row (`row_bytes` of
+/// its height) takes at most a quarter of the memory. Shrinking only the block height (see
+/// [`Plan::with_chunk_height`]) keeps horizontal chunk width identical to the unlimited plan so
+/// overview pixels remain bit-for-bit identical even for floating-point `Cubic`/`Lanczos` with
+/// non-finite values.
+pub(crate) fn memory_block(mut block: usize, usable: Option<u64>, row_bytes: impl Fn(usize) -> usize) -> usize {
+    let Some(usable) = usable else { return block };
+    while block > OVR_BLOCK_MIN && row_bytes(block) as u64 > usable / 4 {
+        block /= 2;
+    }
+    block
+}
+
 /// `GDALGetOvrWorkDataType`: the type the source values are read as (`None`: their own).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Work {
@@ -242,6 +260,15 @@ impl Plan {
         let cx = cx.min(dst.0 as i64) as usize;
         let nan_aware = crate::ops::warp::KernelVersion::configured() == crate::ops::warp::KernelVersion::Gdal313;
         Self { method, src, dst, rx, ry, margin, chunk: (cx, block as usize), nan_aware }
+    }
+
+    /// A copy of this plan with a smaller block row height (`chunk.1`) while keeping its
+    /// horizontal chunk width (`chunk.0`) unchanged. Keeping `chunk.0` fixed preserves GDAL's
+    /// horizontal chunk layout (including the `Cubic`/`Lanczos` non-finite sign check across
+    /// `dst_w`) while shrinking [`Self::block_row_bytes`] under a memory limit.
+    pub(crate) fn with_chunk_height(&self, height: usize) -> Self {
+        debug_assert!(height > 0);
+        Self { chunk: (self.chunk.0, height.max(1)), ..self.clone() }
     }
 
     fn span(&self, dst0: usize, dst_n: usize, ratio: f64, src: usize, dst: usize) -> Span {
@@ -1533,6 +1560,87 @@ fn rms4_f64(v: [f64; 4]) -> f64 {
     }
 }
 
+/// GDAL 3.13.3's Average/RMS footprint along one axis.
+fn average_span(start: f64, end: f64, min: i64, max: i64) -> (i64, i64) {
+    let first = ((start + 1e-8) as i64).max(min);
+    let mut last = (end - 1e-8).ceil() as i64;
+    if last == first {
+        last += 1;
+    }
+    (first, last.min(max))
+}
+
+/// GDAL 3.13.3's palette branch of `GDALResampleChunk_AverageOrRMS_T`.
+///
+/// Each intersecting pixel contributes equally. Alpha zero and the declared nodata
+/// index exclude an entry from both the footprint and the RGB nearest-color search.
+/// As GDAL's `GDALResampleChunk_AverageOrRMS_T` palette branch does, mixed validity
+/// masks are ignored here; `read_t` separately skips wholly invalid RasterIO blocks.
+fn average_palette<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T], palette: &[[u8; 4]]) -> Vec<f64> {
+    let nodata = a.nodata.map(T::cast).map(AvgSrc::d);
+    let excluded = nodata.filter(|_| a.nodata.is_some_and(|v| v >= 0.0)).map(|v| v as usize);
+    let fill = nodata.unwrap_or_else(|| palette.iter().position(|entry| entry[3] == 0).unwrap_or(0) as f64);
+    let usable = |index: usize, entry: &[u8; 4]| entry[3] != 0 && excluded != Some(index);
+    let spans = |dst: i64, offset: f64, ratio: f64, min: i64, len: i64| {
+        let (first, last) = average_span(offset + dst as f64 * ratio, offset + (dst + 1) as f64 * ratio, min, min + len);
+        (first - min) as usize..(last - min) as usize
+    };
+    let cols: Vec<_> = (a.dx0..a.dx1).map(|x| spans(x, a.sdx, a.rx, a.cx0, a.cxn)).collect();
+    let mut out = Vec::with_capacity(cols.len() * (a.dy1 - a.dy0) as usize);
+    for y in a.dy0..a.dy1 {
+        let rows = spans(y, a.sdy, a.ry, a.cy0, a.cyn);
+        for cols in &cols {
+            let mut sums = [0u64; 3];
+            let mut count = 0u64;
+            for row in rows.clone() {
+                let start = row * a.cxn as usize;
+                for sample in &chunk[start + cols.start..start + cols.end] {
+                    let value = sample.d();
+                    if !(0.0..palette.len() as f64).contains(&value) {
+                        continue;
+                    }
+                    let index = value as usize;
+                    let entry = &palette[index];
+                    if usable(index, entry) {
+                        for (sum, &channel) in sums.iter_mut().zip(entry) {
+                            let channel = u64::from(channel);
+                            *sum += if rms { channel * channel } else { channel };
+                        }
+                        count += 1;
+                    }
+                }
+            }
+            if count == 0 {
+                out.push(fill);
+                continue;
+            }
+            let rgb = sums.map(|sum| {
+                if rms {
+                    // GDAL divides the integer sum of squares before taking its root.
+                    ((sum / count) as f64).sqrt().round() as i32
+                } else {
+                    ((sum + count / 2) / count) as i32
+                }
+            });
+            // Search every eligible entry, including colors absent from the footprint.
+            // A strict comparison preserves the first index on duplicate colors or ties.
+            let (mut best, mut best_distance) = (0, i32::MAX);
+            for (index, entry) in palette.iter().enumerate().filter(|(i, entry)| usable(*i, entry)) {
+                let distance = rgb.iter().zip(entry).map(|(&target, &channel)| (target - i32::from(channel)).pow(2)).sum();
+                if distance < best_distance {
+                    best = index;
+                    best_distance = distance;
+                    if distance == 0 {
+                        break;
+                    }
+                }
+            }
+            out.push(T::cast(best as f64).d());
+        }
+    }
+    out
+}
+
 /// `GDALResampleChunk_AverageOrRMS_T`: the values of the destination block, in the work type.
 fn average<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T]) -> Vec<f64> {
     let has_nd = a.nodata.is_some();
@@ -1550,18 +1658,8 @@ fn average<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T]) -> Vec<f64> {
     let mut last = -1i64;
     for xd in a.dx0..a.dx1 {
         let f0 = a.sdx + xd as f64 * a.rx;
-        let mut s0 = (f0 + 1e-8) as i64;
         let f1 = a.sdx + (xd + 1) as f64 * a.rx;
-        let mut s1 = (f1 - 1e-8).ceil() as i64;
-        if s0 < a.cx0 {
-            s0 = a.cx0;
-        }
-        if s1 == s0 {
-            s1 += 1;
-        }
-        if s1 > right {
-            s1 = right;
-        }
+        let (s0, s1) = average_span(f0, f1, a.cx0, right);
         let lw = if s1 == s0 + 1 { 1.0 } else { 1.0 - (f0 - s0 as f64) };
         let rw = 1.0 - (s1 as f64 - f1);
         let mut full = lw;
@@ -1582,18 +1680,8 @@ fn average<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T]) -> Vec<f64> {
     rows_in_pieces(&mut out, None, dst_w, a.pieces, (), move |_, i, row, _| {
         let yd = a.dy0 + i as i64;
         let f0 = a.sdy + yd as f64 * a.ry;
-        let mut s0 = (f0 + 1e-8) as i64;
-        if s0 < a.cy0 {
-            s0 = a.cy0;
-        }
         let f1 = a.sdy + (yd + 1) as f64 * a.ry;
-        let mut s1 = (f1 - 1e-8).ceil() as i64;
-        if s1 == s0 {
-            s1 += 1;
-        }
-        if s1 > bottom {
-            s1 = bottom;
-        }
+        let (s0, s1) = average_span(f0, f1, a.cy0, bottom);
         if two && s1 == s0 + 2 && a.mask.is_none() {
             // A factor of 2 with regular spacing and no nodata: GDAL's optimized cases. The two
             // source rows are sliced to the row's columns first, so that each index is checked
@@ -2755,9 +2843,10 @@ fn as_work<T: Sample, W: Copy + 'static>(win: &Vec<T>, f: impl Fn(&T) -> W) -> s
 
 /// Resamples one destination block of one band from its source window (`win`, in the source
 /// type), as the job of `GDALRegenerateOverviewsMultiBand` does.
-fn resample_block<T: Sample>(method: Method, a: &Args, win: &Vec<T>) -> Vec<T> {
-    fn run<W: ConvSrc + AvgSrc>(m: Method, a: &Args, w: &[W]) -> Vec<f64> {
+fn resample_block<T: Sample>(method: Method, a: &Args, win: &Vec<T>, palette: &[[u8; 4]]) -> Vec<T> {
+    fn run<W: ConvSrc + AvgSrc>(m: Method, a: &Args, w: &[W], palette: &[[u8; 4]]) -> Vec<f64> {
         match m {
+            Method::Average | Method::Rms if !palette.is_empty() => average_palette(m == Method::Rms, a, w, palette),
             Method::Average => average(false, a, w),
             Method::Rms => average(true, a, w),
             _ => convolution(m, a, w),
@@ -2771,10 +2860,10 @@ fn resample_block<T: Sample>(method: Method, a: &Args, win: &Vec<T>) -> Vec<T> {
         return gauss(a, &as_work(win, |v| v.to_f64())).into_iter().map(|v| T::from_work(v, false)).collect();
     }
     let mut vals = match wt {
-        Work::U8 => run(method, a, &as_work(win, |v| v.to_f64() as u8)),
-        Work::U16 => run(method, a, &as_work(win, |v| v.to_f64() as u16)),
-        Work::F32 => run(method, a, &as_work(win, |v| v.to_f64() as f32)),
-        Work::F64 => run(method, a, &as_work(win, |v| v.to_f64())),
+        Work::U8 => run(method, a, &as_work(win, |v| v.to_f64() as u8), palette),
+        Work::U16 => run(method, a, &as_work(win, |v| v.to_f64() as u16), palette),
+        Work::F32 => run(method, a, &as_work(win, |v| v.to_f64() as f32), palette),
+        Work::F64 => run(method, a, &as_work(win, |v| v.to_f64()), palette),
     };
     // Kernels that overshoot (bilinear does not) are kept within the samples' bits.
     if let Some(max) = a.max
@@ -3887,7 +3976,7 @@ fn block_row_slabs_t<T: Sample>(
             ovr: (plan.dst.0 as i64, plan.dst.1 as i64),
             pieces: piece_count,
         };
-        resample_block(plan.method, &args, &win)
+        resample_block(plan.method, &args, &win, &[])
     });
     let n = ys.dst_n;
     let mut out = vec![T::default(); bands * n * dw];
@@ -3956,6 +4045,13 @@ pub(crate) struct ResampledRead {
     pub(crate) max: Option<f64>,
     /// Whether NaN values of a masked floating-point chunk carry no weight, as in GDAL 3.13.
     pub(crate) nan_aware: bool,
+}
+
+/// Extra inputs of a single band's kernel. A shared dataset kernel leaves both empty.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BandResampling<'a> {
+    pub(crate) nodata: Option<f64>,
+    pub(crate) palette: &'a [[u8; 4]],
 }
 
 /// One block of a resampled read: its buffer pixels and the source window read for it.
@@ -4080,53 +4176,57 @@ impl ResampledRead {
         out
     }
 
-    /// Resamples `bands` bands of the source `region` (see [`ResampledRead::region`]; band after
-    /// band) into the buffer, band after band. A band's mask (0 for invalid pixels, or alpha
-    /// values; `None` when all its pixels are valid) has the region's size.
-    pub(crate) fn read(
-        &self,
-        src: &RasterData,
-        region: (usize, usize, usize, usize),
-        bands: usize,
-        masks: &[Option<Vec<u8>>],
-        nodata: Option<f64>,
-    ) -> RasterData {
-        self.read_rows(src, region, bands, masks, nodata, 0..self.buf.1)
-    }
-
     /// Resamples the buffer's rows `rows`, whole blocks of rows of [`ResampledRead::row_blocks`],
-    /// as [`ResampledRead::read`] does from a source `region` holding the source rows they read:
-    /// those rows of the buffer, band after band.
-    pub(crate) fn read_rows(
+    /// from a source `region` holding the source rows they read: those rows of the buffer, band
+    /// after band. Stops between block jobs when `cancel` fires.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_rows_cancellable(
         &self,
         src: &RasterData,
         region: (usize, usize, usize, usize),
         bands: usize,
         masks: &[Option<Vec<u8>>],
-        nodata: Option<f64>,
+        inputs: BandResampling<'_>,
         rows: std::ops::Range<usize>,
-    ) -> RasterData {
-        crate::pixel::map_data!(src, v => self.read_t(v, region, bands, masks, nodata, rows.clone()))
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> crate::Result<RasterData> {
+        let cancel = cancel.filter(|c| !c.is_empty());
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        macro_rules! try_read {
+            ($($variant:ident),*) => {
+                match src {
+                    $(RasterData::$variant(v) => Ok(RasterData::$variant(self.read_t(v, region, bands, masks, inputs, rows.clone(), cancel)?)),)*
+                }
+            };
+        }
+        try_read!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_t<T: Sample>(
         &self,
         src: &[T],
         region: (usize, usize, usize, usize),
         bands: usize,
         masks: &[Option<Vec<u8>>],
-        nodata: Option<f64>,
+        inputs: BandResampling<'_>,
         rows: std::ops::Range<usize>,
-    ) -> Vec<T> {
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> crate::Result<Vec<T>> {
         let g = self.geometry();
         let (bw, bh) = self.buf;
         let (rx0, ry0, rw, rh) = region;
-        let nodata = if self.dataset { None } else { nodata };
+        let nodata = if self.dataset { None } else { inputs.nodata };
         // A fully masked block: the nodata value (0 without), as `GDALCopyWords` converts it.
         let fill = if self.dataset { T::default() } else { T::from_work(nodata.unwrap_or(0.0), false) };
         let blocks: Vec<ReadBlock> = g.blocks.iter().filter(|k| rows.contains(&k.dy0)).copied().collect();
         let jobs: Vec<(usize, ReadBlock)> = (0..bands).flat_map(|b| blocks.iter().map(move |k| (b, *k))).collect();
         let parts = crate::par::map_range(jobs.len(), |j| {
+            if cancel.is_some_and(crate::cancel::Cancellation::is_cancelled) {
+                return Vec::new();
+            }
             let (b, k) = jobs[j];
             let band = &src[b * rw * rh..(b + 1) * rw * rh];
             let (qx0, qxn, qy0, qyn) = (k.qx0 as usize - rx0, k.qxn as usize, k.qy0 as usize - ry0, k.qyn as usize);
@@ -4172,8 +4272,13 @@ impl ResampledRead {
                 ovr: (g.vx.unwrap_or(0) + bw as i64, g.vy.unwrap_or(0) + bh as i64),
                 pieces: 1,
             };
-            resample_block(self.method, &args, &win)
+            // GDAL's palette branch uses palette alpha even when the surrounding
+            // RasterIO block has a mixed mask. The fully masked block shortcut above still applies.
+            resample_block(self.method, &args, &win, inputs.palette)
         });
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let n = rows.len();
         let mut out = vec![T::default(); bands * bw * n];
         for ((b, k), part) in jobs.iter().zip(parts) {
@@ -4181,7 +4286,7 @@ impl ResampledRead {
                 out[b * bw * n + (k.dy0 - rows.start + r) * bw + k.dx0..][..k.dxn].copy_from_slice(&part[r * k.dxn..][..k.dxn]);
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -4222,6 +4327,98 @@ mod tests {
         assert_eq!(cog_sizes(4, 2, 512, Some(5)), [(2, 1), (1, 1)]);
         assert!(cog_sizes(512, 512, 512, None).is_empty());
         assert!(cog_sizes(5000, 10, 512, Some(0)).is_empty());
+    }
+
+    /// The first overview of a 32768 x 32768 UInt16 raster read in blocks of 512 rows takes about
+    /// 440 MB for each block row; under a 256 MiB limit its blocks shrink until a block row takes at
+    /// most a quarter of the usable memory, and without a limit (or with plenty) they stay.
+    #[test]
+    fn overview_blocks_shrink_until_a_block_row_fits_a_quarter_of_the_memory() {
+        let base = Plan::new(Method::Average, (32768, 32768), (16384, 16384), 1, 512, DataType::U16);
+        let bytes = |block: usize| base.with_chunk_height(block).block_row_bytes(1, DataType::U16);
+        assert!((400 << 20..500 << 20).contains(&bytes(512)), "{} bytes", bytes(512));
+        let usable = 256 << 20;
+        let block = memory_block(512, Some(usable), bytes);
+        assert_eq!(block, 64);
+        assert_eq!(base.with_chunk_height(block).chunk.0, base.chunk.0);
+        assert!(bytes(block) as u64 <= usable / 4 && bytes(2 * block) as u64 > usable / 4);
+        assert_eq!(memory_block(512, None, bytes), 512);
+        assert_eq!(memory_block(512, Some(8 << 30), bytes), 512);
+        assert_eq!(memory_block(128, Some(8 << 30), bytes), 128);
+        assert_eq!(memory_block(512, Some(1 << 20), bytes), OVR_BLOCK_MIN);
+    }
+
+    /// The overviews of a block row computed in fewer rows (`Plan::with_chunk_height`, as a COG
+    /// writer under a memory limit does) are the ones computed in the source's block rows, for every
+    /// kernel, data type and nodata handling, including the NaN fallback of the cubic and Lanczos
+    /// kernels, which reads along a row of the chunk: infinities that a chunk edge splits from the
+    /// finite values after them. A chunk of another width does not, so only the rows shrink. The plan's
+    /// 64 bands keep the chunks 512 wide, narrower than the overview.
+    ///
+    /// One test for integers and one for floats: together they take more than 30 s on a slow CI runner.
+    fn block_rows_in_fewer_rows_are_the_same_overviews(data_types: &[DataType]) {
+        use Method::*;
+        // A ratio of 2, and one of about 3 that no power of two gives.
+        for (src, dst) in [((2400usize, 200usize), (1200usize, 100usize)), ((2401, 203), (800, 67))] {
+            let values: Vec<f64> = (0..src.0 * src.1)
+                .map(|i| match (i % src.0, i / src.0) {
+                    (c, _) if c < 1034 => f64::INFINITY,
+                    (c, r) if c > 1500 && (c + r) % 53 == 0 => f64::NAN,
+                    (c, r) if c > 1800 && (c + r) % 41 == 0 => 7.0,
+                    (c, r) => c as f64 * 0.37 + r as f64 * 1.3 - 1500.0,
+                })
+                .collect();
+            let same = |a: &RasterData, b: &RasterData| match (a, b) {
+                (RasterData::U16(a), RasterData::U16(b)) => a == b,
+                (RasterData::F32(a), RasterData::F32(b)) => a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                (RasterData::F64(a), RasterData::F64(b)) => a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                _ => unreachable!("one data type"),
+            };
+            for &dt in data_types {
+                let data = match dt {
+                    DataType::U16 => {
+                        RasterData::U16(values.iter().map(|v| if v.is_finite() { v.rem_euclid(60000.0) as u16 } else { 7 }).collect())
+                    }
+                    DataType::F32 => RasterData::F32(values.iter().map(|v| *v as f32).collect()),
+                    _ => RasterData::F64(values.clone()),
+                };
+                for nodata in [None, Some(7.0)] {
+                    for nan_aware in [false, true] {
+                        for method in [Nearest, Average, Rms, Bilinear, Cubic, CubicSpline, Lanczos, Mode, Gauss] {
+                            let plan = |bands: usize, rows: Option<usize>| {
+                                let mut plan = Plan::new(method, src, dst, bands, 512, dt);
+                                plan.nan_aware = nan_aware;
+                                rows.map_or(plan.clone(), |rows| plan.with_chunk_height(rows))
+                            };
+                            let run = |plan: &Plan| level(plan, &data, 1, nodata, Weights::default());
+                            let reference = run(&plan(64, None));
+                            for rows in [64, 32] {
+                                let label = format!("{dt:?} {method:?} nodata {nodata:?} nan_aware {nan_aware}, {rows} rows");
+                                assert!(same(&reference, &run(&plan(64, Some(rows)))), "{label}: fewer rows");
+                            }
+                            // Chunks of another width (a plan of one band: all 1200 columns) do change them.
+                            if src.0 == 2400 && dt == DataType::F64 && matches!(method, Cubic | Lanczos) && nodata.is_none() {
+                                let wider = run(&plan(1, None));
+                                assert!(
+                                    !same(&reference, &wider),
+                                    "{dt:?} {method:?}: a wider chunk should change the pixels near the infinities"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_rows_in_fewer_rows_are_the_same_integer_overviews() {
+        block_rows_in_fewer_rows_are_the_same_overviews(&[DataType::U16]);
+    }
+
+    #[test]
+    fn block_rows_in_fewer_rows_are_the_same_float_overviews() {
+        block_rows_in_fewer_rows_are_the_same_overviews(&[DataType::F32, DataType::F64]);
     }
 
     /// `GDALNoDataMaskBand` compares Float32 and Float64 values with the nodata value as GDAL
@@ -4470,7 +4667,7 @@ mod tests {
                         ovr: (plan.dst.0 as i64, plan.dst.1 as i64),
                         pieces,
                     };
-                    let generic = resample_block(Method::Cubic, &args, &win);
+                    let generic = resample_block(Method::Cubic, &args, &win, &[]);
                     assert_eq!(
                         fast.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                         generic.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -4481,7 +4678,7 @@ mod tests {
                     let fast_valid = try_cubic_f32_block(&plan, xsp, ys, &src_rows, &BandWeight::AllValid, None, None, pieces)
                         .expect("expected AllValid fast path");
                     let args_valid = Args { mask: None, nodata: None, ..args };
-                    let generic_valid = resample_block(Method::Cubic, &args_valid, &win);
+                    let generic_valid = resample_block(Method::Cubic, &args_valid, &win, &[]);
                     assert_eq!(
                         fast_valid.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                         generic_valid.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -4519,7 +4716,7 @@ mod tests {
                     ovr: (plan.dst.0 as i64, plan.dst.1 as i64),
                     pieces: 2,
                 };
-                let generic_ds = resample_block(Method::Cubic, &args_ds, &win);
+                let generic_ds = resample_block(Method::Cubic, &args_ds, &win, &[]);
                 assert_eq!(
                     fast_ds.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     generic_ds.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),

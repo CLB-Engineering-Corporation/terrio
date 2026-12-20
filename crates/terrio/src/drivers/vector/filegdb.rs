@@ -18,8 +18,8 @@ use super::datetime::{format_date, format_datetime};
 use crate::dataset::{VectorOpenOptions, fallible};
 use crate::filegdb::{FieldInfo, FieldType as GdbType, Geodatabase, RowFilter, Shape, ShapeType, Table, Value};
 use crate::formats::{Kind, VectorDriver};
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::{Error, Result};
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// The largest angle, in degrees, a straight segment replaces along a true curve: circular arcs
 /// are densified at this step, the exact curve parameters being lost (terrio's vector model has
@@ -240,8 +240,9 @@ fn heap_bytes(value: &FieldValue) -> usize {
 }
 
 fn vertices(geometry: &Geometry) -> usize {
-    let polygon =
-        |exterior: &wbvector::Ring, interiors: &[wbvector::Ring]| exterior.len() + interiors.iter().map(|r| r.len()).sum::<usize>();
+    let polygon = |exterior: &crate::vector::Ring, interiors: &[crate::vector::Ring]| {
+        exterior.len() + interiors.iter().map(|r| r.len()).sum::<usize>()
+    };
     match geometry {
         Geometry::Point(_) => 1,
         Geometry::LineString(c) | Geometry::MultiPoint(c) => c.len(),
@@ -249,6 +250,12 @@ fn vertices(geometry: &Geometry) -> usize {
         Geometry::MultiLineString(lines) => lines.iter().map(Vec::len).sum(),
         Geometry::MultiPolygon(polygons) => polygons.iter().map(|(e, i)| polygon(e, i)).sum(),
         Geometry::GeometryCollection(geometries) => geometries.iter().map(vertices).sum(),
+        // Curve geometries (upstream's RFC 49 types) count the vertices of their linear form.
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => vertices(&geometry.to_linear()),
     }
 }
 

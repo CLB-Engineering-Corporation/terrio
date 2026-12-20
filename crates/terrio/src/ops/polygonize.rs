@@ -18,9 +18,9 @@
 use super::BandView;
 use super::rle_ccl::{self, NONE};
 use crate::pixel::Pixel;
+use crate::raster::DataType;
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, RasterDataset, Result};
-use wbraster::DataType;
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 /// Options for [`polygonize`], named after `gdal_polygonize`'s.
 #[derive(Debug, Clone)]
@@ -323,7 +323,7 @@ pub fn polygonize(ds: &RasterDataset, options: &PolygonizeOptions) -> Result<Lay
     ds.crs().apply_to_layer(&mut layer);
     layer.schema.add_field(FieldDef::new(options.field_name.clone(), if integer { FieldType::Integer } else { FieldType::Float }));
     let mut slots = slots.into_iter();
-    layer.features.reserve(count);
+    layer.features.reserve_exact(count);
     for (label, &v) in value_of.iter().enumerate() {
         let n = first[label + 1] - first[label];
         let mut exterior: Option<(Vec<Coord>, f64)> = None;
@@ -435,7 +435,7 @@ fn signed_area(r: &[Coord]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbraster::{Raster, RasterConfig};
+    use crate::raster::{Raster, RasterConfig};
 
     fn raster(cols: usize, rows: usize, data: &[f64], nodata: Option<f64>) -> RasterDataset {
         let cfg = RasterConfig {
@@ -481,6 +481,8 @@ mod tests {
         assert!(signed_area(&exterior.0) > 0.0 && signed_area(&interiors[0].0) < 0.0);
         // The hole is the L of 2s plus the nodata pixel.
         assert_eq!(interiors[0].0.len(), 5);
+        // No spare room, which would double the memory of a layer of small polygons.
+        assert_eq!((exterior.0.capacity(), interiors[0].0.capacity()), (5, 5));
 
         let o = PolygonizeOptions { ignore_nodata: true, ..Default::default() };
         assert_eq!(polygonize(&ds, &o).unwrap().len(), 3);
@@ -524,9 +526,9 @@ mod tests {
     /// output does not change by a bit.
     mod reference {
         use super::super::{EAST, NORTH, PolygonizeOptions, SOUTH, WEST, signed_area};
+        use crate::raster::DataType;
+        use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
         use crate::{Error, RasterDataset, Result};
-        use wbraster::DataType;
-        use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
         /// Polygonizes a raster band into a layer of polygons with the pixel value in a field.
         pub fn polygonize(ds: &RasterDataset, options: &PolygonizeOptions) -> Result<Layer> {
@@ -941,7 +943,7 @@ mod tests {
                 data_type: DataType::F32,
                 ..Default::default()
             };
-            let raster = Raster::from_data_native(cfg, wbraster::raster::RasterData::F32(v.clone())).unwrap();
+            let raster = Raster::from_data_native(cfg, crate::raster::RasterData::F32(v.clone())).unwrap();
             let ds = RasterDataset::new(raster, nodata.is_some());
             for eight in [false, true] {
                 for ignore_nodata in [false, true] {

@@ -10,7 +10,7 @@
 //!
 //! - rasters become a [`RasterDataset`] read into memory: every band, with the geotransform, the
 //!   CRS, the nodata value of the first band, and the dataset's metadata (subdatasets included);
-//! - vector layers become [`wbvector::Layer`]s, with their schema, geometries (curves
+//! - vector layers become [`crate::vector::Layer`]s, with their schema, geometries (curves
 //!   linearized) and CRS.
 //!
 //! The other way, [`write_raster`] and [`write_vector`] write terrio's rasters and vector layers
@@ -43,13 +43,14 @@
 use crate::dataset::{VectorDataset, VectorOpenOptions, finish_vector};
 use crate::drivers::common;
 use crate::formats::{RasterDriver, VectorDriver};
+use crate::ops::vector_schema::{OgrFieldSubType, OgrFieldType, OgrType};
+use crate::raster::RasterData;
+use crate::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 use crate::vfs::Location;
 use crate::{Dataset, Error, RasterDataset, Result};
 use gdal::raster::GdalDataType;
 use gdal::vector::{FieldValue as GdalValue, LayerAccess, LayerCaps, OGRFieldType, OGRwkbGeometryType};
 use gdal::{Dataset as GdalDataset, DatasetOptions, DriverManager, GdalOpenFlags, Metadata};
-use wbraster::raster::RasterData;
-use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// The prefix that sends a path to GDAL rather than terrio's own drivers: `GDAL:file.hdf`.
 pub const PREFIX: &str = "GDAL:";
@@ -78,7 +79,9 @@ pub fn open(path: &str) -> Result<Dataset> {
 /// [`open`], with options for vector datasets.
 pub(crate) fn open_with(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
     let _quiet = Quiet::new();
-    let ds = gdal_open(path, GdalOpenFlags::GDAL_OF_RASTER | GdalOpenFlags::GDAL_OF_VECTOR)?;
+    let open_opts = vector_open_options(options)?;
+    let open_opt_refs: Vec<&str> = open_opts.iter().map(String::as_str).collect();
+    let ds = gdal_open_with(path, GdalOpenFlags::GDAL_OF_RASTER | GdalOpenFlags::GDAL_OF_VECTOR, &open_opt_refs)?;
     if ds.raster_count() > 0 || !subdatasets_of(&ds).is_empty() {
         return raster_from(&ds, path).map(Dataset::Raster);
     }
@@ -98,7 +101,9 @@ pub fn open_raster(path: &str) -> Result<RasterDataset> {
 /// `options.spatial_filter` is applied as GDAL's spatial filter.
 pub fn open_vector(path: &str, options: &VectorOpenOptions) -> Result<VectorDataset> {
     let _quiet = Quiet::new();
-    let ds = gdal_open(path, GdalOpenFlags::GDAL_OF_VECTOR)?;
+    let open_opts = vector_open_options(options)?;
+    let open_opt_refs: Vec<&str> = open_opts.iter().map(String::as_str).collect();
+    let ds = gdal_open_with(path, GdalOpenFlags::GDAL_OF_VECTOR, &open_opt_refs)?;
     vector_from(ds, path, options)
 }
 
@@ -126,20 +131,20 @@ pub fn write_raster(ds: &RasterDataset, path: &str, driver: &str, creation_optio
 }
 
 /// GDAL's complex type of a part type: `CInt16` for `Int16` parts...
-fn complex_type(t: wbraster::DataType) -> Option<gdal_sys::GDALDataType::Type> {
+fn complex_type(t: crate::raster::DataType) -> Option<gdal_sys::GDALDataType::Type> {
     use gdal_sys::GDALDataType::*;
     Some(match t {
-        wbraster::DataType::I16 => GDT_CInt16,
-        wbraster::DataType::I32 => GDT_CInt32,
-        wbraster::DataType::F32 => GDT_CFloat32,
-        wbraster::DataType::F64 => GDT_CFloat64,
+        crate::raster::DataType::I16 => GDT_CInt16,
+        crate::raster::DataType::I32 => GDT_CInt32,
+        crate::raster::DataType::F32 => GDT_CFloat32,
+        crate::raster::DataType::F64 => GDT_CFloat64,
         _ => return None,
     })
 }
 
 /// A MEM dataset of complex bands (`CInt16`... `CFloat64`) holding a raster's pairs of real and
 /// imaginary bands.
-fn complex_mem_dataset(r: &wbraster::Raster) -> Result<GdalDataset> {
+fn complex_mem_dataset(r: &crate::raster::Raster) -> Result<GdalDataset> {
     let t = complex_type(r.data_type).ok_or_else(|| Error::Unsupported(format!("complex bands of {:?} parts", r.data_type)))?;
     let bands = r.bands / 2;
     let mem = DriverManager::get_driver_by_name("MEM").map_err(gdal_err)?;
@@ -205,17 +210,17 @@ fn complex_mem_dataset(r: &wbraster::Raster) -> Result<GdalDataset> {
 }
 
 /// The GDAL read type and stored component type, including Float16 promotion to Float32.
-fn complex_read_type(t: gdal_sys::GDALDataType::Type) -> (gdal_sys::GDALDataType::Type, wbraster::DataType) {
+fn complex_read_type(t: gdal_sys::GDALDataType::Type) -> (gdal_sys::GDALDataType::Type, crate::raster::DataType) {
     use gdal_sys::GDALDataType::*;
     if t == GDT_CInt16 {
-        (GDT_CInt16, wbraster::DataType::I16)
+        (GDT_CInt16, crate::raster::DataType::I16)
     } else if t == GDT_CInt32 {
-        (GDT_CInt32, wbraster::DataType::I32)
+        (GDT_CInt32, crate::raster::DataType::I32)
     } else if t == GDT_CFloat64 {
-        (GDT_CFloat64, wbraster::DataType::F64)
+        (GDT_CFloat64, crate::raster::DataType::F64)
     } else {
         // CFloat16 too, read as CFloat32.
-        (GDT_CFloat32, wbraster::DataType::F32)
+        (GDT_CFloat32, crate::raster::DataType::F32)
     }
 }
 
@@ -272,7 +277,7 @@ fn read_complex(ds: &GdalDataset, t: gdal_sys::GDALDataType::Type, cols: usize, 
 /// Writes a raster with a GDAL driver, declaring `nodata`; pairs of bands as complex bands when
 /// `complex`.
 pub(crate) fn write_raster_with(
-    r: &wbraster::Raster,
+    r: &crate::raster::Raster,
     nodata: Option<f64>,
     complex: bool,
     path: &str,
@@ -285,7 +290,7 @@ pub(crate) fn write_raster_with(
 /// [`write_raster_with`], with a rotated or south-up geotransform in place of the raster's when
 /// `affine` is given.
 pub(crate) fn write_raster_gt(
-    r: &wbraster::Raster,
+    r: &crate::raster::Raster,
     nodata: Option<f64>,
     complex: bool,
     affine: Option<[f64; 6]>,
@@ -316,16 +321,16 @@ pub(crate) fn write_raster_gt(
         }};
     }
     let mut mem = match r.data_type {
-        wbraster::DataType::U8 => create!(u8, U8),
-        wbraster::DataType::I8 => create!(i8, I8),
-        wbraster::DataType::U16 => create!(u16, U16),
-        wbraster::DataType::I16 => create!(i16, I16),
-        wbraster::DataType::U32 => create!(u32, U32),
-        wbraster::DataType::I32 => create!(i32, I32),
-        wbraster::DataType::U64 => create!(u64, U64),
-        wbraster::DataType::I64 => create!(i64, I64),
-        wbraster::DataType::F32 => create!(f32, F32),
-        wbraster::DataType::F64 => create!(f64, F64),
+        crate::raster::DataType::U8 => create!(u8, U8),
+        crate::raster::DataType::I8 => create!(i8, I8),
+        crate::raster::DataType::U16 => create!(u16, U16),
+        crate::raster::DataType::I16 => create!(i16, I16),
+        crate::raster::DataType::U32 => create!(u32, U32),
+        crate::raster::DataType::I32 => create!(i32, I32),
+        crate::raster::DataType::U64 => create!(u64, U64),
+        crate::raster::DataType::I64 => create!(i64, I64),
+        crate::raster::DataType::F32 => create!(f32, F32),
+        crate::raster::DataType::F64 => create!(f64, F64),
     };
     finish_copy(&mut mem, r, nodata, affine, path, &target, creation_options)
 }
@@ -334,7 +339,7 @@ pub(crate) fn write_raster_gt(
 /// copies it with `target`.
 fn finish_copy(
     mem: &mut GdalDataset,
-    r: &wbraster::Raster,
+    r: &crate::raster::Raster,
     nodata: Option<f64>,
     affine: Option<[f64; 6]>,
     path: &str,
@@ -355,8 +360,8 @@ fn finish_copy(
         for b in 1..=mem.raster_count() {
             let mut band = mem.rasterband(b).map_err(gdal_err)?;
             match r.data_type {
-                wbraster::DataType::U64 => band.set_no_data_value_u64(Some(nodata as u64)),
-                wbraster::DataType::I64 => band.set_no_data_value_i64(Some(nodata as i64)),
+                crate::raster::DataType::U64 => band.set_no_data_value_u64(Some(nodata as u64)),
+                crate::raster::DataType::I64 => band.set_no_data_value_i64(Some(nodata as i64)),
                 _ => band.set_no_data_value(Some(nodata)),
             }
             .map_err(gdal_err)?;
@@ -438,13 +443,15 @@ pub fn write_vector(
     for (k, v) in dataset_options {
         options.set_name_value(k, v).map_err(gdal_err)?;
     }
-    let c_path = std::ffi::CString::new(path).map_err(|_| Error::InvalidArgument(format!("invalid path '{path}'")))?;
+    let shown = crate::vfs::shown_local_path(path);
+    let c_path = std::ffi::CString::new(path).map_err(|_| Error::InvalidArgument(format!("invalid path '{shown}'")))?;
     // SAFETY: GDALCreate with no bands and an unknown band type creates a vector dataset; the
     // returned handle is owned by the `Dataset`, which closes it.
     let mut ds = unsafe {
         let h = gdal_sys::GDALCreate(target.c_driver(), c_path.as_ptr(), 0, 0, 0, gdal_sys::GDALDataType::GDT_Unknown, options.as_ptr());
         if h.is_null() {
-            return Err(Error::InvalidData(format!("GDAL cannot create '{path}': {}", last_error().unwrap_or_default())));
+            let detail = last_error().unwrap_or_default();
+            return Err(Error::InvalidData(format!("GDAL cannot create '{shown}': {}", crate::vsi::redact_diagnostic_location(&detail))));
         }
         GdalDataset::from_c_dataset(h)
     };
@@ -460,7 +467,7 @@ pub fn write_vector(
     ds.flush_cache().map_err(gdal_err)?;
     drop(ds);
     if let Some(e) = last_failure() {
-        return Err(Error::InvalidData(format!("GDAL: writing '{path}': {e}")));
+        return Err(Error::InvalidData(format!("GDAL: writing '{shown}': {}", crate::vsi::redact_diagnostic_location(&e))));
     }
     Ok(())
 }
@@ -519,10 +526,10 @@ fn promote(g: &Geometry, layer_type: Option<GeometryType>) -> Option<Geometry> {
 }
 
 /// The OGR geometry type of a layer: its declared type (else the type its features share), with Z
-/// when its geometries have heights.
+/// and/or M when its geometries carry heights or measures (GDAL 3.13 `OGR_GT_SetZ` / `OGR_GT_SetM`).
 fn ogr_geometry_type(layer: &Layer) -> OGRwkbGeometryType::Type {
     use OGRwkbGeometryType as W;
-    let base = match layer.geom_type.or_else(|| common_geometry_type(layer)) {
+    let mut ty = match layer.geom_type.or_else(|| common_geometry_type(layer)) {
         Some(GeometryType::Point) => W::wkbPoint,
         Some(GeometryType::LineString) => W::wkbLineString,
         Some(GeometryType::Polygon) => W::wkbPolygon,
@@ -530,11 +537,32 @@ fn ogr_geometry_type(layer: &Layer) -> OGRwkbGeometryType::Type {
         Some(GeometryType::MultiLineString) => W::wkbMultiLineString,
         Some(GeometryType::MultiPolygon) => W::wkbMultiPolygon,
         Some(GeometryType::GeometryCollection) => W::wkbGeometryCollection,
+        Some(GeometryType::CircularString) => W::wkbCircularString,
+        Some(GeometryType::CompoundCurve) => W::wkbCompoundCurve,
+        Some(GeometryType::CurvePolygon) => W::wkbCurvePolygon,
+        Some(GeometryType::MultiCurve) => W::wkbMultiCurve,
+        Some(GeometryType::MultiSurface) => W::wkbMultiSurface,
         None => return W::wkbUnknown,
     };
-    let has_z = layer.features.iter().any(|f| f.geometry.as_ref().is_some_and(Geometry::has_z));
-    // SAFETY: a pure function of its arguments.
-    if has_z { unsafe { gdal_sys::OGR_GT_SetZ(base) } } else { base }
+    let (mut has_z, mut has_m) = (false, false);
+    for g in layer.features.iter().filter_map(|f| f.geometry.as_ref()) {
+        let (z, m) = crate::vector::geometry_dims(g);
+        has_z |= z;
+        has_m |= m;
+        if has_z && has_m {
+            break;
+        }
+    }
+    // SAFETY: pure functions of their arguments.
+    unsafe {
+        if has_z {
+            ty = gdal_sys::OGR_GT_SetZ(ty);
+        }
+        if has_m {
+            ty = gdal_sys::OGR_GT_SetM(ty);
+        }
+    }
+    ty
 }
 
 fn write_layer(ds: &mut GdalDataset, layer: &Layer, lco: &[&str]) -> Result<()> {
@@ -589,8 +617,8 @@ fn write_layer(ds: &mut GdalDataset, layer: &Layer, lco: &[&str]) -> Result<()> 
         let mut feature = gdal::vector::Feature::new(defn).map_err(gdal_err)?;
         if let Some(g) = &f.geometry {
             let wkb = match promote(g, layer_type) {
-                Some(multi) => multi.to_wkb(),
-                None => g.to_wkb(),
+                Some(multi) => crate::vector::to_wkb(&multi),
+                None => crate::vector::to_wkb(g),
             };
             let geometry = gdal::vector::Geometry::from_wkb(&wkb).map_err(gdal_err)?;
             feature.set_geometry(geometry).map_err(gdal_err)?;
@@ -665,6 +693,24 @@ pub fn open_bytes(bytes: Vec<u8>, name: &str) -> Result<Dataset> {
     open_bytes_with(bytes, name, &VectorOpenOptions::default())
 }
 
+/// The list types of layers renamed to `stem`, each given with the names of its JSON fields: a
+/// field keeps its list type only when every layer with a JSON field of that name declares it,
+/// and [`VectorDataset::with_list_types`] keeps it only when they agree on it.
+fn renamed_list_types(
+    renamed: &[(std::collections::BTreeMap<String, OgrType>, std::collections::BTreeSet<String>)],
+    stem: &str,
+) -> crate::drivers::vector::geojson::ListTypes {
+    renamed
+        .iter()
+        .map(|(lists, _)| {
+            let shared =
+                lists.iter().filter(|(field, _)| renamed.iter().all(|(other, json)| other.contains_key(*field) || !json.contains(*field)));
+            (stem.to_string(), shared.map(|(f, t)| (f.clone(), *t)).collect::<Vec<_>>())
+        })
+        .filter(|(_, fields)| !fields.is_empty())
+        .collect()
+}
+
 /// [`open_bytes`] with vector open options.
 pub(crate) fn open_bytes_with(bytes: Vec<u8>, name: &str, options: &VectorOpenOptions) -> Result<Dataset> {
     let zipped = bytes.starts_with(b"PK\x03\x04");
@@ -679,12 +725,19 @@ pub(crate) fn open_bytes_with(bytes: Vec<u8>, name: &str, options: &VectorOpenOp
         // Name the layers after the file, not the in-memory path.
         Dataset::Vector(mut v) => {
             let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
+            // The list types and JSON fields of each layer renamed.
+            let mut renamed = Vec::new();
             for l in &mut v.layers {
                 if l.name.starts_with("/vsimem/") || l.name.starts_with("terrio-") {
+                    let lists = v.list_types.remove(&l.name).unwrap_or_default();
+                    let json: std::collections::BTreeSet<String> =
+                        l.schema.fields().iter().filter(|f| f.field_type == FieldType::Json).map(|f| f.name.clone()).collect();
+                    renamed.push((lists, json));
                     l.name = stem.clone();
                 }
             }
-            Dataset::Vector(v)
+            let lists = renamed_list_types(&renamed, &stem);
+            Dataset::Vector(v.with_list_types(lists))
         }
         r => r,
     })
@@ -802,6 +855,10 @@ fn gdal_name(path: &str) -> String {
             Location::Zip { archive, inner } => {
                 format!("/vsizip/{}{}", name(archive)?, inner.as_deref().map(|i| format!("/{i}")).unwrap_or_default())
             }
+            Location::Subfile { source, offset, length } => match length {
+                Some(len) => format!("/vsisubfile/{offset}_{len},{}", name(source)?),
+                None => format!("/vsisubfile/{offset},{}", name(source)?),
+            },
         })
     }
     // GDAL's own virtual file names and dataset names (`HDF5:"f.h5"://x`) go through untouched.
@@ -823,7 +880,20 @@ pub(crate) fn check_redirect_policy() -> Result<()> {
     Ok(())
 }
 
+fn vector_open_options(options: &VectorOpenOptions) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    if let Some(enc) = options.shapefile.encoding.as_deref() {
+        let canonical = crate::drivers::vector::shapefile::canonical_encoding_name(enc)?;
+        out.push(format!("ENCODING={canonical}"));
+    }
+    Ok(out)
+}
+
 fn gdal_open(path: &str, flags: GdalOpenFlags) -> Result<GdalDataset> {
+    gdal_open_with(path, flags, &[])
+}
+
+fn gdal_open_with(path: &str, flags: GdalOpenFlags, open_options: &[&str]) -> Result<GdalDataset> {
     check_redirect_policy()?;
     crate::stac::check_gdal_asset_read()?;
     // Every dataset GDAL opens (a `GDAL:` name, the fallback for what terrio's drivers cannot read,
@@ -836,7 +906,8 @@ fn gdal_open(path: &str, flags: GdalOpenFlags) -> Result<GdalDataset> {
         }
     }
     let name = gdal_name(path);
-    let options = DatasetOptions { open_flags: flags, ..Default::default() };
+    let options =
+        DatasetOptions { open_flags: flags, open_options: (!open_options.is_empty()).then_some(open_options), ..Default::default() };
     GdalDataset::open_ex(&name, options).map_err(|e| match e {
         gdal::errors::GdalError::NullPointer { .. } => Error::Unsupported(format!(
             "'{path}': GDAL cannot open it ({})",
@@ -929,7 +1000,7 @@ fn raster_from(ds: &GdalDataset, path: &str) -> Result<RasterDataset> {
 }
 
 /// The CRS of a GDAL dataset.
-fn dataset_crs(ds: &GdalDataset) -> wbraster::CrsInfo {
+fn dataset_crs(ds: &GdalDataset) -> crate::raster::CrsInfo {
     ds.spatial_ref().ok().and_then(|srs| srs_to_crs(&srs)).unwrap_or_default()
 }
 
@@ -954,7 +1025,7 @@ fn complex_raster_from(
 fn finish_raster(
     ds: &GdalDataset,
     first: &gdal::raster::RasterBand,
-    mut raster: wbraster::Raster,
+    mut raster: crate::raster::Raster,
     has_nodata: bool,
     complex: bool,
 ) -> Result<RasterDataset> {
@@ -988,7 +1059,7 @@ fn finish_raster(
 
 /// terrio's CRS for a GDAL spatial reference: the EPSG code GDAL identifies (as `gdalsrsinfo -e`
 /// does), with GDAL's WKT; terrio's own identification when GDAL finds no code.
-fn srs_to_crs(srs: &gdal::spatial_ref::SpatialRef) -> Option<wbraster::CrsInfo> {
+fn srs_to_crs(srs: &gdal::spatial_ref::SpatialRef) -> Option<crate::raster::CrsInfo> {
     let wkt = srs.to_wkt().ok().filter(|w| !w.is_empty())?;
     let code = match (srs.auth_name().as_deref(), srs.auth_code()) {
         (Some("EPSG"), Ok(code)) => u32::try_from(code).ok(),
@@ -1001,10 +1072,10 @@ fn srs_to_crs(srs: &gdal::spatial_ref::SpatialRef) -> Option<wbraster::CrsInfo> 
     };
     Some(match code {
         Some(code) => {
-            let stored = wbraster::CrsInfo { epsg: Some(code), wkt: Some(wkt), proj4: None };
-            wbraster::CrsInfo { wkt: crate::crs::raster_crs_wkt(&stored), ..stored }
+            let stored = crate::raster::CrsInfo { epsg: Some(code), wkt: Some(wkt), proj4: None };
+            crate::raster::CrsInfo { wkt: crate::crs::raster_crs_wkt(&stored), ..stored }
         }
-        None => common::crs_from_text(&wkt).unwrap_or_else(|| wbraster::CrsInfo { wkt: Some(wkt), ..Default::default() }),
+        None => common::crs_from_text(&wkt).unwrap_or_else(|| crate::raster::CrsInfo { wkt: Some(wkt), ..Default::default() }),
     })
 }
 
@@ -1046,7 +1117,7 @@ fn vector_from(ds: GdalDataset, path: &str, options: &VectorOpenOptions) -> Resu
     }
     let available: Vec<&str> = names.iter().map(String::as_str).collect();
     let selected = crate::dataset::layer_selection(&options.layers, &available, Some(strip_prefix(path).unwrap_or(path)), false)?;
-    let mut layers = Vec::new();
+    let (mut layers, mut lists) = (Vec::new(), Vec::new());
     for (mut layer, keep) in ds.layers().zip(selected) {
         let name = layer.name();
         if !keep {
@@ -1055,12 +1126,15 @@ fn vector_from(ds: GdalDataset, path: &str, options: &VectorOpenOptions) -> Resu
         if let Some((x0, y0, x1, y1)) = options.spatial_filter {
             layer.set_spatial_filter_rect(x0, y0, x1, y1);
         }
-        let mut output = layer_from(&mut layer, &name, &mut budget)?;
+        let (mut output, list_fields) = layer_from(&mut layer, &name, &mut budget)?;
         options.keep_range(&mut output);
         layers.push(output);
+        lists.push(list_fields);
     }
     // `finish_vector` names unnamed layers after the file: use the path without GDAL's syntax.
-    Ok(finish_vector(layers, strip_prefix(path).unwrap_or(path), VectorDriver::Gdal))
+    let ds = finish_vector(layers, strip_prefix(path).unwrap_or(path), VectorDriver::Gdal);
+    let lists = ds.layers.iter().zip(lists).filter(|(_, l)| !l.is_empty()).map(|(layer, l)| (layer.name.clone(), l)).collect();
+    Ok(ds.with_list_types(lists))
 }
 
 /// Bounds the estimated retained vector data across every selected layer of one read.
@@ -1090,7 +1164,30 @@ impl VectorBudget {
     }
 }
 
-fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBudget) -> Result<Layer> {
+/// The OGR type of a GDAL field of a list type, with its subtype (`IntegerList` of booleans,
+/// `RealList` of single-precision reals), or `None` for a field of another type.
+fn list_type(kind: OGRFieldType::Type, subtype: gdal_sys::OGRFieldSubType::Type) -> Option<OgrType> {
+    use gdal_sys::OGRFieldSubType as S;
+    let field_type = match kind {
+        OGRFieldType::OFTIntegerList => OgrFieldType::IntegerList,
+        OGRFieldType::OFTInteger64List => OgrFieldType::Integer64List,
+        OGRFieldType::OFTRealList => OgrFieldType::RealList,
+        OGRFieldType::OFTStringList => OgrFieldType::StringList,
+        _ => return None,
+    };
+    let subtype = match subtype {
+        S::OFSTBoolean => OgrFieldSubType::Boolean,
+        S::OFSTInt16 => OgrFieldSubType::Int16,
+        S::OFSTFloat32 => OgrFieldSubType::Float32,
+        _ => OgrFieldSubType::None,
+    };
+    Some(OgrType { field_type, subtype })
+}
+
+/// A layer GDAL reads, with the OGR types of its list fields (see
+/// [`VectorDataset::list_types`]): their values are JSON arrays of that type, booleans for an
+/// `IntegerList` of the `Boolean` subtype. A `String` field of the `JSON` subtype is JSON text.
+fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBudget) -> Result<(Layer, Vec<(String, OgrType)>)> {
     budget.charge(name.len())?;
     let mut out = Layer::new(name);
     let defn = layer.defn();
@@ -1109,7 +1206,13 @@ fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBu
         }
     }
     let kinds: Vec<OGRFieldType::Type> = defn.fields().map(|f| f.field_type()).collect();
-    for field in defn.fields() {
+    // SAFETY: a read-only query of the field definitions of the layer's live definition, by the
+    // indices of its fields.
+    let subtypes: Vec<gdal_sys::OGRFieldSubType::Type> =
+        (0..kinds.len()).map(|i| unsafe { gdal_sys::OGR_Fld_GetSubType(gdal_sys::OGR_FD_GetFieldDefn(defn.c_defn(), i as i32)) }).collect();
+    let mut lists = Vec::new();
+    let mut boolean_lists = vec![false; kinds.len()];
+    for (k, field) in defn.fields().enumerate() {
         let t = match field.field_type() {
             OGRFieldType::OFTInteger | OGRFieldType::OFTInteger64 => FieldType::Integer,
             OGRFieldType::OFTReal => FieldType::Float,
@@ -1119,10 +1222,15 @@ fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBu
             OGRFieldType::OFTIntegerList | OGRFieldType::OFTInteger64List | OGRFieldType::OFTRealList | OGRFieldType::OFTStringList => {
                 FieldType::Json
             }
+            OGRFieldType::OFTString if subtypes[k] == gdal_sys::OGRFieldSubType::OFSTJSON => FieldType::Json,
             _ => FieldType::Text,
         };
         let field_name = field.name();
         budget.charge(field_name.len())?;
+        if let Some(list) = list_type(kinds[k], subtypes[k]) {
+            boolean_lists[k] = list.subtype == OgrFieldSubType::Boolean;
+            lists.push((field_name.clone(), list));
+        }
         let mut def = FieldDef::new(field_name, t);
         if field.width() > 0 {
             def = def.width(field.width() as usize);
@@ -1155,6 +1263,8 @@ fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBu
         for (k, kind) in kinds.iter().enumerate() {
             let value = if *kind == OGRFieldType::OFTDateTime {
                 datetime_field(&feature, k)
+            } else if let Some(list) = list_field(&feature, k, *kind, boolean_lists[k]) {
+                list
             } else {
                 match feature.field(k) {
                     Ok(Some(v)) => value_from(v),
@@ -1173,20 +1283,23 @@ fn layer_from(layer: &mut gdal::vector::Layer, name: &str, budget: &mut VectorBu
         out.features.try_reserve(1).map_err(|_| Error::ResourceLimit("GDAL: cannot allocate features".into()))?;
         out.push(Feature { fid: feature.fid().unwrap_or(i as u64), geometry, attributes });
     }
-    Ok(out)
+    Ok((out, lists))
 }
 
 fn geometry_type(t: OGRwkbGeometryType::Type) -> Option<GeometryType> {
     Some(match gdal::vector::geometry_type_flatten(t) {
         OGRwkbGeometryType::wkbPoint => GeometryType::Point,
-        OGRwkbGeometryType::wkbLineString | OGRwkbGeometryType::wkbCircularString | OGRwkbGeometryType::wkbCompoundCurve => {
-            GeometryType::LineString
-        }
-        OGRwkbGeometryType::wkbPolygon | OGRwkbGeometryType::wkbCurvePolygon => GeometryType::Polygon,
+        OGRwkbGeometryType::wkbLineString => GeometryType::LineString,
+        OGRwkbGeometryType::wkbPolygon => GeometryType::Polygon,
         OGRwkbGeometryType::wkbMultiPoint => GeometryType::MultiPoint,
-        OGRwkbGeometryType::wkbMultiLineString | OGRwkbGeometryType::wkbMultiCurve => GeometryType::MultiLineString,
-        OGRwkbGeometryType::wkbMultiPolygon | OGRwkbGeometryType::wkbMultiSurface => GeometryType::MultiPolygon,
+        OGRwkbGeometryType::wkbMultiLineString => GeometryType::MultiLineString,
+        OGRwkbGeometryType::wkbMultiPolygon => GeometryType::MultiPolygon,
         OGRwkbGeometryType::wkbGeometryCollection => GeometryType::GeometryCollection,
+        OGRwkbGeometryType::wkbCircularString => GeometryType::CircularString,
+        OGRwkbGeometryType::wkbCompoundCurve => GeometryType::CompoundCurve,
+        OGRwkbGeometryType::wkbCurvePolygon => GeometryType::CurvePolygon,
+        OGRwkbGeometryType::wkbMultiCurve => GeometryType::MultiCurve,
+        OGRwkbGeometryType::wkbMultiSurface => GeometryType::MultiSurface,
         _ => return None,
     })
 }
@@ -1277,6 +1390,57 @@ fn value_from(v: GdalValue) -> FieldValue {
     }
 }
 
+/// The value of a list field as a JSON array of its type, booleans for a boolean list (reals that
+/// are not finite as null, which JSON has no other way to hold), null when the field is null or
+/// unset, or `None` for a field of another type. Read here rather than with the gdal crate's
+/// `Feature::field`, which makes a slice of the null pointer GDAL gives for an empty numeric list
+/// and gives an unset string list as an empty one.
+fn list_field(feature: &gdal::vector::Feature, field: usize, kind: OGRFieldType::Type, boolean: bool) -> Option<FieldValue> {
+    use serde_json::Value;
+    list_type(kind, gdal_sys::OGRFieldSubType::OFSTNone)?;
+    let index = i32::try_from(field).ok()?;
+    // The `len` values GDAL points to, none for a null pointer; expanded inside the unsafe block
+    // below, where the pointer is one GDAL returned with that length.
+    macro_rules! values {
+        ($ptr:expr, $len:expr) => {{
+            let ptr = $ptr;
+            match usize::try_from($len) {
+                Ok(n) if n > 0 && !ptr.is_null() => std::slice::from_raw_parts(ptr, n),
+                _ => &[],
+            }
+        }};
+    }
+    // SAFETY: the feature owns its live handle, and the index comes from its definition. The
+    // lists GDAL returns stay owned by the feature and are copied before it changes.
+    let items: Vec<Value> = unsafe {
+        let f = feature.c_feature();
+        if gdal_sys::OGR_F_IsFieldSetAndNotNull(f, index) == 0 {
+            return Some(FieldValue::Null);
+        }
+        let mut len = 0;
+        match kind {
+            OGRFieldType::OFTIntegerList => {
+                let v = values!(gdal_sys::OGR_F_GetFieldAsIntegerList(f, index, &mut len), len);
+                if boolean { v.iter().map(|&i| Value::from(i != 0)).collect() } else { v.iter().map(|&i| Value::from(i)).collect() }
+            }
+            OGRFieldType::OFTInteger64List => {
+                values!(gdal_sys::OGR_F_GetFieldAsInteger64List(f, index, &mut len), len).iter().map(|&i| Value::from(i)).collect()
+            }
+            OGRFieldType::OFTStringList => {
+                let mut items = Vec::new();
+                let mut p = gdal_sys::OGR_F_GetFieldAsStringList(f, index);
+                while !p.is_null() && !(*p).is_null() {
+                    items.push(Value::from(std::ffi::CStr::from_ptr(*p).to_string_lossy().into_owned()));
+                    p = p.add(1);
+                }
+                items
+            }
+            _ => values!(gdal_sys::OGR_F_GetFieldAsDoubleList(f, index, &mut len), len).iter().map(|&x| Value::from(x)).collect(),
+        }
+    };
+    Some(FieldValue::Text(Value::Array(items).to_string()))
+}
+
 /// Retain milliseconds and the raw timezone flag using GDAL's DateTimeEx API.
 /// Reference validation: GDAL 3.13.3; this API also exists in earlier GDAL releases.
 /// The gdal crate's DateTime conversion truncates seconds and conflates unknown zones with UTC.
@@ -1338,6 +1502,18 @@ fn binary_field(feature: &gdal::vector::Feature, field: usize) -> FieldValue {
 
 #[cfg(test)]
 mod limits_tests {
+    #[test]
+    fn renamed_layers_keep_a_list_type_only_when_every_json_field_declares_it() {
+        use crate::ops::vector_schema::{OgrFieldType, OgrType};
+        let t = |f: OgrFieldType| OgrType { field_type: f, subtype: Default::default() };
+        let set = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<std::collections::BTreeSet<_>>();
+        let a: std::collections::BTreeMap<String, OgrType> =
+            [("x".to_string(), t(OgrFieldType::IntegerList)), ("y".to_string(), t(OgrFieldType::RealList))].into();
+        // `x` is a JSON field of the second layer that it does not declare; `y` it does not have.
+        let renamed = vec![(a, set(&["x", "y"])), (Default::default(), set(&["x"]))];
+        assert_eq!(super::renamed_list_types(&renamed, "s"), vec![("s".to_string(), vec![("y".to_string(), t(OgrFieldType::RealList))])]);
+    }
+
     use super::*;
 
     /// A real GDAL read, checked against GDAL 3.13.3. Sparse fields still require dense cells.
@@ -1356,15 +1532,16 @@ mod limits_tests {
         let mut budget = VectorBudget { remaining: 32_000, limit: 32_000 };
         assert!(matches!(layer_from(&mut layer, "sparse", &mut budget), Err(Error::ResourceLimit(_))));
         let mut budget = VectorBudget { remaining: 1 << 20, limit: 1 << 20 };
-        let out = layer_from(&mut layer, "sparse", &mut budget).unwrap();
+        let out = layer_from(&mut layer, "sparse", &mut budget).unwrap().0;
         assert_eq!(out.features.len(), 100);
         // GDAL 3.13.3 exposes absent ESRIJSON string attributes as empty strings.
         assert_eq!(out.features[0].attributes, vec![FieldValue::Text(String::new()); 100]);
     }
 
-    /// A compact curved source can expand substantially in GDAL 3.13.3's retained linework.
+    /// Curved geometries from GDAL 3.13.3 are preserved as native terrio curve types and obey
+    /// the retained geometry budget.
     #[test]
-    fn linearized_curves_obey_the_retained_geometry_budget() {
+    fn curved_geometries_are_preserved_and_obey_budget() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("curves.gpkg");
         let driver = gdal::DriverManager::get_driver_by_name("GPKG").unwrap();
@@ -1373,11 +1550,12 @@ mod limits_tests {
             .create_layer(gdal::vector::LayerOptions { name: "curves", ty: OGRwkbGeometryType::wkbCircularString, ..Default::default() })
             .unwrap();
         layer.create_feature(gdal::vector::Geometry::from_wkt("CIRCULARSTRING (1 0,-1 0,1 0)").unwrap()).unwrap();
-        let mut budget = VectorBudget { remaining: 1000, limit: 1000 };
+        let mut budget = VectorBudget { remaining: 100, limit: 100 };
         assert!(matches!(layer_from(&mut layer, "curves", &mut budget), Err(Error::ResourceLimit(_))));
         let mut budget = VectorBudget { remaining: 20000, limit: 20000 };
-        let out = layer_from(&mut layer, "curves", &mut budget).unwrap();
-        assert!(out.features[0].geometry.as_ref().unwrap().all_coords().len() > 80);
+        let out = layer_from(&mut layer, "curves", &mut budget).unwrap().0;
+        assert_eq!(out.geom_type, Some(GeometryType::CircularString));
+        assert!(matches!(out.features[0].geometry, Some(Geometry::CircularString(ref cs)) if cs.len() == 3));
     }
 
     /// Retained metadata is included in the estimate, with GDAL 3.13.3.
@@ -1420,7 +1598,7 @@ mod limits_tests {
         let mut layer = ds.layer(0).unwrap();
         layer.set_spatial_filter_rect(1.5, -1.0, 2.5, 1.0);
         let mut budget = VectorBudget { remaining: 1000, limit: 1000 };
-        assert_eq!(layer_from(&mut layer, "points", &mut budget).unwrap().len(), 1);
+        assert_eq!(layer_from(&mut layer, "points", &mut budget).unwrap().0.len(), 1);
         layer.clear_spatial_filter();
         let mut budget = VectorBudget { remaining: 1000, limit: 1000 };
         assert!(matches!(layer_from(&mut layer, "points", &mut budget), Err(Error::ResourceLimit(_))));
@@ -1497,5 +1675,122 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn open_vector_forwards_shapefile_encoding_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enc.shp");
+        let path_str = path.to_str().unwrap();
+        let mut layer = crate::Layer::new("enc");
+        layer.add_field(crate::FieldDef::new("name", crate::FieldType::Text));
+        layer.push(crate::Feature {
+            fid: 0,
+            geometry: Some(crate::Geometry::point(1.0, 2.0)),
+            attributes: vec![crate::FieldValue::Text("abcd".into())],
+        });
+        crate::drivers::vector::shapefile::write(&layer, path_str).unwrap();
+
+        // Replace the .dbf with CP1252 bytes (`€uro`) and a conflicting UTF-8 .cpg.
+        let text = b"\x80uro";
+        let mut dbf = vec![0u8; 65];
+        dbf[0] = 3;
+        dbf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        dbf[8..10].copy_from_slice(&65u16.to_le_bytes());
+        dbf[10..12].copy_from_slice(&(1 + text.len() as u16).to_le_bytes());
+        dbf[29] = 0x57;
+        dbf[32..36].copy_from_slice(b"name");
+        dbf[43] = b'C';
+        dbf[48] = text.len() as u8;
+        dbf[64] = 0x0D;
+        dbf.push(b' ');
+        dbf.extend_from_slice(text);
+        dbf.push(0x1A);
+        std::fs::write(dir.path().join("enc.dbf"), &dbf).unwrap();
+        std::fs::write(dir.path().join("enc.cpg"), "UTF-8").unwrap();
+
+        for enc in ["CP1252", "1252", "win1252"] {
+            let mut opts = crate::VectorOpenOptions::default();
+            assert!(opts.set("ENCODING", enc).unwrap());
+            let ds = crate::open_vector(&format!("GDAL:{path_str}"), &opts).unwrap();
+            assert_eq!(ds.layers[0].features[0].attributes[0], crate::FieldValue::Text("€uro".into()), "encoding={enc}");
+        }
+    }
+
+    #[test]
+    fn write_vector_preserves_m_coordinates() {
+        use gdal::vector::LayerAccess;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let check_gpkg_zm = |path_str: &str, expected_z: i32, expected_m: i32| {
+            let ds = gdal::Dataset::open_ex(
+                path_str,
+                gdal::DatasetOptions { open_flags: gdal::GdalOpenFlags::GDAL_OF_VECTOR, ..Default::default() },
+            )
+            .unwrap();
+            let mut result = ds
+                .execute_sql(
+                    "SELECT z, m FROM gpkg_geometry_columns WHERE table_name = 'tracks'",
+                    None,
+                    gdal::vector::sql::Dialect::DEFAULT,
+                )
+                .unwrap()
+                .unwrap();
+            let row = result.features().next().expect("gpkg_geometry_columns row");
+            let z = row.field_as_integer(0).unwrap().unwrap();
+            let m = row.field_as_integer(1).unwrap().unwrap();
+            assert_eq!((z, m), (expected_z, expected_m), "{path_str}: gpkg_geometry_columns (z, m)");
+        };
+
+        // Case 1: ZM LineString declares z=1, m=1 in GeoPackage metadata and preserves both ordinates.
+        let zm_path = dir.path().join("zm.gpkg");
+        let zm_str = zm_path.to_str().unwrap();
+        let mut zm_layer = crate::Layer::new("tracks");
+        zm_layer.geom_type = Some(crate::vector::GeometryType::LineString);
+        zm_layer.push(crate::Feature {
+            fid: 1,
+            geometry: Some(crate::vector::Geometry::LineString(vec![
+                crate::vector::Coord { x: 1.0, y: 2.0, z: Some(10.0), m: Some(100.5) },
+                crate::vector::Coord { x: 3.0, y: 4.0, z: Some(20.0), m: Some(200.25) },
+            ])),
+            attributes: Vec::new(),
+        });
+        super::write_vector(&[zm_layer], zm_str, "GPKG", &[], &[]).unwrap();
+        check_gpkg_zm(zm_str, 1, 1);
+        let back_zm = super::open_vector(zm_str, &crate::VectorOpenOptions::default()).unwrap();
+        match back_zm.layers[0].features[0].geometry.as_ref() {
+            Some(crate::vector::Geometry::LineString(coords)) => {
+                assert_eq!(coords.len(), 2);
+                assert_eq!((coords[0].z, coords[0].m), (Some(10.0), Some(100.5)));
+                assert_eq!((coords[1].z, coords[1].m), (Some(20.0), Some(200.25)));
+            }
+            other => panic!("expected LineString ZM, got {other:?}"),
+        }
+
+        // Case 2: M-only LineString (no Z) declares z=0, m=1 and preserves M without synthesizing Z.
+        let m_path = dir.path().join("m_only.gpkg");
+        let m_str = m_path.to_str().unwrap();
+        let mut m_layer = crate::Layer::new("tracks");
+        m_layer.geom_type = Some(crate::vector::GeometryType::LineString);
+        m_layer.push(crate::Feature {
+            fid: 1,
+            geometry: Some(crate::vector::Geometry::LineString(vec![
+                crate::vector::Coord { x: 1.0, y: 2.0, z: None, m: Some(42.5) },
+                crate::vector::Coord { x: 3.0, y: 4.0, z: None, m: Some(84.75) },
+            ])),
+            attributes: Vec::new(),
+        });
+        super::write_vector(&[m_layer], m_str, "GPKG", &[], &[]).unwrap();
+        check_gpkg_zm(m_str, 0, 1);
+        let back_m = super::open_vector(m_str, &crate::VectorOpenOptions::default()).unwrap();
+        match back_m.layers[0].features[0].geometry.as_ref() {
+            Some(crate::vector::Geometry::LineString(coords)) => {
+                assert_eq!(coords.len(), 2);
+                assert_eq!((coords[0].z, coords[0].m), (None, Some(42.5)));
+                assert_eq!((coords[1].z, coords[1].m), (None, Some(84.75)));
+            }
+            other => panic!("expected LineString M, got {other:?}"),
+        }
     }
 }

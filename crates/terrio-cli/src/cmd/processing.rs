@@ -17,14 +17,17 @@ pub struct VectorInput {
 }
 
 impl VectorInput {
-    pub(crate) fn open(&self) -> Result<Vec<Layer>> {
-        Ok(super::quiet(|| {
+    pub(crate) fn open_dataset(&self) -> Result<terrio::VectorDataset> {
+        super::quiet(|| {
             terrio::memory::open_vector_or_geometries(
                 &self.input,
                 &terrio::VectorOpenOptions { layers: self.layers.clone(), ..Default::default() },
             )
-        })?
-        .into_resolved_layers())
+        })
+    }
+
+    pub(crate) fn open(&self) -> Result<Vec<Layer>> {
+        Ok(self.open_dataset()?.into_resolved_layers())
     }
 }
 
@@ -260,12 +263,33 @@ fn parse_footprint_attribute(value: &str) -> std::result::Result<(String, String
 }
 
 // Preserve local filenames verbatim; remote source identifiers must not persist authentication.
+// Userinfo and credential queries are found by the shared diagnostic redaction
+// (`terrio::vsi::redact_diagnostic_location`). A persisted attribute is stricter than a
+// diagnostic: it omits a remote location's whole query and fragment, credential or not, and keeps
+// only the sanitized `url=` of a `/vsicurl?` location.
 fn footprint_location(input: &str) -> String {
-    let Some((scheme, rest)) = input.split_once("://") else { return input.to_owned() };
-    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-    let (authority, path) = rest.split_once('/').map_or((rest, ""), |(authority, _)| (authority, &rest[authority.len()..]));
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    format!("{scheme}://{host}{path}")
+    if input.starts_with("/vsi")
+        && let Some((prefix, query)) = input.split_once("/vsicurl?")
+    {
+        let sanitized_url = query.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k.eq_ignore_ascii_case("url") && v.contains("://")).then(|| footprint_location(v))
+        });
+        return match sanitized_url {
+            Some(url) => format!("{prefix}/vsicurl?url={url}"),
+            None => format!("{prefix}/vsicurl"),
+        };
+    }
+    let shown = terrio::vsi::redact_diagnostic_location(input);
+    let query_from = match shown.find("://") {
+        Some(scheme) => scheme + 3,
+        None if shown.starts_with("/vsi") => 0,
+        None => return shown.into_owned(),
+    };
+    match shown[query_from..].find(['?', '#']) {
+        Some(end) => shown[..query_from + end].to_owned(),
+        None => shown.into_owned(),
+    }
 }
 
 pub fn footprint(a: FootprintArgs) -> Result<()> {
@@ -663,15 +687,23 @@ pub struct SqlArgs {
     /// Read-only SQL subset: expressions, DISTINCT, grouped summaries, attribute LEFT JOIN and spatial functions.
     #[arg(short = 'q', long = "query", alias = "sql")]
     query: String,
+    /// Convert the result's geometries, as ogr2ogr -sql ... -nlt does: NONE drops them (and a
+    /// single-layer query of GeoParquet then leaves its geometry column unread unless it uses it,
+    /// except joins and WHERE clauses the reader cannot evaluate, which read the layer whole),
+    /// PROMOTE_TO_MULTI, POINT, MULTIPOLYGON... As in GDAL's OGR SQL, a query keeps the geometry
+    /// without naming it.
+    #[arg(long, value_name = "TYPE")]
+    nlt: Option<String>,
 }
 
 pub fn sql(a: SqlArgs) -> Result<()> {
     let options = terrio::VectorOpenOptions { layers: a.input.layers.clone(), ..Default::default() };
+    let geometry_type = a.nlt.as_deref().map(terrio::ops::vector_filter::GeometryConversion::parse).transpose()?;
     // A dataset on disk or at a URL passes the query's WHERE clause to its reader.
     let result = if terrio::memory::is_geometry_text(&a.input.input) {
-        terrio::ops::sql::query(&a.input.open()?, &a.query)?
+        terrio::ops::sql::query_with(&a.input.open()?, &a.query, geometry_type)?
     } else {
-        super::quiet(|| terrio::ops::sql::query_path(&a.input.input, &a.query, &options))?
+        super::quiet(|| terrio::ops::sql::query_path_with(&a.input.input, &a.query, &options, geometry_type))?
     };
     a.output.write(vec![result])
 }
@@ -685,19 +717,33 @@ pub struct ContourArgs {
     /// Band to contour, from 1.
     #[arg(short = 'b', long, default_value_t = 1)]
     band: usize,
-    /// Positive elevation interval. Supply an interval or fixed levels.
+    /// Positive elevation interval. Supply an interval, an exponential base or fixed levels.
     #[arg(short = 'i', long)]
     interval: Option<f64>,
     /// Offset for interval levels.
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
     offset: f64,
-    /// Fixed elevation levels, comma-separated. Can be combined with an interval.
-    #[arg(long, value_delimiter = ',', allow_negative_numbers = true)]
+    /// Exponential levels base^k for integers k >= 0 (1, base, base^2, ...). The base must be
+    /// greater than 1.
+    #[arg(short = 'e', long, conflicts_with_all = ["interval", "offset"])]
+    exp_base: Option<f64>,
+    /// Fixed elevation levels, comma-separated. Can be combined with an interval or an
+    /// exponential base. A first `min` and a last `max` stand for the raster's range.
+    #[arg(long, value_delimiter = ',', allow_negative_numbers = true, value_parser = parse_contour_level)]
     levels: Vec<f64>,
-    /// Elevation field name.
-    #[arg(short = 'a', long = "field", default_value = "ELEV")]
+    /// Write polygons between consecutive levels instead of lines.
+    #[arg(short = 'p', long)]
+    polygons: bool,
+    /// Elevation field name of lines.
+    #[arg(short = 'a', long = "field", default_value = "ELEV", conflicts_with = "polygons")]
     field: String,
-    /// Include elevation in each vertex's Z coordinate.
+    /// Lower-level field name of polygons.
+    #[arg(long = "min-field", visible_alias = "amin", default_value = "ELEV_MIN", requires = "polygons")]
+    min_field: String,
+    /// Upper-level field name of polygons.
+    #[arg(long = "max-field", visible_alias = "amax", default_value = "ELEV_MAX", requires = "polygons")]
+    max_field: String,
+    /// Include elevation in each vertex's Z coordinate (the upper level of a polygon).
     #[arg(long = "3d")]
     with_z: bool,
     /// Override the input nodata value.
@@ -708,20 +754,31 @@ pub struct ContourArgs {
     ignore_nodata: bool,
 }
 
+/// A fixed contour level: a number, or `min`/`max` for the raster's range.
+fn parse_contour_level(text: &str) -> std::result::Result<f64, String> {
+    terrio::ops::contour::parse_level(text).map_err(|e| e.to_string())
+}
+
 pub fn contour(a: ContourArgs) -> Result<()> {
-    let ds = super::quiet(|| terrio::open_raster(&a.input))?;
+    // Read by window a strip of rows at a time: a large DEM is never held whole. An input the
+    // lazy reader refuses, or a `GDAL:` path, is read whole, as `terrio translate` opens inputs.
+    let mut src = super::quiet(|| terrio::open_raster_lazy_or_whole(&a.input))?.into_lazy();
     let options = terrio::ops::contour::ContourOptions {
         band: a.band,
         interval: a.interval,
         offset: a.offset,
+        exp_base: a.exp_base,
         levels: a.levels,
         field_name: a.field,
+        polygons: a.polygons,
+        min_field_name: a.min_field,
+        max_field_name: a.max_field,
         with_z: a.with_z,
         nodata: a.nodata,
         ignore_nodata: a.ignore_nodata,
         ..Default::default()
     };
-    a.output.write(vec![terrio::ops::contour::contour(&ds, &options)?])
+    a.output.write(vec![terrio::ops::contour::contour_lazy(&mut src, &options)?])
 }
 
 #[cfg(test)]
@@ -882,7 +939,7 @@ pub fn clean_coverage(a: CleanCoverageArgs) -> Result<()> {
 
 #[cfg(test)]
 mod inputs_tests {
-    use super::csv_records;
+    use super::{csv_records, footprint_location};
 
     #[test]
     fn csv_records_follow_rfc_4180_quoting() {
@@ -890,5 +947,17 @@ mod inputs_tests {
         assert_eq!(csv_records(text).unwrap(), [vec!["path", "label"], vec![" a,b.tif ", "two\nlines"], vec!["c.tif", "say \"hi\""]]);
         assert!(csv_records("path\n\"open.tif\n").unwrap_err().contains("not closed"));
         assert!(csv_records("path\n\"a\"b\n").unwrap_err().contains("after a closing quote"));
+    }
+
+    #[test]
+    fn footprint_location_redacts_vsi_and_url_credentials() {
+        assert_eq!(footprint_location("local/path.tif"), "local/path.tif");
+        assert_eq!(footprint_location("https://user:secret@example.org/a.tif?sig=tok#frag"), "https://example.org/a.tif");
+        let vsiaz = footprint_location("/vsiaz/container/a.tif?sig=SECRET");
+        assert!(!vsiaz.contains("SECRET"), "must not retain SAS token: {vsiaz}");
+        let vsicurl = footprint_location("/vsicurl?userpwd=alice:s3cr3t&url=https://example.org/a.tif");
+        assert!(!vsicurl.contains("s3cr3t"), "must not retain VSI userpwd: {vsicurl}");
+        let url_with_vsicurl_path = footprint_location("https://alice:s3cr3t@example.org/vsicurl?url=https://example.net/a.tif");
+        assert_eq!(url_with_vsicurl_path, "https://example.org/vsicurl");
     }
 }

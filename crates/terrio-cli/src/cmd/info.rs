@@ -45,11 +45,12 @@ pub fn run(a: Args) -> terrio::Result<()> {
     } else {
         let mut open = terrio::VectorOpenOptions { layers: a.layers, ..Default::default() };
         for (k, v) in super::convert::key_values(&a.open_options)? {
+            super::check_mcp_open_option(k)?;
             if !open.set(k, v)? {
                 return Err(terrio::Error::InvalidArgument(format!("unknown open option '{k}'")));
             }
         }
-        let ds = terrio::Dataset::Vector(terrio::open_vector(&input, &open)?);
+        let ds = terrio::Dataset::Vector(super::quiet(|| terrio::open_vector(&input, &open))?);
         terrio::info::info(&ds, &options)
     };
     if a.json {

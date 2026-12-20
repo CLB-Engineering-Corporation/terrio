@@ -276,13 +276,15 @@ def _first(v: Any, default: int = 0) -> int:
     return default
 
 
-def default_structure(raster: Any) -> Structure:
+def default_structure(raster: Any, *, include_band_metadata: bool = True) -> Structure:
     """The structure of a raster terrio read whole: one-row blocks, gray then undefined bands.
 
     Its geolocation arrays are GDAL's `GEOLOCATION` metadata domain.
 
     Args:
         raster: A `terrio.Raster`.
+        include_band_metadata: Include the raster's base-band descriptions and items.
+            Disable when building the default structure for an overview directory.
 
     Returns:
         Structure: The structure.
@@ -301,15 +303,29 @@ def default_structure(raster: Any) -> Structure:
     if geolocation:
         s.namespaces["GEOLOCATION"] = dict(geolocation)
     # Descriptions and metadata of formats that report them per band (GRIB).
-    for b, md in enumerate((getattr(raster, "band_metadata", None) or [])[:n]):
+    band_metadata = (getattr(raster, "band_metadata", None) or []) if include_band_metadata else []
+    for b, md in enumerate(band_metadata[:n]):
         s.descriptions[b] = md.get("description")
         s.band_tags[b] = dict(md.get("items") or {})
         if md.get("color_interp"):
-            s.colorinterp[b] = ColorInterp[md["color_interp"].lower()]
+            s.colorinterp[b] = color_interp_from_name(md["color_interp"])
+        if md.get("scale") is not None:
+            s.scales[b] = float(md["scale"])
+        if md.get("offset") is not None:
+            s.offsets[b] = float(md["offset"])
+        if md.get("unit"):
+            s.units[b] = md["unit"]
     # The color table of band 1 (a paletted PNG's), as GDAL reports it.
     table = getattr(raster, "color_table", None)
     if table:
         s.colormap = {i: (r, g, b, a) for i, (r, g, b, a) in enumerate(table)}
+    if getattr(raster, "driver", None) != "GTiff":
+        gcps = getattr(raster, "gcps", None) or []
+        if gcps:
+            s.gcps = [
+                (float(pixel), float(line), float(x), float(y), float(z))
+                for pixel, line, x, y, z in gcps
+            ]
     for b, value in enumerate((getattr(raster, "band_nodata", None) or [])[:n]):
         s.band_nodata[b] = value
     # Metadata domains other than the default one, of the dataset (band 0) and of bands, for the

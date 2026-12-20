@@ -34,7 +34,7 @@ pub struct Args {
     #[arg(long = "t-srs", value_name = "CRS")]
     t_srs: Option<String>,
     /// Compression: GeoTIFF/COG NONE, LZW, DEFLATE, ZSTD, PACKBITS, LERC, LERC_DEFLATE, LERC_ZSTD, JXL, JPEG, WEBP; Zarr NONE, ZLIB (v2),
-    /// GZIP, ZSTD; GeoPackage tiles PNG, JPEG.
+    /// GZIP, ZSTD, BLOSC, LZ4 (v2); GeoPackage tiles PNG, JPEG.
     #[arg(long)]
     compress: Option<String>,
     /// GeoTIFF/COG tile size.
@@ -45,7 +45,7 @@ pub struct Args {
     bigtiff: bool,
     /// Convert only this window of a raster: first column, first row, width and height (in the
     /// overview's pixels with --overview). GeoTIFFs, local or remote, are read in place.
-    #[arg(long, num_args = 4, value_names = ["XOFF", "YOFF", "XSIZE", "YSIZE"])]
+    #[arg(action = clap::ArgAction::Set, long, num_args = 4, value_names = ["XOFF", "YOFF", "XSIZE", "YSIZE"])]
     srcwin: Option<Vec<usize>>,
     /// Convert a raster's overview N (0 is the largest) instead of its full resolution.
     #[arg(long, value_name = "N")]
@@ -54,7 +54,10 @@ pub struct Args {
     /// GEOM_POSSIBLE_NAMES, AUTODETECT_TYPE, KEEP_GEOM_COLUMNS, SEPARATOR; XLSX: HEADERS,
     /// FIELD_TYPES, the geometry column options of CSV; Shapefile:
     /// ORGANIZE_POLYGONS, the methods of GDAL's OGR_ORGANIZE_POLYGONS; PMTiles, MBTiles and MVT:
-    /// ZOOM_LEVEL, CLIP; WFS: WFS_PAGE_SIZE, WFS_PAGING, WFS_MAX_VECTOR_BYTES;
+    /// ZOOM_LEVEL, CLIP; WFS: WFS_PAGE_SIZE, WFS_PAGING,
+    /// WFS_PAGING_FALLBACK, WFS_MAX_VECTOR_BYTES, WFS_VERSION, WFS_SRSNAME;
+    /// GML: SWAP_COORDINATES, INVERT_AXIS_ORDER_IF_LAT_LONG, GML_FIELDTYPES, XSD (not accepted in
+    /// MCP tool calls);
     /// HECRAS: MESHES, GEOMETRY_POLICY, CELL_SUMMARIES, FACE_SUMMARIES,
     /// CELL_ATTRIBUTES, FACE_ATTRIBUTES, CELL_SERIES, FACE_SERIES, CELL_MAXIMUM, CELL_MINIMUM,
     /// FACE_MAXIMUM, FACE_MINIMUM, TIME_STEP, XS_SUMMARIES, XS_RESULTS, XS_PROFILE, XS_GEOMETRY,
@@ -62,11 +65,20 @@ pub struct Args {
     /// METADATA_MAX_BYTES, MAX_BYTES).
     #[arg(long = "oo", value_name = "KEY=VALUE")]
     open_options: Vec<String>,
-    /// A vector layer creation option, as GDAL names it: `KEY=VALUE` (CSV: GEOMETRY=AS_WKT|AS_XY;
+    /// A vector layer creation option, as GDAL names it: `KEY=VALUE` (CSV: GEOMETRY=AS_WKT|AS_XY|AS_EWKT,
+    /// where AS_EWKT writes terrio's PostGIS EWKT, `SRID=<EPSG code>;WKT`;
     /// XLSX: GEOMETRY=AS_XY|AS_WKT|NONE, HEADER_STYLE=BOLD, FREEZE_HEADER=YES, AUTOFILTER=YES,
     /// COLUMN_WIDTH=AUTO|<n>, DATE_FORMAT, DATETIME_FORMAT, CREATION_TIME; GeoJSON: RFC7946=YES,
-    /// ID_FIELD, ID_TYPE; GeoJSONSeq:
-    /// ID_FIELD, ID_TYPE; vector tiles:
+    /// ID_FIELD, ID_TYPE; GeoPackage: FID, the primary key column (default fid); GeoJSONSeq:
+    /// ID_FIELD, ID_TYPE; GML: SRSNAME_FORMAT=SHORT|OGC_URN|OGC_URL,
+    /// COMPOUND_CURVE=COMPOSITE_CURVE|CURVE; GeoParquet: COMPRESSION=NONE|SNAPPY|GZIP|BROTLI|ZSTD|LZ4_RAW|LZ4_HADOOP
+    /// (ZSTD in every build; without the libzstd feature, levels outside -7 to 4 are written at the nearest),
+    /// COMPRESSION_LEVEL, ROW_GROUP_SIZE (default 65536),
+    /// GEOMETRY_ENCODING=WKB|GEOARROW|GEOARROW_INTERLEAVED (a native GeoArrow column of the features' one geometry type, with the coordinates in a struct or in fixed-size lists),
+    /// SORT_BY_BBOX=YES (rows in Hilbert order of their bounding boxes; the layer is held in memory, and refused beyond what the process can use when a memory limit is known),
+    /// GEOMETRY_NAME (default geometry), WRITE_COVERING_BBOX=YES|NO|AUTO (default AUTO: omits the covering column when USE_PARQUET_GEO_TYPES=ONLY),
+    /// COVERING_BBOX_NAME (default <geometry>_bbox), USE_PARQUET_GEO_TYPES=NO|YES|ONLY (Parquet Geometry logical type and per-row-group geospatial statistics; ONLY omits GeoParquet geo metadata);
+    /// FlatGeobuf: SPATIAL_INDEX=NO (no index, features in input order), TITLE, DESCRIPTION; vector tiles:
     /// MINZOOM, MAXZOOM, EXTENT, BUFFER, SIMPLIFICATION,
     /// SIMPLIFICATION_MAX_ZOOM, MAX_SIZE, MAX_FEATURES, CONF, NAME, DESCRIPTION, TYPE).
     #[arg(long = "lco", value_name = "KEY=VALUE")]
@@ -75,7 +87,7 @@ pub struct Args {
     /// with the GDAL backend only; GDAL drivers also take `--lco` as GDAL defines it.
     #[arg(long = "dsco", value_name = "KEY=VALUE")]
     dataset_options: Vec<String>,
-    /// A raster creation option, as GDAL names it: `KEY=VALUE` (Zarr: FORMAT=ZARR_V2|ZARR_V3;
+    /// A raster creation option, as GDAL names it: `KEY=VALUE` (Zarr: FORMAT=ZARR_V2|ZARR_V3, BLOCKSIZE=Y,X (Band,Y,X with several bands), SHARD_SIZE (v3), BLOSC_CNAME, BLOSC_CLEVEL, BLOSC_SHUFFLE, BLOSC_BLOCKSIZE, LZ4_ACCELERATION, OVERVIEW_LEVELS, MULTISCALES_LAYOUT=GDAL|LEVEL_GROUPS, MULTISCALES_LEVEL_NAMES;
     /// netCDF: FORMAT=NC|NC2|NC5; PMTiles and MBTiles: TILE_FORMAT, RESAMPLING, OVERVIEW_RESAMPLING,
     /// ZOOM_LEVEL_STRATEGY, MINZOOM, MAXZOOM, QUALITY, NAME, DESCRIPTION, TYPE).
     #[arg(long = "co", value_name = "KEY=VALUE")]
@@ -127,7 +139,7 @@ fn kmz_resources(values: &[String]) -> terrio::Result<Vec<(String, Vec<u8>)>> {
         .map(|v| {
             let whole = (v.as_str(), v.as_str());
             let (path, file) = if std::path::Path::new(v).is_file() { whole } else { v.split_once('=').unwrap_or(whole) };
-            Ok((path.to_string(), std::fs::read(file)?))
+            Ok((path.to_string(), super::read_regular_file_bytes(file, super::MAX_KMZ_RESOURCE, "the KMZ resource")?))
         })
         .collect()
 }
@@ -144,6 +156,7 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
         None => None,
     };
     if a.preserve_fid
+        || !a.dataset_options.is_empty()
         || a.srcwin.is_some()
         || a.overview.is_some()
         || !a.dataset_options.is_empty()
@@ -161,6 +174,7 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
         ..Default::default()
     };
     for (k, v) in key_values(&a.open_options)? {
+        super::check_mcp_open_option(k)?;
         if !open.set(k, v)? {
             return Err(terrio::Error::InvalidArgument(format!("unknown open option '{k}'")));
         }
@@ -185,18 +199,21 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
     } else if a.minzoom.is_some() || a.maxzoom.is_some() {
         return Ok(None);
     }
-    for (k, v) in key_values(&a.creation_options)? {
-        let known = if tiles_out { write.tiles.set(k, v)? } else { write.csv.set(k, v)? || write.geojson.set(k, v)? };
-        if !known {
-            return Ok(None);
-        }
+    // An output only vector data is written to reports the options it refuses now, before the
+    // input is read; for other outputs the whole conversion reports them once the input turns
+    // out to be vector data.
+    let vector_only = VectorDriver::is_vector_only_output(a.format.as_deref(), &a.output);
+    match write.set_creation_options(&a.output, key_values(&a.creation_options)?) {
+        Err(e) if vector_only => return Err(e),
+        Err(_) => return Ok(None),
+        Ok(()) => {}
     }
     let options = terrio::stream::ConvertOptions { open, translate, write, ..Default::default() };
     Ok(terrio::stream::can_convert_stream(&a.input, &a.output, &options).then_some(options))
 }
 
-/// A GeoTIFF, JPEG 2000 or raw-layout file converted to a GeoTIFF or COG, or to a PMTiles or
-/// MBTiles archive, with no option that needs the raster whole: the input opened lazily, to be
+/// A GeoTIFF, JPEG 2000 or raw-layout file converted to a GeoTIFF, a COG or a Zarr store, or to
+/// a PMTiles or MBTiles archive, with no option that needs the raster whole: the input opened lazily, to be
 /// written a strip of rows (or a tile row) at a time (see `terrio::LazyRaster::write`), and the
 /// write options. `None` otherwise.
 fn streamed_raster(a: &Args) -> terrio::Result<Option<(terrio::LazyRaster, RasterWriteOptions)>> {
@@ -208,7 +225,8 @@ fn streamed_raster(a: &Args) -> terrio::Result<Option<(terrio::LazyRaster, Raste
         None => None,
     };
     let out = driver.or_else(|| RasterDriver::for_extension(&a.output));
-    let tiff_out = matches!(out, Some(RasterDriver::GTiff | RasterDriver::Cog));
+    // A Zarr store is written by strips as well, its overviews from the levels written.
+    let strips_out = matches!(out, Some(RasterDriver::GTiff | RasterDriver::Cog | RasterDriver::Zarr));
     let tiles_out = matches!(out, Some(RasterDriver::PMTiles | RasterDriver::MBTiles));
     let plain = a.srcwin.is_none()
         && a.overview.is_none()
@@ -218,22 +236,16 @@ fn streamed_raster(a: &Args) -> terrio::Result<Option<(terrio::LazyRaster, Raste
         && (tiles_out || (a.minzoom.is_none() && a.maxzoom.is_none()))
         && a.layers.is_empty()
         && a.open_options.is_empty();
-    // GeoTIFF, JPEG 2000, VRT and raw-layout inputs are read by window (other files of these
-    // extensions, such as Surfer's text grids, are read whole, then written by strip).
-    let streamed_in = RasterDriver::for_extension(&a.input).is_some_and(RasterDriver::reads_by_window);
-    if !(tiff_out || tiles_out) || !plain || !streamed_in {
+    if !(strips_out || tiles_out) || !plain {
         return Ok(None);
     }
-    // A VRT is read whole when its lazy reader fails or cannot read it by window (its sources
-    // resampled, or read whole themselves). Any error opening it lazily is reported again by
-    // the whole read.
-    let vrt = RasterDriver::for_extension(&a.input) == Some(RasterDriver::VRT);
-    let r = match super::quiet(|| terrio::open_raster_lazy(&a.input)) {
-        Ok(r) if vrt && !r.reads_by_window() => return Ok(None),
-        Ok(r) => r,
-        Err(_) if vrt => return Ok(None),
-        Err(e) => return Err(e),
+    let Some(r) = super::quiet(|| terrio::open_raster_by_window(&a.input)) else {
+        return Ok(None);
     };
+    // A Zarr store holds no dataset mask: the whole conversion refuses a masked source.
+    if out == Some(RasterDriver::Zarr) && r.has_mask() {
+        return Ok(None);
+    }
     let mut creation_options: Vec<(String, String)> =
         key_values(&a.raster_options)?.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     creation_options.extend(a.minzoom.map(|z| ("MINZOOM".to_string(), z.to_string())));
@@ -333,6 +345,7 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
             ..Default::default()
         };
         for (k, v) in key_values(&a.open_options)? {
+            super::check_mcp_open_option(k)?;
             if !options.set(k, v)? {
                 return Err(terrio::Error::InvalidArgument(format!("unknown open option '{k}'")));
             }
@@ -502,23 +515,7 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
                 }
                 options.kmz.resources = kmz_resources(&a.kmz_resources)?;
             }
-            let xlsx_out = matches!(driver.or_else(|| VectorDriver::for_extension(&a.output)), Some(VectorDriver::XLSX));
-            let tiles_out = matches!(
-                driver.or_else(|| VectorDriver::for_extension(&a.output)),
-                Some(VectorDriver::MBTiles | VectorDriver::PMTiles | VectorDriver::MVT)
-            );
-            for (k, v) in key_values(&a.creation_options)? {
-                let known = if tiles_out {
-                    options.tiles.set(k, v)?
-                } else if xlsx_out {
-                    options.xlsx.set_creation(k, v)?
-                } else {
-                    options.csv.set(k, v)? || options.geojson.set(k, v)?
-                };
-                if !known {
-                    return Err(terrio::Error::InvalidArgument(format!("unknown layer creation option '{k}'")));
-                }
-            }
+            options.set_creation_options(&a.output, key_values(&a.creation_options)?)?;
             terrio::ops::vector_filter::write_vector_with_mode(&layers, &a.output, &options, a.vector.write_mode())
         }
     }
@@ -574,5 +571,26 @@ mod tests {
         assert_eq!(opts.write.tiles.max_zoom, Some(6));
         assert_eq!(opts.write.tiles.simplification, 1.0);
         assert_eq!(opts.write.tiles.conf.as_deref(), Some(conf.to_str().unwrap()));
+    }
+
+    /// A CSV output refuses a bad layer creation option before the input is read, as before the
+    /// options were shared with the bindings.
+    #[test]
+    fn stream_options_refuse_a_bad_csv_option_before_reading() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: super::Args,
+        }
+        for (lco, message) in [
+            (["GEOMETRY=BOGUS", "SEPARATOR=TAB"], "GEOMETRY"),
+            (["SEPARATOR=TAB", "separator=PIPE"], "duplicate layer creation option"),
+            (["NO_SUCH_OPTION=1", "SEPARATOR=TAB"], "unknown layer creation option"),
+        ] {
+            let cli = Cli::parse_from(["convert", "--lco", lco[0], "--lco", lco[1], "missing.geojson", "out.csv"]);
+            let e = super::stream_options(&cli.args).expect_err("refused");
+            assert!(e.to_string().contains(message), "{e}");
+        }
     }
 }

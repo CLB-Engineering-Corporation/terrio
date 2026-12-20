@@ -4,14 +4,14 @@ use crate::Detach;
 use crate::{PyResultExt, crs_string, invalid, with_warnings};
 use numpy::{PyArray1, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyTuple};
 use terrio::crs::SpatialRef;
 use terrio::formats::RasterDriver;
 use terrio::ops::Resampling;
 use terrio::ops::overview::OverviewSelection;
 use terrio::ops::warp::RasterDataRef;
+use terrio::raster::RasterData;
 use terrio::{DataType, LazyRaster, RasterDataset, RasterWriteOptions, ResampledReadOptions, Window, WindowOptions};
-use wbraster::raster::RasterData;
 
 /// A metadata domain as Python gets it: the band (from 1, 0 for the dataset), the domain, its items.
 type BandDomain = (usize, String, Vec<(String, String)>);
@@ -44,6 +44,10 @@ pub(crate) struct Readers {
     /// that a reader opened on another thread sees the dataset as the raster does: its sidecars,
     /// such as a `.msk` mask, ignored under `EMPTY_DIR` as they were at the open.
     options: terrio::config::ThreadOptions,
+    /// Optional open-handle template for window sources (such as netCDF and HDF5) that clone an
+    /// already-open backing file descriptor rather than reopening `path` by name, so overlapping
+    /// reads stay pinned to the original file revision even across atomic replacements.
+    template: Option<std::sync::Mutex<LazyRaster>>,
     spare: std::sync::Mutex<Vec<LazyRaster>>,
 }
 
@@ -55,24 +59,43 @@ pub(crate) struct Readers {
 const MAX_SPARE_READERS: usize = 4;
 
 impl Readers {
-    /// Readers of `path`. A relative local path is made absolute now, so that a reader opened
-    /// after the working directory changes opens the same file; URLs, `/vsi` paths, archive
-    /// members and other selectors are kept as given.
-    pub(crate) fn new(path: &str) -> Self {
-        let absolute = match terrio::vfs::Location::parse(path) {
-            terrio::vfs::Location::Local(p) if p.is_relative() && p.exists() => std::path::absolute(p).ok(),
-            _ => None,
-        };
-        let path = absolute.as_deref().and_then(std::path::Path::to_str).unwrap_or(path);
+    /// Readers of `path`. A relative local path (including inside a selector, or the archive of a
+    /// zip member) is made absolute now, so that a reader opened after the working directory
+    /// changes opens the same file; URLs and other `/vsi` paths are kept as given. `None` when a
+    /// relative name cannot be pinned (see `terrio::vfs::absolutize_reader_path`): reopening it
+    /// by name later could open another file.
+    pub(crate) fn new(path: &str) -> Option<Self> {
+        let (path, can_reopen) = terrio::vfs::absolutize_reader_path(path);
+        if !can_reopen {
+            return None;
+        }
         let mut options = terrio::config::ThreadOptions::capture();
         // Freeze the resolved limit, including an unset value, for readers opened later.
         let limit = "TERRIO_TIFF_MAX_CHUNK_BYTES";
         options.insert(limit.to_owned(), terrio::config::get(limit));
-        Self { path: path.to_owned(), options, spare: Default::default() }
+        Some(Self { path, options, template: None, spare: Default::default() })
+    }
+
+    /// Readers backed by an already-open handle template (for example netCDF or HDF5 window
+    /// sources), so spare readers stay on the original file revision instead of reopening by name.
+    /// `path` and `options` are unused here: [`Readers::open`] clones the template's open handle,
+    /// which opens no file and reads no configuration, so it needs neither a name nor the open's
+    /// options.
+    pub(crate) fn from_template(template: LazyRaster) -> Self {
+        Self {
+            path: String::new(),
+            options: terrio::config::ThreadOptions::capture(),
+            template: Some(std::sync::Mutex::new(template)),
+            spare: Default::default(),
+        }
     }
 
     /// Opens another reader with the options the raster was opened with, on whatever thread.
     fn open(&self) -> terrio::Result<LazyRaster> {
+        if let Some(template) = &self.template {
+            let mut guard = template.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            return Ok(guard.try_clone_open().unwrap_or_else(|| guard.shared()));
+        }
         let _scope = self.options.enter();
         terrio::open_raster_lazy(&self.path)
     }
@@ -140,10 +163,17 @@ impl PyRaster {
         mut options: RasterWriteOptions,
     ) -> PyResult<Option<terrio::OverviewReport>> {
         with_warnings(py, || {
-            self.inner.prepare_output_mask(path, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
+            // A COG written from a GeoTIFF with overviews copies them in strips, as GDAL's COG driver does.
+            if self.inner.copies_overviews(path, &options)? {
+                return self.inner.write(path, &options).map(|_| None);
+            }
             if self.inner.can_stream_tile_archive(path, &options) {
                 return self.inner.write(path, &options).map(|_| None);
             }
+            // Attach the source's own mask only for the whole-read `write_raster_dataset` fallback,
+            // never before `LazyRaster::write` (where `copy_decision` would mistake it for a
+            // caller-supplied destination mask).
+            self.inner.prepare_output_mask(path, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
             self.with_dataset(|ds| terrio::write_raster_dataset_with_report(ds, path, &options))
         })
     }
@@ -333,6 +363,112 @@ pub(crate) fn with_numpy<R>(array: &Bound<'_, PyUntypedArray>, f: impl FnOnce(Ra
     Ok(f(RasterDataRef::from(&data), false))
 }
 
+/// A 4-element integer pixel window `(col_off, row_off, width, height)` parsed from Python.
+///
+/// Negative values and integers larger than `usize::MAX` are kept as formatted strings so
+/// callers can raise the same out-of-bounds `InvalidArgumentError` as [`Window::check`] (or
+/// `xyz`'s `srcwin` check) instead of PyO3's `OverflowError`.
+pub(crate) enum WindowArg {
+    /// All four components fit in `usize`.
+    Valid(Window),
+    /// At least one component was an integer outside `0..=usize::MAX`.
+    OutOfRange { x: String, y: String, width: String, height: String },
+}
+
+impl WindowArg {
+    /// Resolves this window against an image (or overview) of `width` x `height` pixels,
+    /// returning a [`terrio::Error::InvalidArgument`] matching [`Window::check`] when any
+    /// component is negative or exceeds `usize::MAX`.
+    pub(crate) fn resolve_window(&self, width: usize, height: usize) -> terrio::Result<Window> {
+        match self {
+            Self::Valid(w) => Ok(*w),
+            Self::OutOfRange { x, y, width: w, height: h } => {
+                Err(terrio::Error::InvalidArgument(format!("window {w}x{h} at ({x}, {y}) is outside the {width}x{height} image")))
+            }
+        }
+    }
+
+    /// Resolves this window for `xyz`'s `srcwin` against a raster of `width` x `height` pixels,
+    /// returning a [`terrio::Error::InvalidArgument`] matching `check_xyz` when any component is
+    /// negative or exceeds `usize::MAX`.
+    pub(crate) fn resolve_xyz_srcwin(&self, width: usize, height: usize) -> terrio::Result<[usize; 4]> {
+        match self {
+            Self::Valid(w) => Ok([w.x, w.y, w.width, w.height]),
+            Self::OutOfRange { x, y, width: w, height: h } => {
+                Err(terrio::Error::InvalidArgument(format!("srcwin {x} {y} {w} {h} is outside the {width}x{height} raster")))
+            }
+        }
+    }
+}
+
+/// Parses one integer component of a pixel window from Python.
+fn parse_window_int(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Result<usize, String>> {
+    let bad = || invalid(format!("{name} must be a 4-tuple of integers (col_off, row_off, width, height)"));
+    if value.is_instance_of::<PyBool>() {
+        return Err(bad());
+    }
+    let int_obj = if value.is_instance_of::<PyInt>() {
+        value.clone()
+    } else {
+        let py = value.py();
+        py.import(pyo3::intern!(py, "operator"))?.call_method1(pyo3::intern!(py, "index"), (value,)).map_err(|_| bad())?
+    };
+    match int_obj.extract::<usize>() {
+        Ok(n) => Ok(Ok(n)),
+        Err(_) => {
+            let text = int_obj
+                .str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|_| if int_obj.lt(0).unwrap_or(false) { "<negative overflow>".into() } else { "<overflow>".into() });
+            Ok(Err(text))
+        }
+    }
+}
+
+/// Parses a `(col_off, row_off, width, height)` pixel window from Python without raising
+/// `OverflowError` on negative or overflowing integer components.
+pub(crate) fn parse_window(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<WindowArg> {
+    let bad = || invalid(format!("{name} must be a 4-tuple of integers (col_off, row_off, width, height)"));
+    let items: [Bound<'_, PyAny>; 4] = if let Ok(tuple) = obj.cast::<PyTuple>() {
+        if tuple.len() != 4 {
+            return Err(bad());
+        }
+        [tuple.get_item(0)?, tuple.get_item(1)?, tuple.get_item(2)?, tuple.get_item(3)?]
+    } else if let Ok(list) = obj.cast::<PyList>() {
+        if list.len() != 4 {
+            return Err(bad());
+        }
+        [list.get_item(0)?, list.get_item(1)?, list.get_item(2)?, list.get_item(3)?]
+    } else {
+        return Err(bad());
+    };
+    let parsed = [
+        parse_window_int(&items[0], name)?,
+        parse_window_int(&items[1], name)?,
+        parse_window_int(&items[2], name)?,
+        parse_window_int(&items[3], name)?,
+    ];
+    match parsed {
+        [Ok(x), Ok(y), Ok(w), Ok(h)] => Ok(WindowArg::Valid(Window::new(x, y, w, h))),
+        [x, y, w, h] => {
+            let fmt = |v: Result<usize, String>| v.map_or_else(|s| s, |n| n.to_string());
+            Ok(WindowArg::OutOfRange { x: fmt(x), y: fmt(y), width: fmt(w), height: fmt(h) })
+        }
+    }
+}
+
+/// The pixel dimensions `(width, height)` of the raster or its selected overview.
+fn level_size(inner: &LazyRaster, overview: Option<usize>) -> PyResult<(usize, usize)> {
+    match overview {
+        None => Ok((inner.width(), inner.height())),
+        Some(i) => inner
+            .overviews()
+            .get(i)
+            .copied()
+            .ok_or_else(|| invalid(format!("no overview {i}: the raster has {} overview(s)", inner.overviews().len()))),
+    }
+}
+
 /// Parses a `band` argument: `None` (all bands), an int, or a sequence of ints. Returns the bands
 /// and whether a single band was asked for.
 fn parse_bands(band: Option<&Bound<'_, PyAny>>) -> PyResult<(Vec<usize>, bool)> {
@@ -450,19 +586,30 @@ impl PyRaster {
         self.inner.dataset().and_then(|d| d.geolocation.as_ref()).map(|g| g.items())
     }
 
-    /// The description and metadata of each band, for formats that report them per band (GRIB):
-    /// one dictionary per band with its `description`, `color_interp` (GDAL's name, or `None`) and
-    /// metadata `items` (GDAL's default domain), or an empty list. JPEG 2000 colour channels
-    /// also retain their `color_association` from the stored CDEF box.
+    /// The description and metadata of each band, for formats that report them per band:
+    /// one dictionary per band with its `description`, `color_interp` (GDAL's name, or `None`),
+    /// `items` (GDAL's default domain), and optionally `scale`, `offset` and `unit` (when the
+    /// band declares them, in the file or its `.aux.xml` sidecar, as GeoTIFF and VRT bands can),
+    /// `color_association`, `categories`, and `rat` (in `gdalinfo -json` structure), or an empty list.
     #[getter]
     fn band_metadata<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         self.inner
             .band_metadata()
             .iter()
-            .map(|m| {
+            .enumerate()
+            .map(|(i, m)| {
                 let d = PyDict::new(py);
                 d.set_item("description", &m.description)?;
                 d.set_item("color_interp", &m.color_interp)?;
+                // Only those the band declares, as `Raster.write` takes them.
+                for (key, value) in [("scale", m.scale), ("offset", m.offset)] {
+                    if let Some(value) = value {
+                        d.set_item(key, value)?;
+                    }
+                }
+                if let Some(unit) = &m.unit {
+                    d.set_item("unit", unit)?;
+                }
                 if let Some(association) = m.color_association {
                     d.set_item("color_association", association)?;
                 }
@@ -471,9 +618,42 @@ impl PyRaster {
                     items.set_item(k, v)?;
                 }
                 d.set_item("items", items)?;
+                if !m.categories.is_empty() {
+                    d.set_item("categories", &m.categories)?;
+                }
+                let ct = self.inner.band_color_table(i + 1);
+                if !ct.is_empty() {
+                    let entries: Vec<(u8, u8, u8, u8)> = ct.iter().map(|c| (c[0], c[1], c[2], c[3])).collect();
+                    d.set_item("color_table", entries)?;
+                }
+                if let Some(rat) = m.rat.as_ref().filter(|r| !r.is_empty()) {
+                    d.set_item("rat", rat_to_py(py, rat)?)?;
+                }
                 Ok(d)
             })
             .collect()
+    }
+
+    /// The color table of a one-based band: `(r, g, b, a)` entries from index 0 (GDAL's
+    /// `GetColorTable`), or `None` when the band has none.
+    #[pyo3(signature = (band=1))]
+    fn band_color_table(&self, band: usize) -> Option<Vec<(u8, u8, u8, u8)>> {
+        let table = self.inner.band_color_table(band);
+        (!table.is_empty()).then(|| table.iter().map(|c| (c[0], c[1], c[2], c[3])).collect())
+    }
+
+    /// Category names of a one-based band, indexed from 0 (GDAL's `GetCategoryNames`), or an
+    /// empty list when the band has none.
+    #[pyo3(signature = (band=1))]
+    fn band_categories(&self, band: usize) -> Vec<String> {
+        self.inner.band_categories(band).to_vec()
+    }
+
+    /// The raster attribute table of a one-based band (GDAL's `GetDefaultRAT`), in `gdalinfo
+    /// -json`'s `rat` format, or `None` when the band has none.
+    #[pyo3(signature = (band=1))]
+    fn band_rat<'py>(&self, py: Python<'py>, band: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
+        self.inner.band_rat(band).filter(|r| !r.is_empty()).map(|rat| rat_to_py(py, rat)).transpose()
     }
 
     /// The nodata value of each band, when the bands declare different ones (GRIB); otherwise an
@@ -491,8 +671,8 @@ impl PyRaster {
         self.inner.metadata_domains().iter().map(|(b, d, items)| (b.map_or(0, |b| b + 1), d.clone(), items.clone())).collect()
     }
 
-    /// The color table of band 1, for formats whose reader keeps one (paletted PNGs): `(r, g, b,
-    /// a)` entries from index 0, or `None`. A GeoTIFF's color map is read by `terrio.rio`.
+    /// The color table of band 1: `(r, g, b, a)` entries from index 0, or `None` when the raster
+    /// has none.
     #[getter]
     fn color_table(&self) -> Option<Vec<(u8, u8, u8, u8)>> {
         let table = self.inner.color_table();
@@ -541,11 +721,17 @@ impl PyRaster {
         (g[0], g[1], g[2], g[3], g[4], g[5])
     }
 
-    /// Whether a GeoTIFF gives a geotransform (`None` for other formats): without one,
-    /// `transform` is `(0, 1, 0, height, 0, -1)`, which a georeferenced file can also have.
+    /// Whether the raster has a geotransform of its own: `False` for an unreferenced image or a
+    /// GCP-only dataset, whose `transform` is the unit-pixel fallback `(0, 1, 0, height, 0, -1)`.
     #[getter]
-    fn has_transform(&self) -> Option<bool> {
-        self.inner.geotiff_has_geo_transform()
+    fn has_transform(&self) -> bool {
+        self.inner.has_geo_transform()
+    }
+
+    /// Ground control points of the raster, as `(pixel, line, x, y, z)` tuples.
+    #[getter]
+    fn gcps(&self) -> Vec<(f64, f64, f64, f64, f64)> {
+        self.inner.gcps().iter().map(|g| (g.pixel, g.line, g.x, g.y, g.z)).collect()
     }
 
     /// The pixel size `(x_resolution, y_resolution)`, both positive.
@@ -558,13 +744,8 @@ impl PyRaster {
     /// The extent `(min_x, min_y, max_x, max_y)` in CRS units.
     #[getter]
     fn bounds(&self) -> (f64, f64, f64, f64) {
-        let g = self.inner.geo_transform();
-        let (w, h) = (self.inner.width() as f64, self.inner.height() as f64);
-        let xs = [g[0], g[0] + w * g[1], g[0] + h * g[2], g[0] + w * g[1] + h * g[2]];
-        let ys = [g[3], g[3] + w * g[4], g[3] + h * g[5], g[3] + w * g[4] + h * g[5]];
-        let min = |v: [f64; 4]| v.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = |v: [f64; 4]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        (min(xs), min(ys), max(xs), max(ys))
+        let e = self.inner.extent();
+        (e.x_min, e.y_min, e.x_max, e.y_max)
     }
 
     /// The name of the format driver that read the raster, such as `"GTiff"`.
@@ -609,15 +790,20 @@ impl PyRaster {
     fn read<'py>(
         slf: &Bound<'py, Self>,
         band: Option<&Bound<'py, PyAny>>,
-        window: Option<(usize, usize, usize, usize)>,
+        window: Option<&Bound<'py, PyAny>>,
         overview: Option<usize>,
         out_dtype: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let out_dtype = out_dtype.map(|d| py.import("numpy")?.call_method1("dtype", (d,))).transpose()?;
         let dtype_name = out_dtype.as_ref().map(|d| d.getattr("name")?.extract::<String>()).transpose()?;
         let double = matches!(dtype_name.as_deref(), Some("complex128" | "float64" | "int32" | "uint32" | "int64" | "uint64"));
         let (mut bands, single) = parse_bands(band)?;
+        let window = window.map(|w| parse_window(w, "window")).transpose()?;
         Self::with_reader(slf, |inner| {
             let complex = inner.is_complex();
             if complex {
@@ -633,21 +819,13 @@ impl PyRaster {
                     bands = bands.iter().flat_map(|b| [2 * b - 1, 2 * b]).collect();
                 }
             }
+            let (lw, lh) = level_size(inner, overview)?;
             let window = match window {
-                Some((x, y, w, h)) => Window::new(x, y, w, h),
-                None => {
-                    let (w, h) =
-                        match overview {
-                            None => (inner.width(), inner.height()),
-                            Some(i) => inner.overviews().get(i).copied().ok_or_else(|| {
-                                invalid(format!("no overview {i}: the raster has {} overview(s)", inner.overviews().len()))
-                            })?,
-                        };
-                    Window::full(w, h)
-                }
+                Some(ref w) => w.resolve_window(lw, lh).py()?,
+                None => Window::full(lw, lh),
             };
             let options = WindowOptions { bands, overview };
-            let ds = py.detach_result(|| inner.read_window(window, &options)).py()?;
+            let ds = py.detach_result(|| inner.read_window_with_cancel(window, &options, cancel.as_ref())).py()?;
             let r = ds.raster;
             let count = if complex { r.bands / 2 } else { r.bands };
             let shape = if single { vec![r.rows, r.cols] } else { vec![count, r.rows, r.cols] };
@@ -762,12 +940,16 @@ impl PyRaster {
         rows: Vec<usize>,
         overview: Option<usize>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         if self.is_complex() {
             return Ok(None);
         }
         let options = WindowOptions { bands, overview };
         let inner = &mut self.inner;
-        let data = py.detach_result(|| inner.read_sampled(&cols, &rows, &options)).py()?;
+        let data = py.detach_result(|| inner.read_sampled_with_cancel(&cols, &rows, &options, cancel.as_ref())).py()?;
         let count = if options.bands.is_empty() { self.inner.band_count() } else { options.bands.len() };
         data.map(|d| to_numpy(py, d, &[count, rows.len(), cols.len()])).transpose()
     }
@@ -811,10 +993,14 @@ impl PyRaster {
         resampling: &str,
         overview: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let (options, single) = self.resampled_options(size, band, window, resampling, overview)?;
         let complex = self.is_complex();
         let inner = &mut self.inner;
-        let r = py.detach_result(|| inner.read_resampled(&options)).py()?.raster;
+        let r = py.detach_result(|| inner.read_resampled_with_cancel(&options, cancel.as_ref())).py()?.raster;
         let bands = if complex { r.bands / 2 } else { r.bands };
         let shape = if single { vec![r.rows, r.cols] } else { vec![bands, r.rows, r.cols] };
         if complex {
@@ -855,10 +1041,14 @@ impl PyRaster {
         resampling: &str,
         overview: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let (options, single) = self.resampled_options(size, band, window, resampling, overview)?;
         let complex = self.is_complex();
         let inner = &mut self.inner;
-        let mut masks = py.detach_result(|| inner.read_resampled_masks(&options)).py()?;
+        let mut masks = py.detach_result(|| inner.read_resampled_masks_with_cancel(&options, cancel.as_ref())).py()?;
         let (w, h) = size;
         let plane = w * h;
         if complex {
@@ -896,10 +1086,14 @@ impl PyRaster {
         resampling: &str,
         overview: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let (options, single) = self.resampled_options(size, band, window, resampling, overview)?;
         let complex = self.is_complex();
         let inner = &mut self.inner;
-        let (ds, mut masks) = py.detach_result(|| inner.read_resampled_with_masks(&options)).py()?;
+        let (ds, mut masks) = py.detach_result(|| inner.read_resampled_with_masks_and_cancel(&options, cancel.as_ref())).py()?;
         let r = ds.raster;
         let plane = r.rows * r.cols;
         let bands = if complex { r.bands / 2 } else { r.bands };
@@ -961,20 +1155,19 @@ impl PyRaster {
     #[pyo3(signature = (window=None, overview=None))]
     fn read_mask<'py>(
         slf: &Bound<'py, Self>,
-        window: Option<(usize, usize, usize, usize)>,
+        window: Option<&Bound<'py, PyAny>>,
         overview: Option<usize>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let py = slf.py();
+        if let Some(cancel) = crate::cancel::current_cancellation(py)? {
+            cancel.check().py()?;
+        }
+        let window = window.map(|w| parse_window(w, "window")).transpose()?;
         Self::with_reader(slf, |inner| {
+            let (lw, lh) = level_size(inner, overview)?;
             let window = match window {
-                Some((x, y, w, h)) => Window::new(x, y, w, h),
-                None => {
-                    let (w, h) = match overview {
-                        None => (inner.width(), inner.height()),
-                        Some(i) => inner.overviews().get(i).copied().ok_or_else(|| invalid(format!("no overview {i}")))?,
-                    };
-                    Window::full(w, h)
-                }
+                Some(ref w) => w.resolve_window(lw, lh).py()?,
+                None => Window::full(lw, lh),
             };
             let mask = py.detach_result(|| inner.read_mask(window, overview)).py()?;
             mask.map(|m| to_numpy(py, RasterData::U8(m), &[window.height, window.width])).transpose()
@@ -1058,15 +1251,16 @@ impl PyRaster {
     #[pyo3(signature = (window, overview=None))]
     fn _read_level_mask<'py>(
         slf: &Bound<'py, Self>,
-        window: (usize, usize, usize, usize),
+        window: &Bound<'py, PyAny>,
         overview: Option<usize>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let py = slf.py();
-        let (x, y, width, height) = window;
-        let window = Window::new(x, y, width, height);
+        let window = parse_window(window, "window")?;
         Self::with_reader(slf, |inner| {
+            let (lw, lh) = level_size(inner, overview)?;
+            let window = window.resolve_window(lw, lh).py()?;
             let mask = py.detach_result(|| inner.read_level_mask(window, overview)).py()?;
-            mask.map(|m| to_numpy(py, RasterData::U8(m), &[height, width])).transpose()
+            mask.map(|m| to_numpy(py, RasterData::U8(m), &[window.height, window.width])).transpose()
         })
     }
 
@@ -1148,6 +1342,11 @@ impl PyRaster {
     ///     bigtiff: Write a BigTIFF.
     ///     options: Format-specific creation options, as GDAL names them, such as
     ///         `{"TILED": "YES", "BLOCKXSIZE": "256", "INTERLEAVE": "BAND"}` for GeoTIFF,
+    ///         or `{"OVERVIEWS": "IGNORE_EXISTING"}` for a COG: a lazy raster (`open_raster(path,
+    ///         lazy=True)`) of a GeoTIFF with overviews writes them to a COG as they are, as
+    ///         GDAL's COG driver does with its default `OVERVIEWS=AUTO` (`FORCE_USE_EXISTING`
+    ///         too; `IGNORE_EXISTING` computes new ones, `NONE` writes none, `OVERVIEW_COUNT`
+    ///         keeps the first levels; a raster read whole has no overviews to copy),
     ///         `{"FORMAT": "ZARR_V3", "GEOREFERENCING_CONVENTION": "SPATIAL_PROJ"}` for Zarr, or
     ///         `{"FORMAT": "NC4", "COMPRESS": "DEFLATE", "ZLEVEL": "6"}` for netCDF-4.
     ///     band_metadata: Band metadata, one dictionary per band with any of the keys
@@ -1266,7 +1465,7 @@ impl PyRaster {
         }
         options_.creation_options = validated_creation_options(options)?;
         options_.band_metadata = band_metadata.unwrap_or_default().iter().map(parse_band_metadata).collect::<PyResult<_>>()?;
-        options_.color_table = colormap.unwrap_or_default();
+        options_.color_table = promote_band1_color_table(&mut options_.band_metadata, colormap.unwrap_or_default())?;
         let overviews = overviews.unwrap_or_default();
         let factors: Vec<Option<usize>> = overviews.iter().map(|o| o.extract::<usize>().ok()).collect();
         if factors.iter().all(Option::is_some) {
@@ -1329,12 +1528,10 @@ impl PyRaster {
         tile_size: Option<u32>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let mut options = write_options(driver, compress, tile_size, false)?;
-        let bytes = py
-            .detach_result(|| {
-                self.inner.prepare_output_mask(filename, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
-                self.with_dataset(|ds| terrio::memory::write_raster_bytes(ds, filename, &options))
-            })
-            .py()?;
+        let bytes = with_warnings(py, || {
+            self.inner.prepare_output_mask(filename, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
+            self.with_dataset(|ds| terrio::memory::write_raster_bytes(ds, filename, &options))
+        })?;
         Ok(PyBytes::new(py, &bytes))
     }
 
@@ -1469,16 +1666,139 @@ pub(crate) fn string_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Stri
     Ok(out)
 }
 
+fn rat_to_py<'py>(py: Python<'py>, rat: &terrio::RasterAttributeTable) -> PyResult<Bound<'py, PyAny>> {
+    let text = serde_json::to_string(rat).map_err(|e| invalid(e.to_string()))?;
+    py.import("json")?.call_method1("loads", (text,))
+}
+
+fn parse_rat_dict(d: &Bound<'_, PyDict>) -> PyResult<terrio::RasterAttributeTable> {
+    let get = |key: &str| -> PyResult<Option<Bound<'_, PyAny>>> { Ok(d.get_item(key)?.filter(|v| !v.is_none())) };
+    let table_type = match get("tableType")?.map(|v| v.extract::<String>()).transpose()? {
+        Some(s) => terrio::RatTableType::from_str_name(&s)
+            .ok_or_else(|| invalid(format!("unknown RAT tableType '{s}' (expected 'thematic' or 'athematic')")))?,
+        None => terrio::RatTableType::Thematic,
+    };
+    let linear_binning =
+        match (get("row0Min")?.map(|v| v.extract::<f64>()).transpose()?, get("binSize")?.map(|v| v.extract::<f64>()).transpose()?) {
+            (Some(row0_min), Some(bin_size)) => Some(terrio::RatLinearBinning { row0_min, bin_size }),
+            (None, None) => None,
+            _ => return Err(invalid("RAT linear binning requires both 'row0Min' and 'binSize'")),
+        };
+    let mut columns = Vec::new();
+    if let Some(fields) = get("fieldDefn")? {
+        for item in fields.try_iter()? {
+            let f = item?;
+            let f = f.cast::<PyDict>()?;
+            let name: String = f.get_item("name")?.ok_or_else(|| invalid("RAT fieldDefn missing 'name'"))?.extract()?;
+            let type_any = f.get_item("type")?.ok_or_else(|| invalid("RAT fieldDefn missing 'type'"))?;
+            let field_type = if let Ok(code) = type_any.extract::<u32>() {
+                terrio::RatFieldType::from_code(code).ok_or_else(|| invalid(format!("unknown RAT field type {code}")))?
+            } else {
+                let s: String = type_any.extract()?;
+                terrio::RatFieldType::from_str_name(&s).ok_or_else(|| invalid(format!("unknown RAT field type '{s}'")))?
+            };
+            let usage = match f.get_item("usage")? {
+                None => terrio::RatFieldUsage::Generic,
+                Some(u) if u.is_none() => terrio::RatFieldUsage::Generic,
+                Some(u) => {
+                    if let Ok(code) = u.extract::<u32>() {
+                        terrio::RatFieldUsage::from_code(code).ok_or_else(|| invalid(format!("unknown RAT field usage {code}")))?
+                    } else {
+                        let s: String = u.extract()?;
+                        terrio::RatFieldUsage::from_str_name(&s).ok_or_else(|| invalid(format!("unknown RAT field usage '{s}'")))?
+                    }
+                }
+            };
+            columns.push(terrio::RatColumn { name, field_type, usage });
+        }
+    }
+    let mut rows = Vec::new();
+    if let Some(row_list) = get("row")? {
+        for item in row_list.try_iter()? {
+            let r = item?;
+            let r = r.cast::<PyDict>()?;
+            let f = r.get_item("f")?.ok_or_else(|| invalid("RAT row missing 'f'"))?;
+            let vals: Vec<Bound<'_, PyAny>> = f.try_iter()?.collect::<PyResult<_>>()?;
+            let mut row = Vec::with_capacity(columns.len());
+            for (i, col) in columns.iter().enumerate() {
+                let cell = match vals.get(i) {
+                    None => col.field_type.default_value(),
+                    Some(v) => match col.field_type {
+                        terrio::RatFieldType::Integer => terrio::RatValue::Integer(v.extract()?),
+                        terrio::RatFieldType::Real => terrio::RatValue::Real(match v.extract::<String>() {
+                            Ok(s) => match s.as_str() {
+                                "NaN" => f64::NAN,
+                                "Infinity" => f64::INFINITY,
+                                "-Infinity" => f64::NEG_INFINITY,
+                                _ => return Err(invalid(format!("invalid RAT real value '{s}'"))),
+                            },
+                            Err(_) => v.extract()?,
+                        }),
+                        terrio::RatFieldType::String => terrio::RatValue::String(if v.is_none() { String::new() } else { v.extract()? }),
+                        terrio::RatFieldType::Boolean => terrio::RatValue::Boolean(v.extract()?),
+                        terrio::RatFieldType::DateTime => terrio::RatValue::DateTime(if v.is_none() { None } else { Some(v.extract()?) }),
+                        terrio::RatFieldType::WkbGeometry => {
+                            terrio::RatValue::WkbGeometry(if v.is_none() { None } else { Some(v.extract()?) })
+                        }
+                    },
+                };
+                row.push(cell);
+            }
+            rows.push(row);
+        }
+    }
+    Ok(terrio::RasterAttributeTable { table_type, linear_binning, columns, rows })
+}
+
+/// Promotes a band-1 `color_table` supplied via `band_metadata[0]` into the canonical
+/// `RasterWriteOptions::color_table`, rejecting conflicting definitions when `colormap` is also
+/// provided.
+pub(crate) fn promote_band1_color_table(
+    band_metadata: &mut [terrio::BandMetadata],
+    mut color_table: Vec<[u8; 4]>,
+) -> PyResult<Vec<[u8; 4]>> {
+    if let Some(first) = band_metadata.first_mut()
+        && !first.color_table.is_empty()
+    {
+        let meta_ct = std::mem::take(&mut first.color_table);
+        if color_table.is_empty() {
+            color_table = meta_ct;
+        } else if color_table != meta_ct {
+            return Err(invalid("conflicting color_table in colormap and band_metadata[0]"));
+        }
+    }
+    Ok(color_table)
+}
+
 /// A band's metadata from a dictionary with the keys `description`, `scale`, `offset`, `unit`,
-/// `color_interp`, `color_association` and `items`.
+/// `color_interp`, `color_association`, `items`, `color_table`, `categories`, and `rat`.
 pub(crate) fn parse_band_metadata(d: &Bound<'_, PyDict>) -> PyResult<terrio::BandMetadata> {
     let get = |key: &str| -> PyResult<Option<Bound<'_, PyAny>>> { Ok(d.get_item(key)?.filter(|v| !v.is_none())) };
     for key in d.keys() {
         let key: String = key.extract()?;
-        if !matches!(key.as_str(), "description" | "scale" | "offset" | "unit" | "color_interp" | "color_association" | "items") {
+        if !matches!(
+            key.as_str(),
+            "description"
+                | "scale"
+                | "offset"
+                | "unit"
+                | "color_interp"
+                | "color_association"
+                | "items"
+                | "color_table"
+                | "categories"
+                | "rat"
+        ) {
             return Err(invalid(format!("unknown band metadata key '{key}'")));
         }
     }
+    let color_table = get("color_table")?
+        .map(|v| -> PyResult<Vec<[u8; 4]>> {
+            let entries: Vec<(u8, u8, u8, u8)> = v.extract()?;
+            Ok(entries.into_iter().map(|(r, g, b, a)| [r, g, b, a]).collect())
+        })
+        .transpose()?
+        .unwrap_or_default();
     Ok(terrio::BandMetadata {
         description: get("description")?.map(|v| v.extract()).transpose()?,
         scale: get("scale")?.map(|v| v.extract()).transpose()?,
@@ -1487,6 +1807,9 @@ pub(crate) fn parse_band_metadata(d: &Bound<'_, PyDict>) -> PyResult<terrio::Ban
         color_interp: get("color_interp")?.map(|v| v.extract()).transpose()?,
         color_association: get("color_association")?.map(|v| v.extract()).transpose()?,
         items: get("items")?.map(|v| string_pairs(&v)).transpose()?.unwrap_or_default(),
+        color_table,
+        categories: get("categories")?.map(|v| v.extract()).transpose()?.unwrap_or_default(),
+        rat: get("rat")?.map(|v| parse_rat_dict(v.cast::<PyDict>()?)).transpose()?,
     })
 }
 
@@ -1524,6 +1847,7 @@ pub(crate) fn parse_band_metadata(d: &Bound<'_, PyDict>) -> PyResult<terrio::Ban
 pub struct PyGeoTiffWriter {
     inner: Option<terrio::GeoTiffWriter>,
     width: usize,
+    height: usize,
     count: usize,
     data_type: DataType,
     complex: bool,
@@ -1577,7 +1901,9 @@ impl PyGeoTiffWriter {
         let mut raster = terrio::Raster::new(cfg);
         raster.cols = width;
         raster.rows = height;
-        raster.bands = count * if complex { 2 } else { 1 };
+        raster.bands = count
+            .checked_mul(if complex { 2 } else { 1 })
+            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("band count overflows"))?;
         raster.data = RasterData::new_filled(data_type, 0, 0.0);
         let mut header = RasterDataset::new(raster, nodata.is_some());
         header.complex = complex;
@@ -1585,20 +1911,130 @@ impl PyGeoTiffWriter {
         let mut o = write_options(Some("GTiff"), compress, tile_size, bigtiff)?;
         o.creation_options = validated_creation_options(options)?;
         o.band_metadata = band_metadata.unwrap_or_default().iter().map(parse_band_metadata).collect::<PyResult<_>>()?;
-        o.color_table = colormap.unwrap_or_default();
+        o.color_table = promote_band1_color_table(&mut o.band_metadata, colormap.unwrap_or_default())?;
         o.gcps = parse_gcps(gcps);
         o.rpc = rpc.unwrap_or_default();
         if mask {
             o.mask = Some(Vec::new());
         }
         let inner = crate::with_warnings(py, || terrio::GeoTiffWriter::create(path, &header, &o))?;
-        Ok(Self { inner: Some(inner), width, count, data_type, complex })
+        Ok(Self { inner: Some(inner), width, height, count, data_type, complex })
     }
 
     /// The number of rows written so far.
     #[getter]
     fn rows_written(&self) -> usize {
         self.inner.as_ref().map_or(0, |w| w.rows_written())
+    }
+
+    /// The block dimensions `(block_rows, block_cols)` of the output file.
+    #[getter]
+    fn block_shape(&self) -> PyResult<(usize, usize)> {
+        let w = self.inner.as_ref().ok_or_else(|| invalid("the writer is closed"))?;
+        Ok(w.block_shape())
+    }
+
+    /// The number of TIFF planes (`1` for pixel-interleaved or single-band; `count` for planar).
+    #[getter]
+    fn planes(&self) -> PyResult<usize> {
+        let w = self.inner.as_ref().ok_or_else(|| invalid("the writer is closed"))?;
+        Ok(w.planes())
+    }
+
+    /// Appends `rows` full rows filled with the writer's nodata value (or 0), without
+    /// materializing samples for complete block rows. For complex outputs, both real and
+    /// imaginary components receive the fill value, matching how left-out (`SPARSE_OK`) complex
+    /// blocks read back.
+    ///
+    /// Args:
+    ///     rows: Number of fill rows to append.
+    ///     mask: Optional `(rows, width)` uint8 mask when the writer has an internal mask.
+    #[pyo3(signature = (rows, mask=None))]
+    fn write_fill(&mut self, py: Python<'_>, rows: usize, mask: Option<numpy::PyReadonlyArray2<'_, u8>>) -> PyResult<()> {
+        let w = self.inner.as_mut().ok_or_else(|| invalid("the writer is closed"))?;
+        let mask: Option<Vec<u8>> = match mask {
+            Some(m) if m.shape() != [rows, self.width].as_slice() => {
+                return Err(invalid(format!("expected a mask of {rows} rows of {} columns, got one of shape {:?}", self.width, m.shape())));
+            }
+            Some(m) => Some(m.as_array().iter().copied().collect()),
+            None => None,
+        };
+        with_warnings(py, || w.write_fill_rows(rows, mask.as_deref()))
+    }
+
+    /// Writes one complete block row from only its populated blocks `(plane, block_col, array)`,
+    /// treating every other block in the row as fill (nodata, or 0; for complex outputs, both
+    /// real and imaginary components receive the fill value, matching `SPARSE_OK` read-back).
+    ///
+    /// Args:
+    ///     blocks: Sequence of `(plane, block_col, array)` tuples for populated blocks in the
+    ///         current block row.
+    ///     mask: Optional `(rows, width)` uint8 mask for this block row (fewer rows than
+    ///         `block_rows` for the last, partial row) when the writer has an internal mask.
+    #[pyo3(signature = (blocks, mask=None))]
+    fn write_block_row(
+        &mut self,
+        py: Python<'_>,
+        blocks: Vec<(usize, usize, Bound<'_, PyUntypedArray>)>,
+        mask: Option<numpy::PyReadonlyArray2<'_, u8>>,
+    ) -> PyResult<()> {
+        let w = self.inner.as_mut().ok_or_else(|| invalid("the writer is closed"))?;
+        if w.rows_written() >= self.height {
+            return Err(invalid(format!("{} rows past the raster's {}", w.rows_written() + 1, self.height)));
+        }
+        let planes = w.planes();
+        let expected_bands = if planes > 1 { 1 } else { self.count };
+        let (block_rows, block_cols) = w.block_shape();
+        let across = self.width.div_ceil(block_cols);
+        let expected_rows = block_rows.min(self.height - w.rows_written());
+        // Validate all block coordinates, uniqueness, and shapes before copying any pixel arrays.
+        let mut seen = std::collections::HashSet::with_capacity(blocks.len());
+        for &(plane, col, ref array) in &blocks {
+            if plane >= planes {
+                return Err(invalid(format!("plane {plane} out of range (expected < {planes})")));
+            }
+            if col >= across {
+                return Err(invalid(format!("block column {col} out of range (expected < {across})")));
+            }
+            if !seen.insert((plane, col)) {
+                return Err(invalid(format!("duplicate block (plane {plane}, col {col})")));
+            }
+            let shape = array.shape().to_vec();
+            let (bands, rows, cols) = match shape[..] {
+                [r, c] => (1, r, c),
+                [b, r, c] => (b, r, c),
+                _ => return Err(invalid("expected a 2-D or 3-D array for each block")),
+            };
+            if bands != expected_bands {
+                return Err(invalid(format!("expected {expected_bands} band(s) per block, got {bands}")));
+            }
+            let expected_cols = block_cols.min(self.width - col * block_cols);
+            if rows != expected_rows || cols != expected_cols {
+                return Err(invalid(format!(
+                    "block (plane {plane}, col {col}) has shape ({rows}, {cols}), expected ({expected_rows}, {expected_cols})"
+                )));
+            }
+        }
+        let mut parsed = Vec::with_capacity(blocks.len());
+        for (plane, col, array) in blocks {
+            let (data, complex) = raster_array_data(&array, self.complex.then_some(self.data_type))?;
+            if complex != self.complex || data.data_type() != self.data_type {
+                return Err(invalid("a block array's dtype is not the writer's"));
+            }
+            parsed.push((plane, col, data));
+        }
+        let mask: Option<Vec<u8>> = match mask {
+            Some(m) if m.shape() != [expected_rows, self.width].as_slice() => {
+                return Err(invalid(format!(
+                    "expected a mask of {expected_rows} rows of {} columns, got one of shape {:?}",
+                    self.width,
+                    m.shape()
+                )));
+            }
+            Some(m) => Some(m.as_array().iter().copied().collect()),
+            None => None,
+        };
+        with_warnings(py, || w.write_block_row(&parsed, mask.as_deref()))
     }
 
     /// Appends rows: a `(count, rows, width)` array (or `(rows, width)` for one band) of the
@@ -1778,5 +2214,10 @@ impl PyGeoTiffWriter {
             Some(w) => with_warnings(py, || w.finish()),
             None => Ok(()),
         }
+    }
+
+    /// Closes the file without completing it: one for an object store is removed, and not sent.
+    fn _discard(&mut self) {
+        self.inner = None;
     }
 }

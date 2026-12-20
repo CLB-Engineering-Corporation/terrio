@@ -7,8 +7,10 @@
 //! string). Outputs are `Dataset`s, written to bytes with `toBytes`. Options are objects with
 //! camelCase names after the command-line options (`tSrs`, `srcNodata`, `cropToCutline`...).
 
+use crate::pixel::NodataValue;
 use crate::{Dataset, Inner, OverviewArg, js_err, parse_options};
 use serde::Deserialize;
+use std::cell::RefCell;
 use terrio::crs::SpatialRef;
 use terrio::formats::VectorDriver;
 use terrio::ops::Resampling;
@@ -22,7 +24,7 @@ use terrio::ops::rasterize::{Grid, MergeAlg, RasterizeOptions};
 use terrio::ops::sieve::{SieveMask, SieveOptions};
 use terrio::ops::translate::{Scale, Size, TranslateOptions};
 use terrio::ops::vector_filter::VectorTranslateOptions;
-use terrio::ops::warp::{Cutline, Nodata, WarpOptions};
+use terrio::ops::warp::{AlphaBand, Cutline, Nodata, ProgressCallback, WarpOptions};
 use terrio::{Layer, RasterDataset};
 use wasm_bindgen::prelude::*;
 
@@ -143,12 +145,13 @@ pub(crate) fn srs(s: Option<&str>) -> Result<Option<SpatialRef>, JsError> {
     s.map(SpatialRef::parse_literal).transpose().map_err(js_err)
 }
 
-/// A number, a list of numbers, or a word (`"none"`).
+/// A number, a list of numbers, or a word (`"none"`, or `"nan"`, `"inf"`, `"-inf"`, which a list
+/// may also hold).
 #[derive(Deserialize, Clone)]
 #[serde(untagged)]
 enum NumberOrList {
     Number(f64),
-    List(Vec<f64>),
+    List(#[serde(deserialize_with = "crate::pixel::nodata_field::array")] Vec<f64>),
     Word(String),
 }
 
@@ -166,7 +169,9 @@ fn numbers(v: Option<NumberOrList>) -> Result<Vec<f64>, JsError> {
         None => Ok(Vec::new()),
         Some(NumberOrList::Number(x)) => Ok(vec![x]),
         Some(NumberOrList::List(v)) => Ok(v),
-        Some(NumberOrList::Word(s)) => Err(invalid(format!("expected a number or a list of numbers, got '{s}'"))),
+        Some(NumberOrList::Word(s)) => {
+            NodataValue::parse(&s).map(|x| vec![x]).map_err(|_| invalid(format!("expected a number or a list of numbers, got '{s}'")))
+        }
     }
 }
 
@@ -213,11 +218,18 @@ impl terrio::ops::warp::WarpSource for WarpInput {
         match self {
             Self::File(reader) => terrio::ops::warp::WarpSource::with_dataset(reader.as_ref(), visit),
             Self::Shared(inner) => {
-                let inner = inner.try_borrow().map_err(|_| terrio::Error::InvalidArgument("raster is already in use".into()))?;
-                match &*inner {
-                    Inner::Raster(reader) => terrio::ops::warp::WarpSource::with_dataset(reader, visit),
-                    _ => Err(terrio::Error::InvalidArgument("expected a raster".into())),
-                }
+                // Keep only an Arc to the loaded pixels while visiting. Progress callbacks
+                // may inspect or reuse the source Dataset, so no RefCell borrow may span visit.
+                let shared = {
+                    let inner = inner.try_borrow().map_err(|_| terrio::Error::InvalidArgument("raster is already in use".into()))?;
+                    match &*inner {
+                        Inner::Raster(reader) => reader.shared_dataset(),
+                        _ => return Err(terrio::Error::InvalidArgument("expected a raster".into())),
+                    }
+                };
+                let Some(dataset) = shared else { return Ok(false) };
+                visit(&dataset);
+                Ok(true)
             }
         }
     }
@@ -233,6 +245,17 @@ impl terrio::ops::warp::WarpSource for WarpInput {
             }
         }
     }
+    fn overview_geo_transform(&mut self, overview: usize) -> Option<[f64; 6]> {
+        match self {
+            Self::File(r) => terrio::ops::warp::WarpSource::overview_geo_transform(r.as_mut(), overview),
+            // A raster in use here is in use for the window reads that follow, which refuse it:
+            // the warp fails rather than read the scaled level.
+            Self::Shared(inner) => match &mut *inner.try_borrow_mut().ok()? {
+                Inner::Raster(r) => terrio::ops::warp::WarpSource::overview_geo_transform(r, overview),
+                _ => None,
+            },
+        }
+    }
     fn read_window(&mut self, window: terrio::Window, options: &terrio::WindowOptions) -> terrio::Result<RasterDataset> {
         match self {
             Self::File(r) => r.read_window(window, options),
@@ -244,6 +267,29 @@ impl terrio::ops::warp::WarpSource for WarpInput {
                 }
             }
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AlphaArg {
+    Bool(bool),
+    Band(usize),
+    Text(String),
+}
+
+fn alpha_arg(v: Option<AlphaArg>) -> Result<AlphaBand, JsError> {
+    match v {
+        None => Ok(AlphaBand::Auto),
+        Some(AlphaArg::Bool(b)) => Ok(if b { AlphaBand::Last } else { AlphaBand::None }),
+        Some(AlphaArg::Band(0)) => Ok(AlphaBand::None),
+        Some(AlphaArg::Band(b)) => Ok(AlphaBand::Band(b)),
+        Some(AlphaArg::Text(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(AlphaBand::Auto),
+            "none" => Ok(AlphaBand::None),
+            "last" => Ok(AlphaBand::Last),
+            _ => Err(invalid(format!("invalid alpha band option '{s}'; expected 'auto', 'none', 'last', boolean, or band index"))),
+        },
     }
 }
 
@@ -268,10 +314,55 @@ struct WarpArgs {
     overview: Option<OverviewArg>,
     src_nodata: Option<NumberOrList>,
     dst_nodata: Option<NumberOrList>,
+    src_alpha: Option<AlphaArg>,
+    dst_alpha: Option<AlphaArg>,
     ot: Option<String>,
     crop_to_cutline: bool,
     et: Option<f64>,
     wm: Option<f64>,
+}
+
+// Warp reports progress on the calling thread, even when the kernels use workers.
+// Keep JS handles on that thread while the core holds a Send + Sync trampoline.
+struct WarpProgress {
+    function: js_sys::Function,
+    thrown: Option<JsValue>,
+}
+
+thread_local! {
+    static WARP_PROGRESS: RefCell<Vec<WarpProgress>> = const { RefCell::new(Vec::new()) };
+}
+
+struct WarpProgressScope;
+
+impl WarpProgressScope {
+    fn enter(function: js_sys::Function) -> Self {
+        WARP_PROGRESS.with_borrow_mut(|stack| stack.push(WarpProgress { function, thrown: None }));
+        Self
+    }
+
+    fn report(fraction: f64) -> bool {
+        // A callback can run another warp. Release the borrow before calling JavaScript.
+        let function = WARP_PROGRESS.with_borrow(|stack| stack.last().map(|frame| frame.function.clone()));
+        let Some(function) = function else { return false };
+        match function.call1(&JsValue::UNDEFINED, &JsValue::from_f64(fraction)) {
+            Ok(value) => value.as_bool() != Some(false),
+            Err(thrown) => {
+                WARP_PROGRESS.with_borrow_mut(|stack| stack.last_mut().unwrap().thrown = Some(thrown));
+                false
+            }
+        }
+    }
+
+    fn take_error(&self) -> Option<JsValue> {
+        WARP_PROGRESS.with_borrow_mut(|stack| stack.last_mut().unwrap().thrown.take())
+    }
+}
+
+impl Drop for WarpProgressScope {
+    fn drop(&mut self) {
+        WARP_PROGRESS.with_borrow_mut(Vec::pop);
+    }
 }
 
 /// Reprojects, resamples, crops or mosaics rasters, as `terrio warp` (GDAL's `gdalwarp`).
@@ -280,16 +371,26 @@ struct WarpArgs {
 /// (`[minX, minY, maxX, maxY]`), `teSrs`, `ts` (`[width, height]`), `tap`, `resampling`
 /// (`near`, `bilinear`, `cubic`, `cubicspline`, `lanczos`, `average`, `rms`, `mode`, `min`,
 /// `max`, `med`, `q1`, `q3`, `sum`), `srcNodata` and `dstNodata` (a number, one per band, or
-/// `"none"`), `ot`, `cutline` (polygons: a `Dataset`, bytes or GeoJSON), `cropToCutline`, `et`
+/// `"none"`), `srcAlpha` and `dstAlpha` (`"auto"`, `"none"`, `"last"`, boolean, or 1-based band
+/// index), `ot`, `cutline` (polygons: a `Dataset`, bytes or GeoJSON), `cropToCutline`, `et`
 /// (the approximate transformer's error in pixels, 0.125 by default) and `wm` (working memory in
 /// bytes). `geoloc` requires array metadata; `geolocation: { x, y, pixelStep, lineStep,
 /// pixelOffset, lineOffset, pixelCenter, xBand, yBand, srs }` supplies coordinate rasters for the first source.
+///
+/// `progress` is a synchronous callback used only during this call. It receives a
+/// nondecreasing fraction in [0, 1] at the start, between output chunks or whole
+/// sources, and before returning the result at 1. Return `false` to cancel with
+/// an Error. A thrown value is propagated unchanged.
 #[wasm_bindgen]
-pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    let (rest, taken) = split_options(&options, &["cutline", "geolocation"])?;
+pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsValue> {
+    let (rest, taken) = split_options(&options, &["cutline", "geolocation", "progress"])?;
+    let progress = taken[2]
+        .as_ref()
+        .map(|value| value.dyn_ref::<js_sys::Function>().cloned().ok_or_else(|| invalid("progress must be a function")))
+        .transpose()?;
     let a: WarpArgs = parse_options(&rest)?;
     if a.tap && a.tr.is_none() {
-        return Err(invalid("tap needs tr"));
+        return Err(invalid("tap needs tr").into());
     }
     let cutline = match &taken[0] {
         Some(c) => {
@@ -315,6 +416,8 @@ pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
         overview: overview_arg(a.overview)?,
         src_nodata: nodata_arg(a.src_nodata)?,
         dst_nodata: nodata_arg(a.dst_nodata)?,
+        src_alpha: alpha_arg(a.src_alpha)?,
+        dst_alpha: alpha_arg(a.dst_alpha)?,
         output_type: a.ot.as_deref().map(parse_data_type).transpose().map_err(js_err)?,
         cutline,
         crop_to_cutline: a.crop_to_cutline,
@@ -338,7 +441,7 @@ pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
         })
         .collect::<Result<Vec<_>, JsError>>()?;
     if sources.is_empty() {
-        return Err(invalid("no input rasters"));
+        return Err(invalid("no input rasters").into());
     }
     if let Some(g) = &taken[1] {
         let info = terrio::ops::warp::WarpSource::info(&mut sources[0]).map_err(js_err)?;
@@ -394,7 +497,13 @@ pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
     }
     let mut refs: Vec<&mut dyn terrio::ops::warp::WarpSource> =
         sources.iter_mut().map(|r| r as &mut dyn terrio::ops::warp::WarpSource).collect();
-    Ok(Dataset::from_raster(terrio::ops::warp::warp_sources(&mut refs, &o).map_err(js_err)?))
+    let progress = progress.map(WarpProgressScope::enter);
+    o.progress = progress.as_ref().map(|_| ProgressCallback::from(WarpProgressScope::report));
+    let result = terrio::ops::warp::warp_sources(&mut refs, &o);
+    if let Some(thrown) = progress.as_ref().and_then(WarpProgressScope::take_error) {
+        return Err(thrown);
+    }
+    Ok(Dataset::from_raster(result.map_err(js_err)?))
 }
 
 /// An output size: pixels, or a percentage such as `"50%"`.
@@ -454,8 +563,8 @@ struct TranslateArgs {
 /// Options: `bands` (numbered from 1), `ot`, `srcwin` (`[colOff, rowOff, width, height]`),
 /// `projwin` (`[ulx, uly, lrx, lry]`), `projwinSrs`, `outsize` (`[width, height]`, pixels or
 /// percentages such as `"50%"`; 0 keeps the aspect ratio), `tr`, `resampling`, `scale` (`true`,
-/// `[srcMin, srcMax]` or `[srcMin, srcMax, dstMin, dstMax]`), `exponent`, `aNodata` (a number or
-/// `"none"`), `aSrs`, `aUllr`, `overview` (the stored resolution to read, as `gdal_translate
+/// `[srcMin, srcMax]` or `[srcMin, srcMax, dstMin, dstMax]`), `exponent`, `aNodata` (a number,
+/// `"nan"`, `"inf"`, `"-inf"` or `"none"`), `aSrs`, `aUllr`, `overview` (the stored resolution to read, as `gdal_translate
 /// -ovr`: `"AUTO"`, the default, `"AUTO-n"`, `"NONE"` or a level from 0). Inputs the lazy reader
 /// opens (GeoTIFFs, JPEG 2000, GRIB, tile archives...) are read by window, for the output alone,
 /// from that level where the reader exposes overviews; a TIFF it refuses is decoded whole, at
@@ -478,8 +587,10 @@ pub fn translate(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
     let assign_nodata = match a.a_nodata {
         None => None,
         Some(NumberOrList::Number(x)) => Some(Some(x)),
-        Some(NumberOrList::Word(s)) if s.eq_ignore_ascii_case("none") => Some(None),
-        Some(_) => return Err(invalid("aNodata is a number or 'none'")),
+        Some(NumberOrList::Word(s)) => {
+            Some(NodataValue::parse_or_none(&s).map_err(|_| invalid("aNodata is a number, 'nan', 'inf', '-inf' or 'none'"))?)
+        }
+        Some(_) => return Err(invalid("aNodata is a number, 'nan', 'inf', '-inf' or 'none'")),
     };
     let o = TranslateOptions {
         bands: a.bands.unwrap_or_default(),
@@ -524,6 +635,7 @@ struct RasterizeArgs {
     tap: bool,
     ot: Option<String>,
     init: Option<NumberOrList>,
+    #[serde(deserialize_with = "crate::pixel::nodata_field::option")]
     nodata: Option<f64>,
     all_touched: bool,
     add: bool,
@@ -565,7 +677,7 @@ pub fn rasterize(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
         None => all,
     };
     let grid = match &taken[0] {
-        Some(l) => Some(Grid::like(&input_raster(l)?)),
+        Some(l) => Some(Grid::like(&input_lazy_raster(l)?.header())),
         None => None,
     };
     let o = RasterizeOptions {
@@ -791,8 +903,8 @@ struct CalcArgs {
 ///
 /// `expression`: an expression, or an array of them (one per output band), in NumPy syntax.
 /// `inputs`: the rasters by the names the expressions use, `{ A: dem, B: other }`. Options:
-/// `bands` (the band of each input, `{ A: 2 }`; 1 by default), `type`, `nodata` (a number or
-/// `"none"`), `hideNodata`, `extent` (`ignore`, `fail`, `union`, `intersect`), `projwin`,
+/// `bands` (the band of each input, `{ A: 2 }`; 1 by default), `type`, `nodata` (a number,
+/// `"nan"`, `"inf"`, `"-inf"` or `"none"`), `hideNodata`, `extent` (`ignore`, `fail`, `union`, `intersect`), `projwin`,
 /// `allBands` (the input whose every band is processed), `projectionCheck`.
 #[wasm_bindgen]
 pub fn calc(expression: JsValue, inputs: JsValue, options: JsValue) -> Result<Dataset, JsError> {
@@ -833,8 +945,13 @@ pub fn calc(expression: JsValue, inputs: JsValue, options: JsValue) -> Result<Da
     let nodata = match a.nodata {
         None => CalcNodata::Default,
         Some(NumberOrList::Number(x)) => CalcNodata::Value(x),
-        Some(NumberOrList::Word(s)) if s.eq_ignore_ascii_case("none") => CalcNodata::None,
-        Some(_) => return Err(invalid("nodata is a number or 'none'")),
+        Some(NumberOrList::Word(s)) => {
+            match NodataValue::parse_or_none(&s).map_err(|_| invalid("nodata is a number, 'nan', 'inf', '-inf' or 'none'"))? {
+                Some(x) => CalcNodata::Value(x),
+                None => CalcNodata::None,
+            }
+        }
+        Some(_) => return Err(invalid("nodata is a number, 'nan', 'inf', '-inf' or 'none'")),
     };
     let o = CalcOptions {
         calc: exprs,
@@ -922,6 +1039,7 @@ struct ProximityArgs {
     values: Option<ValuesArg>,
     distunits: String,
     maxdist: Option<f64>,
+    #[serde(deserialize_with = "crate::pixel::nodata_field::option")]
     nodata: Option<f64>,
     use_input_nodata: bool,
     fixed_buf_val: Option<f64>,
@@ -1023,13 +1141,25 @@ pub fn sieve(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
     Ok(Dataset::from_raster(terrio::ops::sieve::sieve(&ds, &o).map_err(js_err)?))
 }
 
+/// Options of [`sql`].
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct SqlArgs {
+    /// Convert the result's geometries, as `ogr2ogr -sql ... -nlt`: `NONE` drops them.
+    nlt: Option<String>,
+}
+
 /// Runs the documented read-only OGR SQL subset on vector inputs, returning a Dataset.
-/// Attribute expressions and LEFT JOIN retain primary geometry; DISTINCT, GROUP BY and summaries discard it.
+/// Attribute expressions and LEFT JOIN retain primary geometry, as GDAL's OGR SQL does; DISTINCT,
+/// GROUP BY and summaries discard it. Options: `nlt` converts the result's geometries as
+/// `ogr2ogr -sql ... -nlt` does (`"NONE"` drops them, `"PROMOTE_TO_MULTI"`, `"POINT"`...).
 /// Supports the spatial-function subset in docs/sql.md; explicit geometry expressions replace primary geometry.
 #[wasm_bindgen]
-pub fn sql(src: JsValue, query: &str) -> Result<Dataset, JsError> {
+pub fn sql(src: JsValue, query: &str, options: Option<JsValue>) -> Result<Dataset, JsError> {
+    let a: SqlArgs = parse_options(&options.unwrap_or(JsValue::UNDEFINED))?;
+    let geometry_type = a.nlt.as_deref().map(terrio::ops::vector_filter::GeometryConversion::parse).transpose().map_err(js_err)?;
     let layers = input_layers(&src)?;
-    let result = terrio::ops::sql::query(&layers, query).map_err(js_err)?;
+    let result = terrio::ops::sql::query_with(&layers, query, geometry_type).map_err(js_err)?;
     Ok(Dataset::from_layers(vec![result], VectorDriver::GeoJSON))
 }
 
@@ -1146,6 +1276,7 @@ pub fn open_catalog(index: JsValue, sources: JsValue, options: JsValue) -> Resul
         srs: Option<String>,
         bands: Option<usize>,
         ot: Option<String>,
+        #[serde(deserialize_with = "crate::pixel::nodata_field::option")]
         nodata: Option<f64>,
         alpha_band: Option<usize>,
         cache_size: Option<usize>,
@@ -1221,7 +1352,7 @@ impl Default for PansharpenArgs {
 
 /// Weighted Brovey pansharpening. `spectral` is a raster/bytes or an array of them;
 /// all bands contribute intensity. Options: `weights`, output `bands` (from 1),
-/// `panBand`, `resampling` (default cubic), `bitdepth`, `nodata` (number or "none"),
+/// `panBand`, `resampling` (default cubic), `bitdepth`, `nodata` (a number or "none"; pansharpening refuses non-finite values),
 /// `spatAdjust` (union/intersection/none), `ot` (output type).
 #[wasm_bindgen]
 pub fn pansharpen(pan: JsValue, spectral: JsValue, options: JsValue) -> Result<Dataset, JsError> {
@@ -1239,9 +1370,14 @@ fn pansharpen_options(options: JsValue) -> Result<terrio::ops::pansharpen::Pansh
     let a: PansharpenArgs = parse_options(&options)?;
     let nodata = match a.nodata {
         None | Some(serde_json::Value::Null) => PansharpenNodata::Auto,
-        Some(serde_json::Value::String(s)) if s.eq_ignore_ascii_case("none") => PansharpenNodata::None,
         Some(serde_json::Value::Number(n)) => PansharpenNodata::Value(n.as_f64().ok_or_else(|| invalid("nodata must be a finite number"))?),
-        _ => return Err(invalid("nodata must be a number or 'none'")),
+        Some(serde_json::Value::String(s)) => {
+            match NodataValue::parse_or_none(&s).map_err(|_| invalid("nodata must be a number, 'nan', 'inf', '-inf' or 'none'"))? {
+                Some(x) => PansharpenNodata::Value(x),
+                None => PansharpenNodata::None,
+            }
+        }
+        _ => return Err(invalid("nodata must be a number, 'nan', 'inf', '-inf' or 'none'")),
     };
     Ok(PansharpenOptions {
         pan_band: a.pan_band,
@@ -1387,6 +1523,7 @@ struct SetGeomTypeArgs {
     multi: bool,
     single: bool,
     linear: bool,
+    curve: bool,
     dim: Option<String>,
     layer_only: bool,
     feature_only: bool,
@@ -1394,8 +1531,9 @@ struct SetGeomTypeArgs {
 }
 
 /// Changes geometry types and dimensions, as `gdal vector set-geom-type`. Options:
-/// `geometryType` (`"MULTIPOLYGON"`, `"POINTZ"`...), `multi`, `single`, `linear`, `dim`
-/// (`"XY"`, `"XYZ"`, `"XYM"`, `"XYZM"`), `layerOnly`, `featureOnly`, `skip`.
+/// `geometryType` (`"MULTIPOLYGON"`, `"CURVEPOLYGON"`, `"POINTZ"`...), `multi`, `single`,
+/// `linear`, `curve`, `dim` (`"XY"`, `"XYZ"`, `"XYM"`, `"XYZM"`), `layerOnly`, `featureOnly`,
+/// `skip`.
 #[wasm_bindgen(js_name = setGeomType)]
 pub fn set_geom_type(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
     use terrio::ops::vector_geom::{Dimension, GeometryOp, GeometryTypeSpec, SetGeomTypeOptions};
@@ -1405,7 +1543,7 @@ pub fn set_geom_type(src: JsValue, options: JsValue) -> Result<Dataset, JsError>
         multi: a.multi,
         single: a.single,
         linear: a.linear,
-        curve: false,
+        curve: a.curve,
         dim: a.dim.as_deref().map(Dimension::parse).transpose().map_err(js_err)?,
         layer_only: a.layer_only,
         feature_only: a.feature_only,
@@ -1657,6 +1795,7 @@ pub fn enhance_luts(src: JsValue, options: JsValue) -> Result<String, JsError> {
     Ok(terrio::ops::enhance::format_luts(&enhance_tables(&ds, &a)?))
 }
 
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct CheckCoverageArgs {
@@ -1669,14 +1808,23 @@ struct CheckCoverageArgs {
 /// units; zero disables narrow gaps), `includeValid` (empty lines for valid features).
 #[wasm_bindgen(js_name = checkCoverage)]
 pub fn check_coverage(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    let args: CheckCoverageArgs = parse_options(&options)?;
-    let options =
-        terrio::ops::coverage::CoverageCheckOptions { maximum_gap_width: args.maximum_gap_width, include_valid: args.include_valid };
-    let input = input_layers(&src)?;
-    let layers = terrio::ops::coverage::check_coverage_layers(&input, &options).map_err(js_err)?;
-    Ok(Dataset::from_layers(layers, VectorDriver::GeoJSON))
+    #[cfg(feature = "vector-ops")]
+    {
+        let args: CheckCoverageArgs = parse_options(&options)?;
+        let options =
+            terrio::ops::coverage::CoverageCheckOptions { maximum_gap_width: args.maximum_gap_width, include_valid: args.include_valid };
+        let input = input_layers(&src)?;
+        let layers = terrio::ops::coverage::check_coverage_layers(&input, &options).map_err(js_err)?;
+        Ok(Dataset::from_layers(layers, VectorDriver::GeoJSON))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct SimplifyCoverageArgs {
@@ -1693,20 +1841,29 @@ struct SimplifyCoverageArgs {
 /// output feature IDs are sequential from 1 in each layer.
 #[wasm_bindgen(js_name = simplifyCoverage)]
 pub fn simplify_coverage(src: JsValue, tolerance: f64, options: JsValue) -> Result<Dataset, JsError> {
-    let args: SimplifyCoverageArgs = parse_options(&options)?;
-    if args.layer.is_some() && args.active_layer.is_some() {
-        return Err(invalid("layer and activeLayer are mutually exclusive"));
-    }
-    let mut input = input_layers(&src)?;
-    if let Some(name) = args.layer {
-        input.retain(|l| l.name == name);
-        if input.is_empty() {
-            return Err(invalid(format!("layer {name:?} not found")));
+    #[cfg(feature = "vector-ops")]
+    {
+        let args: SimplifyCoverageArgs = parse_options(&options)?;
+        if args.layer.is_some() && args.active_layer.is_some() {
+            return Err(invalid("layer and activeLayer are mutually exclusive"));
         }
+        let mut input = input_layers(&src)?;
+        if let Some(name) = args.layer {
+            input.retain(|l| l.name == name);
+            if input.is_empty() {
+                return Err(invalid(format!("layer {name:?} not found")));
+            }
+        }
+        let options = terrio::ops::coverage_simplify::CoverageSimplifyOptions { tolerance, preserve_boundary: args.preserve_boundary };
+        let out =
+            terrio::ops::coverage_simplify::simplify_coverage_layers(&input, &options, args.active_layer.as_deref()).map_err(js_err)?;
+        Ok(Dataset::from_layers(out, VectorDriver::GeoJSON))
     }
-    let options = terrio::ops::coverage_simplify::CoverageSimplifyOptions { tolerance, preserve_boundary: args.preserve_boundary };
-    let out = terrio::ops::coverage_simplify::simplify_coverage_layers(&input, &options, args.active_layer.as_deref()).map_err(js_err)?;
-    Ok(Dataset::from_layers(out, VectorDriver::GeoJSON))
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, tolerance, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 
 /// A tile/window source without eagerly reading uploaded or shared datasets.
@@ -1720,6 +1877,7 @@ pub(crate) fn tile_input(input: &JsValue) -> Result<WarpInput, JsError> {
     Err(invalid("expected a raster Dataset, Uint8Array or { bytes, filename }"))
 }
 
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct LayerAlgebraArgs {
@@ -1729,6 +1887,7 @@ struct LayerAlgebraArgs {
     input_prefix: Option<String>,
     method_prefix: Option<String>,
 }
+#[cfg(feature = "vector-ops")]
 impl Default for LayerAlgebraArgs {
     fn default() -> Self {
         Self { layer: None, method_layer: None, keep_lower_dimension_geometries: true, input_prefix: None, method_prefix: None }
@@ -1741,29 +1900,38 @@ impl Default for LayerAlgebraArgs {
 /// output IDs are sequential. All polygon, line and point types are supported.
 #[wasm_bindgen(js_name=layerAlgebra)]
 pub fn layer_algebra(src: JsValue, method: JsValue, operation: &str, options: JsValue) -> Result<Dataset, JsError> {
-    let args: LayerAlgebraArgs = parse_options(&options)?;
-    let select = |value: &JsValue, name: Option<String>| -> Result<Layer, JsError> {
-        let mut layers = input_layers(value)?;
-        if let Some(name) = name {
-            return layers.into_iter().find(|l| l.name == name).ok_or_else(|| invalid(format!("layer {name:?} not found")));
-        }
-        if layers.len() != 1 {
-            return Err(invalid("layer algebra requires one layer per source; choose layer or methodLayer"));
-        }
-        Ok(layers.remove(0))
-    };
-    let a = select(&src, args.layer)?;
-    let b = select(&method, args.method_layer)?;
-    let op = operation.parse().map_err(js_err)?;
-    let options = terrio::ops::layer_algebra::LayerAlgebraOptions {
-        keep_lower_dimension_geometries: args.keep_lower_dimension_geometries,
-        input_prefix: args.input_prefix,
-        method_prefix: args.method_prefix,
-    };
-    let output = terrio::ops::layer_algebra::layer_algebra(&a, &b, op, &options).map_err(js_err)?;
-    Ok(Dataset::from_layers(vec![output], VectorDriver::GeoJSON))
+    #[cfg(feature = "vector-ops")]
+    {
+        let args: LayerAlgebraArgs = parse_options(&options)?;
+        let select = |value: &JsValue, name: Option<String>| -> Result<Layer, JsError> {
+            let mut layers = input_layers(value)?;
+            if let Some(name) = name {
+                return layers.into_iter().find(|l| l.name == name).ok_or_else(|| invalid(format!("layer {name:?} not found")));
+            }
+            if layers.len() != 1 {
+                return Err(invalid("layer algebra requires one layer per source; choose layer or methodLayer"));
+            }
+            Ok(layers.remove(0))
+        };
+        let a = select(&src, args.layer)?;
+        let b = select(&method, args.method_layer)?;
+        let op = operation.parse().map_err(js_err)?;
+        let options = terrio::ops::layer_algebra::LayerAlgebraOptions {
+            keep_lower_dimension_geometries: args.keep_lower_dimension_geometries,
+            input_prefix: args.input_prefix,
+            method_prefix: args.method_prefix,
+        };
+        let output = terrio::ops::layer_algebra::layer_algebra(&a, &b, op, &options).map_err(js_err)?;
+        Ok(Dataset::from_layers(vec![output], VectorDriver::GeoJSON))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, method, operation, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }
 
+#[cfg(feature = "vector-ops")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct CleanCoverageArgs {
@@ -1773,6 +1941,7 @@ struct CleanCoverageArgs {
     maximum_gap_width: f64,
     active_layer: Option<String>,
 }
+#[cfg(feature = "vector-ops")]
 impl Default for CleanCoverageArgs {
     fn default() -> Self {
         Self { layer: None, snapping_distance: -1., merge_strategy: "longest-border".into(), maximum_gap_width: 0., active_layer: None }
@@ -1786,23 +1955,31 @@ impl Default for CleanCoverageArgs {
 /// Attributes and CRS remain. Inactive layers are copied.
 #[wasm_bindgen(js_name = cleanCoverage)]
 pub fn clean_coverage(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    let args: CleanCoverageArgs = parse_options(&options)?;
-    if args.layer.is_some() && args.active_layer.is_some() {
-        return Err(invalid("layer and activeLayer are mutually exclusive"));
-    }
-    let options = terrio::ops::coverage_clean::CoverageCleanOptions {
-        snapping_distance: args.snapping_distance,
-        merge_strategy: args.merge_strategy.parse().map_err(js_err)?,
-        maximum_gap_width: args.maximum_gap_width,
-    };
-    let input = input_layers(&src)?;
-    let mut input = input;
-    if let Some(name) = args.layer {
-        input.retain(|l| l.name == name);
-        if input.is_empty() {
-            return Err(invalid(format!("layer {name:?} not found")));
+    #[cfg(feature = "vector-ops")]
+    {
+        let args: CleanCoverageArgs = parse_options(&options)?;
+        if args.layer.is_some() && args.active_layer.is_some() {
+            return Err(invalid("layer and activeLayer are mutually exclusive"));
         }
+        let options = terrio::ops::coverage_clean::CoverageCleanOptions {
+            snapping_distance: args.snapping_distance,
+            merge_strategy: args.merge_strategy.parse().map_err(js_err)?,
+            maximum_gap_width: args.maximum_gap_width,
+        };
+        let input = input_layers(&src)?;
+        let mut input = input;
+        if let Some(name) = args.layer {
+            input.retain(|l| l.name == name);
+            if input.is_empty() {
+                return Err(invalid(format!("layer {name:?} not found")));
+            }
+        }
+        let layers = terrio::ops::coverage_clean::clean_coverage_layers(&input, args.active_layer.as_deref(), &options).map_err(js_err)?;
+        Ok(Dataset::from_layers(layers, VectorDriver::GeoJSON))
     }
-    let layers = terrio::ops::coverage_clean::clean_coverage_layers(&input, args.active_layer.as_deref(), &options).map_err(js_err)?;
-    Ok(Dataset::from_layers(layers, VectorDriver::GeoJSON))
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (src, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
 }

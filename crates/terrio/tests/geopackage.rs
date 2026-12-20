@@ -72,6 +72,90 @@ fn appends_to_a_gdal_file_as_ogr2ogr() {
     assert_eq!(open(out, None).len(), 176);
 }
 
+fn layer_with_json_columns() -> Layer {
+    let mut layer = Layer::new("points").with_epsg(4326);
+    layer.geom_type = Some(terrio::GeometryType::Point);
+    layer.add_field(FieldDef::new("payload", FieldType::Json).width(80));
+    layer.add_field(FieldDef::new("plain", FieldType::Text));
+    // The geometry column is named "geom": the field is renamed, with its declaration.
+    layer.add_field(FieldDef::new("geom", FieldType::Json));
+    let text = FieldValue::Text("[9007199254740993, 2]".into());
+    layer.push(Feature { fid: 1, geometry: Some(Geometry::point(151.2, -33.9)), attributes: vec![text.clone(), text, FieldValue::Null] });
+    layer
+}
+
+/// GDAL 3.13.3 recognizes the schema-extension MIME type even for an all-null field.
+#[test]
+fn json_subtype_survives_memory_and_streaming_copies() {
+    use terrio::ops::vector_schema::{OgrSchema, export_schema_bytes, export_schema_path};
+
+    let layer = layer_with_json_columns();
+    let bytes = terrio::memory::write_vector_bytes(std::slice::from_ref(&layer), "source.gpkg", &Default::default()).unwrap();
+    let dataset = terrio::memory::open_vector_bytes(bytes.clone(), "source.gpkg", &Default::default()).unwrap();
+    let read = &dataset.layers[0];
+    let types = ["String(JSON)", "String", "String(JSON)"];
+    assert_eq!(types, std::array::from_fn(|i| dataset.ogr_type(read, i).to_string()));
+    assert_eq!(read.features[0].attributes, layer.features[0].attributes);
+    assert_eq!(read.schema.fields()[2].name, "geom_1");
+
+    let assert_schema = |schema: OgrSchema| {
+        let fields = &schema.layers[0].fields;
+        assert_eq!(fields[0].sub_type.as_deref(), Some("JSON"));
+        assert_eq!(fields[0].width, Some(80));
+        assert_eq!(fields[1].sub_type, None);
+        assert_eq!(fields[2].name.as_deref(), Some("geom_1"));
+        assert_eq!(fields[2].sub_type.as_deref(), Some("JSON"));
+    };
+    assert_schema(export_schema_bytes(bytes.clone(), "source.gpkg", None).unwrap());
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.gpkg");
+    let copy = dir.path().join("copy.gpkg");
+    std::fs::write(&source, bytes).unwrap();
+    let source = source.to_str().unwrap();
+    let copy = copy.to_str().unwrap();
+    let mut reader = terrio::stream::open_layers(source, &Default::default(), 1).unwrap().remove(0);
+    assert_eq!(types, std::array::from_fn(|i| reader.ogr_type(i).to_string()));
+    assert_eq!(reader.next().unwrap().unwrap().attributes, layer.features[0].attributes);
+    drop(reader);
+
+    terrio::stream::convert(source, copy, &Default::default()).unwrap();
+    assert_schema(export_schema_path(copy, &[]).unwrap());
+    assert_eq!(open(copy, None).features[0].attributes, layer.features[0].attributes);
+}
+
+#[test]
+fn layer_updates_keep_json_declarations_with_their_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("updates.gpkg");
+    let path = path.to_str().unwrap();
+    let mut plain = Layer::new("plain");
+    plain.add_field(FieldDef::new("payload", FieldType::Text));
+    terrio::write_vector(&[plain], path, &Default::default()).unwrap();
+
+    let layer = layer_with_json_columns();
+    let mut second = layer.clone();
+    second.name = "second".into();
+    write_vector_with_mode(std::slice::from_ref(&layer), path, &Default::default(), WriteMode::Append).unwrap();
+    write_vector_with_mode(std::slice::from_ref(&second), path, &Default::default(), WriteMode::Append).unwrap();
+    write_vector_with_mode(&[second], path, &Default::default(), WriteMode::Append).unwrap();
+
+    let mut replacement = Layer::new("points");
+    replacement.add_field(FieldDef::new("payload", FieldType::Text));
+    write_vector_with_mode(&[replacement], path, &Default::default(), WriteMode::Overwrite).unwrap();
+    let ds = terrio::open_vector(path, &Default::default()).unwrap();
+    let mut names: Vec<_> = ds.layers.iter().map(|layer| layer.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["plain", "points", "second"]);
+    for layer in &ds.layers {
+        let expected = if layer.name == "second" { "String(JSON)" } else { "String" };
+        assert_eq!(ds.ogr_type(layer, 0).to_string(), expected, "{}", layer.name);
+        if layer.name == "second" {
+            assert_eq!(layer.features.len(), 2);
+        }
+    }
+}
+
 const SOURCE_POINTS: &str = r#"{"type":"FeatureCollection","features":[
   {"type":"Feature","id":91,"properties":{},"geometry":{"type":"Point","coordinates":[0,0]}},
   {"type":"Feature","id":205,"properties":{},"geometry":{"type":"Point","coordinates":[1,1]}}
@@ -212,4 +296,218 @@ fn buffered_writer_checks_ids_across_chunks_before_replacing_output() {
     writer.write(&layer).unwrap();
     assert!(writer.finish().unwrap_err().to_string().contains("duplicate feature ID 91"));
     assert_eq!(std::fs::read(path).unwrap(), b"existing");
+}
+
+/// Polygons with a Real `fid`, an `FID_1` and a name, as in opengeos/terrio#1557.
+fn float_fid_layer() -> Layer {
+    let mut layer = Layer::new("float_fid").with_epsg(4326);
+    layer.add_field(FieldDef::new("fid", FieldType::Float));
+    layer.add_field(FieldDef::new("FID_1", FieldType::Float));
+    layer.add_field(FieldDef::new("name", FieldType::Text));
+    for (i, (fid, fid_1, name)) in [(10.5, 7.0, "a"), (20.5, 8.0, "b")].into_iter().enumerate() {
+        let attributes = vec![FieldValue::Float(fid), FieldValue::Float(fid_1), FieldValue::Text(name.into())];
+        layer.push(Feature { fid: i as u64, geometry: Some(Geometry::point(i as f64, 0.0)), attributes });
+    }
+    layer
+}
+
+fn field_names(layer: &Layer) -> Vec<&str> {
+    layer.schema.fields().iter().map(|f| f.name.as_str()).collect()
+}
+
+/// GDAL 3.12 refuses to create a field named as the key column that cannot hold the feature
+/// IDs (`Wrong field type for fid`, `UNIQUE constraint failed`): terrio refuses the layer rather
+/// than renaming the field. The `FID` layer creation option names the key column otherwise, and
+/// then the fields keep their names and values, as with GDAL's `-lco FID=gpkg_fid`.
+#[test]
+fn field_named_as_the_key_column_is_refused_unless_fid_names_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.gpkg");
+    let path = path.to_str().unwrap();
+    let real = float_fid_layer();
+    let err = terrio::write_vector(std::slice::from_ref(&real), path, &Default::default()).unwrap_err().to_string();
+    assert!(err.contains("field 'fid'") && err.contains("not an integer field") && err.contains("FID"), "{err}");
+
+    let mut duplicates = Layer::new("dups").with_epsg(4326);
+    duplicates.add_field(FieldDef::new("FID", FieldType::Integer));
+    for i in 0..2 {
+        duplicates.push(Feature { fid: i, geometry: Some(Geometry::point(0.0, 0.0)), attributes: vec![FieldValue::Integer(5)] });
+    }
+    let err = terrio::write_vector(std::slice::from_ref(&duplicates), path, &Default::default()).unwrap_err().to_string();
+    assert!(err.contains("field 'FID'") && err.contains("not unique"), "{err}");
+
+    let mut options = VectorWriteOptions::default();
+    options.set_creation_options(path, [("FID", "gpkg_fid")]).unwrap();
+    for layer in [&real, &duplicates] {
+        terrio::write_vector(std::slice::from_ref(layer), path, &options).unwrap();
+        let back = open(path, None);
+        assert_eq!(field_names(&back), field_names(layer));
+        assert_eq!(
+            back.features.iter().map(|f| &f.attributes).collect::<Vec<_>>(),
+            layer.features.iter().map(|f| &f.attributes).collect::<Vec<_>>()
+        );
+        let schema = terrio::ops::vector_schema::export_schema_path(path, &[]).unwrap();
+        assert_eq!(schema.layers[0].fid_column_name.as_deref(), Some("gpkg_fid"));
+    }
+    // Other formats do not take it.
+    assert!(VectorWriteOptions::default().set_creation_options("out.geojson", [("FID", "id")]).is_err());
+}
+
+/// The streamed conversion refuses the same field, and takes the same option.
+#[test]
+fn streamed_conversion_refuses_a_field_named_as_the_key_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("float_fid.geojson");
+    let dst = dir.path().join("out.gpkg");
+    terrio::write_vector(&[float_fid_layer()], src.to_str().unwrap(), &Default::default()).unwrap();
+    let (src, dst) = (src.to_str().unwrap(), dst.to_str().unwrap());
+    let err = terrio::stream::convert(src, dst, &Default::default()).unwrap_err().to_string();
+    assert!(err.contains("field 'fid'") && err.contains("not an integer field"), "{err}");
+
+    let mut options = terrio::stream::ConvertOptions::default();
+    options.write.set_creation_options(dst, [("FID", "gpkg_fid")]).unwrap();
+    terrio::stream::convert(src, dst, &options).unwrap();
+    assert_eq!(field_names(&open(dst, None)), ["fid", "FID_1", "name"]);
+}
+
+/// Spatial primary keys must not collide with the fixed geometry column.
+#[test]
+fn geometry_column_cannot_be_the_spatial_primary_key() {
+    use terrio::stream::{FeatureWriter, LayerProfile};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.gpkg");
+    let path = path.to_str().unwrap();
+    let layer = float_fid_layer();
+    for key in ["geom", "GeOm"] {
+        let options = VectorWriteOptions { fid_column: Some(key.into()), ..Default::default() };
+        std::fs::write(path, b"existing").unwrap();
+        let err = terrio::write_vector(std::slice::from_ref(&layer), path, &options).unwrap_err();
+        assert!(matches!(err, terrio::Error::InvalidArgument(ref msg) if msg.contains("float_fid") && msg.contains("FID=NAME")));
+        assert!(FeatureWriter::create(path, &layer, Some(&LayerProfile::of(&layer)), &options).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"existing");
+        let attributes = Layer::new("attributes");
+        terrio::write_vector(&[attributes], path, &options).unwrap();
+        assert_eq!(terrio::ops::vector_schema::export_schema_path(path, &[]).unwrap().layers[0].fid_column_name.as_deref(), Some(key));
+    }
+}
+
+#[test]
+fn refused_buffered_conversion_preserves_the_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("duplicates.geojson");
+    let dst = dir.path().join("out.gpkg");
+    let (src, dst) = (src.to_str().unwrap(), dst.to_str().unwrap());
+    let mut layer = Layer::new("duplicates").with_epsg(4326);
+    layer.add_field(FieldDef::new("fid", FieldType::Integer));
+    for value in [FieldValue::Integer(5), FieldValue::Null] {
+        layer.features = (0..2)
+            .map(|fid| Feature {
+                fid,
+                geometry: Some(Geometry::point(0., 0.)),
+                attributes: vec![if fid == 0 { FieldValue::Integer(5) } else { value.clone() }],
+            })
+            .collect();
+        terrio::write_vector(std::slice::from_ref(&layer), src, &Default::default()).unwrap();
+        terrio::write_vector(&[Layer::new("existing")], dst, &Default::default()).unwrap();
+        let before = std::fs::read(dst).unwrap();
+        let err = terrio::stream::convert(src, dst, &Default::default()).unwrap_err();
+        assert!(err.to_string().contains("not unique"), "{err}");
+        assert_eq!(std::fs::read(dst).unwrap(), before);
+        std::fs::remove_file(dst).unwrap();
+        assert!(terrio::stream::convert(src, dst, &Default::default()).is_err());
+        assert!(!std::path::Path::new(dst).exists());
+    }
+}
+
+/// A field renamed because its name is taken is reported, as GDAL warns of it.
+#[test]
+fn renamed_fields_are_reported() {
+    let mut layer = Layer::new("names").with_epsg(4326);
+    layer.add_field(FieldDef::new("Name", FieldType::Text));
+    layer.add_field(FieldDef::new("name", FieldType::Text));
+    layer.push(Feature {
+        fid: 0,
+        geometry: Some(Geometry::point(0.0, 0.0)),
+        attributes: vec![FieldValue::Text("x".into()), FieldValue::Text("a".into())],
+    });
+    let _ = terrio::warnings::take();
+    let bytes = terrio::memory::write_vector_bytes(&[layer], "names.gpkg", &Default::default()).unwrap();
+    let warnings = terrio::warnings::take();
+    assert!(warnings.iter().any(|w| w.contains("field 'name' is written as 'name_1'")), "{warnings:?}");
+    let back = terrio::memory::open_vector_bytes(bytes, "names.gpkg", &Default::default()).unwrap();
+    assert_eq!(field_names(&back.layers[0]), ["Name", "name_1"]);
+}
+
+/// Changes SQLite has committed only to the write-ahead log are not in the database file: every
+/// reader refuses it rather than returning the old rows, through a symbolic link too. (Builds with
+/// GDAL fall back on it, and it reads the log.)
+#[cfg(not(feature = "gdal"))]
+#[test]
+fn readers_refuse_a_pending_write_ahead_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut layer = Layer::new("a").with_epsg(4326);
+    layer.push(Feature { fid: 1, geometry: Some(Geometry::point(1.0, 2.0)), attributes: Vec::new() });
+    for name in [
+        "a.gpkg",
+        #[cfg(feature = "tiles")]
+        "a.mbtiles",
+    ] {
+        let path = dir.path().join(name);
+        terrio::write_vector(std::slice::from_ref(&layer), path.to_str().unwrap(), &Default::default()).unwrap();
+        #[cfg(unix)]
+        let paths = {
+            let link = dir.path().join(format!("link-{name}"));
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            [path.clone(), link]
+        };
+        #[cfg(not(unix))]
+        let paths = [path.clone()];
+        let wal = dir.path().join(format!("{name}-wal"));
+        for path in paths.iter().map(|p| p.to_str().unwrap()) {
+            let out = dir.path().join("out.geojson");
+            let read = || {
+                [
+                    ("open", terrio::open(path).map(drop)),
+                    ("open_vector", terrio::open_vector(path, &Default::default()).map(drop)),
+                    ("list_layers", terrio::list_layers(path).map(drop)),
+                    ("convert", terrio::stream::convert(path, out.to_str().unwrap(), &Default::default()).map(drop)),
+                ]
+            };
+            std::fs::write(&wal, b"pending frames").unwrap();
+            for (reader, result) in read() {
+                let error = result.expect_err(reader).to_string();
+                assert!(error.contains("write-ahead log"), "{reader} {path}: {error}");
+            }
+            if name == "a.gpkg" {
+                let error = terrio::ops::vector_edit::read_gpkg_metadata(path).unwrap_err().to_string();
+                assert!(error.contains("write-ahead log"), "metadata {path}: {error}");
+                let error = terrio::open_raster(&format!("GPKG:{path}:a")).map(drop).unwrap_err().to_string();
+                assert!(error.contains("write-ahead log"), "named table {path}: {error}");
+            }
+            // Nor is a layer added to it.
+            let before = std::fs::read(path).unwrap();
+            let error = write_vector_with_mode(std::slice::from_ref(&layer), path, &Default::default(), WriteMode::Append).unwrap_err();
+            assert!(error.to_string().contains("write-ahead log"), "append {path}: {error}");
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            // SQLite leaves an empty log behind a checkpoint.
+            std::fs::write(&wal, b"").unwrap();
+            for (reader, result) in read() {
+                result.unwrap_or_else(|e| panic!("{reader} {path}: {e}"));
+            }
+        }
+    }
+}
+
+/// Only SQLite keeps a write-ahead log: a file so named beside a PMTiles archive is not one.
+#[cfg(feature = "tiles")]
+#[test]
+fn a_pmtiles_archive_is_updated_beside_a_file_named_like_a_write_ahead_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.pmtiles");
+    let path = path.to_str().unwrap();
+    let mut layer = Layer::new("a").with_epsg(4326);
+    layer.push(Feature { fid: 1, geometry: Some(Geometry::point(1.0, 2.0)), attributes: Vec::new() });
+    terrio::write_vector(std::slice::from_ref(&layer), path, &Default::default()).unwrap();
+    std::fs::write(format!("{path}-wal"), b"unrelated").unwrap();
+    write_vector_with_mode(&[layer], path, &Default::default(), WriteMode::Append).unwrap();
 }

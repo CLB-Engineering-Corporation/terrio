@@ -224,6 +224,9 @@ fn inventory(path: &str, format: Option<&str>) -> Result<Option<FileSet>> {
     let name = location::name(path)?;
     let base = stem(&name);
     let mut files = vec![path.to_string()];
+    if location::is_subfile(path)? {
+        return Ok(Some(FileSet { driver, files, directory: false }));
+    }
     if matches!(driver.as_str(), "EHdr" | "ENVI" | "ERS" | "RST" | "SAGA") {
         // These readers have native lazy inventories, including raw headers and masks.
         let reader = match raw_reader {
@@ -1160,8 +1163,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn vrt_whitespace_references_keep_the_correct_pixels_through_copy() {
+        use crate::raster::RasterData;
         use crate::{DataType, Raster, RasterConfig, RasterDataset, Window};
-        use wbraster::raster::RasterData;
         for (text, source_name, destination, expected) in [
             ("source.tif ", "source.vrt", "copied.vrt", 9.),
             (" source.tif", "source.vrt", "copied.vrt", 1.),
@@ -1488,7 +1491,7 @@ mod tests {
         let shp = format!("{root}/roads.shp");
         let prj = format!("{root}/roads.prj");
         let mut layer = crate::Layer::new("roads");
-        layer.add_feature(Some(wbvector::Geometry::point(1., 2.)), &[]).unwrap();
+        layer.add_feature(Some(crate::vector::Geometry::point(1., 2.)), &[]).unwrap();
         crate::drivers::vector::shapefile::write(&layer, &shp).unwrap();
         put(&prj, b"shared projection");
         assert!(delete(&csv, None).unwrap_err().to_string().contains("shared"));
@@ -1865,8 +1868,8 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn vrt_copy_rebases_sources_but_delete_preserves_referenced_assets() {
+        use crate::raster::RasterData;
         use crate::{DataType, Raster, RasterConfig, RasterDataset};
-        use wbraster::raster::RasterData;
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("same.tif");
         let raster = Raster::from_data_native(

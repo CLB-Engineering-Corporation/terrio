@@ -54,12 +54,13 @@ pub(crate) struct Wkt2Bound {
     pub transformation: Wkt2Transformation,
     /// Whether its target is WGS 84 (EPSG:4326 or 4979, or its datum WGS 84 by code or name).
     pub to_wgs84: bool,
-    /// Its target's input, when the reader converts it.
-    pub target: Option<Wkt2Root>,
+    /// Its target's input, when the reader converts it: a WKT 2 CRS, or a WKT 1 `GEOGCS` without a
+    /// `TOWGS84`.
+    pub target: Option<Wkt2Source>,
 }
 
-/// A `BOUNDCRS`'s source CRS: a WKT 2 CRS, or a WKT 1 one as GDAL writes it, without the
-/// `TOWGS84` of its datum.
+/// A `BOUNDCRS`'s source or target CRS: a WKT 2 CRS, or a WKT 1 one as GDAL writes it (a source
+/// without the `TOWGS84` of its datum).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Wkt2Source {
     Wkt2(Wkt2Root),
@@ -155,10 +156,17 @@ pub(crate) fn convert_root(input: &Wkt2Root, root: &Node) -> Result<Converted> {
             match b.target.as_ref().zip(node) {
                 // A target bound itself (a `BOUNDCRS`): PROJ 9.9.0 does not chain through it and
                 // links the CRSs by its ballpark.
-                Some((Wkt2Root::Bound(_), _)) => not_applied(format!(
+                Some((Wkt2Source::Wkt2(Wkt2Root::Bound(_)), _)) => not_applied(format!(
                     "its target CRS \"{target_name}\" is bound to another CRS itself, which PROJ does not chain through either"
                 )),
-                Some((input, node)) => match convert_root(input, node) {
+                // A WKT 1 `GEOGCS` (#1012 item 53), for a shift `+towgs84` stands for: PROJ 9.9.0
+                // leaves a full-matrix or evaluation-point one to it out, placing the source CRS as
+                // without the `BOUNDCRS`.
+                Some((Wkt2Source::Wkt1(_), _)) if helmert.is_some() => not_applied(format!("its target CRS \"{target_name}\" is not read")),
+                Some((input, node)) => match match input {
+                    Wkt2Source::Wkt2(input) => convert_root(input, node),
+                    Wkt2Source::Wkt1(input) => super::wkt1::convert(input, node).ok_or_else(|| bad("a target CRS terrio cannot read")),
+                } {
                     Ok(target) => {
                         c.bound = Some(Box::new(BoundTo { target, shift: t, name: name.clone(), target_name }));
                         c.helmert = helmert;
@@ -283,11 +291,16 @@ pub(crate) fn geocentric_unit(root: &Node, cs: &Node) -> Result<f64> {
         .map(|a| {
             // Or the CS's, after the axes: `LENGTHUNIT`, or a bare `UNIT` as PROJ's
             // simplified WKT 2 writes it.
-            a.child("LENGTHUNIT")
+            let unit = a
+                .child("LENGTHUNIT")
                 .or_else(|| root.child("LENGTHUNIT"))
                 .or_else(|| root.child("UNIT"))
                 .and_then(|u| u.num(1))
-                .ok_or_else(|| bad("geocentric axis needs a linear unit"))
+                .ok_or_else(|| bad("geocentric axis needs a linear unit"))?;
+            if !unit.is_finite() || unit <= 0.0 {
+                return Err(bad("geocentric axis linear unit must be positive and finite"));
+            }
+            Ok(unit)
         })
         .collect::<Result<Vec<_>>>()?;
     let unit = units[0];
@@ -328,7 +341,7 @@ pub(crate) fn convert(input: &Wkt2Input, base: &Node) -> Result<Converted> {
         Wkt2Kind::Derived { method, grid_ang } => return derived(geog, method, *grid_ang),
     };
     let generic = proj_method(method, geog.ang, to_meter)?;
-    let p = if generic.is_some() { Params::default() } else { Params::read(&method.params, geog.ang, to_meter)? };
+    let p = if generic.is_some() { Params::default() } else { Params::read(&method.params)? };
     let (name, code) = (norm(&method.name), method.epsg);
     let is = |names: &[&str], codes: &[u32]| names.contains(&name.as_str()) || code.is_some_and(|c| codes.contains(&c));
 
@@ -1109,7 +1122,9 @@ pub(crate) fn parameter_info(name: &str, code: Option<u32>) -> Option<(u32, &'st
 }
 
 impl Params {
-    fn read(params: &[Wkt2Param], ang: f64, to_meter: f64) -> Result<Self> {
+    /// A parameter without a unit is in degrees, metres or unity, as PROJ 9.9.0 reads it, not in
+    /// the CS's or base CRS's unit (#1012 item 27).
+    fn read(params: &[Wkt2Param]) -> Result<Self> {
         let mut values = Vec::new();
         for n in params {
             let name = n.name.as_str();
@@ -1119,8 +1134,8 @@ impl Params {
             let v = n.value;
             let unit = n.size(&UNIT_KEYS);
             let v = match param.kind {
-                Kind::Angle => v * unit.map(degrees).unwrap_or(ang),
-                Kind::Length => v * unit.unwrap_or(to_meter),
+                Kind::Angle => v * unit.map(degrees).unwrap_or(1.0),
+                Kind::Length => v * unit.unwrap_or(1.0),
                 Kind::Scale => v * unit.unwrap_or(1.0),
             };
             values.push((param.code, name.to_string(), v));
@@ -1407,6 +1422,17 @@ fn helmert_shift(t: &Wkt2Transformation, to_wgs84: bool) -> Result<Option<BoundS
     Ok(Some((v.towgs84(), to_wgs84, v.beyond_towgs84())))
 }
 
+/// Whether `wkt` is a WKT 2 `BOUNDCRS` whose parsed `ABRIDGEDTRANSFORMATION` uses a 7-parameter
+/// Helmert method (anything other than 3-parameter geocentric translations), reusing
+/// [`helmert_method`] so every supported EPSG code (including 1033/1032/9606/9607) is handled
+/// identically and quoted CRS names cannot match.
+pub(crate) fn is_seven_param_bound_crs(wkt: &str) -> bool {
+    let Some(root) = crate::wkt1::parse(wkt) else { return false };
+    let Some(trans) = root.child("ABRIDGEDTRANSFORMATION") else { return false };
+    let t = Wkt2Transformation::read(trans);
+    helmert_method(&t).is_some_and(|m| m.kind != HelmertKind::Translations)
+}
+
 /// Whether a `BOUNDCRS`'s Helmert transformation has a PROJ string that places points where
 /// PROJ 9.8.1 transforms them (`transformation.cpp`'s `getTOWGS84Parameters`): position vector
 /// and coordinate frame with each of their seven parameters (one given twice leaves another out),
@@ -1438,5 +1464,29 @@ pub(crate) fn helmert_writable(t: &Node) -> bool {
         HelmertKind::Seven | HelmertKind::TimeDependent => !v.method.exact && v.given == 0b111_1111,
         HelmertKind::Translations => !v.unapplied && v.given & 0b111 == 0b111,
         HelmertKind::Badekas => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geocentric_unit_rejects_non_positive_or_non_finite_units() {
+        let make = |u: &str| {
+            format!(
+                r#"GEODCRS["c",DATUM["d",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[Cartesian,3],AXIS["(X)",geocentricX,ORDER[1],LENGTHUNIT["metre",{u}]],AXIS["(Y)",geocentricY,ORDER[2],LENGTHUNIT["metre",{u}]],AXIS["(Z)",geocentricZ,ORDER[3],LENGTHUNIT["metre",{u}]]]"#
+            )
+        };
+        for bad in ["0", "-1", "NaN", "inf", "-inf"] {
+            let wkt = make(bad);
+            let root = crate::parsed::tree(&wkt).unwrap();
+            let cs = root.child("CS").unwrap();
+            assert!(geocentric_unit(&root, cs).is_err(), "geocentric_unit accepted {bad}");
+            assert!(crate::model::wkt2_to_proj(&wkt).is_err(), "wkt2_to_proj accepted {bad}");
+        }
+        let ok = make("0.3048");
+        let root = crate::parsed::tree(&ok).unwrap();
+        assert_eq!(geocentric_unit(&root, root.child("CS").unwrap()).unwrap(), 0.3048);
     }
 }

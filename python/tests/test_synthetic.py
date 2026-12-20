@@ -182,6 +182,55 @@ def test_write_vector_formats(tmp_path, ext):
     assert terrio.list_layers(str(path)) == ["squares"]
 
 
+@pytest.mark.parametrize("ext", ["gpkg", "fgb"])
+def test_write_vector_of_a_dataset_or_layer_reads_back_the_same(tmp_path, ext):
+    """A layer, a dataset of one layer and a list of one layer write the same.
+
+    Writing leaves the source as it was.
+    """
+    src = tmp_path / f"squares.{ext}"
+    terrio.write_vector(POLYGONS, str(src))
+    ds = terrio.open_vector(str(src))
+    before = ds[0].to_geojson()
+    for name, data in (("dataset", ds), ("layer", ds[0]), ("list", [ds[0]])):
+        out = tmp_path / f"{name}.{ext}"
+        terrio.write_vector(data, str(out))
+        back = terrio.open_vector(str(out))
+        assert back[0].to_geojson() == before
+    assert ds[0].to_geojson() == before
+
+
+def test_write_vector_warnings_are_issued_after_the_layer_is_released(tmp_path):
+    """A warning handler may change the layer being written, as when the layer was copied first."""
+    import warnings
+
+    layer = terrio.Layer.from_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"geom": "a"},
+                    "geometry": {"type": "Point", "coordinates": [1, 2]},
+                }
+            ],
+        },
+        name="points",
+    )
+    seen = []
+
+    def show(message, *args, **kwargs):
+        seen.append(str(message))
+        layer.name = "renamed"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.showwarning = show
+        terrio.write_vector(layer, str(tmp_path / "out.gpkg"))
+    assert seen, "writing the field named as the geometry column warns"
+    assert layer.name == "renamed"
+
+
 def test_vector_dataset_access(tmp_path):
     a = terrio.Layer.from_geojson(POLYGONS, name="a")
     b = terrio.Layer.from_geojson(POLYGONS, name="b")
@@ -226,6 +275,23 @@ def test_convert_with_filters(tmp_path):
     assert layer.crs == "EPSG:32631"
     with pytest.raises(terrio.InvalidArgumentError):
         terrio.convert(str(src), str(tmp_path / "x.fgb"), nlt="NOT_A_TYPE")
+
+
+def test_nlt_none_drops_the_geometry(tmp_path):
+    """nlt="NONE" drops the geometry, as ogr2ogr -nlt NONE, in convert and sql."""
+    src = tmp_path / "squares.parquet"
+    terrio.write_vector(POLYGONS, str(src))
+    dst = tmp_path / "east.csv"
+    terrio.convert(str(src), str(dst), where="value > 5", select=["name"], nlt="NONE")
+    assert dst.read_text() == "name\neast\n"
+    query = "SELECT name FROM squares WHERE value > 5"
+    table = terrio.sql(str(src), query, nlt="NONE")
+    assert table.to_geojson()["features"][0]["geometry"] is None
+    assert table.crs is None
+    # As in GDAL's OGR SQL, the geometry the query does not name is kept without nlt.
+    kept = terrio.sql(str(src), query)
+    assert kept.to_geojson()["features"][0]["geometry"]["type"] == "Polygon"
+    assert terrio.sql(POLYGONS, "SELECT name FROM layer", nlt="NONE").crs is None
 
 
 def test_convert_raster_window(tmp_path):
@@ -363,6 +429,29 @@ def test_translate():
     assert scaled.read(2).max() == 255
 
 
+def test_translate_copies_dataset_items_as_gdal_translate(tmp_path):
+    """Dataset items are copied as gdal_translate copies them (GDAL 3.13.3), whole or by window."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    src = tmp_path / "items.tif"
+    ds = gdal.GetDriverByName("GTiff").Create(str(src), 16, 16, 2, gdal.GDT_Float32)
+    ds.SetGeoTransform(TRANSFORM)
+    ds.SetMetadata({"DS_KEY": "ds_value", "NITF_BLOCKA_X": "b", "NODATA_VALUES": "0 0"})
+    ds = None
+    copy = dict(terrio.translate(str(src)).metadata)
+    assert {k: copy[k] for k in ("DS_KEY", "NITF_BLOCKA_X", "NODATA_VALUES")} == {
+        "DS_KEY": "ds_value",
+        "NITF_BLOCKA_X": "b",
+        "NODATA_VALUES": "0 0",
+    }
+    # A window drops NITF_BLOCKA_*, one band of two NODATA_VALUES.
+    window = dict(terrio.translate(str(src), srcwin=(1, 1, 8, 8), bands=[1]).metadata)
+    assert window["DS_KEY"] == "ds_value"
+    assert "NITF_BLOCKA_X" not in window and "NODATA_VALUES" not in window
+    out = tmp_path / "window.tif"
+    terrio.translate(str(src), str(out), srcwin=(1, 1, 8, 8), bands=[1])
+    assert dict(terrio.open_raster(str(out)).metadata) == window
+
+
 def test_warp_and_mosaic(tmp_path):
     data, r = make_raster("float32", bands=1)
     geo = terrio.warp(r, t_srs="EPSG:4326")
@@ -386,6 +475,20 @@ def test_warp_and_mosaic(tmp_path):
     np.testing.assert_array_equal(terrio.open_raster(str(tmp_path / "m.vrt")).read(1), data[0])
     with pytest.raises(terrio.InvalidArgumentError):
         terrio.mosaic([left, right], str(tmp_path / "x.vrt"))
+
+
+def test_a_virtual_mosaic_reads_only_the_headers_of_its_sources(tmp_path):
+    """A file cut after its header is enough: its pixels are not read."""
+    data = np.random.default_rng(0).integers(0, 255, (1, 512, 512), dtype="uint8")
+    paths = [tmp_path / "whole.tif", tmp_path / "cut.tif"]
+    for path in paths:
+        raster = terrio.Raster.from_array(data, TRANSFORM, crs="EPSG:32610")
+        terrio.translate(raster, str(path), format="COG")
+    paths[1].write_bytes(paths[1].read_bytes()[:4096])
+    with pytest.raises(terrio.TerrioError):
+        terrio.open_raster(str(paths[1]))
+    assert terrio.mosaic(paths, str(tmp_path / "m.vrt")) is None
+    assert (tmp_path / "m.vrt").read_text().count("<SourceFilename") == 2
 
 
 def test_dem_products(tmp_path):
@@ -685,6 +788,27 @@ def test_proximity_and_sieve():
     sieved = terrio.sieve(r, threshold=2).read(1)
     assert sieved[2, 2] == 0
     assert terrio.sieve(r, threshold=1).read(1)[2, 2] == 1
+
+
+def test_proximity_geo_non_square_pixels():
+    """GEO proximity on non-square pixels returns exact Euclidean distances and honors maxdist."""
+    dx, dy = 10.0, 20.0
+    data = np.zeros((1, 5, 5), dtype=np.uint8)
+    data[0, 2, 2] = 1
+    r = terrio.Raster.from_array(data, (0.0, dx, 0.0, 100.0, 0.0, -dy), crs="EPSG:32633")
+
+    got = terrio.proximity(r, values=[1], distunits="GEO").read(1)
+    rows, cols = np.mgrid[0:5, 0:5]
+    want = np.hypot((rows - 2) * dy, (cols - 2) * dx).astype(np.float32)
+    np.testing.assert_allclose(got, want, rtol=1e-6, atol=0)
+
+    clipped = terrio.proximity(r, values=[1], distunits="GEO", maxdist=15.0, nodata=-1.0).read(1)
+    assert clipped[2, 2] == 0.0
+    assert clipped[2, 3] == 10.0
+    assert clipped[3, 2] == -1.0
+
+    px = terrio.proximity(r, values=[1], distunits="PIXEL").read(1)
+    assert px[3, 2] == 1.0 and px[2, 3] == 1.0
 
 
 def test_sql_expressions_distinct_summary():

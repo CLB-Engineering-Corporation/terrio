@@ -9,7 +9,18 @@ set -euo pipefail
 # the build or disabling a validation check. Preserve explicit GDAL overrides.
 export GDAL_HTTP_MAX_RETRY="${GDAL_HTTP_MAX_RETRY:-3}"
 export GDAL_HTTP_RETRY_DELAY="${GDAL_HTTP_RETRY_DELAY:-2}"
-curl() { command curl --retry 3 --retry-delay 2 --retry-connrefused "$@"; }
+curl() {
+  local status=0 arg
+  command curl --retry 5 --retry-delay 3 --retry-connrefused "$@" || status=$?
+  if [ "$status" -ne 0 ]; then
+    for arg in "$@"; do
+      case "$arg" in
+        http://*|https://*) printf 'Fixture download failed: %s\n' "${arg%%\?*}" >&2 ;;
+      esac
+    done
+  fi
+  return "$status"
+}
 here="$(cd "$(dirname "$0")" && pwd)"
 dir="${1:-$here/../../terrio-data}"
 mkdir -p "$dir"
@@ -48,7 +59,9 @@ for band in 8 4 3 2; do
 done
 [ -e ne_countries.zip ] || curl -sSfL -o ne_countries.zip https://naciscdn.org/naturalearth/110m/cultural/ne_110m_admin_0_countries.zip
 [ -e ne_places.zip ] || curl -sSfL -o ne_places.zip https://naciscdn.org/naturalearth/10m/cultural/ne_10m_populated_places_simple.zip
-[ -e UScounties.fgb ] || curl -sSfL -o UScounties.fgb https://flatgeobuf.org/test/data/UScounties.fgb
+# Use the publisher's pinned repository copy; its website can reject automated downloads.
+[ -e UScounties.fgb ] || curl -sSfL -o UScounties.fgb \
+  https://raw.githubusercontent.com/flatgeobuf/flatgeobuf/3f59f2950ac495332004a1623ce9cf51fc658c2c/test/data/UScounties.fgb
 # Vector formats from other producers: GPX 1.0 and 1.1 (gpxpy test files), KML samples (GDAL test
 # data), US Census KML, TopoJSON (world-atlas, us-atlas) and an OpenStreetMap extract (Geofabrik).
 gpxpy=https://raw.githubusercontent.com/tkrajina/gpxpy/master/test_files
@@ -101,7 +114,10 @@ for page in \
     fi
   done
 done
-[ -e liechtenstein.osm.pbf ] || curl -sSfL -o liechtenstein.osm.pbf https://download.geofabrik.de/europe/liechtenstein-latest.osm.pbf
+if [ ! -e liechtenstein.osm.pbf ]; then
+  curl -sSfL -o liechtenstein.osm.pbf.part https://download.geofabrik.de/europe/liechtenstein-latest.osm.pbf
+  mv liechtenstein.osm.pbf.part liechtenstein.osm.pbf
+fi
 # Vector tiles in a PMTiles archive (ZIP code tabulation areas, by Protomaps, made with Tippecanoe).
 [ -e cb_2018_us_zcta510_500k.pmtiles ] || curl -sSfL -o cb_2018_us_zcta510_500k.pmtiles \
   https://r2-public.protomaps.com/protomaps-sample-datasets/cb_2018_us_zcta510_500k.pmtiles
@@ -113,10 +129,12 @@ done
 usgs_3dep=https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/1/TIFF/historical
 usgs_edition=20260708
 if [ "$(cat usgs_3dep_edition 2>/dev/null || true)" != "$usgs_edition" ]; then
-  rm -f usgs_dem.tif USGS_1_n40w107.tif USGS_1_n41w106.tif USGS_1_n41w107.tif
+  rm -f usgs_dem.tif USGS_1_n40w106.tif USGS_1_n40w107.tif USGS_1_n41w106.tif USGS_1_n41w107.tif
   rm -f wasm_refs/translate_srcwin.tif wasm_refs/translate_scale.tif wasm_refs/warp_3857.tif wasm_refs/done
 fi
 [ -e usgs_dem.tif ] || curl -sSfL -o usgs_dem.tif "$usgs_3dep/n40w106/USGS_1_n40w106_$usgs_edition.tif"
+# Several comparison scripts reference the n40w106 tile by its USGS tile name.
+[ -e USGS_1_n40w106.tif ] || ln -s usgs_dem.tif USGS_1_n40w106.tif 2>/dev/null || cp usgs_dem.tif USGS_1_n40w106.tif
 # Adjacent tiles, for mosaics.
 for t in n40w107 n41w106 n41w107; do
   [ -e "USGS_1_$t.tif" ] || curl -sSfL -o "USGS_1_$t.tif" "$usgs_3dep/$t/USGS_1_${t}_$usgs_edition.tif"
@@ -305,8 +323,28 @@ for f in bunnyDouble.e57 bunnyFloat.e57 bunnyInt19.e57 bunnyInt32.e57 tinyCartes
   integer_intensity.e57 scaled_integer_intensity.e57; do
   [ -e "pointcloud/e57/$f" ] || curl -sSfL -o "pointcloud/e57/$f" "$e57rs/$f"
 done
-[ -e pointcloud/waveform/full_waveform_tutorial_data.las ] || curl -sSfL -o pointcloud/waveform/full_waveform_tutorial_data.las \
-  https://nerc-arf-dan.pml.ac.uk/files/full_waveform_tutorial_data.LAS
+waveform_file=pointcloud/waveform/full_waveform_tutorial_data.las
+if [ ! -e "$waveform_file" ]; then
+  # The publisher can return 403. The immutable archive capture preserves the same fixture;
+  # its CDX payload digest is checked before the temporary download becomes visible.
+  if ! curl -sSfL -o "$waveform_file.partial" \
+    https://nerc-arf-dan.pml.ac.uk/files/full_waveform_tutorial_data.LAS; then
+    curl -sSfL -o "$waveform_file.partial" \
+      https://web.archive.org/web/20220709163954id_/https://nerc-arf-dan.pml.ac.uk/files/full_waveform_tutorial_data.LAS
+  fi
+  python3 - "$waveform_file.partial" <<'PY'
+import hashlib
+import sys
+
+digest = hashlib.sha1()
+with open(sys.argv[1], "rb") as source:
+    while block := source.read(1 << 20):
+        digest.update(block)
+if digest.hexdigest() != "6e9f451162e7e11dd877618a578f4c4de1c87284":
+    raise SystemExit("The waveform fixture does not match the archived payload digest")
+PY
+  mv "$waveform_file.partial" "$waveform_file"
+fi
 
 if command -v ogr2ogr >/dev/null && command -v gdal_translate >/dev/null; then
   [ -e countries.gpkg ] || ogr2ogr -f GPKG countries.gpkg countries.geojson -nln countries
@@ -450,7 +488,14 @@ grep -v '^#' "$here/proj_grids.txt" | while read -r g; do
   if [ -n "$g" ] && [ ! -e "grids/$g" ]; then curl -sSfL -o "grids/$g" "https://cdn.proj.org/$g"; fi
 done
 if [ ! -e grids_legacy/egm96_15.gtx ]; then
-  curl -sSfL -o grids_legacy/proj-datumgrid.zip https://download.osgeo.org/proj/proj-datumgrid-1.8.zip
+  # Prefer OSGeo's GitHub release asset; download.osgeo.org intermittently returns 500 or SSL EOF.
+  if ! curl -sSfL -o grids_legacy/proj-datumgrid.zip.part \
+    https://github.com/OSGeo/proj-datumgrid/releases/download/1.8/proj-datumgrid-1.8.zip; then
+    rm -f grids_legacy/proj-datumgrid.zip.part
+    curl -sSfL -o grids_legacy/proj-datumgrid.zip.part \
+      https://download.osgeo.org/proj/proj-datumgrid-1.8.zip
+  fi
+  mv grids_legacy/proj-datumgrid.zip.part grids_legacy/proj-datumgrid.zip
   unzip -q -o grids_legacy/proj-datumgrid.zip BETA2007.gsb ntf_r93.gsb nzgd2kgrid0005.gsb egm96_15.gtx -d grids_legacy
   rm grids_legacy/proj-datumgrid.zip
 fi
