@@ -66,7 +66,7 @@ pub(crate) struct CodecParams {
     /// Deflate and LERC_DEFLATE: the level (`ZLEVEL`, 1 to 9, default 6).
     pub deflate_level: crate::deflate_compress::Level,
     /// ZSTD and LERC_ZSTD: the level (`ZSTD_LEVEL`, 1 to 22, default 9). Without the
-    /// `libzstd-geotiff` feature, `zrip` writes levels above 4 at level 4.
+    /// `libzstd-geotiff` feature, `zrip` writes levels above 4 at level 3.
     pub zstd_level: i32,
 }
 
@@ -380,8 +380,8 @@ fn jpeg_encode(data: &[u8], c: &ChunkInfo, quality: u8, ycbcr: bool) -> Result<V
     Ok(out)
 }
 
-/// A Zstandard chunk at `level` (with the `libzstd-geotiff` feature; without it, `zrip`, at most
-/// level 4).
+/// A Zstandard chunk at `level` (with the `libzstd-geotiff` feature; without it, `zrip`, which
+/// honors levels through 4 and writes 0 and levels above 4 at level 3).
 fn zstd_compress(data: &[u8], level: i32) -> Result<Vec<u8>> {
     Ok(crate::zstandard::geotiff::compress(data, level)?)
 }
@@ -8308,7 +8308,8 @@ mod tests {
     /// `ZLEVEL` (1 to 9) sets the Deflate level of DEFLATE and LERC_DEFLATE chunks, in GeoTIFFs and
     /// COGs, written whole or streamed, 6 when it is not given, and `ZSTD_LEVEL` (1 to 22) the
     /// level of ZSTD and LERC_ZSTD chunks (9 when omitted). The pure encoder honors levels
-    /// through 4 and clamps higher values to 4; `libzstd` honors the full range.
+    /// through 4 and writes higher values (and 0) at level 3, as `zstandard::pure_level` maps them;
+    /// `libzstd` honors the full range.
     /// Every level reads back to the raster. Both are checked whatever the
     /// compression, as the qualities are: a level out of range is refused.
     #[test]
@@ -8393,7 +8394,7 @@ mod tests {
         assert_eq!(zstd("9"), encode_with("ZSTD", &[]).unwrap());
 
         // `zrip` finds the same matches in this noisy gradient at every level (it writes levels
-        // up to 4); the C library at level 22 finds more. LERC_ZSTD's blob below shows the level.
+        // up to 4, and 22 at 3); the C library at level 22 finds more. LERC_ZSTD's blob below shows the level.
         assert_eq!(zstd("1") != zstd("22"), libzstd);
 
         assert_eq!(read_back(&zstd("22")), r.data.to_f64_vec());
@@ -8415,7 +8416,10 @@ following conditions:
         let (one, four) = (encoded("1"), encoded("4"));
         if !libzstd {
             assert_ne!(one, four, "ZSTD_LEVEL must reach the pure encoder");
-            assert_eq!(four, encoded("22"), "the pure encoder clamps higher levels to 4");
+            // Levels above `zrip`'s 4, such as 22 and the default 9, are written at its level 3.
+            let three = encoded("3");
+            assert_eq!(three, encoded("22"), "the pure encoder writes higher levels at level 3");
+            assert_eq!(three, encoded("9"), "the default level 9 is written at level 3");
         }
         for bytes in [&one, &four] {
             assert_eq!(read_back(bytes), text_raster.data.to_f64_vec());

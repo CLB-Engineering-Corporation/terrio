@@ -168,7 +168,7 @@ zarr = ["dep:lz4_flex"]
 sqlite = ["dep:memmap2"]
 ## Zstandard of GeoTIFF/COG chunks (ZSTD and LERC_ZSTD writing, ZSTD reading) with the zstd C
 ## library, in native builds: it writes levels above 4, which `zrip`, used without it and in
-## WebAssembly, writes at level 4. terrio decodes every ZSTD GeoTIFF chunk itself, Float16,
+## WebAssembly, writes at level 3. terrio decodes every ZSTD GeoTIFF chunk itself, Float16,
 ## complex and WhiteIsZero samples included: the `tiff` crate is built without its Zstandard (zstd
 ## 0.13, whose streaming decoder has known advisories), so ZSTD datum grids, which terrio-crs reads
 ## with the crate, are not read (PROJ's are DEFLATE-compressed).
