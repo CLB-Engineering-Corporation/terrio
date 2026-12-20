@@ -6218,6 +6218,32 @@ mod tests {
         assert!(super::open_raster_by_window(&format!("GDAL:{}", data.join("approx_min_max_mask_blocks.tif").display())).is_none());
     }
 
+    /// `read_window_with_threads` bounds the threads a window source reads with.
+    #[test]
+    fn window_sources_read_with_the_threads_they_are_given() {
+        use std::sync::{Arc, Mutex};
+        struct Threads(Arc<Mutex<Vec<usize>>>);
+        impl super::WindowSource for Threads {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                Vec::new()
+            }
+            fn read(&mut self, _: usize, window: super::Window, bands: &[usize]) -> crate::Result<crate::raster::RasterData> {
+                self.0.lock().unwrap().push(crate::par::threads());
+                Ok(crate::raster::RasterData::F64(vec![1.0; window.width * window.height * bands.len()]))
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let grid = crate::ops::Grid { width: 4, height: 4, geo_transform: [0., 1., 0., 4., 0., -1.] };
+        let header = crate::ops::raster_header(grid, crate::DataType::F64, 2, None, &Default::default()).unwrap();
+        let mut lazy = super::LazyRaster::from_source(header, Box::new(Threads(seen.clone())));
+        let window = super::Window::new(0, 0, 2, 2);
+        let options = super::WindowOptions { bands: vec![1, 2], overview: None };
+        lazy.read_window_with_threads(window, &options, 1).unwrap();
+        lazy.read_window(window, &options).unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen, vec![1, crate::par::threads()]);
+    }
+
     /// A transient metadata read must remain retryable, rather than become cached absence.
     #[test]
     fn overview_metadata_read_error_can_be_retried() {

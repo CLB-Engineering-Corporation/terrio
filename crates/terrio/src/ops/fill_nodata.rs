@@ -453,6 +453,126 @@ mod tests {
         .unwrap()
     }
 
+    fn source_typed(values: Vec<f64>, w: usize, h: usize, dt: DataType, nodata: Option<f64>) -> RasterDataset {
+        build_raster(
+            Grid { width: w, height: h, geo_transform: [0.0, 1.0, 0.0, h as f64, 0.0, -1.0] },
+            vec![values],
+            dt,
+            nodata,
+            &Default::default(),
+            convert_value,
+        )
+        .unwrap()
+    }
+
+    fn assert_raster_bit_identical(actual: &RasterDataset, expected: &RasterDataset, ctx: &str) {
+        assert_eq!(actual.raster.data_type, expected.raster.data_type, "{ctx}: dtype");
+        assert_eq!(actual.raster.cols, expected.raster.cols, "{ctx}: cols");
+        assert_eq!(actual.raster.rows, expected.raster.rows, "{ctx}: rows");
+        match (&actual.raster.data, &expected.raster.data) {
+            (RasterData::F32(a), RasterData::F32(b)) => {
+                assert_eq!(a.len(), b.len(), "{ctx}: len");
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "{ctx}: f32 mismatch at {i}: actual={x} ({:#x}) vs expected={y} ({:#x})",
+                        x.to_bits(),
+                        y.to_bits()
+                    );
+                }
+            }
+            (RasterData::F64(a), RasterData::F64(b)) => {
+                assert_eq!(a.len(), b.len(), "{ctx}: len");
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "{ctx}: f64 mismatch at {i}: actual={x} ({:#x}) vs expected={y} ({:#x})",
+                        x.to_bits(),
+                        y.to_bits()
+                    );
+                }
+            }
+            (RasterData::U8(a), RasterData::U8(b)) => assert_eq!(a, b, "{ctx}"),
+            (RasterData::I8(a), RasterData::I8(b)) => assert_eq!(a, b, "{ctx}"),
+            (RasterData::U16(a), RasterData::U16(b)) => assert_eq!(a, b, "{ctx}"),
+            (RasterData::I16(a), RasterData::I16(b)) => assert_eq!(a, b, "{ctx}"),
+            (RasterData::U32(a), RasterData::U32(b)) => assert_eq!(a, b, "{ctx}"),
+            (RasterData::I32(a), RasterData::I32(b)) => assert_eq!(a, b, "{ctx}"),
+            (RasterData::U64(a), RasterData::U64(b)) => assert_eq!(a, b, "{ctx}"),
+            (RasterData::I64(a), RasterData::I64(b)) => assert_eq!(a, b, "{ctx}"),
+            _ => panic!("{ctx}: mismatched RasterData variants"),
+        }
+    }
+
+    fn assert_parity_all_modes(ds: &RasterDataset, o: &FillNodataOptions<'_>, ctx: &str) {
+        let ref_out = fill_nodata_serial_reference(ds, o).unwrap();
+        let par_out = fill_nodata(ds, o).unwrap();
+        let one_out = crate::par::with_max_threads(Some(1), || fill_nodata(ds, o)).unwrap();
+        let eight_out = crate::par::with_max_threads(Some(8), || fill_nodata(ds, o)).unwrap();
+        assert_raster_bit_identical(&par_out, &ref_out, &format!("{ctx} (par vs serial ref)"));
+        assert_raster_bit_identical(&one_out, &ref_out, &format!("{ctx} (1T vs serial ref)"));
+        assert_raster_bit_identical(&eight_out, &ref_out, &format!("{ctx} (8T vs serial ref)"));
+        assert_raster_bit_identical(&par_out, &one_out, &format!("{ctx} (par vs 1T)"));
+    }
+
+    /// Deterministic synthetic DEM with disks + single-pixel voids + edge holes + negative zero.
+    fn synthetic_dem(w: usize, h: usize, nodata: f64) -> Vec<f64> {
+        let mut data = vec![0.0f64; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f64 / w as f64;
+                let fy = y as f64 / h as f64;
+                data[y * w + x] = 100.0 + 40.0 * (fx * 9.0).sin() + 25.0 * (fy * 7.0).cos() + 0.1 * (x as f64 - y as f64);
+            }
+        }
+        // Carve deterministic disks (including on edges/corners) and single-pixel voids.
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            s.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let n_disks = ((w * h) / 2500).max(6);
+        for d in 0..n_disks {
+            let cx = if d == 0 {
+                0isize
+            } else if d == 1 {
+                w as isize - 1
+            } else {
+                (next_u64() as usize % w) as isize
+            };
+            let cy = if d == 0 {
+                0isize
+            } else if d == 1 {
+                h as isize - 1
+            } else {
+                (next_u64() as usize % h) as isize
+            };
+            let r = (2 + (next_u64() as usize % 19)) as isize;
+            for dy in -r..=r {
+                let y = cy + dy;
+                if y < 0 || y >= h as isize {
+                    continue;
+                }
+                for dx in -r..=r {
+                    let x = cx + dx;
+                    if x >= 0 && x < w as isize && dx * dx + dy * dy <= r * r {
+                        data[y as usize * w + x as usize] = nodata;
+                    }
+                }
+            }
+        }
+        for v in &mut data {
+            if next_u64() % 200 == 0 {
+                *v = nodata;
+            }
+        }
+        data
+    }
+
     #[test]
     fn gdal_quadrants_and_ties() {
         let ds = source(vec![0., 1., 2., 3., -9999., 5., 6., 7., 8.], 3, 3, Some(-9999.));
@@ -734,5 +854,202 @@ mod tests {
         assert!(fill_nodata(&ds, &FillNodataOptions { band: 0, ..Default::default() }).is_err());
         assert!(fill_nodata(&ds, &FillNodataOptions { mask: Some(&[]), ..Default::default() }).is_err());
         assert!(Interpolation::parse("cubic").is_err());
+    }
+
+    #[test]
+    fn differential_parity_interpolations_masks_and_smoothing() {
+        // Height >= 128 exercises multi-strip parallel column scans and multi-chunk search/smoothing.
+        let (w, h) = (137, 193);
+        let nodata = -9999.0;
+        let data = synthetic_dem(w, h, nodata);
+        let ds = source(data.clone(), w, h, Some(nodata));
+        let explicit_mask: Vec<u8> = data.iter().map(|&v| u8::from(v != nodata)).collect();
+
+        for interp in [Interpolation::InverseDistance, Interpolation::Nearest] {
+            for smooth in [0, 1, 2] {
+                for max_dist in [6.5, 25.0, 0.0] {
+                    let o_implicit = FillNodataOptions {
+                        max_distance: max_dist,
+                        interpolation: interp,
+                        smoothing_iterations: smooth,
+                        ..Default::default()
+                    };
+                    assert_parity_all_modes(&ds, &o_implicit, &format!("implicit {interp:?} s={smooth} d={max_dist}"));
+
+                    let o_explicit = FillNodataOptions {
+                        mask: Some(&explicit_mask),
+                        max_distance: max_dist,
+                        interpolation: interp,
+                        smoothing_iterations: smooth,
+                        ..Default::default()
+                    };
+                    assert_parity_all_modes(&ds, &o_explicit, &format!("explicit {interp:?} s={smooth} d={max_dist}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn differential_parity_fringe_edges_nan_neg_zero_and_all_valid_or_nodata() {
+        // 1-pixel search fringe for Nearest (both above and strictly below) + explicit vs implicit mask.
+        let (w, h) = (21, 97);
+        let mut data = vec![-9999.0; w * h];
+        // Valid pixels only on row 0, row 96, and a sparse interior band so below-fringe triggers at max_distance=3.2.
+        for x in 0..w {
+            data[x] = 10.0 + x as f64;
+            data[(h - 1) * w + x] = 50.0 + x as f64;
+            if x % 3 == 0 {
+                data[48 * w + x] = -0.0;
+            }
+        }
+        let ds = source(data.clone(), w, h, Some(-9999.0));
+        let mask: Vec<u8> = data.iter().map(|&v| u8::from(v != -9999.0)).collect();
+        for interp in [Interpolation::Nearest, Interpolation::InverseDistance] {
+            for smooth in [0, 1, 2] {
+                for max_dist in [0.5, 3.2, 10.0] {
+                    assert_parity_all_modes(
+                        &ds,
+                        &FillNodataOptions {
+                            max_distance: max_dist,
+                            interpolation: interp,
+                            smoothing_iterations: smooth,
+                            ..Default::default()
+                        },
+                        &format!("fringe-implicit {interp:?} s={smooth} d={max_dist}"),
+                    );
+                    assert_parity_all_modes(
+                        &ds,
+                        &FillNodataOptions {
+                            mask: Some(&mask),
+                            max_distance: max_dist,
+                            interpolation: interp,
+                            smoothing_iterations: smooth,
+                            ..Default::default()
+                        },
+                        &format!("fringe-explicit {interp:?} s={smooth} d={max_dist}"),
+                    );
+                }
+            }
+        }
+
+        // NaN nodata + negative zero donors across multi-strip height.
+        let mut nan_data = synthetic_dem(64, 130, f64::NAN);
+        nan_data[5] = -0.0;
+        nan_data[64 * 65 + 31] = -0.0;
+        let ds_nan = source(nan_data, 64, 130, Some(f64::NAN));
+        for interp in [Interpolation::InverseDistance, Interpolation::Nearest] {
+            for smooth in [0, 2] {
+                assert_parity_all_modes(
+                    &ds_nan,
+                    &FillNodataOptions { max_distance: 15.0, interpolation: interp, smoothing_iterations: smooth, ..Default::default() },
+                    &format!("nan {interp:?} s={smooth}"),
+                );
+            }
+        }
+
+        // All-valid and all-nodata edge cases.
+        let ds_all_valid = source(vec![42.0; 128 * 96], 128, 96, Some(-9999.0));
+        assert_parity_all_modes(&ds_all_valid, &FillNodataOptions { smoothing_iterations: 2, ..Default::default() }, "all-valid");
+        let ds_all_nodata = source(vec![-9999.0; 128 * 96], 128, 96, Some(-9999.0));
+        assert_parity_all_modes(&ds_all_nodata, &FillNodataOptions { smoothing_iterations: 2, ..Default::default() }, "all-nodata");
+    }
+
+    #[test]
+    fn differential_parity_multiple_data_types() {
+        let (w, h) = (96, 140);
+        let cases = [
+            (DataType::F32, -9999.0, -1e6, 1e6),
+            (DataType::F64, -9999.0, -1e6, 1e6),
+            (DataType::U8, 0.0, 1.0, 250.0),
+            (DataType::I8, -128.0, -100.0, 100.0),
+            (DataType::I16, -32768.0, -500.0, 500.0),
+            (DataType::U16, 65535.0, 10.0, 40000.0),
+            (DataType::U32, 0.0, 1.0, 50000.0),
+            (DataType::I32, -9999.0, -5000.0, 5000.0),
+            (DataType::U64, 0.0, 1.0, 10000.0),
+            (DataType::I64, -9999.0, -5000.0, 5000.0),
+        ];
+        for (dt, nd, lo, hi) in cases {
+            let mut vals = synthetic_dem(w, h, nd);
+            for v in &mut vals {
+                if *v != nd {
+                    *v = (*v).clamp(lo, hi);
+                }
+            }
+            let ds = source_typed(vals, w, h, dt, Some(nd));
+            for interp in [Interpolation::InverseDistance, Interpolation::Nearest] {
+                for smooth in [0, 1, 2] {
+                    assert_parity_all_modes(
+                        &ds,
+                        &FillNodataOptions {
+                            max_distance: 20.0,
+                            interpolation: interp,
+                            smoothing_iterations: smooth,
+                            ..Default::default()
+                        },
+                        &format!("dtype {dt:?} {interp:?} s={smooth}"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn differential_parity_fl_sqrt_sq_tie_rule() {
+        // Construct distances where fl(sqrt(s))^2 > s (e.g., s = 2 -> sqrt(2)^2 > 2 in f64,
+        // s = 5 -> sqrt(5)^2 > 5, s = 10 -> sqrt(10)^2 > 10) with distinct donor values at
+        // equal-squared-distance positions so any violation of GDAL's exact tie rule is caught.
+        let (w, h) = (17, 17);
+        let mut data = vec![-9999.0; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                if (x == 0 || x == w - 1 || y == 0 || y == h - 1) || ((x + y) % 5 == 0 && (x != 8 || y != 8)) {
+                    data[y * w + x] = (y * 100 + x) as f64 + 0.125;
+                }
+            }
+        }
+        // Explicitly place distinct donors at (7,6) & (6,7) [sq=5] and (5,7) & (7,5) [sq=10] around (8,8).
+        data[6 * w + 7] = 111.5;
+        data[7 * w + 6] = 222.5;
+        data[5 * w + 7] = 333.5;
+        data[7 * w + 5] = 444.5;
+        data[8 * w + 8] = -9999.0;
+        let ds = source(data, w, h, Some(-9999.0));
+        for interp in [Interpolation::InverseDistance, Interpolation::Nearest] {
+            for smooth in [0, 2] {
+                assert_parity_all_modes(
+                    &ds,
+                    &FillNodataOptions { max_distance: 12.0, interpolation: interp, smoothing_iterations: smooth, ..Default::default() },
+                    &format!("sqrt-tie {interp:?} s={smooth}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn differential_parity_degenerate_1d_grids() {
+        for (w, h) in [(1, 1), (1, 19), (19, 1), (1, 128), (128, 1)] {
+            let mut vals = vec![-9999.0; w * h];
+            for (i, v) in vals.iter_mut().enumerate() {
+                if i % 3 == 0 {
+                    *v = 10.0 + i as f64 * 1.25;
+                }
+            }
+            let ds = source(vals, w, h, Some(-9999.0));
+            for interp in [Interpolation::InverseDistance, Interpolation::Nearest] {
+                for smooth in [0, 2] {
+                    assert_parity_all_modes(
+                        &ds,
+                        &FillNodataOptions {
+                            max_distance: 10.0,
+                            interpolation: interp,
+                            smoothing_iterations: smooth,
+                            ..Default::default()
+                        },
+                        &format!("1d {w}x{h} {interp:?} s={smooth}"),
+                    );
+                }
+            }
+        }
     }
 }

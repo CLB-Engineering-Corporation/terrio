@@ -456,8 +456,8 @@ fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec
     crate::jpeg::encode::encode(EncodeInput::RawInterleaved { data, components: n as u8 }, w, h, options).map_err(|e| e.into_error("JPEG"))
 }
 
-/// A Zstandard chunk at `level` (with the `libzstd-geotiff` feature; without it, `zrip`, at most
-/// level 4).
+/// A Zstandard chunk at `level` (with the `libzstd-geotiff` feature; without it, `zrip`, which
+/// honors levels through 4 and writes 0 and levels above 4 at level 3).
 fn zstd_compress(data: &[u8], level: i32) -> Result<Vec<u8>> {
     Ok(crate::zstandard::geotiff::compress(data, level)?)
 }
@@ -10616,7 +10616,7 @@ mod tests {
         assert_eq!(zstd("9"), encode_with("ZSTD", &[]).unwrap());
 
         // `zrip` finds the same matches in this noisy gradient at every level (it writes levels
-        // up to 4); the C library at level 22 finds more. LERC_ZSTD's blob below shows the level.
+        // up to 4, and 22 at 3); the C library at level 22 finds more. LERC_ZSTD's blob below shows the level.
         assert_eq!(zstd("1") != zstd("22"), libzstd);
 
         assert_eq!(read_back(&zstd("22")), r.data.to_f64_vec());
@@ -10641,7 +10641,9 @@ following conditions:
             // CLB fork decision (commit `430f7c39`, `zstandard::pure::pure_level`): `zrip` writes
             // levels above its maximum of 4 (the default 9 among them) at level 3, not 4, as its
             // level 4 is 1.8-3.5x slower and larger on continuous rasters. Upstream clamps them to 4.
-            assert_eq!(encoded("3"), encoded("22"), "the pure encoder writes levels above 4 at level 3");
+            let three = encoded("3");
+            assert_eq!(three, encoded("22"), "the pure encoder writes higher levels at level 3");
+            assert_eq!(three, encoded("9"), "the default level 9 is written at level 3");
         }
         for bytes in [&one, &four] {
             assert_eq!(read_back(bytes), text_raster.data.to_f64_vec());

@@ -19,6 +19,12 @@
 //! CF `grid_mapping` variable of a two-dimensional dataset (with NISAR's `epsg_code`, and NISAR's
 //! `xCoordinates`/`yCoordinates` for the geotransform). Product-specific georeferencing (HDF-EOS
 //! grids and swaths, COSMO-SkyMed, ODIM, GCPs from latitude and longitude arrays) is not read.
+//!
+//! A local file (or `HDF5:` subdataset) opened lazily reads by window a dataset laid out as GDAL
+//! lays them out, of a plain numeric type: only the chunks (or, unchunked, the rows) a window
+//! covers are read and decoded, by range, never the whole file, a user block included. Other
+//! datasets (complex, 16-bit float, or with reordered dimensions: some HDF-EOS fields, COSMO-SkyMed
+//! single-look complex products) are read whole.
 
 use super::common::{self, Interleave, Layout};
 use super::hdfeos::{Eos, FieldKind};

@@ -199,7 +199,8 @@ impl Spans {
     }
 }
 
-#[cfg(test)]
+// The scanline-versus-dense comparisons check fractional spans too, so they need `vector-ops`.
+#[cfg(all(test, feature = "vector-ops"))]
 #[path = "zonal_index_tests.rs"]
 mod index_tests;
 
