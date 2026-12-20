@@ -2790,8 +2790,10 @@ Observer and target heights apply to every observer. Curvature is disabled in AC
 including when `--cc` is supplied: GDAL 3.13.3 computes cumulative viewsheds in
 temporary rasters without a CRS, so its curvature adjustment is zero. Terrio matches
 that behavior; single-observer modes still apply curvature. Terrio honors `--band`;
-GDAL 3.13.3 cumulative mode always reads band 1. Execution is sequential and uses
-O(pixels) working memory; runtime grows with observers × pixels. Use wider spacing
+GDAL 3.13.3 cumulative mode always reads band 1. Observers are shared out among threads
+(`RAYON_NUM_THREADS`), with the same output for any number of them. Each thread takes 4 bytes
+per pixel besides the shared elevations; fewer run where their total would exceed 1 GiB, but
+at least four, up to the configured thread count. Runtime grows with observers × pixels. Use wider spacing
 or crop the DEM for large inputs. Counter overflow is rejected before computation.
 
 Terrio applies the radius mask deterministically. GDAL 3.12 can race its left/right row jobs
