@@ -167,16 +167,18 @@ pub struct DemOptions {
     /// `gdaldem` (since GDAL 3.11), and terrio by default, convert degrees to metres with one scale
     /// for the whole raster, `a·cos(φc)` metres per radian east and `a` north at the centre
     /// latitude `φc`. Rows away from the centre are then skewed: over 35°N–45°N, the east-west
-    /// gradient by `cos φ / cos φc` (+6.9 % to −7.7 %) and the north-south one by about `a / M(φ)`
-    /// (0.2 to 0.3 %). With this option each row `r` takes the scales at the latitude `φ` of its
+    /// gradient by `N(φ)·cos φ / (a·cos φc)` (+7.0 % at 35°N to −7.4 % at 45°N) and the
+    /// north-south one by `M(φ) / a` (−0.34 % to −0.17 %). With this option each row `r` takes the
+    /// scales at the latitude `φ` of its
     /// pixel centres: east-west `N(φ)·cos φ`, north-south `M(φ)`, per radian, with
     /// `N(φ) = a / √(1 − e² sin² φ)` and `M(φ) = a (1 − e²) / (1 − e² sin² φ)^{3/2}` from the
     /// CRS's ellipsoid `(a, f)` (WGS 84, with a warning, when the CRS does not give one). Aspect,
     /// which `gdaldem` takes from the raw differences of elevation regardless of pixel size, then
-    /// also takes the gradient in metres.
+    /// also takes the gradient in metres, as does the aspect term of Igor's hillshade. Latitudes are
+    /// geodetic: a planetocentric CRS on an ellipsoid is refused.
     ///
-    /// Refused with `scale`, `xscale` or `yscale`; for TRI, TPI and roughness (which do not
-    /// depend on the pixel size); for a CRS that is not geographic (projected, geocentric,
+    /// Refused with `scale`, `xscale` or `yscale`; for TRI, TPI, roughness and color relief
+    /// (which do not depend on the pixel size); for a CRS that is not geographic (projected, geocentric,
     /// rotated-pole or unknown; a compound CRS of a geographic and a vertical CRS is accepted);
     /// for a geotransform with a non-finite or zero term; and when a row's centre latitude is
     /// not strictly between −90° and 90° (or the raster extends beyond the poles).
@@ -392,6 +394,9 @@ struct HillshadeParams {
     square_z_mul_square_inv_res: f64,
     cos_az_mul_cos_alt_mul_z_mul_254_mul_inv_res: f64,
     sin_az_mul_cos_alt_mul_z_mul_254_mul_inv_res: f64,
+    /// Igor's aspect from the gradient in metres ([`DemOptions::geodesic_scale`]) rather than
+    /// from the raw differences, as `gdaldem` takes it.
+    metric_aspect: bool,
 }
 
 impl HillshadeParams {
@@ -425,6 +430,7 @@ impl HillshadeParams {
             square_z_mul_square_inv_res: if same_res { square_z * inv_ew * inv_ew } else { 0.0 },
             cos_az_mul_cos_alt_mul_z_mul_254_mul_inv_res: if same_res { cos_az_mul_cos_alt_mul_z_mul_254 * -inv_ew } else { 0.0 },
             sin_az_mul_cos_alt_mul_z_mul_254_mul_inv_res: if same_res { sin_az_mul_cos_alt_mul_z_mul_254 * inv_ew } else { 0.0 },
+            metric_aspect: o.geodesic_scale,
         }
     }
 
@@ -507,6 +513,8 @@ impl HillshadeParams {
         let (gx, gy) = gradient(w, self.alg, self.inv_ew, self.inv_ns);
         let slope_degrees = atan((gx * gx + gy * gy).sqrt() * self.z_factor) * R2D;
         let (dx, dy) = aspect_gradient(w, self.alg);
+        // In metres, oriented by the geotransform's signs as [`aspect_scaled`] is.
+        let (dx, dy) = if self.metric_aspect { (dx * self.inv_ew, -dy * self.inv_ns) } else { (dx, dy) };
         let aspect = atan2(dy, -dx);
         let slope_strength = slope_degrees / 90.0;
         // GDAL's DifferenceBetweenAngles(); `aspect % (PI * 2.0)` is `aspect`, which is in `-PI..=PI`.
@@ -920,8 +928,11 @@ fn aspect_gradient<T: Px>(w: &[T; 9], alg: GradientAlg) -> (f64, f64) {
     }
 }
 
-/// [`aspect`] of the gradient in metres: `dx` and `dy` over the pixel's east-west and north-south
-/// lengths (`inv_ew`, `inv_ns`, positive), for [`DemOptions::geodesic_scale`].
+/// [`aspect`] of the gradient in metres, for [`DemOptions::geodesic_scale`]: `dx` (the difference
+/// along increasing columns) times `inv_ew = 1 / (gt[1]·xscale)`, and `dy` (along increasing rows)
+/// times `inv_ns = −1 / (gt[5]·yscale)`. The signs of the geotransform orient the aspect: a north-up
+/// grid (`gt[5] < 0`) has `inv_ns > 0`, as [`aspect`] assumes, and a south-up or east-to-west grid
+/// gives the same compass aspect.
 fn aspect_scaled<T: Px>(w: &[T; 9], alg: GradientAlg, inv_ew: f64, inv_ns: f64, azimuth: bool, flat: f32) -> f32 {
     let (dx, dy) = aspect_gradient(w, alg);
     let (dx, dy) = (dx * inv_ew, dy * inv_ns);
@@ -1315,7 +1326,7 @@ fn warn_single_scale(ds: &RasterDataset, product: DemProduct) {
     }
     let Some(period) = srs.longitude_period().filter(|p| p.is_finite() && *p > 0.0) else { return };
     let span = (ds.raster.rows as f64 * ds.geo_transform()[5] * 360.0 / period).abs();
-    if span.is_nan() || span <= 1.0 {
+    if !span.is_finite() || span <= 1.0 {
         return;
     }
     let how = if product == DemProduct::Aspect {
@@ -1356,6 +1367,13 @@ impl RowScales {
                 if srs.is_unknown() { "an unknown CRS".to_string() } else { srs.label() }
             )));
         }
+        // N(φ) and M(φ) take geodetic latitudes, which a planetocentric CRS on an ellipsoid has not.
+        if srs.is_planetocentric_ellipsoid() {
+            return Err(Error::InvalidArgument(format!(
+                "geodesic_scale needs geodetic latitudes, not the planetocentric latitudes of {}",
+                srs.label()
+            )));
+        }
         // One longitude revolution in the CRS's angular units: 360 for degrees, 2π for radians.
         let rad = match srs.longitude_period() {
             Some(p) if p.is_finite() && p > 0.0 => 2.0 * PI / p,
@@ -1385,7 +1403,7 @@ impl RowScales {
                 edges[0], edges[1]
             )));
         }
-        for r in [0, h.saturating_sub(1)] {
+        for r in if h > 0 { vec![0, h - 1] } else { Vec::new() } {
             let phi = s.latitude(r);
             if !(phi.is_finite() && phi.abs() < PI / 2.0 && phi.cos() > 0.0) {
                 return Err(Error::InvalidArgument(format!(
@@ -1640,7 +1658,7 @@ impl Terrain {
                         }
                     }
                     DemProduct::Aspect if geodesic => {
-                        let (alg, inv_ew, inv_ns) = (o.gradient, 1.0 / ew.abs(), 1.0 / ns.abs());
+                        let (alg, inv_ew, inv_ns) = (o.gradient, 1.0 / ew, -1.0 / ns);
                         process(rows, nd, dst_nd, edges, &single(move |w: &[$t; 9]| aspect_scaled(w, alg, inv_ew, inv_ns, azimuth, dst_nd)))
                     }
                     DemProduct::Aspect => {
@@ -2204,6 +2222,7 @@ pub fn color_relief_vrt(
     vrt_path: Option<&str>,
 ) -> Result<super::vrt::VrtDataset> {
     use super::vrt::{VrtBand, VrtDataset, VrtSource};
+    no_geodesic_color(o)?;
     // The VRT is written over the DEM it reads from: that would destroy the DEM, so it is refused.
     if vrt_path.is_some_and(|p| super::strips::overwrites(p, &[src_path.to_string()])) {
         return Err(Error::InvalidArgument("a VRT output cannot replace the DEM it is built from".into()));
@@ -2351,6 +2370,23 @@ impl Relief {
 /// Colors a DEM band with a color map (`gdaldem color-relief`): three Byte bands (four with
 /// `alpha`), without nodata.
 pub fn color_relief(ds: &RasterDataset, colors: &ColorMap, o: &DemOptions) -> Result<RasterDataset> {
+    no_geodesic_color(o)?;
+    color_relief_of(ds, colors, o)
+}
+
+/// Color relief does not depend on the pixel size: [`DemOptions::geodesic_scale`] is refused
+/// rather than ignored.
+fn no_geodesic_color(o: &DemOptions) -> Result<()> {
+    if o.geodesic_scale {
+        return Err(Error::InvalidArgument(
+            "geodesic_scale applies to hillshade, slope, aspect and shaded relief, not color relief".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// [`color_relief`], whatever `o.geodesic_scale` (which [`shaded_relief`] gives its hillshade).
+fn color_relief_of(ds: &RasterDataset, colors: &ColorMap, o: &DemOptions) -> Result<RasterDataset> {
     let relief = Relief::new(ds, colors, o)?;
     let r = &ds.raster;
     super::north_up(&Grid::of(r))?;
@@ -2380,6 +2416,7 @@ pub fn color_relief_to_path(
     options: &crate::RasterWriteOptions,
 ) -> Result<()> {
     o.validate()?;
+    no_geodesic_color(o)?;
     if overwrites_input(src, o, path)? {
         return crate::write_raster_dataset(&color_relief(&src.read()?, colors, o)?, path, options);
     }
@@ -2475,7 +2512,7 @@ impl HillshadeBlend {
 /// describes. Transparent pixels and pixels without a hillshade keep their colors.
 pub fn shaded_relief(ds: &RasterDataset, colors: &ColorMap, o: &DemOptions, blend: &HillshadeBlend) -> Result<RasterDataset> {
     blend.validate()?;
-    let mut relief = color_relief(ds, colors, o)?;
+    let mut relief = color_relief_of(ds, colors, o)?;
     let shade = dem(ds, DemProduct::Hillshade, o)?;
     let (RasterData::U8(rgb), RasterData::U8(s)) = (&mut relief.raster.data, &shade.raster.data) else {
         return Err(Error::InvalidData("expected Byte bands".into()));
@@ -3235,14 +3272,19 @@ mod geodesic_tests {
     /// Elevations rising `K` metres a metre east (along each row's parallel, from longitude 0)
     /// and/or north (along the meridian, from 40°N).
     fn ramp(east: bool, north: bool) -> Vec<f64> {
+        ramp_k(east, north, K)
+    }
+
+    /// [`ramp`] rising `k` metres a metre.
+    fn ramp_k(east: bool, north: bool, k: f64) -> Vec<f64> {
         (0..H)
             .flat_map(|r| {
                 let phi = lat(r);
                 let (n, _) = radii(phi);
-                let z_north = if north { K * arc(phi) } else { 0.0 };
+                let z_north = if north { k * arc(phi) } else { 0.0 };
                 (0..W).map(move |c| {
                     let x = n * phi.cos() * ((c as f64 - MID as f64) * RES).to_radians();
-                    z_north + if east { K * x } else { 0.0 }
+                    z_north + if east { k * x } else { 0.0 }
                 })
             })
             .collect()
@@ -3333,6 +3375,117 @@ mod geodesic_tests {
             let default = band(&hillshade(&ds, &DemOptions { shading, ..Default::default() }).unwrap());
             assert!((default[H / 2 * W + MID] - out[H / 2 * W + MID]).abs() <= 1.0, "{shading:?}");
         }
+    }
+
+    /// The hillshade of a steep (45°) diagonal metric ramp, with every shading (Igor's aspect term
+    /// included), is flat across 35°N–45°N with per-row scales and that of the same plane in a
+    /// projected CRS in metres.
+    #[test]
+    fn geodesic_hillshade_of_a_steep_ramp_matches_the_metric_plane() {
+        let ds = mosaic(ramp_k(true, true, 1.0));
+        let step = 1000.0;
+        let plane: Vec<f64> = (0..H).flat_map(|r| (0..W).map(move |c| (c as f64 + (H - 1 - r) as f64) * step)).collect();
+        let utm = geographic(plane, &SpatialRef::from_epsg(32611).unwrap(), [500000.0, step, 0.0, 4500000.0, 0.0, -step], H);
+        for shading in [Shading::Standard, Shading::Combined, Shading::Igor, Shading::MultiDirectional] {
+            for gradient in [GradientAlg::Horn, GradientAlg::ZevenbergenThorne] {
+                let o = DemOptions { shading, gradient, ..geodesic() };
+                let out = band(&hillshade(&ds, &o).unwrap());
+                let want = band(&hillshade(&utm, &DemOptions { shading, gradient, ..Default::default() }).unwrap())[H / 2 * W + MID];
+                for r in 1..H - 1 {
+                    let v = out[r * W + MID];
+                    assert!((v - want).abs() <= 1.0, "{shading:?} {gradient:?} row {r}: {v} != {want}");
+                }
+            }
+        }
+    }
+
+    /// A south-up or east-to-west grid of the same DEM gives the same slope, aspect and hillshade
+    /// (every shading) with per-row scales: the geotransform's signs orient the gradient.
+    #[test]
+    fn geodesic_values_do_not_depend_on_the_grid_orientation() {
+        let v = ramp_k(true, true, 0.5);
+        let north_up = mosaic(v.clone());
+        let gt = [-(MID as f64 + 0.5) * RES, RES, 0.0, 45.0, 0.0, -RES];
+        // Rows (south-up) or columns (east-to-west) reversed, with the geotransform to match. The
+        // windows' Float32 sums then round in another order: degrees agree to 2e-3, hillshades to
+        // a level (a wrong orientation would turn the aspect by 180°).
+        let flipped = |rows: bool| {
+            let f: Vec<f64> = (0..H)
+                .flat_map(|r| (0..W).map(move |c| if rows { (H - 1 - r, c) } else { (r, W - 1 - c) }))
+                .map(|(r, c)| v[r * W + c])
+                .collect();
+            let mut ds = mosaic(f);
+            ds.set_geo_transform(if rows { [gt[0], RES, 0.0, 35.0, 0.0, RES] } else { [-gt[0], -RES, 0.0, 45.0, 0.0, -RES] });
+            ds
+        };
+        let unflip = |out: Vec<f64>, rows: bool| -> Vec<f64> {
+            (0..H)
+                .flat_map(|r| (0..W).map(move |c| if rows { (H - 1 - r, c) } else { (r, W - 1 - c) }))
+                .map(|(r, c)| out[r * W + c])
+                .collect()
+        };
+        for rows in [true, false] {
+            let ds = flipped(rows);
+            let products: Vec<(String, DemProduct, DemOptions, f64)> =
+                [("slope".to_string(), DemProduct::Slope, geodesic(), 2e-3), ("aspect".to_string(), DemProduct::Aspect, geodesic(), 2e-3)]
+                    .into_iter()
+                    .chain(
+                        [Shading::Standard, Shading::Combined, Shading::Igor, Shading::MultiDirectional]
+                            .map(|shading| (format!("{shading:?}"), DemProduct::Hillshade, DemOptions { shading, ..geodesic() }, 1.0)),
+                    )
+                    .collect();
+            for (name, product, o, tol) in products {
+                let want = band(&dem(&north_up, product, &o).unwrap());
+                let got = unflip(band(&dem(&ds, product, &o).unwrap()), rows);
+                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                    assert!((a - b).abs() <= tol, "{name} south-up {rows} pixel {i}: {a} != {b}");
+                }
+            }
+        }
+    }
+
+    /// Color relief does not depend on the pixel size: per-row scales are refused for it, whole,
+    /// to a path and as a VRT, and a shaded relief gives them to its hillshade.
+    #[test]
+    fn geodesic_scale_is_refused_for_color_relief() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = mosaic(ramp_k(true, true, 1.0));
+        let input = dir.path().join("dem.tif");
+        let input = input.to_str().unwrap();
+        crate::write_raster_dataset(&ds, input, &Default::default()).unwrap();
+        let map = ColorMap::parse("-5000 0 0 255\n5000 255 0 0\n", &ds, 1, None).unwrap();
+        let o = geodesic();
+        let refused = |r: Result<()>| matches!(r, Err(Error::InvalidArgument(m)) if m.contains("geodesic_scale"));
+        assert!(refused(color_relief(&ds, &map, &o).map(|_| ())));
+        let mut src = crate::open_raster_lazy(input).unwrap();
+        let out = dir.path().join("relief.tif");
+        assert!(refused(color_relief_to_path(&mut src, &map, &o, out.to_str().unwrap(), &Default::default())));
+        assert!(!out.exists());
+        assert!(refused(color_relief_vrt(&ds, input, &map, &o, Some(dir.path().join("r.vrt").to_str().unwrap())).map(|_| ())));
+        let blend = HillshadeBlend::default();
+        let shaded = shaded_relief(&ds, &map, &o, &blend).unwrap();
+        assert_ne!(
+            shaded.raster.data.to_f64_vec(),
+            shaded_relief(&ds, &map, &DemOptions::default(), &blend).unwrap().raster.data.to_f64_vec()
+        );
+        let out = dir.path().join("shaded.tif");
+        shaded_relief_to_path(&mut src, &map, &o, &blend, out.to_str().unwrap(), &Default::default()).unwrap();
+        assert_eq!(crate::open_raster(out.to_str().unwrap()).unwrap().raster.data.to_f64_vec(), shaded.raster.data.to_f64_vec());
+    }
+
+    /// Planetocentric latitudes on an ellipsoid are not the geodetic latitudes `N(φ)` and `M(φ)`
+    /// take: refused (a planetocentric sphere's are the same, and accepted).
+    #[test]
+    fn geodesic_scale_refuses_planetocentric_ellipsoids() {
+        let gt = [-(MID as f64 + 0.5) * RES, RES, 0.0, 45.0, 0.0, -RES];
+        let v = ramp(true, false);
+        let geoc = SpatialRef::parse("+proj=longlat +geoc +ellps=WGS84 +no_defs").unwrap();
+        assert!(geoc.is_geographic());
+        assert!(
+            matches!(slope_map(&geographic(v.clone(), &geoc, gt, H), &geodesic()), Err(Error::InvalidArgument(m)) if m.contains("planetocentric"))
+        );
+        let sphere = SpatialRef::parse("+proj=longlat +geoc +R=6371000 +no_defs").unwrap();
+        slope_map(&geographic(v, &sphere, gt, H), &geodesic()).unwrap();
     }
 
     /// Per-row scales give the same bits on one thread as on many, and a strip at a time as whole.
@@ -3453,5 +3606,10 @@ mod geodesic_tests {
         let narrow = geographic(vec![0.0; W * 10], &SpatialRef::from_epsg(4326).unwrap(), [0.0, RES, 0.0, 45.0, 0.0, -RES], 10);
         dem(&narrow, DemProduct::Slope, &DemOptions::default()).unwrap();
         assert!(crate::warnings::take().is_empty());
+        // An infinite row height reports no span.
+        let mut infinite = mosaic(ramp(true, false));
+        infinite.set_geo_transform([0.0, RES, 0.0, 45.0, 0.0, f64::NEG_INFINITY]);
+        let _ = dem(&infinite, DemProduct::Slope, &DemOptions::default());
+        assert!(!crate::warnings::take().iter().any(|w| w.contains("inf")));
     }
 }

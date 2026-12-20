@@ -1315,6 +1315,13 @@ impl SpatialRef {
         self.epsg.is_none() && Def::shared(self).is_ok_and(|d| d.is_rotated_pole())
     }
 
+    /// Whether a geographic CRS's latitudes are planetocentric on an ellipsoid (PROJ's `+geoc` with
+    /// a flattening), not geodetic.
+    #[doc(hidden)]
+    pub fn is_planetocentric_ellipsoid(&self) -> bool {
+        Def::shared(self).is_ok_and(|d| d.is_planetocentric_ellipsoid())
+    }
+
     /// Whether coordinates are in degrees: a geographic CRS or a rotated-pole grid.
     #[doc(hidden)]
     pub fn is_angular(&self) -> bool {

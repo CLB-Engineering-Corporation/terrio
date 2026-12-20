@@ -386,6 +386,10 @@ impl SpatialRef {
     pub fn has_height(&self) -> bool {
         self.as_core().has_height()
     }
+    /// Whether a geographic CRS's latitudes are planetocentric on an ellipsoid, not geodetic.
+    pub(crate) fn is_planetocentric_ellipsoid(&self) -> bool {
+        self.as_core().is_planetocentric_ellipsoid()
+    }
     /// Whether this is a rotated-pole grid (PROJ's `+proj=ob_tran`, CF's
     /// `rotated_latitude_longitude`): its coordinates are in degrees but are not longitudes and
     /// latitudes, so it is not geographic.

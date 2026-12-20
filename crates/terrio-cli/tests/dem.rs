@@ -102,4 +102,10 @@ fn geodesic_scale_and_its_warning() {
     assert!(!run(&["dem", "slope", "geo.tif", "x.tif", "--geodesic-scale", "-s", "111120"], d).status.success());
     let out = run(&["dem", "slope", "dem.tif", "x.tif", "--geodesic-scale"], d);
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("geographic CRS"));
+    // Color relief does not depend on the pixel size: refused rather than ignored.
+    let out = run(&["dem", "color-relief", "geo.tif", "colors.txt", "relief.tif", "--geodesic-scale"], d);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("geodesic_scale"));
+    assert!(!d.join("relief.tif").exists());
+    let out = run(&["dem", "shaded-relief", "geo.tif", "colors.txt", "shaded.tif", "--geodesic-scale"], d);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }

@@ -239,30 +239,26 @@ fn dem(
         let (Some(file), Some(src_path), Some(out_path)) = (color_file, path.as_deref(), dst) else {
             return Err(invalid("a VRT output needs color-relief, a source path and dst"));
         };
-        let out = py
-            .detach_result(|| {
-                let text = std::fs::read_to_string(file)
-                    .map_err(|e| terrio::Error::InvalidArgument(format!("cannot read the color file '{file}': {e}")))?;
-                let map = ColorMap::parse(&text, &ds, band, pam_statistics(src_path, band))?;
-                std::fs::write(out_path, terrio::ops::dem::color_relief_vrt(&ds, src_path, &map, &o, Some(out_path))?.to_xml())?;
-                terrio::open_raster(out_path)
-            })
-            .py()?;
+        let out = crate::with_warnings(py, || {
+            let text = std::fs::read_to_string(file)
+                .map_err(|e| terrio::Error::InvalidArgument(format!("cannot read the color file '{file}': {e}")))?;
+            let map = ColorMap::parse(&text, &ds, band, pam_statistics(src_path, band))?;
+            std::fs::write(out_path, terrio::ops::dem::color_relief_vrt(&ds, src_path, &map, &o, Some(out_path))?.to_xml())?;
+            terrio::open_raster(out_path)
+        })?;
         return finish_raster(py, out, None, None, None, None, false, None);
     }
-    let out = py
-        .detach_result(|| match (product, color_file) {
-            (Some(p), _) => terrio::ops::dem::dem(&ds, p, &o),
-            (None, Some(file)) => {
-                let text = std::fs::read_to_string(file)
-                    .map_err(|e| terrio::Error::InvalidArgument(format!("cannot read the color file '{file}': {e}")))?;
-                let range = path.as_deref().and_then(|p| pam_statistics(p, band));
-                let map = ColorMap::parse(&text, &ds, band, range)?;
-                if shaded { terrio::ops::dem::shaded_relief(&ds, &map, &o, &blend) } else { terrio::ops::dem::color_relief(&ds, &map, &o) }
-            }
-            (None, None) => unreachable!("checked"),
-        })
-        .py()?;
+    let out = crate::with_warnings(py, || match (product, color_file) {
+        (Some(p), _) => terrio::ops::dem::dem(&ds, p, &o),
+        (None, Some(file)) => {
+            let text = std::fs::read_to_string(file)
+                .map_err(|e| terrio::Error::InvalidArgument(format!("cannot read the color file '{file}': {e}")))?;
+            let range = path.as_deref().and_then(|p| pam_statistics(p, band));
+            let map = ColorMap::parse(&text, &ds, band, range)?;
+            if shaded { terrio::ops::dem::shaded_relief(&ds, &map, &o, &blend) } else { terrio::ops::dem::color_relief(&ds, &map, &o) }
+        }
+        (None, None) => unreachable!("checked"),
+    })?;
     finish_raster(py, out, dst, format, compress, tile_size, bigtiff, creation_options)
 }
 

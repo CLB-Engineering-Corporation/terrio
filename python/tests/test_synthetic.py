@@ -1,6 +1,7 @@
 """Tests on small data made in the tests, that always run."""
 
 import json
+import warnings
 
 import numpy as np
 import pytest
@@ -412,7 +413,7 @@ def test_dem_products(tmp_path):
         terrio.dem(r, "slope", geodesic_scale=True)
 
 
-def test_dem_geodesic_scale():
+def test_dem_geodesic_scale(tmp_path):
     """Per-row scales flatten the slope of a metric east-west ramp over 35N-45N."""
     a, f = 6378137.0, 1 / 298.257223563
     e2 = f * (2 - f)
@@ -422,12 +423,21 @@ def test_dem_geodesic_scale():
     x = np.radians((np.arange(21) - 10) * res)
     plane = (0.1 * np.outer(n * np.cos(lat), x)).astype("float32")
     r = terrio.Raster.from_array(plane, (-10.5 * res, res, 0.0, 45.0, 0.0, -res), crs="EPSG:4326")
-    tan = np.tan(np.radians(terrio.dem(r, "slope", geodesic_scale=True).read(1)[1:-1, 10]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        tan = np.tan(np.radians(terrio.dem(r, "slope", geodesic_scale=True).read(1)[1:-1, 10]))
     assert np.abs(tan / 0.1 - 1).max() < 1e-4
-    default = np.tan(np.radians(terrio.dem(r, "slope").read(1)[1:-1, 10]))
+    # The default single scale over 10 degrees of latitude is reported.
+    with pytest.warns(UserWarning, match="geodesic_scale"):
+        default = np.tan(np.radians(terrio.dem(r, "slope").read(1)[1:-1, 10]))
     assert np.abs(default / 0.1 - 1).max() > 0.05
     with pytest.raises(terrio.InvalidArgumentError):
         terrio.dem(r, "slope", geodesic_scale=True, scale=111120.0)
+    colors = tmp_path / "colors.txt"
+    colors.write_text("-500 0 0 255\n500 255 0 0\n")
+    with pytest.raises(terrio.InvalidArgumentError, match="geodesic_scale"):
+        terrio.dem(r, "color-relief", color_file=str(colors), geodesic_scale=True)
+    assert terrio.dem(r, "shaded-relief", color_file=str(colors), geodesic_scale=True).count == 3
 
 
 def test_warp_and_mosaic_paths_are_streamed(tmp_path):
