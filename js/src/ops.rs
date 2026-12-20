@@ -761,6 +761,7 @@ struct DemArgs {
     scale: Option<f64>,
     xscale: Option<f64>,
     yscale: Option<f64>,
+    geodesic_scale: bool,
     azimuth: Option<f64>,
     altitude: Option<f64>,
     combined: bool,
@@ -786,6 +787,7 @@ impl Default for DemArgs {
             scale: None,
             xscale: None,
             yscale: None,
+            geodesic_scale: false,
             azimuth: None,
             altitude: None,
             combined: false,
@@ -808,7 +810,7 @@ impl Default for DemArgs {
 /// `processing`: `hillshade`, `slope`, `aspect`, `color-relief`, `TRI`, `TPI` or `roughness`.
 /// GDAL 3.13 hillshade uses CPU-specific SIMD rounding; results are not bit-portable across CPUs/architectures.
 ///
-/// Options: `kernelVersion` (`3.12` by default; `3.13` for slope and standard hillshade), `band`, `z`, `scale`, `xscale`, `yscale`, `azimuth`, `altitude`, `combined`,
+/// Options: `kernelVersion` (`3.12` by default; `3.13` for slope and standard hillshade), `band`, `z`, `scale`, `xscale`, `yscale`, `geodesicScale` (per-row ellipsoidal scales for a geographic DEM; not a `gdaldem` option), `azimuth`, `altitude`, `combined`,
 /// `multidirectional`, `igor`, `alg` (`Horn` or `ZevenbergenThorne`; `Riley` or `Wilson` for
 /// TRI), `percent`, `trigonometric`, `zeroForFlat`, `computeEdges`, and for color relief
 /// `colorTable` (the text of a color file: lines of `value R G B [A]`), `alpha`,
@@ -840,6 +842,7 @@ pub fn dem(src: JsValue, processing: &str, options: JsValue) -> Result<Dataset, 
         scale: a.scale,
         xscale: a.xscale,
         yscale: a.yscale,
+        geodesic_scale: a.geodesic_scale,
         azimuth: a.azimuth.unwrap_or(315.0),
         altitude: a.altitude.unwrap_or(45.0),
         shading: if a.combined {

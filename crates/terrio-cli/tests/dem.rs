@@ -107,3 +107,47 @@ fn color_relief_redacts_file_tokens_under_mcp() {
     assert!(stderr.contains("wrong value for a percentage in color file"), "{stderr}");
     assert!(!stderr.contains("99999%"), "MCP error leaked percentage token: {stderr}");
 }
+
+/// A geographic DEM spanning 10° of latitude: a warning on stderr for the default single scale,
+/// none with `--geodesic-scale`, which conflicts with `-s` and is refused for a projected DEM.
+#[test]
+fn geodesic_scale_and_its_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fixture(d);
+    let (w, h) = (8, 20);
+    let values: Vec<f64> = (0..w * h).map(|i| (i % w) as f64 * 100.0).collect();
+    let cfg = terrio::RasterConfig {
+        cols: w,
+        rows: h,
+        data_type: terrio::DataType::F32,
+        x_min: 0.0,
+        y_min: 35.0,
+        cell_size: 0.5,
+        ..Default::default()
+    };
+    let mut r = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, values).unwrap(), false);
+    r.raster.crs.epsg = Some(4326);
+    terrio::write_raster_dataset(&r, d.join("geo.tif").to_str().unwrap(), &Default::default()).unwrap();
+    let out = run(&["dem", "slope", "geo.tif", "slope.tif"], d);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("warning") && stderr.contains("--geodesic-scale"), "{stderr}");
+    let out = run(&["dem", "slope", "geo.tif", "geodesic.tif", "--geodesic-scale"], d);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && !stderr.contains("warning"), "{stderr}");
+    let (a, b) = (
+        terrio::open_raster(d.join("slope.tif").to_str().unwrap()).unwrap().raster.data.to_f64_vec(),
+        terrio::open_raster(d.join("geodesic.tif").to_str().unwrap()).unwrap().raster.data.to_f64_vec(),
+    );
+    assert_ne!(a, b);
+    assert!(!run(&["dem", "slope", "geo.tif", "x.tif", "--geodesic-scale", "-s", "111120"], d).status.success());
+    let out = run(&["dem", "slope", "dem.tif", "x.tif", "--geodesic-scale"], d);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("geographic CRS"));
+    // Color relief does not depend on the pixel size: refused rather than ignored.
+    let out = run(&["dem", "color-relief", "geo.tif", "colors.txt", "relief.tif", "--geodesic-scale"], d);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("geodesic_scale"));
+    assert!(!d.join("relief.tif").exists());
+    let out = run(&["dem", "shaded-relief", "geo.tif", "colors.txt", "shaded.tif", "--geodesic-scale"], d);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}

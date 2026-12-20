@@ -1536,6 +1536,27 @@ test("operations on in-memory rasters and layers", () => {
   assert.throws(() => terrio.translate(squares, {}), /vector dataset/);
 });
 
+test("dem geodesicScale scales each row of a geographic DEM", () => {
+  // A ramp rising 0.1 m a metre east along each parallel, 35N-45N in 0.05 degree rows.
+  const [a, f, res, w, h] = [6378137, 1 / 298.257223563, 0.05, 21, 200];
+  const e2 = f * (2 - f);
+  const rad = Math.PI / 180;
+  const data = new Float32Array(w * h).map((_, i) => {
+    const phi = (45 - (Math.floor(i / w) + 0.5) * res) * rad;
+    const n = a / Math.sqrt(1 - e2 * Math.sin(phi) ** 2);
+    return 0.1 * n * Math.cos(phi) * ((i % w) - 10) * res * rad;
+  });
+  const dem = terrio.rasterFromArray(data, w, h, [-10.5 * res, res, 0, 45, 0, -res], "EPSG:4326");
+  const slope = terrio.dem(dem, "slope", { geodesicScale: true }).readBand(1);
+  for (let r = 1; r < h - 1; r++) {
+    assert.ok(Math.abs(Math.tan(slope[r * w + 10] * rad) / 0.1 - 1) < 1e-4, `row ${r}`);
+  }
+  assert.throws(() => terrio.dem(dem, "slope", { geodesicScale: true, scale: 111120 }), /geodesic_scale/);
+  assert.throws(() => terrio.dem(dem, "color-relief", { colorTable: "-500 0 0 255\n500 255 0 0\n", geodesicScale: true }), /geodesic_scale/);
+  const projected = terrio.rasterFromArray(data, w, h, [500000, 30, 0, 4100000, 0, -30], "EPSG:32610");
+  assert.throws(() => terrio.dem(projected, "slope", { geodesicScale: true }), /geographic CRS/);
+});
+
 const GDAL_OPS = [
   ["translate srcwin", "translate_srcwin.tif", (r) => terrio.translate(r("usgs_dem.tif"), { srcwin: [100, 200, 500, 400] })],
   ["translate outsize", "translate_outsize.tif", (r) => terrio.translate(r("las_vegas_dem.tif"), { outsize: ["25%", "25%"] })],

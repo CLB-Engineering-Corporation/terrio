@@ -1418,6 +1418,13 @@ impl SpatialRef {
         self.epsg.is_none() && Def::shared(self).is_ok_and(|d| d.is_rotated_pole())
     }
 
+    /// Whether a geographic CRS's latitudes are planetocentric on an ellipsoid (PROJ's `+geoc` with
+    /// a flattening), not geodetic.
+    #[doc(hidden)]
+    pub fn is_planetocentric_ellipsoid(&self) -> bool {
+        Def::shared(self).is_ok_and(|d| d.is_planetocentric_ellipsoid())
+    }
+
     /// Whether coordinates are in degrees: a geographic CRS or a rotated-pole grid.
     #[doc(hidden)]
     pub fn is_angular(&self) -> bool {
@@ -1758,6 +1765,13 @@ pub(crate) fn esri_compound_wkt(wkt: &str) -> Option<String> {
 #[doc(hidden)]
 pub fn semi_major_axis(wkt: &str) -> Option<f64> {
     Some(crate::parsed::tree(wkt)?.horizontal_ellipsoid()?.0)
+}
+
+/// The semi-major axis in metres and the inverse flattening (0 for a sphere) of a WKT definition's
+/// ellipsoid, at its place (see [`semi_major_axis`]): a compound CRS's horizontal CRS's included.
+#[doc(hidden)]
+pub fn horizontal_ellipsoid(wkt: &str) -> Option<(f64, f64)> {
+    crate::parsed::tree(wkt)?.horizontal_ellipsoid()
 }
 
 /// The semi-major and semi-minor axes in metres of a WKT definition's ellipsoid, at its place (see

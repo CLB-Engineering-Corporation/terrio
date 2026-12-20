@@ -45,6 +45,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 ///         geographic DEM in metres. By default derived from the CRS.
 ///     xscale: The ratio along x (with `yscale`).
 ///     yscale: The ratio along y (with `xscale`).
+///     geodesic_scale: Scale each row of a geographic DEM from the ellipsoid at its own latitude,
+///         rather than at the DEM's centre latitude as `gdaldem` does (hillshade, slope, aspect,
+///         shaded relief; aspect then also takes the gradient in metres). Not a `gdaldem` option;
+///         excludes `scale`, `xscale` and `yscale`.
 ///     azimuth: Azimuth of the light, in degrees (hillshade).
 ///     altitude: Altitude of the light, in degrees (hillshade).
 ///     combined: Combined shading (hillshade).
@@ -84,7 +88,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     altitude=None, combined=false, multidirectional=false, igor=false, alg=None, percent=false, trigonometric=false,
     zero_for_flat=false, compute_edges=false, alpha=false, exact_color_entry=false, nearest_color_entry=false,
     format=None, compress=None, tile_size=None, bigtiff=false, options=None, kernel_version="3.12", max_memory_mib=None,
-    hillshade_strength=None
+    hillshade_strength=None, geodesic_scale=false
 ))]
 #[allow(clippy::too_many_arguments)]
 fn dem(
@@ -119,6 +123,7 @@ fn dem(
     kernel_version: &str,
     max_memory_mib: Option<f64>,
     hillshade_strength: Option<f64>,
+    geodesic_scale: bool,
 ) -> PyResult<PyRaster> {
     let creation_options = options;
     if [combined, multidirectional, igor].iter().filter(|b| **b).count() > 1 {
@@ -174,6 +179,7 @@ fn dem(
             ColorSelection::Interpolate
         },
         max_memory_mib,
+        geodesic_scale,
         ..Default::default()
     };
     if let Some(alg) = alg {
@@ -233,30 +239,26 @@ fn dem(
         let (Some(file), Some(src_path), Some(out_path)) = (color_file, path.as_deref(), dst) else {
             return Err(invalid("a VRT output needs color-relief, a source path and dst"));
         };
-        let out = py
-            .detach_result(|| {
-                let text = std::fs::read_to_string(file)
-                    .map_err(|e| terrio::Error::InvalidArgument(format!("cannot read the color file '{file}': {e}")))?;
-                let map = ColorMap::parse(&text, &ds, band, pam_statistics(src_path, band))?;
-                std::fs::write(out_path, terrio::ops::dem::color_relief_vrt(&ds, src_path, &map, &o, Some(out_path))?.to_xml())?;
-                terrio::open_raster(out_path)
-            })
-            .py()?;
+        let out = crate::with_warnings(py, || {
+            let text = std::fs::read_to_string(file)
+                .map_err(|e| terrio::Error::InvalidArgument(format!("cannot read the color file '{file}': {e}")))?;
+            let map = ColorMap::parse(&text, &ds, band, pam_statistics(src_path, band))?;
+            std::fs::write(out_path, terrio::ops::dem::color_relief_vrt(&ds, src_path, &map, &o, Some(out_path))?.to_xml())?;
+            terrio::open_raster(out_path)
+        })?;
         return finish_raster(py, out, None, None, None, None, false, None);
     }
-    let out = py
-        .detach_result(|| match (product, color_file) {
-            (Some(p), _) => terrio::ops::dem::dem(&ds, p, &o),
-            (None, Some(file)) => {
-                let text = std::fs::read_to_string(file)
-                    .map_err(|e| terrio::Error::InvalidArgument(format!("cannot read the color file '{file}': {e}")))?;
-                let range = path.as_deref().and_then(|p| pam_statistics(p, band));
-                let map = ColorMap::parse(&text, &ds, band, range)?;
-                if shaded { terrio::ops::dem::shaded_relief(&ds, &map, &o, &blend) } else { terrio::ops::dem::color_relief(&ds, &map, &o) }
-            }
-            (None, None) => unreachable!("checked"),
-        })
-        .py()?;
+    let out = crate::with_warnings(py, || match (product, color_file) {
+        (Some(p), _) => terrio::ops::dem::dem(&ds, p, &o),
+        (None, Some(file)) => {
+            let text = std::fs::read_to_string(file)
+                .map_err(|e| terrio::Error::InvalidArgument(format!("cannot read the color file '{file}': {e}")))?;
+            let range = path.as_deref().and_then(|p| pam_statistics(p, band));
+            let map = ColorMap::parse(&text, &ds, band, range)?;
+            if shaded { terrio::ops::dem::shaded_relief(&ds, &map, &o, &blend) } else { terrio::ops::dem::color_relief(&ds, &map, &o) }
+        }
+        (None, None) => unreachable!("checked"),
+    })?;
     finish_raster(py, out, dst, format, compress, tile_size, bigtiff, creation_options)
 }
 
