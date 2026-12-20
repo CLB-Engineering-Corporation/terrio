@@ -48,6 +48,11 @@ pub struct Args {
     /// Ratio of vertical to horizontal units along y (with --xscale).
     #[arg(long)]
     yscale: Option<f64>,
+    /// Scale each row of a geographic DEM from the ellipsoid at its own latitude, rather than at
+    /// the DEM's centre latitude as gdaldem does (hillshade, slope, aspect, shaded-relief; aspect
+    /// then also takes the gradient in metres). Not a gdaldem option.
+    #[arg(long = "geodesic-scale", conflicts_with_all = ["scale", "xscale", "yscale"])]
+    geodesic_scale: bool,
     /// Azimuth of the light, in degrees (hillshade).
     #[arg(long = "az", alias = "azimuth", allow_negative_numbers = true)]
     azimuth: Option<f64>,
@@ -146,6 +151,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
             ColorSelection::Interpolate
         },
         max_memory_mib: a.max_memory,
+        geodesic_scale: a.geodesic_scale,
         ..Default::default()
     };
     if let Some(alg) = &a.alg {

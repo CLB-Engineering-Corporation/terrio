@@ -407,6 +407,27 @@ def test_dem_products(tmp_path):
     assert tuple(rgb.read()[:, 0, 7]) == (255, 0, 0, 255)
     with pytest.raises(terrio.InvalidArgumentError):
         terrio.dem(r, "slope", multidirectional=True)
+    # Per-row ellipsoidal scales need a geographic CRS.
+    with pytest.raises(terrio.InvalidArgumentError):
+        terrio.dem(r, "slope", geodesic_scale=True)
+
+
+def test_dem_geodesic_scale():
+    """Per-row scales flatten the slope of a metric east-west ramp over 35N-45N."""
+    a, f = 6378137.0, 1 / 298.257223563
+    e2 = f * (2 - f)
+    res, rows = 0.05, 200
+    lat = np.radians(45.0 - (np.arange(rows) + 0.5) * res)
+    n = a / np.sqrt(1 - e2 * np.sin(lat) ** 2)
+    x = np.radians((np.arange(21) - 10) * res)
+    plane = (0.1 * np.outer(n * np.cos(lat), x)).astype("float32")
+    r = terrio.Raster.from_array(plane, (-10.5 * res, res, 0.0, 45.0, 0.0, -res), crs="EPSG:4326")
+    tan = np.tan(np.radians(terrio.dem(r, "slope", geodesic_scale=True).read(1)[1:-1, 10]))
+    assert np.abs(tan / 0.1 - 1).max() < 1e-4
+    default = np.tan(np.radians(terrio.dem(r, "slope").read(1)[1:-1, 10]))
+    assert np.abs(default / 0.1 - 1).max() > 0.05
+    with pytest.raises(terrio.InvalidArgumentError):
+        terrio.dem(r, "slope", geodesic_scale=True, scale=111120.0)
 
 
 def test_warp_and_mosaic_paths_are_streamed(tmp_path):

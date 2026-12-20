@@ -49,7 +49,7 @@ use crate::Error;
 use crate::Result;
 use serde::Serialize;
 
-pub(crate) use terrio_crs::{epsg_wkt, identify_epsg, is_esri_code, semi_major_axis, wkt_proj};
+pub(crate) use terrio_crs::{epsg_wkt, horizontal_ellipsoid, identify_epsg, is_esri_code, semi_major_axis, wkt_proj};
 
 /// Starts loading the EPSG table in the background, on terrio's pool (see [`initialize`]), for
 /// work that will need it once it has read its input.

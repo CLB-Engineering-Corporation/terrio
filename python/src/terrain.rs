@@ -45,6 +45,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 ///         geographic DEM in metres. By default derived from the CRS.
 ///     xscale: The ratio along x (with `yscale`).
 ///     yscale: The ratio along y (with `xscale`).
+///     geodesic_scale: Scale each row of a geographic DEM from the ellipsoid at its own latitude,
+///         rather than at the DEM's centre latitude as `gdaldem` does (hillshade, slope, aspect,
+///         shaded relief; aspect then also takes the gradient in metres). Not a `gdaldem` option;
+///         excludes `scale`, `xscale` and `yscale`.
 ///     azimuth: Azimuth of the light, in degrees (hillshade).
 ///     altitude: Altitude of the light, in degrees (hillshade).
 ///     combined: Combined shading (hillshade).
@@ -84,7 +88,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     altitude=None, combined=false, multidirectional=false, igor=false, alg=None, percent=false, trigonometric=false,
     zero_for_flat=false, compute_edges=false, alpha=false, exact_color_entry=false, nearest_color_entry=false,
     format=None, compress=None, tile_size=None, bigtiff=false, options=None, kernel_version="3.12", max_memory_mib=None,
-    hillshade_strength=None
+    hillshade_strength=None, geodesic_scale=false
 ))]
 #[allow(clippy::too_many_arguments)]
 fn dem(
@@ -119,6 +123,7 @@ fn dem(
     kernel_version: &str,
     max_memory_mib: Option<f64>,
     hillshade_strength: Option<f64>,
+    geodesic_scale: bool,
 ) -> PyResult<PyRaster> {
     let creation_options = options;
     if [combined, multidirectional, igor].iter().filter(|b| **b).count() > 1 {
@@ -174,6 +179,7 @@ fn dem(
             ColorSelection::Interpolate
         },
         max_memory_mib,
+        geodesic_scale,
         ..Default::default()
     };
     if let Some(alg) = alg {

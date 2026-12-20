@@ -1638,6 +1638,13 @@ pub fn semi_major_axis(wkt: &str) -> Option<f64> {
     Some(crate::parsed::tree(wkt)?.horizontal_ellipsoid()?.0)
 }
 
+/// The semi-major axis in metres and the inverse flattening (0 for a sphere) of a WKT definition's
+/// ellipsoid, at its place (see [`semi_major_axis`]): a compound CRS's horizontal CRS's included.
+#[doc(hidden)]
+pub fn horizontal_ellipsoid(wkt: &str) -> Option<(f64, f64)> {
+    crate::parsed::tree(wkt)?.horizontal_ellipsoid()
+}
+
 /// The semi-major and semi-minor axes in metres of a WKT definition's ellipsoid, at its place (see
 /// [`wkt1::Node::horizontal_ellipsoid`]), from its axis and inverse flattening (0 for a sphere).
 fn wkt_ellipsoid(wkt: &str) -> Option<(f64, f64)> {
