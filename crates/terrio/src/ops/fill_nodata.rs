@@ -1211,9 +1211,9 @@ mod tests {
                 }
             }
         }
-        for p in 0..w * h {
+        for v in &mut data {
             if next_u64() % 200 == 0 {
-                data[p] = nodata;
+                *v = nodata;
             }
         }
         data
@@ -1452,9 +1452,9 @@ mod tests {
     fn differential_parity_degenerate_1d_grids() {
         for (w, h) in [(1, 1), (1, 19), (19, 1), (1, 128), (128, 1)] {
             let mut vals = vec![-9999.0; w * h];
-            for i in 0..vals.len() {
+            for (i, v) in vals.iter_mut().enumerate() {
                 if i % 3 == 0 {
-                    vals[i] = 10.0 + i as f64 * 1.25;
+                    *v = 10.0 + i as f64 * 1.25;
                 }
             }
             let ds = source(vals, w, h, Some(-9999.0));

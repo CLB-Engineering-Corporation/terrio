@@ -89,7 +89,7 @@ Three choices keep the drivers pure Rust:
 - Zstandard is decoded and written with `zrip`, GeoParquet's pages included. The opt-in
   `libzstd-geotiff`, `libzstd-ept` and `libzstd-geoparquet` features (or `libzstd`, all three; CLB
   fork) use the zstd C library natively instead, which writes levels above 4: `zrip` writes levels
-  up to 4, and level 4 for higher ones.
+  up to 4, and level 3 for higher ones.
 - HTTPS uses `rustls` with `rustls-graviola`, whose cryptography is Rust and assembly and needs no
   C compiler. It requires `aes`, `pclmulqdq`, `ssse3`, `avx`, `avx2`, `adx`, `bmi1` and `bmi2` on
   x86-64 (most CPUs since about 2014), and `aes`, `sha2`, `pmull` and `neon` on AArch64. terrio
