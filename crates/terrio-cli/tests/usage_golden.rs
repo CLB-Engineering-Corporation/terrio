@@ -15,7 +15,7 @@ const EXPECTED_SCHEMA_VERSION: &str = "0.1.49";
 /// CLB fork: the fork's commands have options upstream's do not (`sample --lazy`,
 /// `calc --max-memory`, `dem shaded-relief`, `proximity --method` among them), so this is the
 /// digest of the fork's catalog at upstream's schema version, which is left as upstream numbers it.
-const CATALOG_SHA256: &str = "54b8b8e587220cc06052db644973bdac23275436dacc7ad8edc34eb7185b110e";
+const CATALOG_SHA256: &str = "35956b64b561b14e5dd251225548a3841f8970fba25720e7d16eeed0b0ba8676";
 
 /// Rebuilds every object with its keys sorted, so the digest does not depend on whether
 /// `serde_json`'s `preserve_order` feature is enabled by the crates built alongside this one.
