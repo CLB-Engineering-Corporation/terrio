@@ -105,6 +105,10 @@ jobs:
           for w in "${rest[@]}"; do
             case "$w" in --out|--dir|--base|--format|--allow-battery) echo "$w is set by the workflow"; exit 1 ;; esac
           done
+          # CLB fork: the run jobs build the head on CLB self-hosted runners, so only a pull request
+          # from a branch of this repository is measured, never one from another repository.
+          head_repo=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" -q '.head.repo.full_name // ""')
+          [ "$head_repo" = "$GITHUB_REPOSITORY" ] || { echo "Pull request #$PR comes from ${head_repo:-a deleted repository}: CLB self-hosted runners never build fork pull request code"; exit 1; }
           read -r head base_ref < <(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" -q '[.head.sha, .base.ref] | join(" ")')
           base=$(gh api "repos/$GITHUB_REPOSITORY/commits/$base_ref" -q .sha)
           json=$(printf '"%s",' $formats)

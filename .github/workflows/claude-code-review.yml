@@ -171,8 +171,13 @@ jobs:
     # actors not in its allowed_bots list, and an autofix formatting commit does
     # not need a fresh (paid) review anyway. Skipping here shows the run as
     # skipped instead of failed; a maintainer can still `/claude-review`.
+    # CLB fork: this job runs on CLB self-hosted runners, so a pull request from another
+    # repository never reaches it (its head would be checked out on CLB hardware).
+    # The comment and dispatch paths are checked in "Resolve target PR" before any checkout.
     if: >
-      (github.event_name == 'pull_request_target' &&
+      (github.event_name != 'pull_request_target' ||
+        github.event.pull_request.head.repo.full_name == github.repository) &&
+      ((github.event_name == 'pull_request_target' &&
         github.event.action != 'labeled' &&
         github.event.sender.type != 'Bot' &&
         (github.event.pull_request.author_association == 'OWNER' ||
@@ -192,7 +197,7 @@ jobs:
         github.event.pull_request.state == 'open' &&
         (github.event.label.name == 'claude-review' ||
          github.event.label.name == 'perf-regression')) ||
-      github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch')
 
     runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     timeout-minutes: 30
@@ -226,6 +231,12 @@ jobs:
           else
             number="${{ github.event.pull_request.number }}"
             sha="${{ github.event.pull_request.head.sha }}"
+          fi
+          # CLB fork: self-hosted runner, so never check out a pull request from another repository.
+          head_repo="$(gh api "repos/${{ github.repository }}/pulls/$number" --jq '.head.repo.full_name // ""')"
+          if [ "$head_repo" != "${{ github.repository }}" ]; then
+            echo "::error::Pull request #$number comes from ${head_repo:-a deleted repository}; CLB self-hosted runners never check out fork pull request code"
+            exit 1
           fi
           echo "number=$number" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
