@@ -72,7 +72,9 @@ jobs:
     name: Check the labeller
     timeout-minutes: 10
     # sender.type: a bot adding the label would make an automatic loop out of a paid, pushing job.
+    # CLB fork: self-hosted runners, so a pull request from another repository is never checked out.
     if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.label.name == 'claude-autofix' &&
       github.event.sender.type != 'Bot' &&
       github.event.pull_request.state == 'open'
@@ -798,7 +800,7 @@ jobs:
   done:
     name: Remove the label
     needs: [gate, fix, push]
-    if: always() && github.event.label.name == 'claude-autofix'
+    if: always() && github.event.label.name == 'claude-autofix' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     permissions:
       issues: write
