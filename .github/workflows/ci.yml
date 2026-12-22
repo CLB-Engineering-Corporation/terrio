@@ -483,16 +483,21 @@ jobs:
           cmp NOTICE crates/terrio/NOTICE
       - name: The Python sdist carries the license
         working-directory: python
+        # The CLB fork's runners have uv, not pipx.
+        env:
+          PIPX_RUN: ${{ github.repository == 'opengeos/terrio' && 'pipx run' || 'uvx' }}
         run: |
-          pipx run maturin sdist --out dist
+          $PIPX_RUN maturin sdist --out dist
           tar tzf dist/*.tar.gz > sdist.list
           grep -qx '[^/]*/python/LICENSE' sdist.list
       # As the release builds it: the notices copied in, all three files in the sdist.
       - name: The Python sdist carries the notices when they are copied in
         working-directory: python
+        env:
+          PIPX_RUN: ${{ github.repository == 'opengeos/terrio' && 'pipx run' || 'uvx' }}
         run: |
           cp ../NOTICE ../LICENSE-THIRD-PARTY.md .
-          rm -rf dist && pipx run maturin sdist --out dist
+          rm -rf dist && $PIPX_RUN maturin sdist --out dist
           python3 ../.github/scripts/check-license-files.py dist/*.tar.gz
       - name: The crates carry LICENSE and NOTICE
         run: |
@@ -620,13 +625,17 @@ jobs:
       # Separate invocations avoid feature unification with Terrio, which enables
       # the projection fallback for backward compatibility.
       - name: Standalone CRS configurations
+        env:
+          # The CLB runners have no clang, which the zstd C library (`libzstd`) needs for
+          # WebAssembly: the fork checks the other features there.
+          WASM_ALL_FEATURES: ${{ github.repository == 'opengeos/terrio' && '--all-features' || '--features wbprojection-fallback,grid-transport' }}
         run: |
           cargo clippy -p terrio-crs --all-targets -- -D warnings
           cargo clippy -p terrio-crs --all-targets --all-features -- -D warnings
           cargo test -p terrio-crs
           cargo test -p terrio-crs --all-features
           cargo check -p terrio-crs --target wasm32-unknown-unknown
-          cargo check -p terrio-crs --all-features --target wasm32-unknown-unknown
+          cargo check -p terrio-crs $WASM_ALL_FEATURES --target wasm32-unknown-unknown
       - name: The standalone CRS crate has no C dependency
         run: |
           set -o pipefail
