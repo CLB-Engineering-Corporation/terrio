@@ -33,6 +33,8 @@ concurrency:
 jobs:
   tarball:
     name: Build & verify vendored tarball
+    # GitHub-hosted only upstream; forks run CI on their own runners.
+    if: github.repository == 'opengeos/terrio'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -61,6 +63,7 @@ jobs:
   check:
     name: R CMD check (${{ matrix.os }})
     needs: tarball
+    if: github.repository == 'opengeos/terrio'
     strategy:
       fail-fast: false
       matrix:
