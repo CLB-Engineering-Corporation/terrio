@@ -519,7 +519,8 @@ fn write_vector(
 ///     format: The output format's short name (`"GTiff"`, `"COG"`, `"GPKG"`,
 ///         `"ESRI Shapefile"`...). By default, chosen from the output's extension.
 ///     layers: Only these layers of a vector dataset.
-///     t_srs: Reproject into this CRS (rasters are warped with nearest neighbour; see `warp`).
+///     t_srs: Reproject into this CRS (rasters are warped with nearest neighbour; see `warp`,
+///         which applies a dataset mask: `convert` refuses a masked raster).
 ///     compress: GeoTIFF/COG compression.
 ///     tile_size: GeoTIFF/COG tile size.
 ///     bigtiff: Write a BigTIFF.
@@ -739,6 +740,14 @@ fn convert(
         {
             return r.write(dst, options);
         }
+        // As the CLI's convert: only a GeoTIFF or a COG keeps the dataset mask of a source, so any other
+        // raster format refuses a masked one, whichever path below writes it.
+        if plain_raster
+            && output.is_some_and(|d| !matches!(d, D::GTiff | D::Cog))
+            && terrio::open_raster_lazy(src).is_ok_and(|r| r.has_mask())
+        {
+            return Err(terrio::Error::InvalidArgument("this output format does not preserve dataset masks; write GeoTIFF or COG".into()));
+        }
         // A raster written as a GeoTIFF, a COG or a Zarr store (its overviews each from the level
         // above) is read and written a strip of rows at a time, as the CLI's convert does.
         if plain_raster
@@ -750,6 +759,8 @@ fn convert(
             r.keep_unreferenced(&mut options, dst);
             return r.write(dst, &options);
         }
+        // The source's mask, read with the pixels: `open` and `read_window` return pixels only.
+        let mut source_mask = None;
         let ds = if srcwin.is_some() || overview.is_some() {
             let mut r = terrio::open_raster_lazy(src)?;
             let (lw, lh) = match overview {
@@ -762,6 +773,7 @@ fn convert(
                 Some(w) => w.resolve_window(lw, lh)?,
                 None => Window::full(lw, lh),
             };
+            source_mask = r.read_mask(window, overview)?;
             Dataset::Raster(r.read_window(window, &WindowOptions { bands: Vec::new(), overview })?)
         } else {
             // Readers with a spatial index skip the features outside the `spat` rectangle.
@@ -785,6 +797,19 @@ fn convert(
                     .ok_or_else(|| terrio::Error::InvalidArgument(format!("unknown raster format '{}'", format.unwrap_or_default())))?;
                 let mut r = r;
                 let mut options = options;
+                // As the CLI's convert: only a GeoTIFF or a COG keeps a mask, and a reprojection drops it.
+                let masked = source_mask.is_some() || (t_srs.is_some() && terrio::open_raster_lazy(src).is_ok_and(|s| s.has_mask()));
+                if masked && t_srs.is_some() {
+                    return Err(terrio::Error::InvalidArgument(
+                        "reprojection does not preserve dataset masks; use `terrio warp`, which applies them".into(),
+                    ));
+                }
+                if masked && !matches!(output, Some(D::GTiff | D::Cog)) {
+                    return Err(terrio::Error::InvalidArgument(
+                        "this output format does not preserve dataset masks; write GeoTIFF or COG".into(),
+                    ));
+                }
+                options.mask = source_mask;
                 if let Some(dst_srs) = t_srs {
                     let o = terrio::ops::warp::WarpOptions {
                         dst_srs: Some(dst_srs),
@@ -800,6 +825,7 @@ fn convert(
                         options.source_block_size = terrio::LazyRaster::open_tiff(src).ok().flatten().and_then(|t| t.block_size());
                     }
                 }
+                options.keep_source_mask(dst, &[src]);
                 terrio::write_raster_dataset(&r, dst, &options)
             }
             Dataset::Vector(v) => {
@@ -1441,6 +1467,26 @@ pub(crate) fn input_lazy_raster(py: Python<'_>, src: &Bound<'_, PyAny>) -> PyRes
 /// The start of the names given to rasters in memory.
 const MEMORY_PREFIX: &str = "<terrio.Raster ";
 
+/// Marks `options` to keep `{dst}.msk` when it is one of the Python inputs `srcs` (each a path,
+/// lazy `Raster`, or sequence of them).
+pub(crate) fn keep_py_source_mask(options: &mut terrio::RasterWriteOptions, dst: &str, srcs: &[&Bound<'_, PyAny>]) {
+    for src in srcs {
+        if let Ok(Some(path)) = raster_path(src) {
+            options.keep_source_mask(dst, &[path]);
+        } else if let Ok(r) = src.cast::<PyRaster>() {
+            r.borrow().inner.keep_source_mask(options, dst);
+        } else if let Ok(items) = raster_items(src) {
+            for item in &items {
+                if let Ok(Some(path)) = raster_path(item) {
+                    options.keep_source_mask(dst, &[path]);
+                } else if let Ok(r) = item.cast::<PyRaster>() {
+                    r.borrow().inner.keep_source_mask(options, dst);
+                }
+            }
+        }
+    }
+}
+
 /// Writes an operation's output when a path is given, and wraps it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_raster(
@@ -1453,8 +1499,25 @@ pub(crate) fn finish_raster(
     bigtiff: bool,
     creation_options: Option<std::collections::BTreeMap<String, String>>,
 ) -> PyResult<PyRaster> {
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, creation_options, &[])
+}
+
+/// [`finish_raster`], keeping `{dst}.msk` when it is one of `sources`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_raster_from(
+    py: Python<'_>,
+    out: RasterDataset,
+    dst: Option<&str>,
+    format: Option<&str>,
+    compress: Option<String>,
+    tile_size: Option<u32>,
+    bigtiff: bool,
+    creation_options: Option<std::collections::BTreeMap<String, String>>,
+    sources: &[&Bound<'_, PyAny>],
+) -> PyResult<PyRaster> {
     if let Some(path) = dst {
-        let o = crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, creation_options)?;
+        let mut o = crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, creation_options)?;
+        keep_py_source_mask(&mut o, path, sources);
         crate::with_warnings(py, || terrio::write_raster_dataset(&out, path, &o))?;
     }
     Ok(PyRaster::from_dataset(out))
@@ -1465,10 +1528,10 @@ pub(crate) fn finish_raster(
 ///
 /// Args:
 ///     src: The raster: a path or a `Raster`.
-///     dst: Also write the result to this path, with what `terrio translate` writes (a COG
-///         byte for byte; a GeoTIFF with the same pixels, mask, tags and profile, though not its
-///         layout of strips): a COG copies the overviews of a path or lazy `Raster`, and a
-///         GeoTIFF or COG keeps its dataset mask, which other formats refuse.
+///     dst: Also write the result to this path, with what `terrio translate` writes (byte for
+///         byte for a path written by strips, see Returns; else a COG byte for byte, a GeoTIFF with
+///         the same pixels, mask, tags and profile): a COG copies the overviews of a path or lazy
+///         `Raster`, and a GeoTIFF or COG keeps its dataset mask, which other formats refuse.
 ///     bands: The bands to keep, numbered from 1. All by default.
 ///     ot: The output data type: `"Byte"`, `"Int16"`, `"UInt16"`, `"Int32"`, `"Float32"`...
 ///     srcwin: A window in pixels, `(col_off, row_off, width, height)`.
@@ -1504,7 +1567,8 @@ pub(crate) fn finish_raster(
 ///     options: Format-specific creation options, as with `Raster.write(options=...)`.
 ///
 /// Returns:
-///     Raster: The result, in memory.
+///     Raster: The result: in memory, or opened lazily on `dst` when `src` is a path and `dst` a
+///     lossless GeoTIFF or COG named `.tif` or `.tiff`, which is then written a strip of rows at a time.
 #[pyfunction]
 #[pyo3(signature = (
     src, dst=None, *, bands=None, ot=None, srcwin=None, projwin=None, projwin_srs=None, outsize=None, tr=None,
@@ -1580,6 +1644,17 @@ fn translate(
         Some(path) => Some((path, crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, options)?)),
         None => None,
     };
+    // A path to a lossless GeoTIFF or COG is written as `terrio translate` writes it, a strip of rows
+    // at a time, and the `Raster` returned is opened lazily on the file, as `mosaic` does: the output
+    // is never held whole. A lossy file would change the pixels returned, so it keeps the output in
+    // memory, as does a `Raster` source, whose COG would get overviews computed, not its own copied.
+    if let Some((path, w)) = &write
+        && writes_by_strips(path, w)
+        && let Some(source) = raster_path(src)?
+    {
+        crate::with_warnings(py, || terrio::ops::translate::translate_path_to_file(&source, &o, overview, path, w))?;
+        return Ok(PyRaster { inner: py.detach_result(|| terrio::open_raster_lazy(path)).py()? });
+    }
     // As `terrio translate`: a raster read by window is read for the output alone (the tiles its
     // window touches, of its bands, from the overview `overview` selects), and one in memory, or
     // that the lazy reader cannot read (GDAL may), whole at full resolution. The core writes
@@ -1666,6 +1741,8 @@ impl WarpCallbackError {
 ///     ot: The output data type.
 ///     cutline: Polygons masking the sources, as vector data (a path, a `Layer`, a GeoDataFrame,
 ///         GeoJSON, WKT, Shapely geometries...; see "Vector inputs" in the Python guide).
+///     cutline_all_touched: Keep every pixel the cutline touches, not only those whose centre it
+///         covers (GDAL's `-wo CUTLINE_ALL_TOUCHED=YES`).
 ///     crop_to_cutline: Set the output extent to the cutline's.
 ///     et: The maximum error of the approximate transformer, in pixels (0 for exact).
 ///         A `sum` transforms its output pixels' corners exactly, whatever the threshold.
@@ -1691,7 +1768,7 @@ impl WarpCallbackError {
 ///     wo: Warp options, as `gdalwarp -wo`: `SOURCE_EXTRA` and `SAMPLE_STEPS` (`ALL`); others
 ///         are ignored.
 ///     kernel_version: The GDAL release whose bilinear/cubic resampling to reproduce, "3.12" or
-///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.12".
+///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.13".
 ///     grid_invariant: Keep values independent of tiles/windows (default). False selects
 ///         GDAL's chunk-dependent sampling. None follows TERRIO_WARP_GRID.
 ///     max_memory_mib: The memory of a chunk of the warp, in MiB, as `gdalwarp -wm` (default
@@ -1718,7 +1795,7 @@ impl WarpCallbackError {
 #[pyfunction]
 #[pyo3(signature = (
     src, dst=None, *, s_srs=None, t_srs=None, tr=None, te=None, te_srs=None, ts=None, dst_transform=None, tap=false,
-    resampling="near", overview=None, srcnodata=None, dstnodata=None, src_alpha=None, dst_alpha=None, ot=None, cutline=None, crop_to_cutline=false, et=0.125,
+    resampling="near", overview=None, srcnodata=None, dstnodata=None, src_alpha=None, dst_alpha=None, ot=None, cutline=None, cutline_all_touched=false, crop_to_cutline=false, et=0.125,
     format=None, compress=None, tile_size=None, bigtiff=false, options=None, gcps=None, order=0, gcp_method="auto",
     rpc=None, to=None, wo=None, geoloc=false, geolocation=None, kernel_version=None, grid_invariant=None, max_memory_mib=None,
     init=None, _sum_scale=1.0, periodic_longitude=None, progress=None
@@ -1744,6 +1821,7 @@ fn warp(
     dst_alpha: Option<&Bound<'_, PyAny>>,
     ot: Option<&str>,
     cutline: Option<&Bound<'_, PyAny>>,
+    cutline_all_touched: bool,
     crop_to_cutline: bool,
     et: f64,
     format: Option<&str>,
@@ -1821,6 +1899,7 @@ fn warp(
         dst_alpha: alpha_arg(dst_alpha)?,
         output_type: ot.map(terrio::ops::parse_data_type).transpose().py()?,
         cutline,
+        cutline_all_touched,
         crop_to_cutline,
         error_threshold: et,
         gcps: crate::raster::parse_gcps(gcps),
@@ -1865,7 +1944,7 @@ fn warp(
             let refs: Vec<&RasterDataset> = sources.iter().map(|(_, ds)| &**ds).collect();
             terrio::ops::warp::warp_onto(&refs, &o, &initial.raster.data)
         }))?;
-        return finish_raster(py, out, dst, format, compress, tile_size, bigtiff, creation_options);
+        return finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, creation_options, &[src, init]);
     }
     enum Input {
         File(Box<terrio::LazyRaster>),
@@ -2049,17 +2128,18 @@ fn warp(
         let mut refs = inputs.iter_mut().map(|r| r as &mut dyn terrio::ops::warp::WarpSource).collect::<Vec<_>>();
         terrio::ops::warp::warp_sources(&mut refs, &prepared)
     }))?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, creation_options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, creation_options, &[src])
 }
 
 /// Mosaics rasters into one, like `terrio mosaic` (GDAL's `gdalbuildvrt` then
-/// `gdal_translate`). A `.vrt` destination is written as a virtual mosaic referencing the
-/// sources, which must then be paths.
+/// `gdal_translate`). A `.vrt` destination without `format`, or `format="VRT"`, is written as a
+/// virtual mosaic referencing the sources, which must then be paths.
 ///
 /// Args:
 ///     srcs: The rasters: paths or `Raster`s.
-///     dst: Also write the mosaic to this path (a `.vrt` writes a virtual mosaic). A lossless
-///         GeoTIFF of sources given as paths, named `.tif` or `.tiff` and not an existing file the
+///     dst: Also write the mosaic to this path (a `.vrt`, or `format="VRT"`, writes a virtual mosaic; a
+///         `format` other than VRT writes that format whatever the extension). A lossless
+///         GeoTIFF or COG of sources given as paths, named `.tif` or `.tiff` and not an existing file the
 ///         command writes in place (hard-linked, of another group, in a folder that refuses new
 ///         files), is what `terrio mosaic` writes with the same options, by strips of rows (sources
 ///         in different CRSs, or one that is `dst`, are read whole), and the `Raster` returned
@@ -2084,7 +2164,9 @@ fn warp(
 ///
 /// Returns:
 ///     Raster | None: The mosaic, in memory, or read lazily from `dst` when it is a lossless
-///     `.tif` or `.tiff` GeoTIFF written from paths (see `dst`); `None` when a `.vrt` was written.
+///     `.tif` or `.tiff` GeoTIFF or COG written from paths (see `dst`), with the COG's overviews,
+///     which reads at a lower resolution use as on any COG opened; `None` when a virtual mosaic
+///     (VRT) was written.
 #[pyfunction]
 #[pyo3(signature = (
     srcs, dst=None, *, resolution="average", tr=None, te=None, tap=false, separate=false, bands=None, nodata=None,
@@ -2136,20 +2218,26 @@ fn mosaic(
         resampling: Resampling::parse(resampling).py()?,
         dst_srs: srs(t_srs)?,
     };
-    if options.is_some()
-        && dst.is_some_and(|path| format.is_some_and(|f| f.eq_ignore_ascii_case("VRT")) || path.to_ascii_lowercase().ends_with(".vrt"))
-    {
+    // As `terrio mosaic` decides: the format wins, else the extension.
+    let vrt_dst = dst.filter(|path| match format {
+        Some(f) => terrio::formats::RasterDriver::from_name(f) == Some(terrio::formats::RasterDriver::VRT),
+        None => path.to_ascii_lowercase().ends_with(".vrt"),
+    });
+    if options.is_some() && vrt_dst.is_some() {
         return Err(invalid("creation options do not apply to a VRT output"));
     }
-    if let Some(path) = dst.filter(|d| d.to_ascii_lowercase().ends_with(".vrt")) {
+    if let Some(path) = vrt_dst {
         // Only the headers of the sources are read, not their pixels.
         let mut inputs = Vec::new();
         for item in raster_items(srcs)? {
-            let Some(path) = raster_path(&item)? else {
-                return Err(invalid("a .vrt mosaic references its sources: give them as paths"));
+            let Some(src_path) = raster_path(&item)? else {
+                return Err(invalid("a virtual mosaic references its sources: give them as paths"));
             };
-            let source = crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&path))?;
-            inputs.push((path, source.into_lazy().header()));
+            if src_path == path || terrio::ops::same_file(&src_path, path) {
+                return Err(invalid("a virtual mosaic cannot overwrite one of its sources"));
+            }
+            let source = crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&src_path))?;
+            inputs.push((src_path, source.into_lazy().header()));
         }
         py.detach_result(|| {
             let sources: Vec<MosaicSource> = inputs.iter().map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();
@@ -2159,20 +2247,17 @@ fn mosaic(
         .py()?;
         return Ok(None);
     }
-    // Paths to a lossless GeoTIFF, as `terrio mosaic` does: the sources are read by windows and the
-    // file is written a strip of rows at a time, so neither the sources nor the mosaic are held
-    // whole. The `Raster` returned is opened lazily on the file, as `terrio.dem` and `pansharpen`
-    // do. Other formats are written whole by the command, a lossy file would change the pixels
-    // returned, and a COG written by strips is not faster than the whole mosaic yet, so they keep
-    // the mosaic in memory.
+    // Paths to a lossless GeoTIFF or COG, as `terrio mosaic` does: the sources are read by windows
+    // and the file is written a strip of rows at a time, so neither the sources nor the mosaic are
+    // held whole (a COG's whole mosaic and its write took 4.5 times the raster, whatever the memory
+    // limit). The `Raster` returned is opened lazily on the file, as `terrio.dem` and `pansharpen`
+    // do. Other formats are written whole by the command, and a lossy file would change the pixels
+    // returned, so they keep the mosaic in memory.
     if let Some(path) = dst {
         let paths = raster_items(srcs)?.iter().map(raster_path).collect::<PyResult<Option<Vec<String>>>>()?;
         if let Some(paths) = paths {
             let write = crate::raster::write_options_with_creation(format, compress.clone(), tile_size, bigtiff, options.clone())?;
-            if write.driver.or_else(|| terrio::formats::RasterDriver::for_extension(path)) == Some(terrio::formats::RasterDriver::GTiff)
-                && stores_pixels_exactly(&write)
-                && streams_to(path)
-            {
+            if writes_by_strips(path, &write) {
                 crate::with_warnings(py, || terrio::ops::mosaic::mosaic_to_path(&paths, &o, path, &write))?;
                 return Ok(Some(PyRaster { inner: py.detach_result(|| terrio::open_raster_lazy(path)).py()? }));
             }
@@ -2185,10 +2270,26 @@ fn mosaic(
             terrio::ops::mosaic::mosaic(&sources, &o)
         })
         .py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options).map(Some)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[srcs]).map(Some)
 }
 
-/// Whether `mosaic` may write `path` by strips and read it back: a `.tif` or `.tiff` name (the
+/// Whether `mosaic` and `translate` write `path` by strips, as their commands do, and return the
+/// `Raster` opened lazily on it: a GeoTIFF or COG ([`stores_pixels_exactly`] with `write`, and
+/// [`streams_to`] `path`) that the raster drivers allowed ([`terrio::formats::allowed_drivers`])
+/// let it be read back by: a GeoTIFF's content is GTIFF, whatever its name.
+fn writes_by_strips(path: &str, write: &terrio::RasterWriteOptions) -> bool {
+    let readable = terrio::formats::allowed_drivers(Some(terrio::formats::Kind::Raster))
+        .is_none_or(|list| list.iter().any(|d| terrio::formats::canonical_driver_name(d) == "GTIFF"));
+    readable
+        && matches!(
+            write.driver.or_else(|| terrio::formats::RasterDriver::for_extension(path)),
+            Some(terrio::formats::RasterDriver::GTiff | terrio::formats::RasterDriver::Cog)
+        )
+        && stores_pixels_exactly(write)
+        && streams_to(path)
+}
+
+/// Whether an output may be written to `path` by strips and read back: a `.tif` or `.tiff` name (the
 /// `Raster` returned is opened from its extension, which a raster allow-list also checks), and no
 /// file that the command writes in place (other hard links, another owner or group, a folder that
 /// refuses new files): a source that fails to read would empty it, where the whole-in-memory path
@@ -2198,10 +2299,10 @@ fn streams_to(path: &str) -> bool {
     (name.ends_with(".tif") || name.ends_with(".tiff")) && terrio::ops::mosaic::output_survives_a_failed_mosaic(path)
 }
 
-/// Whether a GeoTIFF written with `write` holds the pixels it is given as they are: no
+/// Whether a GeoTIFF or COG written with `write` holds the pixels it is given as they are: no
 /// compression, or a lossless one (LERC without a `MAX_Z_ERROR`), and no creation option that changes
 /// values (`NBITS`, `JPEG_QUALITY`, `MAX_Z_ERROR`...). Only these options are known to leave them as they are; any other keeps the
-/// mosaic in memory, so that the `Raster` returned is the mosaic computed, not the one stored.
+/// output in memory, so that the `Raster` returned is the output computed, not the one stored.
 fn stores_pixels_exactly(write: &terrio::RasterWriteOptions) -> bool {
     const LOSSLESS: [&str; 9] = ["NONE", "DEFLATE", "ZIP", "LZW", "ZSTD", "PACKBITS", "LERC", "LERC_DEFLATE", "LERC_ZSTD"];
     const NEUTRAL: [&str; 14] = [
@@ -2268,7 +2369,7 @@ fn _window_converts(src: &str, work: &str) -> bool {
 ///         (positions in `src_crs`, WGS 84 as GDAL has it), with the RPC transformer's
 ///         `rpc_options` (`RPC_HEIGHT`, `RPC_DEM`...).
 ///     kernel_version: The GDAL release whose bilinear/cubic resampling to reproduce, "3.12" or
-///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.12".
+///         "3.13". By default the `TERRIO_GDAL_COMPAT` option's, else "3.13".
 ///     grid_invariant: Keep values independent of tiles/windows (default). False selects
 ///         GDAL's chunk-dependent sampling. None follows TERRIO_WARP_GRID.
 ///     periodic_longitude: Wrap interpolation across the stored edge of a geographic source

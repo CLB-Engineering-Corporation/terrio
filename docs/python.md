@@ -589,22 +589,30 @@ matching GDAL 3.13.3; explicit level numbers use the selected level's resolution
 `"AUTO-0"` is `"AUTO"` in translate and all other resampled readers, including whole-read
 fallbacks where `"AUTO"` is accepted. A full-resolution output can use more memory than the
 previous overview-sized output; specify `outsize` or `tr` to limit it.
-With `dst`, the file holds what `terrio translate` writes with the same options (a COG is the same
-file byte for byte; a GeoTIFF has the same pixels, mask, tags and profile, though not the command's
-layout of strips): a COG copies the overviews of a source that has them, as `gdal_translate -of COG`
-does, a GeoTIFF or COG keeps the source's dataset mask (other formats refuse a masked source), and a
-source without a geotransform gives an output without one. The returned `Raster` holds the pixels alone: open `dst` for its mask
-and overviews. The output is translated whole in memory and then written, where `terrio translate`
-writes a GeoTIFF or COG a strip at a time: use the command for outputs larger than memory.
+With `dst`, the file holds what `terrio translate` writes with the same options: a COG copies the
+overviews of a source that has them, as `gdal_translate -of COG` does, a GeoTIFF or COG keeps the
+source's dataset mask (other formats refuse a masked source), and a source without a geotransform
+gives an output without one. A path `src` and a lossless GeoTIFF or COG `dst` (named `.tif` or `.tiff`, with
+creation options that leave the pixels as they are, and not an existing file the command writes in
+place, as for `mosaic` below) is the command's file byte for byte, written a strip of rows at a time,
+and the `Raster` returned is opened lazily on it, which must stay in place: a 32768² UInt16 COG
+took 0.4 GB instead of 5.1 GB (a source only GDAL reads, and a complex one, are still read whole).
+Being the file's, that `Raster` has its mask and overviews, and for a source without a geotransform
+none either (`has_transform` false, pixels of 1 after a resize, where `translate` without `dst`
+scales the pixel grid). Each keeps its file open: thousands of them held at once reach the process's
+limit of open files. The `Raster` returned is read from memory instead when the allowed raster
+drivers (`set_allowed_drivers`) leave out GeoTIFF, as for a `Raster` source, other formats and
+names, and a lossy compression, which are translated whole in memory and then written; that
+`Raster` holds the pixels alone (open `dst` for its mask and overviews).
 
-`mosaic` given paths and a lossless GeoTIFF `dst` (named `.tif` or `.tiff`, with creation options that leave
+`mosaic` given paths and a lossless GeoTIFF or COG `dst` (named `.tif` or `.tiff`, with creation options that leave
 the pixels as they are, and not an existing file that the command writes in place: hard-linked, of
 another group, or in a folder that refuses new files) writes the file `terrio mosaic` writes with
 the same options (the same bytes), reading the sources by windows and writing it a strip of rows at a
 time, so that neither the sources nor the mosaic are held whole (sources in different CRSs, and a
 `dst` that is one of the sources, are read whole). The `Raster` it returns is opened lazily on `dst`,
-which must stay in place. `Raster` sources (alone or mixed with paths), other formats and names (a COG
-included, not written by strips yet), and a lossy compression (JPEG, WEBP, `NBITS`, LERC with
+which must stay in place; for a COG, reads at a lower resolution use its overviews, as on any COG
+opened. `Raster` sources (alone or mixed with paths), other formats and names, and a lossy compression (JPEG, WEBP, `NBITS`, LERC with
 `MAX_Z_ERROR`...) are mosaicked in memory and then written, the mosaic returned in memory.
 
 `clean_collar` and `nearblack` return a Byte `Raster`; a mask (`add_mask`, or an input's mask
@@ -776,6 +784,16 @@ raster, retaining the selected band's type, nodata and georeferencing. The mask 
 at holes and nonzero at donors; without it, the source mask or nodata defines holes.
 Distances are in pixels; zero searches the whole image. Smoothing affects only filled
 pixels and preserves the first/last rows. Valid source samples remain unchanged.
+
+`interpolate_na` fills the missing pixels from all the valid ones, without a search distance:
+
+```python
+filled = terrio.interpolate_na("dem.tif", "filled.tif", method="linear")  # or nearest, cubic
+```
+
+`nearest`, the default, keeps the band's type. `linear` and `cubic` return Float64 and leave nodata
+outside the convex hull of the valid pixels. `band` and `mask` are as above. See
+[CLI](cli.md#interpolate-na), and [xarray](xarray.md#interpolating-nodata) for DataArrays.
 
 ### Pansharpening
 
@@ -1012,10 +1030,25 @@ of a STAC, STACTA or STACIT document are refused.
 lazily. The [serialized VRT support](cli.md#serialized-virtual-rasters) lists the
 supported transformers, built-in functions, kernels and masks.
 
+`clip_raster(src, bbox=...)` clips a raster as `gdal raster clip` does: a bounding box (`bbox`,
+in `bbox_crs`), or a polygon (`geometry`, in `geometry_crs`, or the areal features of `like`).
+A bounding box, any region with `only_bbox=True`, or a polygon that is an axis-aligned rectangle, keeps the
+window it covers (the rectangle path); another polygon, or any region with `add_alpha=True`, is warped: it
+keeps the pixels the polygon touches and sets the rest to nodata (0 without one), or to 0 in a new alpha
+band with `add_alpha=True`. A region reaching beyond the raster is an error unless
+`allow_bbox_outside_source=True`, which pads with nodata (0 without one). A template collection
+holding a point or line beside its polygon widens the `only_bbox` window, as in GDAL, and cannot be a
+polygon mask. A source path with a dataset mask keeps the window's mask on the rectangle path, in a
+GeoTIFF or COG `dst` (padding is masked), and raises for another format or without `dst`. The
+returned `Raster` does not carry that mask: reopen `dst` to keep it. The polygon and alpha path applies the
+mask instead. A lazily opened `Raster` is clipped by window with its mask, as its path is; a
+`Raster` held in memory has no mask. `warp(cutline_all_touched=True)` masks with the same
+all-touched rule.
+
 ## Analysis and topology
 
 `contour`, `footprint`, `zonal_stats`, `buffer`, `dissolve`, `make_valid`, `check_geometry`,
-`singlepart`, `clip_vector`, `layer_algebra`, `check_coverage`, `simplify_coverage`,
+`singlepart`, `clip_vector`, `clip_raster`, `layer_algebra`, `check_coverage`, `simplify_coverage`,
 `clean_coverage`, `blend`, `identify`, `check_dataset`, `pipeline`, `raster_tiles`, `retile`,
 `raster_index`, `vector_index` and `rpftoc_create` follow the matching
 [commands](cli.md); see `help(terrio.contour)` for each one's arguments. `list_layers(path)` and
@@ -1038,7 +1071,9 @@ stats = terrio.zonal_stats(zones, rows, stats=["mean", "quantile_25", "quantile_
 # fields named 2024_07_01_red_mean, 2024_07_01_nir_mean, ...
 ```
 
-Statistics include `variance`, `cv`, `quantile_P`, `mode`, `minority` and `variety`; see the
+Statistics include `variance`, `cv`, `quantile_P`, `mode`, `minority`, `variety`, `valid_fraction`
+(the share of a zone that its valid pixels cover, to leave out cloudy dates) and `frac_V`
+(the share of a zone equal to the value V, such as `frac_41` for a land-cover class); see the
 [command](cli.md#zonal-stats). For coverage-weighted zonal statistics, use `fractional=True`. A second aligned raster
 can be supplied as `weights=...`, with `weight_band=1`, then select `weighted_mean`,
 `weighted_sum` or `weighted_stddev` in `stats`. See the
@@ -1053,7 +1088,7 @@ pixels (in strips of `strip_rows` rows, set when the reducer is created: by defa
 strip size for one float64 band of this width; give a tiled source's block height to read each
 block once), and `stream()` reduces
 one band fed those strips in order. Statistics that keep values (median, quantiles, mode, minority,
-variety) hold each open zone's values in each stream, 8 bytes per pixel (16 with `fractional`): feed
+variety, `frac_V`) hold each open zone's values in each stream, 8 bytes per pixel (16 with `fractional`): feed
 streams one at a time to bound them. In a stream fed arrays of one 8- or 16-bit integer type, a zone
 of at least 256 or 65,536 pixels counts them in a histogram of 2 or 512 KiB instead.
 
@@ -1067,9 +1102,10 @@ ndvi = stream.finish()  # {"mean": array, "median": array}, one value per zone
 ```
 
 `finish()` returns one array per statistic: `count` and `variety` are int64 (`count` is float64
-with `fractional=True`), the others float64 with NaN where a zone has no valid pixels. Weighted
-statistics need `zonal_stats`, and `t_srs` and `decimal_places` are not supported: the results are
-unrounded arrays, without geometries.
+with `fractional=True`), the others float64 with NaN where a zone has no valid pixels (0 for `valid_fraction`). Weighted
+statistics take each window's weights, `stream.add(i, values, weights, weight_nodata)`, an array
+of the same shape read as a weighting raster's pixels. `t_srs` and `decimal_places` are not
+supported: the results are unrounded arrays, without geometries.
 
 ## Native multidimensional arrays
 

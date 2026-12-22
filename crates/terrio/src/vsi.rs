@@ -1673,6 +1673,11 @@ pub(crate) fn transform_memory<T>(path: &str, operation: impl FnOnce(&[u8]) -> R
     Ok(value)
 }
 
+/// Gives a new file the permissions of the one it replaces. WASI has none: it refuses to set them.
+pub(crate) fn keep_permissions(file: &std::fs::File, permissions: std::fs::Permissions) -> std::io::Result<()> {
+    if cfg!(target_os = "wasi") { Ok(()) } else { file.set_permissions(permissions) }
+}
+
 /// Writes a local file through a temporary file in the same directory, renamed into place once
 /// complete: a failure leaves any existing file as it was.
 pub(crate) fn write_local_atomic(path: &Path, fill: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
@@ -1709,23 +1714,26 @@ pub(crate) fn write_local_atomic_with_replace(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Closed to others until it gets the permissions of the file it replaces.
+    #[cfg(unix)]
+    if permissions.is_some() {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
     let mut n = 0u32;
     let (tmp, mut file) = loop {
         let tmp = dir.join(format!(".terrio-partial-{}-{n}", crate::process_id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match options.open(&tmp) {
             Ok(f) => break (tmp, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
             Err(e) => return Err(e.into()),
         }
     };
     let result = fill(&mut file).and_then(|()| {
-        // WASI has no permissions to keep.
-        #[cfg(not(target_os = "wasi"))]
         if let Some(permissions) = permissions {
-            file.set_permissions(permissions)?;
+            keep_permissions(&file, permissions)?;
         }
-        #[cfg(target_os = "wasi")]
-        let _ = permissions;
         Ok(file.sync_all()?)
     });
     drop(file);
@@ -1804,12 +1812,14 @@ fn copy_file(src: &Node, dst: &Node, known_size: Option<u64>) -> Result<u64> {
     }
 }
 
-/// Uploads the bytes `fill` writes, through a temporary file. They are hashed as they are written
+/// Uploads the bytes `fill` writes, through a temporary file (in the directory `TERRIO_TMPDIR` or
+/// `CPL_TMPDIR` names, else the system's). They are hashed as they are written
 /// for a signed S3 upload, whose signature covers them, so that the file is read once, to send it.
 #[cfg(remote)]
 fn upload_spooled(remote: &crate::http::Remote, fill: impl FnOnce(&mut dyn Sink) -> Result<u64>) -> Result<u64> {
     use crate::http::store;
-    let mut tmp = tempfile::NamedTempFile::new()?;
+    let dir = crate::config::temp_dir();
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| io_context(e, &dir.display().to_string()))?;
     let (n, sha256) = if matches!(remote, crate::http::Remote::S3(_)) && crate::s3::Credentials::from_env().is_some() {
         let mut out = store::HashingWriter::new(tmp.as_file_mut());
         let n = fill(&mut out)?;
@@ -1884,7 +1894,7 @@ impl RemoteFile {
                 return Err(Error::InvalidArgument(format!("cannot write to '{}': it does not name a file", node.shown())));
             }
             let object = node.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?;
-            let dir = crate::config::get_any(&["TERRIO_TMPDIR", "CPL_TMPDIR"]).map_or_else(std::env::temp_dir, PathBuf::from);
+            let dir = crate::config::temp_dir();
             let file = tempfile::NamedTempFile::new_in(&dir).map_err(|e| io_context(e, &dir.display().to_string()))?;
             // The writers take their path as text.
             if file.path().to_str().is_none() {

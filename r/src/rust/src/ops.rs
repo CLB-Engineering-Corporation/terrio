@@ -2,17 +2,20 @@
 // SPDX-License-Identifier: MIT
 
 //! GDAL 3.13.3 conformance geospatial operations (`warp`, `crop`, `project_xy`,
-//! `zonal`, `dem`).
+//! `zonal`, `dem`, `contour`, `rasterize`, `sample`).
 
 use savvy::{IntegerSexp, NotAvailableValue, OwnedListSexp, OwnedRealSexp, RealSexp, Sexp, StringSexp, savvy};
 use terrio::{
-    Window, WindowOptions,
+    DataType, Window, WindowOptions,
     crs::{SpatialRef, Transformer},
     formats::VectorDriver,
     ops::{
         Resampling,
+        contour::{ContourOptions, contour_lazy, parse_level},
         dem::{DemOptions, DemProduct, GradientAlg, Shading, TriAlg, dem},
-        raster_clip::bbox_window,
+        pixel_info::{IncludeFields, PixelInfo, PixelInfoOptions, Position, PositionCrs, pixel_info, pixel_info_layer},
+        raster_clip::{bbox_window, vector_bbox_window},
+        rasterize::{Grid, MergeAlg, RasterizeOptions, rasterize, rasterize_on},
         warp::{Cutline, WarpOptions, warp_lazy},
         zonal::{Statistic, ZonalBand, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight, zonal_stats},
     },
@@ -20,7 +23,7 @@ use terrio::{
 
 use crate::adapter::{parse_srs_opt, to_err};
 use crate::rast::TrRast;
-use crate::vect::{TrVect, layer_attributes_to_sexp};
+use crate::vect::{TrVect, layer_attributes_to_owned_list, layer_attributes_to_sexp};
 
 // Reproject, resample, clip, or align a raster (`terrio::ops::warp::warp_lazy`).
 #[savvy]
@@ -34,6 +37,8 @@ pub fn tr_warp_impl(
     size: IntegerSexp,
     resampling: &str,
     target_aligned_pixels: bool,
+    crop_to_cutline: bool,
+    cutline: Option<&TrVect>,
 ) -> savvy::Result<TrRast> {
     let resampling = Resampling::parse(resampling).map_err(to_err)?;
     let mut opts = WarpOptions {
@@ -41,8 +46,14 @@ pub fn tr_warp_impl(
         dst_srs: parse_srs_opt(dst_crs)?,
         resampling,
         target_aligned_pixels,
+        crop_to_cutline,
         ..Default::default()
     };
+
+    if let Some(v) = cutline {
+        let layer = v.active_layer()?;
+        opts.cutline = Some(Cutline::from_vector(&terrio::VectorDataset::new(vec![layer.clone()], VectorDriver::GeoJSON)).map_err(to_err)?);
+    }
 
     if !res.is_empty() {
         let s = res.as_slice();
@@ -80,14 +91,17 @@ pub fn tr_warp_impl(
     Ok(TrRast::from_dataset(ds))
 }
 
+fn read_window_as_raster(r: &TrRast, w: terrio::Window) -> savvy::Result<TrRast> {
+    let mut lazy = r.to_lazy_handle()?;
+    let ds = lazy.read_window(w, &WindowOptions { bands: Vec::new(), overview: None }).map_err(to_err)?;
+    Ok(TrRast::from_dataset(ds))
+}
+
 fn crop_bbox_inner(r: &TrRast, bbox: [f64; 4]) -> savvy::Result<TrRast> {
     // `gdal raster clip --bbox`: snapped outward; the bbox must lie within the raster.
     let (gt, width, height, _) = r.grid_metadata()?;
     let w = bbox_window(&gt, width, height, bbox).map_err(to_err)?;
-    let win = Window::new(w.x, w.y, w.width, w.height);
-    let mut lazy = r.to_lazy_handle()?;
-    let ds = lazy.read_window(win, &WindowOptions { bands: Vec::new(), overview: None }).map_err(to_err)?;
-    Ok(TrRast::from_dataset(ds))
+    read_window_as_raster(r, Window::new(w.x, w.y, w.width, w.height))
 }
 
 // Crop a raster to `[xmin, xmax, ymin, ymax]` using lazy window reads, with optional polygon masking.
@@ -100,31 +114,12 @@ pub fn tr_crop_bbox_impl(r: &TrRast, ext: RealSexp) -> savvy::Result<TrRast> {
     crop_bbox_inner(r, [e[0], e[2], e[1], e[3]])
 }
 
-// Crop a raster to a polygon layer's extent (`gdal raster clip --geometry --only-bbox`), or crop
-// and mask it to the polygons (`gdalwarp -cutline -crop_to_cutline`).
+// Crop a raster to a vector layer's extent (`gdal raster clip --geometry --only-bbox`).
 #[savvy]
-pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect, mask: bool, all_touched: bool) -> savvy::Result<TrRast> {
-    let layer = v.active_layer()?;
-    if !mask {
-        let r_srs = r.srs()?;
-        let v_srs = SpatialRef::from_layer(layer);
-        let work = if !r_srs.is_unknown() && !v_srs.is_unknown() && !r_srs.same_as(&v_srs) {
-            terrio::vector::reproject_layer(layer, &r_srs).map_err(to_err)?
-        } else {
-            layer.clone()
-        };
-        let (min_x, min_y, max_x, max_y) =
-            terrio::vector::layer_extent(&work).ok_or_else(|| savvy::Error::new("the vector layer has no geometry"))?;
-        return crop_bbox_inner(r, [min_x, min_y, max_x, max_y]);
-    }
-    if all_touched {
-        return Err(savvy::Error::new("`all_touched = TRUE` is not supported for cutline masks yet"));
-    }
-    let cutline = Cutline::from_vector(&terrio::VectorDataset::new(vec![layer.clone()], VectorDriver::GeoJSON)).map_err(to_err)?;
-    let opts = WarpOptions { cutline: Some(cutline), crop_to_cutline: true, ..Default::default() };
-    let mut lazy = r.to_lazy_handle()?;
-    let ds = warp_lazy(&mut lazy, &opts).map_err(to_err)?;
-    Ok(TrRast::from_dataset(ds))
+pub fn tr_crop_vect_impl(r: &TrRast, v: &TrVect) -> savvy::Result<TrRast> {
+    let (gt, width, height, srs) = r.grid_metadata()?;
+    let w = vector_bbox_window(&gt, width, height, &srs, v.active_layer()?).map_err(to_err)?;
+    read_window_as_raster(r, Window::new(w.x, w.y, w.width, w.height))
 }
 
 // Project 2D coordinates `(x, y)` from `from_crs` to `to_crs` using pure-Rust `terrio-crs`.
@@ -162,8 +157,15 @@ pub fn tr_project_xy_impl(x: RealSexp, y: RealSexp, from_crs: &str, to_crs: &str
 
 // Zonal statistics (`terrio::ops::zonal::zonal_stats`, as `terrio zonal-stats`).
 #[savvy]
-pub fn tr_zonal_impl(r: &TrRast, zones: &TrVect, stats: StringSexp, fractional: bool, all_touched: bool) -> savvy::Result<Sexp> {
-    zonal(r, zones, stats, fractional, all_touched, None)
+pub fn tr_zonal_impl(
+    r: &TrRast,
+    zones: &TrVect,
+    stats: StringSexp,
+    fractional: bool,
+    all_touched: bool,
+    use_bit64: bool,
+) -> savvy::Result<Sexp> {
+    zonal(r, zones, stats, fractional, all_touched, None, use_bit64)
 }
 
 // Zonal statistics with a weighting raster (`--weights`).
@@ -175,8 +177,9 @@ pub fn tr_zonal_weighted_impl(
     stats: StringSexp,
     fractional: bool,
     all_touched: bool,
+    use_bit64: bool,
 ) -> savvy::Result<Sexp> {
-    zonal(r, zones, stats, fractional, all_touched, Some(weights))
+    zonal(r, zones, stats, fractional, all_touched, Some(weights), use_bit64)
 }
 
 fn zonal(
@@ -186,6 +189,7 @@ fn zonal(
     fractional: bool,
     all_touched: bool,
     weights: Option<&TrRast>,
+    use_bit64: bool,
 ) -> savvy::Result<Sexp> {
     let stats = stats.iter().map(|s| Statistic::parse(s.trim())).collect::<terrio::Result<Vec<_>>>().map_err(to_err)?;
     let weights = match weights {
@@ -219,7 +223,7 @@ fn zonal(
     let mut sources = vec![ZonalSource { raster: ZonalRaster::Open(lazy), bands: zbands }];
     let opts = ZonalOptions { fractional, weights, stats, all_touched, dst_srs: None, decimal_places: None };
     let res_layer = zonal_stats(&zone_work, &mut sources, &opts).map_err(to_err)?;
-    layer_attributes_to_sexp(&res_layer)
+    layer_attributes_to_sexp(&res_layer, use_bit64)
 }
 
 // Compute DEM terrain derivatives (`hillshade`, `slope`, `aspect`, `TRI`, `TPI`, `roughness`).
@@ -265,4 +269,318 @@ pub fn tr_dem_impl(
     let ds = r.materialize_dataset()?;
     let out_ds = dem(&ds, product, &opts).map_err(to_err)?;
     Ok(TrRast::from_dataset(out_ds))
+}
+
+fn opt_scalar_f64(v: RealSexp, name: &str) -> savvy::Result<Option<f64>> {
+    if v.is_empty() {
+        return Ok(None);
+    }
+    if v.len() != 1 {
+        return Err(savvy::Error::new(format!("`{name}` must be NULL or length 1")));
+    }
+    let val = v.as_slice()[0];
+    if val.is_na() { Ok(None) } else { Ok(Some(val)) }
+}
+
+// Extract contour lines or polygons from a raster band (`terrio::ops::contour::contour_lazy`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_contour_impl(
+    r: &TrRast,
+    band: i32,
+    interval: RealSexp,
+    offset: f64,
+    exp_base: RealSexp,
+    levels: StringSexp,
+    nodata: RealSexp,
+    ignore_nodata: bool,
+    with_z: bool,
+    field_name: &str,
+    polygons: bool,
+    min_field_name: &str,
+    max_field_name: &str,
+    layer_name: &str,
+) -> savvy::Result<TrVect> {
+    if band <= 0 {
+        return Err(savvy::Error::new("`band` must be >= 1"));
+    }
+    let mut parsed_levels = Vec::with_capacity(levels.len());
+    for lv in levels.iter() {
+        let trimmed = lv.trim();
+        let v = parse_level(trimmed).map_err(to_err)?;
+        if !trimmed.eq_ignore_ascii_case("min") && !trimmed.eq_ignore_ascii_case("max") && !v.is_finite() {
+            return Err(savvy::Error::new(format!("invalid contour level '{lv}'")));
+        }
+        parsed_levels.push(v);
+    }
+    let opts = ContourOptions {
+        band: band as usize,
+        interval: opt_scalar_f64(interval, "interval")?,
+        offset,
+        exp_base: opt_scalar_f64(exp_base, "exp_base")?,
+        levels: parsed_levels,
+        nodata: opt_scalar_f64(nodata, "nodata")?,
+        ignore_nodata,
+        with_z,
+        field_name: field_name.into(),
+        polygons,
+        min_field_name: min_field_name.into(),
+        max_field_name: max_field_name.into(),
+        layer_name: layer_name.into(),
+    };
+    let mut lazy = r.to_lazy_handle()?;
+    let layer = contour_lazy(&mut lazy, &opts).map_err(to_err)?;
+    Ok(TrVect::from_layer(layer, VectorDriver::GeoJSON))
+}
+
+// Burn vector geometries into a raster (`terrio::ops::rasterize::{rasterize, rasterize_on}`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_rasterize_impl(
+    v: &TrVect,
+    burn: RealSexp,
+    attribute: &str,
+    where_clause: &str,
+    res: RealSexp,
+    extent: RealSexp,
+    size: IntegerSexp,
+    target_aligned_pixels: bool,
+    datatype: &str,
+    init: RealSexp,
+    nodata: RealSexp,
+    all_touched: bool,
+    add: bool,
+    crs: &str,
+    like: Option<&TrRast>,
+    background: Option<&TrRast>,
+) -> savvy::Result<TrRast> {
+    let burn_values: Vec<f64> = burn.iter().copied().collect();
+    let attribute = if attribute.is_empty() { None } else { Some(attribute.to_string()) };
+    if burn_values.is_empty() && attribute.is_none() {
+        return Err(savvy::Error::new("give `burn` or `attribute`"));
+    }
+
+    let resolution = if res.is_empty() {
+        None
+    } else if res.len() == 1 {
+        let s = res.as_slice()[0];
+        Some((s, s))
+    } else if res.len() == 2 {
+        let s = res.as_slice();
+        Some((s[0], s[1]))
+    } else {
+        return Err(savvy::Error::new("`res` must have length 1 or 2"));
+    };
+
+    let extent = if extent.is_empty() {
+        None
+    } else if extent.len() == 4 {
+        let e = extent.as_slice();
+        Some((e[0], e[2], e[1], e[3]))
+    } else {
+        return Err(savvy::Error::new("`ext` must have length 4"));
+    };
+
+    let size = if size.is_empty() {
+        None
+    } else if size.len() == 2 {
+        let sz = size.as_slice();
+        if sz[0] < 0 || sz[1] < 0 {
+            return Err(savvy::Error::new("`size` dimensions must be non-negative"));
+        }
+        Some((sz[0] as usize, sz[1] as usize))
+    } else {
+        return Err(savvy::Error::new("`size` must have length 2"));
+    };
+
+    let assign_srs = parse_srs_opt(crs)?;
+    let grid = match like {
+        Some(r) => {
+            let (geo_transform, cols, rows, template_crs) = r.grid_metadata()?;
+            Some(Grid { geo_transform, cols, rows, crs: assign_srs.clone().unwrap_or(template_crs) })
+        }
+        None => None,
+    };
+
+    let data_type = if datatype.is_empty() {
+        None
+    } else {
+        Some(DataType::from_str(datatype).ok_or_else(|| savvy::Error::new(format!("unknown data type '{datatype}'")))?)
+    };
+
+    let init_values: Vec<f64> = init.iter().copied().collect();
+    let bg_ds = background.map(TrRast::materialize_dataset).transpose()?;
+    let target_dtype = match &bg_ds {
+        Some(ds) => ds.raster.data_type,
+        None => data_type.unwrap_or(DataType::F64),
+    };
+    if !matches!(target_dtype, DataType::F32 | DataType::F64) {
+        if burn_values.iter().any(|v| v.is_nan()) {
+            return Err(savvy::Error::new("`burn` cannot contain `NaN` for an integer datatype"));
+        }
+        if bg_ds.is_none() && init_values.iter().any(|v| v.is_nan()) {
+            return Err(savvy::Error::new("`init` cannot contain `NaN` for an integer datatype"));
+        }
+    }
+
+    let opts = RasterizeOptions {
+        burn_values,
+        attribute,
+        where_clause: if where_clause.is_empty() { None } else { Some(where_clause.to_string()) },
+        resolution,
+        size,
+        extent,
+        target_aligned: target_aligned_pixels,
+        grid,
+        data_type,
+        init: init_values,
+        nodata: opt_scalar_f64(nodata, "nodata")?,
+        all_touched,
+        merge: if add { MergeAlg::Add } else { MergeAlg::Replace },
+        assign_srs,
+    };
+
+    let layer = v.active_layer()?.clone();
+    let layers = std::slice::from_ref(&layer);
+    let out = match &bg_ds {
+        Some(bg) => rasterize_on(bg, layers, &opts).map_err(to_err)?,
+        None => rasterize(layers, &opts).map_err(to_err)?,
+    };
+    Ok(TrRast::from_dataset(out))
+}
+
+fn sample_band_list(info: &PixelInfo, display_names: &[String], unscale: bool, missing: Option<&[bool]>) -> savvy::Result<OwnedListSexp> {
+    let n_rows = missing.map_or(info.locations.len(), <[bool]>::len);
+    let mut band_list = OwnedListSexp::new(info.bands.len(), true)?;
+    for (j, &b1) in info.bands.iter().enumerate() {
+        let fallback;
+        let col_name = match b1.checked_sub(1).and_then(|idx| display_names.get(idx)) {
+            Some(s) if !s.is_empty() => s.as_str(),
+            _ => {
+                fallback = format!("lyr.{b1}");
+                fallback.as_str()
+            }
+        };
+        let mut col = OwnedRealSexp::new(n_rows)?;
+        match missing {
+            None => {
+                for (i, loc) in info.locations.iter().enumerate() {
+                    let val = loc.bands.get(j).and_then(|bv| if unscale { bv.unscaled } else { bv.value });
+                    match val {
+                        Some(val) if !val.is_nan() => col.set_elt(i, val)?,
+                        _ => col.set_na(i)?,
+                    }
+                }
+            }
+            Some(missing) => {
+                let mut loc_idx = 0usize;
+                for (row, &is_na) in missing.iter().enumerate() {
+                    if is_na {
+                        col.set_na(row)?;
+                    } else {
+                        let val = info
+                            .locations
+                            .get(loc_idx)
+                            .and_then(|loc| loc.bands.get(j))
+                            .and_then(|bv| if unscale { bv.unscaled } else { bv.value });
+                        loc_idx += 1;
+                        match val {
+                            Some(val) if !val.is_nan() => col.set_elt(row, val)?,
+                            _ => col.set_na(row)?,
+                        }
+                    }
+                }
+            }
+        }
+        band_list.set_name_and_value(j, col_name, col)?;
+    }
+    Ok(band_list)
+}
+
+// Query raster pixel values at coordinate positions or vector geometries
+// (`terrio::ops::pixel_info::{pixel_info, pixel_info_layer}`).
+#[savvy]
+#[allow(clippy::too_many_arguments)]
+pub fn tr_sample_impl(
+    r: &TrRast,
+    x: RealSexp,
+    y: RealSexp,
+    position_crs: &str,
+    resampling: &str,
+    bands: IntegerSexp,
+    overview: i32,
+    unscale: bool,
+    bind: bool,
+    use_bit64: bool,
+    v: Option<&TrVect>,
+) -> savvy::Result<Sexp> {
+    let mut band_vec = Vec::with_capacity(bands.len());
+    for &b in bands.iter() {
+        if b.is_na() || b <= 0 {
+            return Err(savvy::Error::new("`bands` must contain 1-based integers >= 1"));
+        }
+        band_vec.push(b as usize);
+    }
+    let ov = if overview >= 0 {
+        Some(overview as usize)
+    } else if overview == -1 {
+        None
+    } else {
+        return Err(savvy::Error::new("`overview` must be >= 0"));
+    };
+    let resampling = Resampling::parse(resampling).map_err(to_err)?;
+    let pos_crs = if position_crs.trim().is_empty() { None } else { Some(PositionCrs::parse(position_crs).map_err(to_err)?) };
+    let opts = PixelInfoOptions {
+        bands: band_vec,
+        overview: ov,
+        position_crs: pos_crs,
+        resampling,
+        promote_pixel_value_to_z: false,
+        include_fields: if v.is_some() && bind { IncludeFields::All } else { IncludeFields::None },
+    };
+
+    let display_names = r.display_names()?;
+    let mut lazy = r.to_lazy_handle()?;
+
+    if let Some(vect) = v {
+        let info = pixel_info_layer(&mut lazy, vect.active_layer()?, &opts).map_err(to_err)?;
+        let band_list = sample_band_list(&info, &display_names, unscale, None)?;
+        let mut out = OwnedListSexp::new(if bind { 2 } else { 1 }, true)?;
+        out.set_name_and_value(0, "bands", band_list)?;
+        if bind {
+            let mut attr_layer = terrio::Layer::new("sample_attrs");
+            for f in &info.fields {
+                attr_layer.add_field(f.clone());
+            }
+            attr_layer.features = info
+                .locations
+                .into_iter()
+                .enumerate()
+                .map(|(i, loc)| terrio::Feature { fid: i as u64 + 1, geometry: None, attributes: loc.attributes })
+                .collect();
+            let attrs = layer_attributes_to_owned_list(&attr_layer, use_bit64)?;
+            out.set_name_and_value(1, "attrs", attrs)?;
+        }
+        return Ok(out.into());
+    }
+
+    if x.len() != y.len() {
+        return Err(savvy::Error::new("`x` and `y` must have equal length"));
+    }
+    let n_rows = x.len();
+    let mut missing = Vec::with_capacity(n_rows);
+    let mut positions = Vec::with_capacity(n_rows);
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        if xi.is_na() || yi.is_na() || xi.is_nan() || yi.is_nan() {
+            missing.push(true);
+        } else {
+            missing.push(false);
+            positions.push(Position::new(xi, yi));
+        }
+    }
+    let info = pixel_info(&mut lazy, &positions, &opts).map_err(to_err)?;
+    let band_list = sample_band_list(&info, &display_names, unscale, Some(&missing))?;
+    let mut out = OwnedListSexp::new(1, true)?;
+    out.set_name_and_value(0, "bands", band_list)?;
+    Ok(out.into())
 }

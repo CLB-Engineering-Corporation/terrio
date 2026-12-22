@@ -12,7 +12,7 @@
 //! left out. Polygon vertices lie on pixel corners; exterior rings run counter-clockwise and holes
 //! clockwise, and only the corners where a boundary turns are kept.
 //!
-//! Regions are labelled over runs of equal pixels, in parallel strips ([`super::rle_ccl`]), and
+//! Regions are labelled over runs of equal pixels, in parallel strips (the private `rle_ccl` module), and
 //! numbered by their first pixel in scan order; the band is read in its own type (no `f64` copy).
 
 use super::BandView;
@@ -95,13 +95,11 @@ fn label_regions<T: Pixel, K: PartialEq + Copy + Send + Sync>(
         }
     };
     let r = rle_ccl::label(w, h, eight, valid, |y, x| key(data[y * w + x]))?;
-    Ok(rle_ccl::Regions {
-        row_start: r.row_start,
-        start: r.start,
-        end: r.end,
-        region: r.region,
-        key: r.key.into_iter().map(value).collect(),
-    })
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(r.key.len())
+        .map_err(|_| Error::ResourceLimit(format!("cannot allocate {} region values to polygonize", r.key.len())))?;
+    keys.extend(r.key.into_iter().map(value));
+    Ok(rle_ccl::Regions { row_start: r.row_start, start: r.start, end: r.end, region: r.region, key: keys })
 }
 
 /// Polygonizes a raster band into a layer of polygons with the pixel value in a field.
@@ -522,8 +520,8 @@ mod tests {
         assert_eq!(p, vec![(5, 500.0, 0), (0, 400.0, 1)]);
     }
 
-    /// The implementation before run-length labelling (terrio 20b10ee3), kept to check that the
-    /// output does not change by a bit.
+    /// The implementation before run-length labelling, unchanged, kept to check that the output
+    /// does not change by a bit.
     mod reference {
         use super::super::{EAST, NORTH, PolygonizeOptions, SOUTH, WEST, signed_area};
         use crate::raster::DataType;
@@ -614,6 +612,15 @@ mod tests {
                 *l = number[root];
             }
             drop(parent);
+            drop(number);
+            let mut value_of = vec![f64::NAN; count as usize];
+            for (i, l) in labels.iter().enumerate() {
+                if *l != NONE && value_of[*l as usize].is_nan() {
+                    value_of[*l as usize] = values[i];
+                }
+            }
+            drop(values);
+            drop(mask);
 
             // Boundary edges, oriented with their region on the left (in map coordinates, y up).
             let vcols = cols + 1;
@@ -728,7 +735,9 @@ mod tests {
                                 part.remove(0);
                             }
                         }
-                        let mut coords: Vec<Coord> = part.iter().map(|&(c, r)| georef(c, r)).collect();
+                        // Room for the closing vertex: pushing it into a full vector would double its size.
+                        let mut coords: Vec<Coord> = Vec::with_capacity(part.len() + 1);
+                        coords.extend(part.iter().map(|&(c, r)| georef(c, r)));
                         if let Some(first) = coords.first().cloned() {
                             coords.push(first);
                         }
@@ -742,16 +751,14 @@ mod tests {
                 }
             }
 
+            drop(edges);
+            drop(labels);
+
             let integer = !matches!(ds.raster.data_type, DataType::F32 | DataType::F64);
             let mut layer = Layer::new(options.layer_name.clone()).with_geom_type(GeometryType::Polygon);
             ds.crs().apply_to_layer(&mut layer);
             layer.schema.add_field(FieldDef::new(options.field_name.clone(), if integer { FieldType::Integer } else { FieldType::Float }));
-            let mut value_of = vec![f64::NAN; count as usize];
-            for (i, l) in labels.iter().enumerate() {
-                if *l != NONE && value_of[*l as usize].is_nan() {
-                    value_of[*l as usize] = values[i];
-                }
-            }
+            layer.features.reserve_exact(count as usize);
             for (label, region) in rings.into_iter().enumerate() {
                 let mut exterior: Option<Vec<Coord>> = None;
                 let mut holes = Vec::new();
@@ -841,7 +848,7 @@ mod tests {
                         let got = polygonize(&ds, &o).unwrap();
                         assert_eq!(format!("{:?}", got.schema), format!("{:?}", want.schema));
                         assert_eq!(format!("{:?}", got.features), format!("{:?}", want.features), "{dt:?} {w}x{h} eight={eight}");
-                        let one = crate::par::with_max_threads(Some(1), || polygonize(&ds, &o).unwrap());
+                        let one = crate::par::with_thread_limit(1, || polygonize(&ds, &o).unwrap());
                         assert_eq!(format!("{:?}", one.features), format!("{:?}", got.features), "1T vs NT {dt:?} {w}x{h}");
                         cases += 1;
                     }

@@ -65,5 +65,5 @@ pub fn run(a: Args) -> terrio::Result<()> {
         method: ProximityMethod::parse(&a.method)?,
     };
     let ds = open(&a.input)?;
-    a.out.write(&proximity(&ds, &o)?, &a.output)
+    a.out.write_from(&proximity(&ds, &o)?, &a.output, &[&a.input])
 }

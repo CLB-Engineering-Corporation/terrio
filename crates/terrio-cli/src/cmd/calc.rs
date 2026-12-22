@@ -251,8 +251,11 @@ pub fn run(a: Args) -> terrio::Result<()> {
     };
     let _ = (a.overwrite, a.quiet);
     // Read by window and written a strip of rows at a time (an output that is an input is
-    // computed whole first).
-    super::quiet(|| calc_to_path(&inputs, &o, &output, &a.out.options()?))
+    // computed whole first). A `.msk` sidecar of the output that is one of the inputs is kept.
+    let sources: Vec<&str> = named.iter().map(|(_, p)| p.as_str()).collect();
+    let mut options = a.out.options()?;
+    options.keep_source_mask(&output, &sources);
+    super::quiet(|| calc_to_path(&inputs, &o, &output, &options))
 }
 
 #[cfg(test)]

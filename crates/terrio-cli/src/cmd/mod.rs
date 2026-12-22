@@ -39,6 +39,7 @@ pub mod polygonize;
 pub mod preview;
 pub mod processing;
 pub mod proximity;
+pub mod raster_clip;
 pub mod raster_retile;
 pub mod raster_tile;
 pub mod rasterize;
@@ -383,6 +384,7 @@ pub fn with_driver(input: &str, driver: Option<&str>) -> terrio::Result<String> 
 }
 
 pub mod gpkg;
+pub mod interpolate_na;
 
 pub mod pipeline;
 

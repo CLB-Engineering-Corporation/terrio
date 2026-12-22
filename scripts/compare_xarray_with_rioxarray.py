@@ -29,7 +29,7 @@ files: DEMs with nodata, multiband Landsat, several data types, USGS 3DEP tiles 
 
 Prints a Markdown agreement table; exits non-zero when a result differs more than its check
 allows. Needs xarray, rioxarray (with rasterio), dask and terrio; zarr for the Zarr checks and
-scipy for `interpolate_na`.
+scipy for `interpolate_na`, compared with terrio's `engine="scipy"`.
 """
 
 from __future__ import annotations
@@ -1927,7 +1927,10 @@ def _interp(name: str, method: str) -> Callable[[Flavor, Ctx], Any]:
     def f(fl: Flavor, ctx: Ctx) -> Any:
         da = fl.open(ctx.path(name), masked=True)
         sub = da.isel(x=slice(100, 160), y=slice(180, 240)).copy()
-        return fl.acc(sub).interpolate_na(method)
+        # The default engine chooses otherwise between equally near pixels and between the
+        # triangulations of a grid: python/tests/test_xarray_interpolate_na.py checks it.
+        kwargs = {"engine": "scipy"} if fl.name == "terrio" else {}
+        return fl.acc(sub).interpolate_na(method, **kwargs)
 
     return f
 
@@ -2068,6 +2071,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.serve:
         serve(args.serve)
         return 0
+    import rasterio
+
+    # terrio reproduces GDAL 3.13 by default: compare with rasterio's GDAL. An explicit setting is kept.
+    gdal = tuple(int(n) for n in rasterio.__gdal_version__.split(".")[:2])
+    if gdal < (3, 13) and not os.environ.get("TERRIO_GDAL_COMPAT", "").strip():
+        os.environ["TERRIO_GDAL_COMPAT"] = "3.12"
     data = Path(args.data) if args.data and Path(args.data).is_dir() else None
     out = Path(tempfile.mkdtemp(prefix="terrio-xarray-compare-", dir=os.environ.get("TMPDIR")))
     synthetic_files(out)

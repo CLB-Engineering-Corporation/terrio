@@ -1738,6 +1738,9 @@ pub fn dem_to_path(
     options: &crate::RasterWriteOptions,
 ) -> Result<()> {
     o.validate()?;
+    let mut options = options.clone();
+    src.keep_source_mask(&mut options, path);
+    let options = &options;
     if overwrites_input(src, o, path)? {
         return crate::write_raster_dataset(&dem(&src.read()?, product, o)?, path, options);
     }
@@ -2430,6 +2433,9 @@ pub fn color_relief_to_path(
 ) -> Result<()> {
     o.validate()?;
     no_geodesic_color(o)?;
+    let mut options = options.clone();
+    src.keep_source_mask(&mut options, path);
+    let options = &options;
     if overwrites_input(src, o, path)? {
         return crate::write_raster_dataset(&color_relief(&src.read()?, colors, o)?, path, options);
     }

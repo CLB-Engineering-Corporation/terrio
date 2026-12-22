@@ -306,11 +306,23 @@ pub(crate) fn filter(input: &[f32], width: usize, height: usize, k: &Kernel, nod
     let mut input = std::borrow::Cow::Borrowed(input);
     for axis in 0..if separable(k) { 2 } else { 1 } {
         let pass = Pass::new(&input, width, height, k, nodata, axis);
-        if let Some(c) = uniform_positive_median_coef(&pass) {
-            let output = if k.size == 3 { filter_median_3x3(&pass, c) } else { filter_median_tiled(&pass, c) };
+        let median = uniform_positive_median_coef(&pass);
+        if let Some(c) = median.filter(|_| k.size > 3)
+            && let Some(output) = filter_median_tiled(&pass, c)
+        {
             input = std::borrow::Cow::Owned(output);
             continue;
         }
+        // A 3x3 median's rows go through sorted columns ([`median3x3_row`]), its windows with NaN
+        // one pixel at a time, as windows with nodata go; without nodata, only while NaN is rare:
+        // else the rows that keep NaN in their windows are quicker (measured).
+        let median3 = median.filter(|_| {
+            k.size == 3
+                && (nodata.is_some() || {
+                    let counts = sampled_counts(&pass);
+                    (counts.nan as u64) * 32 <= counts.samples as u64
+                })
+        });
         let (src, ry, rx) = (pass.src, pass.ry, pass.rx);
         // Ranks and counts grow with the square of the taps: past these, one pixel at a time is
         // faster (measured; a full 5x5 median already is).
@@ -319,11 +331,14 @@ pub(crate) fn filter(input: &[f32], width: usize, height: usize, k: &Kernel, nod
             Some(NeighborMethod::Mode) => pass.taps.len() <= 121,
             _ => true,
         };
-        // Each row's runs of the values a window leaves out.
+        // Each row's runs of the values a window leaves out (or a 3x3 median's rows cannot sort).
         let runs: Vec<Vec<(usize, usize)>> = match nodata {
             Some(nd) if rows => crate::par::map_range(height, |y| {
                 super::window::dirty_runs(&src[y * width..(y + 1) * width], |v: f32| v == nd || v.is_nan())
             }),
+            None if median3.is_some() => {
+                crate::par::map_range(height, |y| super::window::dirty_runs(&src[y * width..(y + 1) * width], f32::is_nan))
+            }
             _ => Vec::new(),
         };
         let mut output = vec![0f32; width * height];
@@ -333,7 +348,10 @@ pub(crate) fn filter(input: &[f32], width: usize, height: usize, k: &Kernel, nod
             // Rows of speckled nodata go one pixel at a time (`window::dirty_runs`).
             let dense = || runs[y - ry..=y + ry].iter().any(|r| super::window::is_dense(r, width));
             if rows && y >= ry && y + ry < height && width > 2 * rx && (runs.is_empty() || !dense()) {
-                taps_row(&pass, y, &mut row[rx..width - rx]);
+                match median3 {
+                    Some(c) => median3x3_row(src, width, y, c, &mut row[rx..width - rx]),
+                    None => taps_row(&pass, y, &mut row[rx..width - rx]),
+                }
                 let windows = match runs.is_empty() {
                     true => Vec::new(),
                     false => super::window::dirty_windows(runs[y - ry..=y + ry].iter().map(|r| &r[..]), rx, width),
@@ -673,40 +691,9 @@ fn uniform_positive_median_coef(pass: &Pass<'_>) -> Option<f64> {
     pass.k.coefs.iter().all(|&x| x == c).then_some(c)
 }
 
-/// Exact 3x3 uniform-positive focal median via a 3-column sorted 19-comparator sorting network on
-/// `u32` total-order keys; edges, nodata windows, and NaN windows fall back to [`pixel_value`].
-fn filter_median_3x3(pass: &Pass<'_>, c: f64) -> Vec<f32> {
-    let (src, width, height) = (pass.src, pass.width, pass.height);
-    let runs: Vec<Vec<(usize, usize)>> = match pass.nodata {
-        Some(nd) => {
-            crate::par::map_range(height, |y| super::window::dirty_runs(&src[y * width..(y + 1) * width], |v: f32| v == nd || v.is_nan()))
-        }
-        None => crate::par::map_range(height, |y| super::window::dirty_runs(&src[y * width..(y + 1) * width], f32::is_nan)),
-    };
-    let mut output = vec![0f32; width * height];
-    crate::par::chunks_mut(&mut output, width.max(1), |y, row| {
-        let mut scratch = Scratch::default();
-        let mut pixel = |x: usize| pixel_value(pass, x, y, &mut scratch);
-        let dense = || runs[y - 1..=y + 1].iter().any(|r| super::window::is_dense(r, width));
-        if y >= 1 && y + 1 < height && width > 2 && !dense() {
-            median3x3_row(src, width, y, c, &mut row[1..width - 1]);
-            let windows = super::window::dirty_windows(runs[y - 1..=y + 1].iter().map(|r| &r[..]), 1, width);
-            for (from, to) in [(0, 1), (width - 1, width)].into_iter().chain(windows) {
-                for (x, v) in row.iter_mut().enumerate().take(to).skip(from) {
-                    *v = pixel(x);
-                }
-            }
-        } else {
-            for (x, v) in row.iter_mut().enumerate() {
-                *v = pixel(x);
-            }
-        }
-    });
-    output
-}
-
 avx2_rows! {
-    /// Vectorized 3x3 median over interior columns `1..width - 1` of row `y` (no nodata, no NaN).
+    /// Vectorized 3x3 median over interior columns `1..width - 1` of row `y`. Exact on windows
+    /// without nodata or NaN; the caller overwrites dirty windows via [`pixel_value`].
     /// Sorts each 3-pixel vertical column once (6 min/max ops), then combines adjacent sorted
     /// columns via `median3(max(mins), median3(mids), min(maxs))` (12 min/max ops = 18 ops/pixel).
     fn median3x3_row[](src: &[f32], width: usize, y: usize, c: f64, out: &mut [f32]) {
@@ -792,7 +779,10 @@ struct TileRect {
 /// Exact large-window (`5 <= k <= 127`) uniform-positive focal median using per-tile exact radix
 /// coordinate compression (column-major `u16` ranks) + L1-resident 3-level 16-ary count tree +
 /// snake traversal (`O(k)` updates and `O(1)` rank query per pixel, zero `O(k^2)` scan).
-fn filter_median_tiled(pass: &Pass<'_>, c: f64) -> Vec<f32> {
+/// `None` for a band [`sampled_counts`] finds mostly made of tiles [`median_tile`] would compute
+/// one window at a time: the row path computes those windows the same way, and costs nothing to
+/// set up.
+fn filter_median_tiled(pass: &Pass<'_>, c: f64) -> Option<Vec<f32>> {
     const TILE_W: usize = 128;
     const MAX_TILE_H: usize = 64;
     const MAX_RADIUS: usize = 63; // k <= 127 => radius <= 63
@@ -801,6 +791,15 @@ fn filter_median_tiled(pass: &Pass<'_>, c: f64) -> Vec<f32> {
     const _: () = assert!((TILE_W + 2 * MAX_RADIUS) * (MAX_TILE_H + 2 * MAX_RADIUS) < u16::MAX as usize);
     let (width, height) = (pass.width, pass.height);
     let tile_h = (height / (crate::par::threads() * 4).max(1)).clamp(16, MAX_TILE_H).min(height);
+    let k = pass.k.size;
+    let counts = sampled_counts(pass);
+    // Without nodata, tiles expected to hold two NaN or more; with nodata, sparse tiles.
+    let tile = (TILE_W + k - 1) * (tile_h + k - 1);
+    if (pass.nodata.is_none() && (counts.nan as u64) * (tile as u64) > 2 * counts.samples as u64)
+        || (pass.nodata.is_some() && sparse(counts.valid, counts.samples, k))
+    {
+        return None;
+    }
     let mut output = vec![0f32; width * height];
     crate::par::chunks_mut(&mut output, width * tile_h, |band_idx, band_out| {
         let y0 = band_idx * tile_h;
@@ -813,7 +812,41 @@ fn filter_median_tiled(pass: &Pass<'_>, c: f64) -> Vec<f32> {
             x0 += w_out;
         }
     });
-    output
+    Some(output)
+}
+
+/// Whether `valid` samples of `samples` are few enough for windows `k` wide to be quicker one at a
+/// time, each sorting its few valid samples: under about `3 / k^1.5` of them (measured from 5x5,
+/// one in four, to 15x15, one in twenty).
+fn sparse(valid: usize, samples: usize, k: usize) -> bool {
+    valid as f64 * (k as f64).powf(1.5) < 3.0 * samples as f64
+}
+
+/// Samples, valid samples (neither nodata nor NaN) and NaN samples in every 32nd row of a pass's
+/// source: an estimate of the band's make-up, a thirty-second of a pass over it to compute.
+struct SampledCounts {
+    samples: usize,
+    valid: usize,
+    nan: usize,
+}
+
+fn sampled_counts(pass: &Pass<'_>) -> SampledCounts {
+    // NaN as nodata leaves out NaN only.
+    let nd = pass.nodata.unwrap_or(f32::NAN);
+    let mut counts = SampledCounts { samples: 0, valid: 0, nan: 0 };
+    for row in pass.src.chunks(pass.width.max(1)).step_by(32) {
+        for part in row.chunks(1 << 16) {
+            let (mut nan, mut valid) = (0u32, 0u32);
+            for &v in part {
+                nan += u32::from(v.is_nan());
+                valid += u32::from(!(v == nd || v.is_nan()));
+            }
+            counts.samples += part.len();
+            counts.nan += nan as usize;
+            counts.valid += valid as usize;
+        }
+    }
+    counts
 }
 
 /// 4-pass 8-bit LSD radix sort on the `u32` key in bits `16..48` of packed `u64` entries,
@@ -928,6 +961,20 @@ fn eval_median_from_tree(counts: &[u16], lvl1: &[u16], lvl0: &[u16], unique_keys
     }
 }
 
+/// The windows of a tile, one at a time with [`pixel_value`], as the row path of [`filter`]
+/// computes them; kept out of line, so that it compiles as there.
+#[inline(never)]
+fn windows_one_at_a_time(pass: &Pass<'_>, rect: TileRect, band_out: &mut [f32], scratch: &mut Scratch) {
+    let TileRect { x0, w_out, y0, h_out } = rect;
+    let width = pass.width;
+    for ly_out in 0..h_out {
+        let out_row = &mut band_out[ly_out * width + x0..ly_out * width + x0 + w_out];
+        for (lx_out, dst) in out_row.iter_mut().enumerate() {
+            *dst = pixel_value(pass, x0 + lx_out, y0 + ly_out, scratch);
+        }
+    }
+}
+
 avx2_rows! {
     fn median_tile[](pass: &Pass<'_>, c: f64, rect: TileRect, band_out: &mut [f32], bufs: &mut TileBufs) {
         let TileRect { x0, w_out, y0, h_out } = rect;
@@ -939,16 +986,33 @@ avx2_rows! {
         let total = tw * th;
         let empty = nodata.unwrap_or(0.0);
 
-        bufs.pairs.clear();
-        bufs.pairs.reserve(total);
-
         let left_pad = r.saturating_sub(x0);
         let mid_src_start = x0.saturating_sub(r);
         let mid_src_end = (x0 + w_out + r).min(width);
         let mid_len = mid_src_end - mid_src_start;
+        let tile_row = |ly: usize| {
+            let sy = (y0 as isize + ly as isize - r as isize).clamp(0, height as isize - 1) as usize;
+            &src[sy * width + mid_src_start..sy * width + mid_src_end]
+        };
 
-        // 1. Load clamped tile pixels into packed (key << 16 | col_major_pos) pairs.
-        let mut has_nan = false;
+        // 1. Count first, so that a tile computed one window at a time is never packed: without
+        // nodata, NaN stays in the windows, and follows `f64::total_cmp` there only one window at
+        // a time; sparse tiles are quicker that way ([`sparse`]).
+        let one_at_a_time = match nodata {
+            None => (0..th).any(|ly| tile_row(ly).iter().map(|v| u32::from(v.is_nan())).sum::<u32>() != 0),
+            Some(nd) => {
+                let valid: usize = (0..th).map(|ly| tile_row(ly).iter().map(|&v| u32::from(!(v == nd || v.is_nan()))).sum::<u32>() as usize).sum();
+                valid > 0 && sparse(valid, mid_len * th, k)
+            }
+        };
+        if one_at_a_time {
+            windows_one_at_a_time(pass, rect, band_out, &mut bufs.fallback);
+            return;
+        }
+
+        // 2. Load clamped tile pixels into packed (key << 16 | col_major_pos) pairs.
+        bufs.pairs.clear();
+        bufs.pairs.reserve(total);
         match nodata {
             Some(nd) => {
                 bufs.col_ranks.clear();
@@ -990,21 +1054,18 @@ avx2_rows! {
                     let src_row = &src[sy * width..(sy + 1) * width];
                     if left_pad > 0 {
                         let v = src_row[0];
-                        has_nan |= v.is_nan();
                         let hi = u64::from(f32_to_sortable_u32(v)) << 16;
                         for lx in 0..left_pad {
                             bufs.pairs.push(hi | (lx * th + ly) as u64);
                         }
                     }
                     for (j, &v) in src_row[mid_src_start..mid_src_end].iter().enumerate() {
-                        has_nan |= v.is_nan();
                         let lx = left_pad + j;
                         bufs.pairs.push((u64::from(f32_to_sortable_u32(v)) << 16) | (lx * th + ly) as u64);
                     }
                     let right_start = left_pad + mid_len;
                     if right_start < tw {
                         let v = src_row[width - 1];
-                        has_nan |= v.is_nan();
                         let hi = u64::from(f32_to_sortable_u32(v)) << 16;
                         for lx in right_start..tw {
                             bufs.pairs.push(hi | (lx * th + ly) as u64);
@@ -1012,18 +1073,6 @@ avx2_rows! {
                     }
                 }
             }
-        }
-
-        // Without nodata, NaN values remain in the window and follow exact f64::total_cmp / payload rules.
-        if has_nan {
-            for ly_out in 0..h_out {
-                let y = y0 + ly_out;
-                let out_row = &mut band_out[ly_out * width + x0..ly_out * width + x0 + w_out];
-                for (lx_out, dst) in out_row.iter_mut().enumerate() {
-                    *dst = pixel_value(pass, x0 + lx_out, y, &mut bufs.fallback);
-                }
-            }
-            return;
         }
 
         if bufs.pairs.is_empty() {
@@ -1038,7 +1087,7 @@ avx2_rows! {
             return;
         }
 
-        // 2. Radix-sort packed pairs by u32 key and assign exact deduplicated ranks 0..num_unique.
+        // 3. Radix-sort packed pairs by u32 key and assign exact deduplicated ranks 0..num_unique.
         radix_sort_pairs(&mut bufs.pairs, &mut bufs.pairs_tmp);
         bufs.unique_keys.clear();
         let mut prev_key = (bufs.pairs[0] >> 16) as u32;
@@ -1065,7 +1114,7 @@ avx2_rows! {
             return;
         }
 
-        // 3. Allocate 3-level 16-ary count tree (fits in L1 cache).
+        // 4. Allocate 3-level 16-ary count tree (fits in L1 cache).
         let n_counts = num_unique.next_multiple_of(16);
         let n_lvl1 = (n_counts >> 4).next_multiple_of(16);
         let n_lvl0 = n_lvl1 >> 4;
@@ -1082,7 +1131,7 @@ avx2_rows! {
         let lvl1 = &mut bufs.lvl1;
         let lvl0 = &mut bufs.lvl0;
 
-        // 4. Initialize window at (lx_out = 0, ly_out = 0) and snake-traverse the tile.
+        // 5. Initialize window at (lx_out = 0, ly_out = 0) and snake-traverse the tile.
         let mut valid = 0usize;
         if nodata.is_none() {
             let area = k * k;
@@ -1381,6 +1430,9 @@ pub fn neighbors(ds: &RasterDataset, o: &NeighborsOptions) -> Result<RasterDatas
 ///
 /// `path` must not be the file `src` reads.
 pub fn neighbors_to_path(src: &mut LazyRaster, o: &NeighborsOptions, path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
+    let mut options = options.clone();
+    src.keep_source_mask(&mut options, path);
+    let options = &options;
     let header = src.header();
     let p = Plan::new(&header, o)?;
     let inputs = input_bands(&p.bands).len();
@@ -1842,6 +1894,73 @@ mod tests {
     }
 
     #[test]
+    fn fast_median_matches_pixel_value_on_nodata_heavy_and_integer_bands() {
+        let mut seed = 0x0DD5_EED5_u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let (w, h) = (61usize, 47usize);
+        let n = w * h;
+        // Integer bands as `neighbors` reads them (through `f32`): Byte classes, Int16 heights
+        // and UInt32 values that `f32` rounds, all with many ties.
+        let classes: Vec<f32> = (0..n).map(|_| (next() % 6) as f32).collect();
+        let heights: Vec<f32> = (0..n).map(|i| ((i % w) as i32 * 3 - (i / w) as i32 * 5 + (next() % 7) as i32 - 120) as f32).collect();
+        let wide: Vec<f32> = (0..n).map(|_| (16_777_216 + next() % 64) as f32).collect();
+        // Mostly nodata: 90% speckled, and blocks of nodata wider than the window.
+        let speckled: Vec<f32> = heights.iter().map(|&v| if next() % 10 == 0 { v } else { -9999.0 }).collect();
+        let blocks: Vec<f32> =
+            heights.iter().enumerate().map(|(i, &v)| if (i % w / 13 + i / w / 11) % 2 == 0 { -9999.0 } else { v }).collect();
+        let nan_speckled: Vec<f32> = classes.iter().map(|&v| if next() % 4 == 0 { v } else { f32::NAN }).collect();
+        // NaN without nodata, in one sample of 50 (3x3: sorted columns) and of 7 (3x3: rows).
+        let nan_sparse: Vec<f32> = heights.iter().map(|&v| if next() % 50 == 0 { f32::NAN } else { v }).collect();
+        let nan_every_7: Vec<f32> = heights.iter().enumerate().map(|(i, &v)| if i % 7 == 0 { f32::NAN } else { v }).collect();
+        // Two NaN in rows the band's sample skips (tiles with and without NaN), and nodata
+        // speckled over the first rows only (sparse tiles in a band with valid samples enough).
+        let nan_unsampled: Vec<f32> =
+            heights.iter().enumerate().map(|(i, &v)| if i == 5 * w + 30 || i == 9 * w + 3 { f32::NAN } else { v }).collect();
+        let sparse_top: Vec<f32> =
+            heights.iter().enumerate().map(|(i, &v)| if i < 16 * w && next() % 10 != 0 { -9999.0 } else { v }).collect();
+        let cases: &[(&str, &[f32], Option<f32>)] = &[
+            ("byte_classes", &classes, None),
+            ("byte_classes_nodata_0", &classes, Some(0.0)),
+            ("int16_heights", &heights, None),
+            ("uint32_rounded", &wide, None),
+            ("speckled_90pct_nodata", &speckled, Some(-9999.0)),
+            ("nodata_blocks", &blocks, Some(-9999.0)),
+            ("nan_speckled_nan_nodata", &nan_speckled, Some(f32::NAN)),
+            ("nan_speckled_byte_nodata", &nan_speckled, Some(3.0)),
+            ("nan_speckled_without_nodata", &nan_speckled, None),
+            ("nan_sparse_without_nodata", &nan_sparse, None),
+            ("nan_every_7_without_nodata", &nan_every_7, None),
+            ("nan_unsampled_without_nodata", &nan_unsampled, None),
+            ("sparse_top_rows", &sparse_top, Some(-9999.0)),
+        ];
+        for &size in &[3usize, 5, 7, 11, 21] {
+            // The `equal` kernel's 1, and a normalized one.
+            for coef in [1.0, 1.0 / (size * size) as f64] {
+                let k = Kernel { size, coefs: vec![coef; size * size], normalized: true, function: Some(NeighborMethod::Median) };
+                for &(label, src, nodata) in cases {
+                    let got = filter(src, w, h, &k, nodata);
+                    let expected = reference_filter_pixel_by_pixel(src, w, h, &k, nodata);
+                    let diffs = got.iter().zip(&expected).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    assert_eq!(diffs, 0, "{label}, k={size}, coef={coef}, nodata={nodata:?}");
+                }
+            }
+        }
+        // The largest window the tiles take, and the first past it (one pixel at a time).
+        let small: Vec<f32> = heights[..23 * 19].to_vec();
+        for size in [127usize, 129] {
+            let k = Kernel { size, coefs: vec![1.0; size * size], normalized: true, function: Some(NeighborMethod::Median) };
+            for nodata in [None, Some(-120.0f32)] {
+                let got = filter(&small, 23, 19, &k, nodata);
+                let expected = reference_filter_pixel_by_pixel(&small, 23, 19, &k, nodata);
+                assert!(got.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()), "k={size}, nodata={nodata:?}");
+            }
+        }
+    }
+
+    #[test]
     fn fast_median_single_thread_matches_multi_thread_across_tiles() {
         // 300 x 140 spans >2 horizontal tiles (TILE_W=128) and multiple row bands.
         let (w, h) = (300usize, 140usize);
@@ -1854,9 +1973,33 @@ mod tests {
             .collect();
         for &size in &[3usize, 5, 9, 15, 31] {
             let k = Kernel { size, coefs: vec![1.0; size * size], normalized: true, function: Some(NeighborMethod::Median) };
-            let serial = crate::par::with_max_threads(Some(1), || filter(&src, w, h, &k, Some(-9999.0)));
+            let serial = crate::par::with_thread_limit(1, || filter(&src, w, h, &k, Some(-9999.0)));
             let parallel = filter(&src, w, h, &k, Some(-9999.0));
             assert!(serial.iter().zip(&parallel).all(|(a, b)| a.to_bits() == b.to_bits()), "1T vs multi-T mismatch for k={size}");
+        }
+    }
+
+    #[test]
+    fn median_non_positive_uniform_coefs_and_empty_grids() {
+        let (w, h) = (11usize, 9usize);
+        let src: Vec<f32> = (0..w * h).map(|i| (i as f32) * 0.75 - 20.0).collect();
+        for &size in &[3usize, 5] {
+            for coef in [-1.0, 0.0, f64::NAN, f64::INFINITY] {
+                let k = Kernel { size, coefs: vec![coef; size * size], normalized: true, function: Some(NeighborMethod::Median) };
+                for nodata in [None, Some(-20.0f32)] {
+                    let got = filter(&src, w, h, &k, nodata);
+                    let expected = reference_filter_pixel_by_pixel(&src, w, h, &k, nodata);
+                    assert!(
+                        got.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "mismatch for k={size}, coef={coef:?}, nodata={nodata:?}"
+                    );
+                }
+            }
+            // Empty grids return an empty output without panicking.
+            let k = Kernel { size, coefs: vec![1.0; size * size], normalized: true, function: Some(NeighborMethod::Median) };
+            for (ew, eh) in [(0, 5), (5, 0), (0, 0)] {
+                assert!(filter(&[], ew, eh, &k, None).is_empty());
+            }
         }
     }
 }

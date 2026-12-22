@@ -189,7 +189,179 @@ fn crs_prints_axis_order_body_and_conversion_parameters() {
     assert!(text.contains(" x_0=2600000 y_0=1200000 prime meridian=0 a=6377397.155 "), "{text}");
     let output = run(&["crs", "EPSG:4326"], dir.path());
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(String::from_utf8(output.stdout).unwrap().contains("Axis order: north, east\n"));
+    let wgs84_text = String::from_utf8(output.stdout).unwrap();
+    assert!(wgs84_text.contains("Axis order: north, east\n"), "{wgs84_text}");
+    assert!(!wgs84_text.contains("Vertical axis:"), "{wgs84_text}");
+}
+
+#[test]
+fn crs_prints_vertical_axis_for_vertical_and_compound_crss() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Compound geographic + NAVD88 height (US survey foot, up).
+    let output = run(&["crs", "EPSG:4326+6360"], dir.path());
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains(
+            "Vertical axis: Gravity-related height (EPSG:6360, direction=up, unit=US survey foot, metres per unit=0.30480060960121924)\n"
+        ),
+        "{text}"
+    );
+
+    // Compound projected + ODN height (EPSG:7405 -> vertical CRS EPSG:5701, metre, up).
+    let output = run(&["crs", "EPSG:7405"], dir.path());
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Vertical axis: Gravity-related height (EPSG:5701, direction=up, unit=metre, metres per unit=1)\n"), "{text}");
+
+    // Standalone vertical depth CRS (EPSG:5715, MSL depth, metre, down).
+    let output = run(&["crs", "EPSG:5715"], dir.path());
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Axis order: other\n"), "{text}");
+    assert!(!text.contains("Body:"), "{text}");
+    assert!(text.contains("Vertical axis: Depth (EPSG:5715, direction=down, unit=metre, metres per unit=1)\n"), "{text}");
+
+    // Standalone vertical height in international feet (EPSG:8228).
+    let output = run(&["crs", "EPSG:8228"], dir.path());
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("Vertical axis: Gravity-related height (EPSG:8228, direction=up, unit=foot, metres per unit=0.3048)\n"),
+        "{text}"
+    );
+
+    // Compound projected + NAVD88 depth in US survey feet (EPSG:2263+6358).
+    let output = run(&["crs", "EPSG:2263+6358"], dir.path());
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("Vertical axis: Depth (EPSG:6358, direction=down, unit=US survey foot, metres per unit=0.30480060960121924)\n"),
+        "{text}"
+    );
+
+    // PROJ string with +geoidgrids and +vunits: no vertical EPSG code.
+    let output = run(&["crs", "+proj=longlat +datum=WGS84 +geoidgrids=egm96_15.gtx +vunits=ft +type=crs"], dir.path());
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Vertical axis: Gravity-related height (direction=up, unit=foot, metres per unit=0.3048)\n"), "{text}");
+
+    // Ellipsoidal 3D, geocentric and 2D CRSs have no vertical CRS axis line.
+    for crs in ["EPSG:4979", "EPSG:4978", "EPSG:32631"] {
+        let output = run(&["crs", crs], dir.path());
+        assert!(output.status.success(), "{crs}: {}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("Vertical axis:"), "{crs}: {text}");
+    }
+}
+
+#[test]
+fn crs_json_reports_vertical_axis_axes_and_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let parse_json = |args: &[&str]| -> serde_json::Value {
+        let output = run(args, dir.path());
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    // Compound geographic + NAVD88 height (ftUS).
+    let v = parse_json(&["crs", "EPSG:4326+6360", "--json"]);
+    assert_eq!(v["geographic"], true);
+    assert_eq!(v["geocentric"], false);
+    assert_eq!(v["has_height"], true);
+    assert_eq!(v["axis_order"], "north, east");
+    assert_eq!(v["body"], "Earth");
+    assert!(v.get("wkt").is_none(), "WKT is omitted unless --wkt is passed: {v}");
+    assert_eq!(v["vertical_axis"]["epsg"], 6360);
+    assert_eq!(v["vertical_axis"]["name"], "Gravity-related height");
+    assert_eq!(v["vertical_axis"]["abbrev"], "H");
+    assert_eq!(v["vertical_axis"]["unit_name"], "US survey foot");
+    assert!((v["vertical_axis"]["to_meter"].as_f64().unwrap() - 0.30480060960121924).abs() < 1e-12);
+    assert_eq!(v["vertical_axis"]["direction"], "up");
+    assert_eq!(v["vertical_axis"]["down"], false);
+    assert_eq!(v["axes"].as_array().unwrap().len(), 3);
+
+    // `--json --wkt` includes the WKT string alongside the structured description.
+    let with_wkt = parse_json(&["crs", "EPSG:4326+6360", "--json", "--wkt"]);
+    assert!(with_wkt["wkt"].as_str().is_some_and(|w| w.contains("6360")), "{with_wkt}");
+
+    // Standalone vertical depth CRS (EPSG:5715).
+    let depth = parse_json(&["crs", "EPSG:5715", "--json"]);
+    assert_eq!(depth["authority"], "EPSG");
+    assert_eq!(depth["code"], 5715);
+    assert_eq!(depth["geographic"], false);
+    assert_eq!(depth["axis_order"], "other");
+    assert!(depth.get("body").is_none());
+    assert!(depth.get("method").is_none());
+    assert_eq!(depth["vertical_axis"]["epsg"], 5715);
+    assert_eq!(depth["vertical_axis"]["name"], "Depth");
+    assert_eq!(depth["vertical_axis"]["abbrev"], "D");
+    assert_eq!(depth["vertical_axis"]["unit_name"], "metre");
+    assert_eq!(depth["vertical_axis"]["to_meter"], 1.0);
+    assert_eq!(depth["vertical_axis"]["direction"], "down");
+    assert_eq!(depth["vertical_axis"]["down"], true);
+    assert_eq!(depth["axes"].as_array().unwrap().len(), 1);
+
+    // Compound projected + NAVD88 depth (ftUS).
+    let comp_depth = parse_json(&["crs", "EPSG:2263+6358", "--json"]);
+    assert_eq!(comp_depth["method"]["method"], "lcc");
+    assert_eq!(comp_depth["vertical_axis"]["epsg"], 6358);
+    assert_eq!(comp_depth["vertical_axis"]["direction"], "down");
+    assert_eq!(comp_depth["vertical_axis"]["down"], true);
+    assert_eq!(comp_depth["vertical_axis"]["unit_name"], "US survey foot");
+    assert!((comp_depth["vertical_axis"]["to_meter"].as_f64().unwrap() - 0.30480060960121924).abs() < 1e-12);
+
+    // PROJ string with +geoidgrids: vertical_axis present without epsg.
+    let geoid = parse_json(&["crs", "+proj=longlat +datum=WGS84 +geoidgrids=egm96_15.gtx +vunits=ft +type=crs", "--json"]);
+    assert!(geoid["vertical_axis"].get("epsg").is_none());
+    assert_eq!(geoid["vertical_axis"]["direction"], "up");
+    assert_eq!(geoid["vertical_axis"]["down"], false);
+    assert_eq!(geoid["vertical_axis"]["unit_name"], "foot");
+    assert_eq!(geoid["vertical_axis"]["to_meter"], 0.3048);
+
+    // Geographic 3D (ellipsoidal height), geocentric and 2D CRSs omit `vertical_axis`.
+    let geog3d = parse_json(&["crs", "EPSG:4979", "--json"]);
+    assert_eq!(geog3d["has_height"], true);
+    assert!(geog3d.get("vertical_axis").is_none());
+    assert_eq!(geog3d["axes"].as_array().unwrap().len(), 3);
+    assert_eq!(geog3d["axes"][2]["name"], "Ellipsoidal height");
+
+    let geocent = parse_json(&["crs", "EPSG:4978", "--json"]);
+    assert_eq!(geocent["geocentric"], true);
+    assert_eq!(geocent["has_height"], true);
+    assert!(geocent.get("vertical_axis").is_none());
+
+    // Both formats retain CRS84's longitude-first order for literal and file inputs.
+    let crs84_file = dir.path().join("crs84.txt");
+    std::fs::write(&crs84_file, "OGC:CRS84\n").unwrap();
+    for crs in ["OGC:CRS84", crs84_file.to_str().unwrap()] {
+        let output = run(&["crs", crs], dir.path());
+        assert!(output.status.success(), "{crs}: {}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.lines().any(|line| line == "Axis order: east, north"), "{crs}: {text}");
+
+        let crs84 = parse_json(&["crs", crs, "--json"]);
+        assert_eq!(crs84["geographic"], true);
+        assert_eq!(crs84["has_height"], false);
+        assert_eq!(crs84["axis_order"], "east, north", "{crs}");
+        assert!(crs84.get("vertical_axis").is_none());
+        assert_eq!(crs84["axes"][0]["abbrev"], "Lon");
+        assert_eq!(crs84["axes"][1]["abbrev"], "Lat");
+    }
+
+    // `--json` conflicts with single-format exports and coordinate transformations.
+    for bad in [
+        &["crs", "EPSG:4326", "--json", "--to", "EPSG:3857"][..],
+        &["crs", "EPSG:4326", "--json", "--projjson"][..],
+        &["crs", "EPSG:4326", "--json", "--proj4"][..],
+        &["crs", "EPSG:4326", "--json", "--proj4-gdal"][..],
+        &["crs", "EPSG:4326", "--json", "--wkt1-strict"][..],
+        &["crs", "EPSG:4326", "--json", "10", "20"][..],
+    ] {
+        let output = run(bad, dir.path());
+        assert!(!output.status.success() && String::from_utf8_lossy(&output.stderr).contains("cannot be used with"), "{bad:?}");
+    }
 }
 
 #[test]
@@ -383,6 +555,84 @@ fn vector_geometry_commands_stream_and_write_whole_layers() {
     ] {
         assert!(!run(bad, d).status.success(), "{bad:?} should fail");
     }
+}
+
+#[test]
+fn set_geom_type_writes_the_requested_declaration_to_a_geopackage() {
+    use terrio::GeometryType::{MultiPolygon, Point, Polygon};
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let square = r#"{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}}"#;
+    let point = r#"{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,1]}}"#;
+    let collection = |f: &str| format!(r#"{{"type":"FeatureCollection","features":[{f}]}}"#);
+    std::fs::write(d.join("polygons.geojson"), collection(square)).unwrap();
+    std::fs::write(d.join("mixed.geojson"), collection(&format!("{square},{point}"))).unwrap();
+    let source = |name: &str| {
+        let mut l = terrio::open_vector(d.join(name).to_str().unwrap(), &Default::default()).unwrap().layers.remove(0);
+        l.name = name.split('.').next().unwrap().into();
+        l
+    };
+    terrio::write_vector(&[source("polygons.geojson"), source("mixed.geojson")], d.join("two.gpkg").to_str().unwrap(), &Default::default())
+        .unwrap();
+    // (input, options, the declared type or the refusal); the feature types stay with --layer-only.
+    type Declared = Result<Option<terrio::GeometryType>, &'static str>;
+    let cases: &[(&str, &[&str], Declared)] = &[
+        ("polygons.geojson", &["--layer-only", "--geometry-type", "GEOMETRY"], Ok(None)),
+        ("polygons.geojson", &["--geometry-type", "GEOMETRY"], Ok(None)),
+        ("polygons.geojson", &["--layer-only", "--geometry-type", "POLYGON"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--layer-only", "--geometry-type", "POINT"], Err("does not match declared Point")),
+        // Without a type by name, the features' type is declared, also for an input that has none.
+        ("polygons.geojson", &["--layer-only"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--layer-only", "--multi"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--layer-only", "--dim", "XYZ"], Ok(Some(Polygon))),
+        ("polygons.geojson", &["--multi"], Ok(Some(MultiPolygon))),
+        ("polygons.geojson", &["--feature-only", "--multi"], Ok(Some(MultiPolygon))),
+        ("polygons.geojson", &["--feature-only", "--geometry-type", "GEOMETRY"], Ok(Some(Polygon))),
+        ("mixed.geojson", &["--layer-only", "--geometry-type", "GEOMETRY"], Ok(None)),
+        // Features that cannot be converted are kept, and the inferred type covers them.
+        ("mixed.geojson", &["--geometry-type", "POLYGON"], Ok(None)),
+        ("mixed.geojson", &["--geometry-type", "POINT", "--skip"], Ok(Some(Point))),
+        ("two.gpkg", &["--layer-only", "--geometry-type", "GEOMETRY"], Ok(None)),
+    ];
+    for (input, options, expected) in cases {
+        // Without a flag features are streamed; --overwrite and --append write whole layers.
+        for mode in [None, Some("--overwrite"), Some("--append")] {
+            let output = d.join("out.gpkg");
+            let _ = std::fs::remove_file(&output);
+            match mode {
+                None => std::fs::write(&output, "old").unwrap(),
+                // Replaces the layers of the same names.
+                Some("--overwrite") => {
+                    let existing = terrio::open_vector(d.join(input).to_str().unwrap(), &Default::default()).unwrap();
+                    terrio::write_vector(&existing.layers, output.to_str().unwrap(), &Default::default()).unwrap();
+                }
+                _ => {}
+            }
+            let before = std::fs::read(&output).ok();
+            let mut args = vec!["set-geom-type", input, "out.gpkg"];
+            args.extend(options.iter());
+            args.extend(mode);
+            let run = run(&args, d);
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            match expected {
+                Ok(declared) => {
+                    assert!(run.status.success(), "{args:?}: {stderr}");
+                    let out = terrio::open_vector(output.to_str().unwrap(), &Default::default()).unwrap();
+                    assert_eq!(out.layers.len(), if *input == "two.gpkg" { 2 } else { 1 }, "{args:?}");
+                    for l in &out.layers {
+                        assert_eq!(l.geom_type, *declared, "{args:?}");
+                    }
+                }
+                Err(message) => {
+                    assert!(!run.status.success(), "{args:?}");
+                    assert!(stderr.contains(message), "{args:?}: {stderr}");
+                    assert_eq!(std::fs::read(&output).ok(), before, "{args:?}: a refusal keeps the existing file");
+                }
+            }
+        }
+    }
+    // The other formats have no such declaration and are written as before.
+    ok(&["set-geom-type", "polygons.geojson", "out.geojson", "--layer-only", "--geometry-type", "POINT"], d);
 }
 
 #[test]

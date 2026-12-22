@@ -3102,6 +3102,29 @@ test("fillNodata: holes, nearest ties, explicit masks and invalid options", () =
   src.free(); out.free(); mask.free();
 });
 
+test("interpolateNa: methods, masks and invalid options", { skip: needs("vector-ops") }, () => {
+  const src = terrio.open(new TextEncoder().encode("ncols 3\nnrows 3\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n0 1 2\n3 -9999 5\n-9999 7 8\n"), "holes.asc");
+  const filled = (input, options) => {
+    const out = terrio.interpolateNa(input, options);
+    const values = [...out.readBand(1)];
+    out.free();
+    return values;
+  };
+  assert.deepEqual(filled(src), [0, 1, 2, 3, 3, 5, 3, 7, 8]);
+  for (const method of ["linear", "cubic"]) {
+    const values = filled(src, { method });
+    assert.ok(Math.abs(values[4] - 4) < 1e-5);
+    assert.equal(values[6], -9999); // outside the convex hull
+  }
+  const bytes = src.toBytes("holes.tif");
+  assert.deepEqual(filled({ bytes, filename: "holes.tif" }, {}), filled(src));
+  const mask = terrio.open(new TextEncoder().encode("ncols 3\nnrows 3\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 0 1\n1 1 1\n1 1 1\n"), "mask.asc");
+  assert.deepEqual(filled(src, { mask }), [0, 0, 2, 3, -9999, 5, -9999, 7, 8]);
+  assert.throws(() => terrio.interpolateNa(src, { method: "quintic" }), /nearest, linear, cubic/);
+  assert.throws(() => terrio.interpolateNa(src, { maxDistance: 1 }), /maxDistance/);
+  src.free(); mask.free();
+});
+
 test("native multidimensional views retain integer precision and store lifetimes", { skip: needs("netcdf-hdf5", "zarr") }, () => {
   const encode = (value) => new TextEncoder().encode(JSON.stringify(value));
   const files = { ".zgroup": encode({ zarr_format: 2 }), ".zattrs": encode({}) };
@@ -6047,7 +6070,16 @@ test("ZonalReducer and ZonalStream reject bad input", () => {
   assert.throws(() => early.finish(), new RegExp(`missing windows, 1 of ${all.length} added`));
   for (const [i, [, , ww, hh]] of all.entries()) if (i > 0) early.add(i, new Float64Array(ww * hh).fill(1));
   assert.ok(early.finish().count[0] > 0);
-  for (const [options, message] of [[{stats: ["weighted_mean"]}, /weighted statistics need a weighting raster/], [{stats: ["nope"]}, /unknown zonal statistic/], [{stats: []}, /at least one/], [{nope: 1}, /unknown field/]]) {
+  // Weighted statistics take each window's weights: 1 everywhere gives the mean, and weights
+  // of another length are refused.
+  const weighted = new terrio.ZonalReducer(zone, 300, 200, transform, "EPSG:4326", {stats: ["weighted_mean", "mean"]});
+  const ws = weighted.stream();
+  assert.throws(() => ws.add(0, new Float64Array(w * h)), /need the window's weights/);
+  assert.throws(() => ws.addWeighted(0, new Float64Array(w * h), new Float64Array(3)), /weights for/);
+  for (const [i, [, , ww, hh]] of weighted.windows().entries()) ws.addWeighted(i, new Float64Array(ww * hh).map((_, k) => k % 7), new Float32Array(ww * hh).fill(1));
+  const means = ws.finish();
+  assert.ok(Math.abs(means.weighted_mean[0] - means.mean[0]) < 1e-12 && means.mean[0] > 0);
+  for (const [options, message] of [[{stats: ["nope"]}, /unknown zonal statistic/], [{stats: []}, /at least one/], [{nope: 1}, /unknown field/]]) {
     assert.throws(() => new terrio.ZonalReducer(zone, 300, 200, transform, "EPSG:4326", options), message);
   }
   assert.throws(() => new terrio.ZonalReducer(zone, 0, 200, transform, "EPSG:4326"), /must have pixels/);

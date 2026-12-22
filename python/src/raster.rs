@@ -113,7 +113,7 @@ impl PyRaster {
     /// Runs `read` on the raster's reader or, while another thread reads the raster, on another
     /// reader of its path (see [`Readers`]). A raster opened otherwise has one reader, which one
     /// thread at a time reads: an overlapping read raises, as before.
-    fn with_reader<T>(slf: &Bound<'_, Self>, read: impl FnOnce(&mut LazyRaster) -> PyResult<T>) -> PyResult<T> {
+    pub(crate) fn with_reader<T>(slf: &Bound<'_, Self>, read: impl FnOnce(&mut LazyRaster) -> PyResult<T>) -> PyResult<T> {
         let busy = match slf.try_borrow_mut() {
             Ok(mut this) => return read(&mut this.inner),
             Err(busy) => busy,
@@ -173,6 +173,7 @@ impl PyRaster {
             // Attach the source's own mask only for the whole-read `write_raster_dataset` fallback,
             // never before `LazyRaster::write` (where `copy_decision` would mistake it for a
             // caller-supplied destination mask).
+            self.inner.keep_source_mask(&mut options, path);
             self.inner.prepare_output_mask(path, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
             self.with_dataset(|ds| terrio::write_raster_dataset_with_report(ds, path, &options))
         })
@@ -1516,7 +1517,9 @@ impl PyRaster {
     ///     tile_size: GeoTIFF tile size, as for `write`.
     ///
     /// Returns:
-    ///     bytes: The file's contents. Formats made of several files come as a zip archive.
+    ///     bytes: The file's contents, as `write` writes them. A COG copies the overviews of its
+    ///         GeoTIFF source; those of a masked source, or too large to hold in memory, are
+    ///         computed, with a warning. Formats made of several files come as a zip archive.
     #[pyo3(signature = (filename="raster.tif", driver=None, compress=None, tile_size=None))]
     #[allow(clippy::wrong_self_convention)]
     fn to_bytes<'py>(
@@ -1529,6 +1532,8 @@ impl PyRaster {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let mut options = write_options(driver, compress, tile_size, false)?;
         let bytes = with_warnings(py, || {
+            // A COG from a GeoTIFF with overviews copies them, as `write` does.
+            options = self.inner.with_copied_overviews(filename, &options)?;
             self.inner.prepare_output_mask(filename, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
             self.with_dataset(|ds| terrio::memory::write_raster_bytes(ds, filename, &options))
         })?;

@@ -18,6 +18,7 @@ use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::raster_clip::is_areal;
 use super::topology::{from_polygons, polygons, require_valid, union};
 
 /// A polygonal clipping region. An absent CRS means the input layer's coordinates.
@@ -27,6 +28,10 @@ pub struct ClipRegion {
     pub geometry: Geometry,
     /// Coordinate reference of the region, when different from the input's.
     pub crs: Option<SpatialRef>,
+    /// The bounds, in `crs`, of the collection features of a template that hold points or lines
+    /// beside their polygons. The region drops those members; `gdal raster clip --only-bbox`
+    /// still takes their extent, and refuses to mask with such a template.
+    pub(crate) dropped_extent: Option<(f64, f64, f64, f64)>,
 }
 
 /// Selection and attribute/SQL filtering of a vector clipping template.
@@ -53,7 +58,26 @@ impl ClipRegion {
                 interiors: vec![],
             },
             crs,
+            dropped_extent: None,
         })
+    }
+
+    /// The rectangle `(min_x, min_y, max_x, max_y)` outside which no feature of the input can reach
+    /// the region, to read only the features near it (`VectorOpenOptions::spatial_filter`). `None`
+    /// when the region has a CRS of its own, as the input's is not known before it is read, or is
+    /// empty, or when `path` is not a local FlatGeobuf, GeoPackage or GeoParquet file, the formats
+    /// whose filtered read keeps every feature that touches the rectangle: a service (WFS, OGC API
+    /// Features) would apply it by its own rules, a tile archive selects tiles that overlap it and
+    /// finds its layers in them, and other files are read whole anyway. A feature left out of the
+    /// read is also left out of the clip, except that an invalid one is no longer refused.
+    pub fn input_filter(&self, path: &str) -> Option<(f64, f64, f64, f64)> {
+        use crate::formats::VectorDriver as D;
+        let local = matches!(crate::vfs::Location::parse(path), crate::vfs::Location::Local(file) if file.is_file());
+        let filtered = matches!(D::for_extension(path), Some(D::FlatGeobuf | D::GPKG | D::Parquet));
+        if self.crs.is_some() || !local || !filtered {
+            return None;
+        }
+        self.geometry.bbox().map(|b| (b.min_x, b.min_y, b.max_x, b.max_y))
     }
 
     /// Reads a polygon/multipolygon as WKT or GeoJSON. GeoJSON defaults to EPSG:4326,
@@ -74,28 +98,46 @@ impl ClipRegion {
         require_valid(&geometry, 0)?;
         polygons(&geometry, 0)?;
         let crs = crs.or_else(|| json.then(|| SpatialRef::from_layer(layer)));
-        Ok(Self { geometry, crs })
+        Ok(Self { geometry, crs, dropped_extent: None })
     }
 
-    /// Unions all polygonal features of a template layer. Nulls are ignored; invalid
-    /// or non-polygonal features are rejected. Overlapping template polygons do not
-    /// duplicate clipped features.
+    /// Unions the areal features of a template layer, as GDAL 3.13.3's clip template does
+    /// (`apps/gdalalg_clip_common.cpp`): nulls are ignored, points and lines are skipped with a
+    /// warning, a collection with an areal member counts (its points and lines are dropped from
+    /// the region), and invalid areal features are rejected. A template with no areal feature is
+    /// an error ("no clipping geometry found"). Overlapping template polygons do not duplicate
+    /// clipped features.
     pub fn from_layer(layer: &Layer) -> Result<Self> {
         let mut shapes = Vec::new();
+        let mut skipped = false;
+        let mut dropped: Vec<(f64, f64, f64, f64)> = Vec::new();
         for f in &layer.features {
-            if let Some(g) = &f.geometry {
-                require_valid(g, f.fid)?;
-                shapes.push(polygons(g, f.fid)?);
+            let Some(g) = &f.geometry else { continue };
+            if !is_areal(g) {
+                skipped = true;
+                continue;
+            }
+            require_valid(g, f.fid)?;
+            if has_non_areal_member(g) {
+                dropped.extend(g.bbox().map(|b| (b.min_x, b.min_y, b.max_x, b.max_y)));
+            }
+            let polygons = areal_polygons(g, f.fid)?;
+            // An empty polygon clips nothing, as a null geometry.
+            if !polygons.0.is_empty() {
+                shapes.push(polygons);
             }
         }
+        if skipped {
+            crate::warnings::warn("non-polygonal geometry in the clipping template is ignored".into());
+        }
         let geometry = match shapes.as_slice() {
-            [] => Geometry::MultiPolygon(vec![]),
+            [] => return Err(Error::InvalidArgument("no clipping geometry found: the template has no polygons".into())),
             [shape] => from_polygons(shape.clone()),
             _ if shapes.iter().all(|s| s == &shapes[0]) => from_polygons(shapes[0].clone()),
             _ => from_polygons(union_regions(&shapes)?),
         };
         let crs = SpatialRef::from_layer(layer);
-        Ok(Self { geometry, crs: (!crs.is_unknown()).then_some(crs) })
+        Ok(Self { geometry, crs: (!crs.is_unknown()).then_some(crs), dropped_extent: crate::vector::extent_of(dropped.into_iter()) })
     }
 
     /// Selects/filters a vector template and unions its polygonal features.
@@ -177,6 +219,27 @@ impl ClipRegion {
             bounds[3] = bounds[3].max(y);
         }
         Self::bbox(bounds, (!source.crs().is_unknown()).then(|| source.crs()))
+    }
+}
+
+/// Whether a collection holds a member that is not areal (a point or a line).
+fn has_non_areal_member(g: &Geometry) -> bool {
+    matches!(g, Geometry::GeometryCollection(gs) if gs.iter().any(|m| !is_areal(m) || has_non_areal_member(m)))
+}
+
+fn areal_polygons(g: &Geometry, fid: u64) -> Result<geo::MultiPolygon<f64>> {
+    match g {
+        // A collection's members are validated one by one and may overlap: union them, as the
+        // features of a template are unioned.
+        Geometry::GeometryCollection(gs) => {
+            let mut parts = gs.iter().filter(|m| is_areal(m)).map(|m| areal_polygons(m, fid)).collect::<Result<Vec<_>>>()?;
+            parts.retain(|p| !p.0.is_empty());
+            match parts.len() {
+                0 | 1 => Ok(parts.pop().unwrap_or(geo::MultiPolygon(vec![]))),
+                _ => union_regions(&parts),
+            }
+        }
+        _ => polygons(g, fid),
     }
 }
 
@@ -920,6 +983,35 @@ mod tests {
     fn bbox() -> ClipRegion {
         ClipRegion::bbox([0., 0., 2., 2.], None).unwrap()
     }
+    /// The input's read is limited to the region's bounds only where they are in the input's CRS and the
+    /// region is not empty.
+    #[test]
+    fn input_filter_is_the_bounds_of_a_region_in_the_inputs_crs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.fgb");
+        std::fs::write(&file, b"").unwrap();
+        let local = file.to_str().unwrap();
+        assert_eq!(bbox().input_filter(local), Some((0., 0., 2., 2.)));
+        let triangle = ClipRegion::parse("POLYGON ((0 0,4 0,1 3,0 0))", None).unwrap();
+        assert_eq!(triangle.input_filter(local), Some((0., 0., 4., 3.)));
+        let own_crs = ClipRegion::bbox([0., 0., 2., 2.], Some(SpatialRef::parse("EPSG:3857").unwrap())).unwrap();
+        assert_eq!(own_crs.input_filter(local), None);
+        assert_eq!(ClipRegion { geometry: Geometry::MultiPolygon(vec![]), crs: None, dropped_extent: None }.input_filter(local), None);
+        // A service applies a box by its own rules, and a remote file is read whole: no filter.
+        for path in
+            ["WFS:http://127.0.0.1/ows?typename=a", "OAPIF:http://127.0.0.1/collections/a", "https://127.0.0.1/a.fgb", "s3://b/a.fgb"]
+        {
+            assert_eq!(bbox().input_filter(path), None, "{path}");
+        }
+        assert_eq!(bbox().input_filter(dir.path().join("missing.fgb").to_str().unwrap()), None);
+        // Tile archives select overlapping tiles only and find their layers in them; other files
+        // are read whole: no filter. The three formats with a filtered read take it.
+        for (name, filtered) in [("a.mbtiles", false), ("a.pmtiles", false), ("a.geojson", false), ("a.gpkg", true), ("a.parquet", true)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"").unwrap();
+            assert_eq!(bbox().input_filter(path.to_str().unwrap()).is_some(), filtered, "{name}");
+        }
+    }
     /// A layer declared with any type keeps its clipped features. Curves become straight segments, and
     /// the declared type the straight one, which a GeoPackage can keep.
     #[test]
@@ -1079,7 +1171,7 @@ mod tests {
         assert!(matches!(g,Geometry::GeometryCollection(gs) if gs.len()==3));
     }
     #[test]
-    fn template_overlaps_are_unioned_and_empty_templates_clip_everything() {
+    fn template_overlaps_are_unioned_and_empty_templates_are_errors() {
         let mut template = layer("POLYGON ((0 0,2 0,2 2,0 2,0 0))", Some(GeometryType::Polygon));
         template.features.push(Feature { fid: 2, geometry: Some(geometry("POLYGON ((1 0,3 0,3 2,1 2,1 0))")), attributes: vec![] });
         let input = layer("LINESTRING (-1 1,4 1)", None);
@@ -1087,7 +1179,19 @@ mod tests {
         assert_eq!(out.features.len(), 1);
         assert_eq!(out.features[0].geometry, Some(geometry("LINESTRING (0 1,3 1)")));
         template.features.clear();
-        assert!(clip(&input, &ClipRegion::from_layer(&template).unwrap()).unwrap().features.is_empty());
+        // GDAL 3.13.3: "No clipping geometry found".
+        assert!(matches!(ClipRegion::from_layer(&template), Err(Error::InvalidArgument(_))));
+        // An empty polygon clips nothing, so a template of only empty polygons is the same error.
+        template.features.push(Feature { fid: 3, geometry: Some(Geometry::MultiPolygon(vec![])), attributes: vec![] });
+        assert!(ClipRegion::from_layer(&template).unwrap_err().to_string().contains("no clipping geometry found"));
+    }
+
+    #[test]
+    fn a_template_collection_of_overlapping_polygons_is_unioned() {
+        let template = layer("GEOMETRYCOLLECTION (POLYGON ((0 0,2 0,2 2,0 2,0 0)),POLYGON ((1 0,3 0,3 2,1 2,1 0)))", None);
+        let out = clip(&layer("LINESTRING (-1 1,4 1)", None), &ClipRegion::from_layer(&template).unwrap()).unwrap();
+        assert_eq!(out.features.len(), 1);
+        assert_eq!(out.features[0].geometry, Some(geometry("LINESTRING (0 1,3 1)")));
     }
     #[test]
     fn bbox_and_geometry_validation_and_known_unknown_crs_mismatches() {

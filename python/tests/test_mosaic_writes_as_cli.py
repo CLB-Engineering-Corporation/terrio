@@ -1,8 +1,8 @@
 """`terrio.mosaic(paths, dst)` writes the file `terrio mosaic` writes with the same options.
 
 Both call the same function, which reads the sources by windows and writes a GeoTIFF a strip of
-rows at a time. The `Raster` returned is opened lazily on that file, so that the mosaic is held
-neither whole nor twice. A COG is not written by strips yet: its mosaic stays in memory.
+rows at a time, a COG too. The `Raster` returned is opened lazily on that file, so that the mosaic
+is held neither whole nor twice.
 """
 
 import os
@@ -153,16 +153,18 @@ def test_the_file_is_the_one_the_command_writes(tmp_path, kinds, case):
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_a_cog_leaves_the_mosaic_in_memory(tmp_path, kinds, case):
-    """A COG is written whole, as before: the Raster returned is the mosaic, not the file read."""
+def test_a_cog_is_the_one_the_command_writes(tmp_path, kinds, case):
+    """A lossless COG is written by strips too: the command's bytes, and the Raster returned reads
+    the file, with the pixels of the mosaic computed in memory."""
     kind, kwargs, args = CASES[case]
     paths = kinds[kind]
     ours = tmp_path / "python.tif"
     returned = terrio.mosaic(paths, str(ours), format="COG", compress="DEFLATE", **kwargs)
+    cli = _cli(paths, tmp_path / "cli.tif", "-f", "COG", "--compress", "DEFLATE", *args)
+    assert ours.read_bytes() == cli
     alone = terrio.mosaic([terrio.open_raster(p) for p in paths], **kwargs)
-    assert not returned.is_lazy
+    assert returned.is_lazy
     np.testing.assert_array_equal(returned.read(), alone.read())
-    np.testing.assert_array_equal(terrio.open_raster(str(ours)).read(), alone.read())
 
 
 @pytest.mark.parametrize(
@@ -331,3 +333,17 @@ def test_a_failed_mosaic_keeps_a_file_in_a_folder_that_refuses_new_files(tmp_pat
         _failing_mosaic_keeps(out, kinds, tmp_path)
     finally:
         folder.chmod(0o755)
+
+
+def test_a_virtual_mosaic_refuses_a_hard_link_of_a_source(tmp_path, kinds):
+    from shutil import copyfile
+
+    paths = kinds["adjacent"]
+    first = tmp_path / "first.tif"
+    copyfile(paths[0], first)
+    link = tmp_path / "link.vrt"
+    os.link(first, link)
+    before = first.read_bytes()
+    with pytest.raises(terrio.TerrioError, match="cannot overwrite one of its sources"):
+        terrio.mosaic([str(first), *paths[1:]], str(link))
+    assert first.read_bytes() == before

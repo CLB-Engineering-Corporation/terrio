@@ -330,13 +330,13 @@ interleaving and NONE, LZW, DEFLATE, PACKBITS or ZSTD compression. Packed sample
 `PREDICTOR=1` when compression uses a predictor; NONE ignores it. GDAL emits an
 ignored-option warning for NONE, while Terrio retains its existing quiet behavior.
 Signed, floating-point and complex `NBITS` requests are refused.
-With GDAL 3.13 compatibility selected, unscaled CUBIC/cubic-spline/Lanczos translation
+With GDAL 3.13 compatibility, the default, unscaled CUBIC/cubic-spline/Lanczos translation
 to Byte/UInt16/UInt32 output respects the source packed domain, consistently for
 eager and lazy reads. Signed/floating outputs and scaled
 work retain their interpolation range before final conversion, as in GDAL 3.13.3.
 Type-changing translations also retain interpolation precision for unpacked sources
-before the final output conversion in that mode. With the default GDAL 3.12
-compatibility mode, resampled values first round and clamp to the source type,
+before the final output conversion in that mode. With GDAL 3.12
+compatibility selected, resampled values first round and clamp to the source type,
 then scale or convert the result; convolution kernels also respect the stored
 bit width. SUM retains its widened accumulation in both modes. Select the reference
 version with `TERRIO_GDAL_COMPAT=3.12` or `3.13`.
@@ -681,15 +681,17 @@ dataset's first dimension is its bands; `_FillValue` is its nodata value. Files 
 block (JPSS products) are read too. The CF `grid_mapping` of a two-dimensional dataset gives its
 CRS, and NISAR's coordinates its geotransform, as GDAL 3.13 reads them.
 
-A window of a netCDF variable or HDF5 dataset, named by a local file with a recognized netCDF or
-HDF5 extension (extensionless files open by content and decode whole) or by an explicit
-`NETCDF:"file":variable` or `HDF5:"file"://dataset` name (a remote file is downloaded once per
-open; with GDAL built, eligible failures fall back to GDAL, which downloads it again, while
-resource refusals are terminal), is read from the chunks it covers, or the rows of a contiguous
-variable, not from the whole variable: the lazy openers (`terrio.rio.open`, `LazyRaster::open`) do
-so for a plain numeric variable in the standard layout (the last two dimensions as rows and
-columns), except that a full-extent window requesting all bands in their natural order still takes
-the whole-dataset decoder and its whole-read memory check. Complex, pixel-interleaved, half-float
+A window of a netCDF variable or HDF5 dataset, named by a local or remote file with a recognized
+netCDF or HDF5 extension (extensionless files open by content and decode whole) or by an explicit
+`NETCDF:"file":variable` or `HDF5:"file"://dataset` name (a remote file is read by range requests,
+its first 16 KiB showing netCDF or HDF5, as GDAL's `/vsicurl/` reads it, with a read-ahead for runs
+of rows; one the window reader does not open is downloaded once per open; with GDAL built, eligible
+failures fall back to GDAL, which downloads it again, while resource refusals are terminal), is read
+from the chunks it covers, or the rows of a contiguous variable, not from the whole variable: the
+lazy openers (`terrio.rio.open`, `LazyRaster::open`) do so for a plain numeric variable in the
+standard layout (the last two dimensions as rows and columns), except that a full-extent window
+requesting all bands in their natural order still takes the whole-dataset decoder and its whole-read
+memory check. Complex, pixel-interleaved, half-float
 and geolocated variables, HDF-EOS fields with their own dimension order, HDF5 datasets that are
 one-dimensional or have more than three dimensions, one-dimensional netCDF variables,
 user-block files opened through the HDF5 driver on targets without Unix or Windows positional
@@ -811,6 +813,7 @@ options say how a written store is compressed and georeferenced and whether it h
 | `OVERVIEW_RESAMPLING` | `nearest` (default: pixel `floor(0.5 + i × ratio)` of the level above; the same as from full resolution when the sizes divide evenly), or any `terrio translate` method. Every method other than `nearest` resamples the level above, so each level after the first can differ from those terrio wrote from the full resolution before, even when the sizes divide evenly. The first level is unchanged |
 | `MULTISCALES_LAYOUT` | terrio's: `GDAL` (default: the full resolution in the root group, overviews in `ovr_<N>x` groups), or `LEVEL_GROUPS`: every level, the full resolution first, in a child group of the multiscales group, as the [multiscales convention](https://github.com/zarr-conventions/multiscales)'s examples and the EOPF Sentinel-2 products lay them out, for `xr.open_datatree` (one node a level). The full resolution's layout entry has `asset` and `transform` (`scale` of 1, `translation`); each overview's has `asset`, `derived_from` (the level above), `transform` (`scale` relative to that level, `translation`) and `resampling_method`; with `GEOREFERENCING_CONVENTION=SPATIAL_PROJ` each also has its `spatial:shape` and `spatial:transform`. Without `OVERVIEW_LEVELS`, the full resolution alone is in its group under a layout of one level. terrio opens either layout at the root, at its full resolution with the other levels as overviews. A `LEVEL_GROUPS` root holds no array: readers that open the array at the root (terrio before this layout, and possibly GDAL and `rioxarray.open_rasterio`, which were not checked) find no data there, so `GDAL` is the layout for them |
 | `MULTISCALES_LEVEL_NAMES` | With `MULTISCALES_LAYOUT=LEVEL_GROUPS`: the levels' group names, the full resolution first, one for each level (`r10m,r20m,r60m`), the spaces around each left out; `0,1,2`... by default. A name that is not a child group's (empty, `zarr.json`, starting with `.`, with `/` or `\` in it), that Windows refuses (with `<>:"\|?*` or a control character in it, ending in `.`, or a device name: `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `CLOCK$`, and `COM` or `LPT` with 1 to 9, `¹`, `²` or `³`), with `#` or `%` in it (which a URL of the store reads otherwise), or that repeats another, its case folded (`Ré` and `ré`, `Σ` and `ς`, `ß` and `ss`, as macOS and Windows hold both in one directory; Unicode normalization is not compared), is refused before writing, with the reason |
+| `DIMENSION_NAMES` | The array's dimension names, separated by commas: bands, rows, columns (`time,y,x`), or rows and columns for one band, the spaces around each left out; `Band,Y,X` by default (`y,x` lower case with `GEOREFERENCING_CONVENTION=CF`). The rows' and columns' names also name the coordinate arrays and GeoZarr's `spatial:dimensions`, and are refused as `MULTISCALES_LEVEL_NAMES` are when they cannot name a directory, or repeat the array's name; refused too: `spatial_ref`, `ovr_*`, and names the reader takes for another axis (`x`, `lon`, `longitude`, `easting` for columns; `y`, `lat`, `latitude`, `northing` for rows), for the bands too. xarray's `to_raster` passes the array's own names |
 
 ```sh
 terrio convert dem.tif dem.zarr --co FORMAT=ZARR_V3 --co GEOREFERENCING_CONVENTION=SPATIAL_PROJ --co OVERVIEW_LEVELS=AUTO

@@ -57,9 +57,11 @@ impl Pages {
             Pages::Http { reader, pinned, .. } => {
                 read(reader, offset, buf)?;
                 // A response with another validator than the open's: the pages may come from two
-                // versions of the file.
+                // versions of the file. An HTTP error, as the reader's own for a changed file, so
+                // that the GDAL fallback does not read the file's other version instead.
                 if *pinned && reader.changed() {
-                    return Err(std::io::Error::other("the remote database changed while it was being read"));
+                    let changed = crate::Error::Http("the remote database changed while it was being read".to_string());
+                    return Err(std::io::Error::other(changed));
                 }
                 Ok(())
             }
@@ -193,7 +195,8 @@ impl FileDb {
     /// Reads a database's header and schema from its pages; `len` is the file's length.
     fn read(mut file: Pages, len: u64, metadata_bytes: Option<&mut usize>) -> Result<Self> {
         let mut h = [0u8; 100];
-        file.read_exact_at(0, &mut h).map_err(|_| bad("not an SQLite database"))?;
+        // Not a request that failed, or a remote file that changed.
+        file.read_exact_at(0, &mut h).map_err(|e| if crate::error::is_http_io(&e) { e.into() } else { bad("not an SQLite database") })?;
         if !h.starts_with(b"SQLite format 3\0") {
             return Err(bad("not an SQLite database"));
         }
@@ -243,6 +246,12 @@ impl FileDb {
             db.schema.iter().filter(|e| e.0 == "table" && e.1.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("gpkg_"))).map(|e| e.3),
         )?;
         Ok(db)
+    }
+
+    /// The pages of the file (its length in whole pages).
+    #[cfg(remote)]
+    pub(crate) fn pages(&self) -> u64 {
+        self.pages
     }
 
     /// The text encoding of the database: 1 for UTF-8, 2 and 3 for UTF-16LE and UTF-16BE.

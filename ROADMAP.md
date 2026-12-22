@@ -37,16 +37,19 @@ statistics, terrain); batch and file-to-file workflows belong to the CLI.
       `Cargo.lock` files during `R CMD INSTALL`, support `R CMD check`, and accurately
       document bundled crate licenses in `DESCRIPTION` and `inst/COPYRIGHTS`.
 - [ ] Minimal initial R API (`terrio_*` S3 classes with copy-on-modify semantics and consistent
-      extent/bbox coordinate ordering): raster/vector I/O (`tr_rast`, `tr_vect`, `tr_write`,
+      extent/bbox coordinate ordering): raster/vector I/O (`tr_raster`, `tr_vector`, `tr_write`,
+      `tr_write_raster`, `tr_write_vector`,
       `tr_info`, `tr_list_layers`, `tr_drivers`, `tr_version`, `tr_set_max_threads`,
-      `tr_max_threads`), metadata & lazy window/overview reads (`tr_ext`, `tr_res`, `tr_crs`,
-      `tr_overviews`, `tr_window`, `tr_values`, `dim`, `names`, `as.array`, `as.matrix`,
+      `tr_max_threads`), metadata & lazy window/overview reads (`tr_bounds`, `tr_res`, `tr_crs`,
+      `tr_assign_crs`, `tr_overviews`, `tr_read_window`, `tr_read`, `dim`, `names`, `as.array`, `as.matrix`,
       `as.data.frame`), and safe dead-pointer handling across `readRDS()`.
 - [ ] Core spatial operations as thin wrappers over `crates/terrio`: `tr_transform_points`,
-      `tr_warp`, `tr_crop`, `tr_dem`, and `tr_zonal_stats`.
+      `tr_warp`, `tr_clip`, `tr_dem`, and `tr_zonal_stats`.
 - [ ] Optional ecosystem bridges (`Suggests:`): S3 generics `as_terrio()`, `as_terra()`
       (preserving in-memory CRS/name overrides), and `as_sf()`, with numerical conformance
       tests against `terra`/`sf`/GDAL.
+- [ ] `wk` bridge (`Suggests:`): a `terrio_vect` is a `wk` handleable (`wk::as_wkb()`,
+      `wk::wk_crs()`, `wk::wk_handle()`), and `as_terrio()` reads `wk` vectors.
 
 The R interface should reflect capabilities available in `terrio` core; additional core
 features (such as GeoArrow/GeoParquet, multidimensional Zarr cubes, and remote range reads)
@@ -116,6 +119,8 @@ and drivers below.
 - [x] Fill nodata: inverse-distance and nearest interpolation, validity masks, maximum
       pixel distance and smoothing, preserving valid source pixels. Done in
       [#239](https://github.com/opengeos/terrio/pull/239), through Rust, CLI/MCP, Python and JavaScript.
+- [x] Interpolate missing pixels from all the valid ones, like rioxarray's `interpolate_na`: nearest,
+      linear and cubic methods, without SciPy (`interpolate-na`, and `.terrio.interpolate_na`).
 - [x] Overview creation progress and cancellation in Rust/Python, and external overview
       add/refresh/delete beside read-only GeoTIFFs (#612, #618). Cancellation preserves
       the source and any existing sidecar.
@@ -256,6 +261,12 @@ Command-group progress:
       Rust, CLI/MCP, Python and JavaScript. Landed in
       [#419](https://github.com/opengeos/terrio/pull/419), with 27 GDAL 3.13.3
       comparisons and measured remote template I/O.
+- [ ] Raster clipping as `gdal raster clip`: bbox, geometry and vector/raster
+      templates, `--only-bbox`, `--allow-bbox-outside-source` and `--add-alpha`,
+      with lazy window reads and dataset masks kept, through Rust, CLI/MCP and
+      Python (R crops through the same core window). Done except the JavaScript
+      binding.
+      39 GDAL 3.13.3 comparisons, with counted known differences.
 
 - [x] Polygon coverage validation: indexed overlap, shared-node and narrow-gap
       checks through Rust, CLI/MCP, Python and JavaScript. Landed in

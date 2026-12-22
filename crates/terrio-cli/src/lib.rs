@@ -195,6 +195,10 @@ enum Command {
     ///
     /// Clips points, lines and polygons; a template is a polygon or raster dataset.
     VectorClip(cmd::vector_clip::Args),
+    /// Clip a raster to a bbox, geometry or template.
+    ///
+    /// Follows gdal raster clip: a polygon masks, a rectangle selects a window.
+    RasterClip(cmd::raster_clip::Args),
     /// Overlay valid polygon layers.
     ///
     /// Works in a common CRS, preserving both sets of attributes.
@@ -381,6 +385,11 @@ enum Command {
     Sieve(cmd::sieve::Args),
     /// Fill raster holes by interpolation, as gdal_fillnodata.
     FillNodata(cmd::fill_nodata::Args),
+    /// Fill missing pixels from all the valid ones.
+    ///
+    /// Uses nearest, linear or cubic interpolation without a search distance (like rioxarray's
+    /// interpolate_na).
+    InterpolateNa(cmd::interpolate_na::Args),
     /// Apply band scales and offsets.
     ///
     /// Produces physical values (like gdal raster unscale).
@@ -612,6 +621,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         Command::Sql(a) => cmd::processing::sql(a),
         Command::Buffer(a) => cmd::processing::buffer(a),
         Command::VectorClip(a) => cmd::vector_clip::run(a),
+        Command::RasterClip(a) => cmd::raster_clip::run(a),
         Command::Overlay(a) => cmd::processing::overlay(a),
         Command::LayerAlgebra(a) => cmd::processing::layer_algebra(a),
         Command::Pipeline(a) => cmd::pipeline::run(a),
@@ -662,6 +672,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         Command::UpdateRaster(a) => cmd::update::run(a),
         Command::Sieve(a) => cmd::sieve::run(a),
         Command::FillNodata(a) => cmd::fill_nodata::run(a),
+        Command::InterpolateNa(a) => cmd::interpolate_na::run(a),
         Command::Unscale(a) => cmd::pixel::unscale(a),
         Command::Blend(a) => cmd::pixel::blend(a),
         Command::NodataToAlpha(a) => cmd::pixel::nodata_to_alpha(a),

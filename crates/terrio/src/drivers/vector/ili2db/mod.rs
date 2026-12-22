@@ -6,17 +6,18 @@
 //! Written to match the output of `ili2gpkg` 5.3.1 with `--nameByTopic --createBasketCol
 //! --createFk --createFkIdx --createEnumTabs --schemaimport`, without translating its code. So far
 //! it writes the system tables and the tables of classes with scalar attributes (text, numbers,
-//! booleans, dates and times), empty; other classes, types and topics are errors. Constraints, and
+//! booleans, dates, times and enumerations), empty; other classes, types and topics are errors. Constraints, and
 //! the definitions the model reader takes as not describing data, have their syntax checked, but
 //! their meaning is not.
 
+mod names;
 mod system;
 mod tables;
 
 use std::collections::HashSet;
 
-use self::system::{ClassTable, Column, ColumnKind, Source};
-use super::ili::{self, Catalog, Class, Origin, Topic, Type};
+use self::system::{ClassTable, Column, ColumnKind, EnumTable, Source};
+use super::ili::{self, Catalog, Class, Domain, Origin, Scope, Topic, Type};
 use super::interlis;
 use super::interlis_gpkg::InterlisImport;
 use crate::{Error, Result};
@@ -60,11 +61,13 @@ const RESERVED: &str = "\
     unknown unnamed unnest until update upper usage user using vacuum validate value values var_pop var_samp varchar variadic \
     varying verbose view virtual when whenever where while width_bucket window with within without work write xml year zone";
 
-/// The longest topic name and table name that are not shortened, the latter in the names of keys
-/// and indexes.
-const MAX_TOPIC: usize = 17;
-const MAX_TABLE: usize = 26;
-const MAX_COLUMN: usize = 60;
+/// The names taken by the class tables, and by the keys and the indexes of their `T_basket` column, which `ili2gpkg` numbers when they repeat.
+#[derive(Default)]
+struct TakenNames {
+    tables: HashSet<String>,
+    keys: HashSet<String>,
+    indexes: HashSet<String>,
+}
 
 /// Writes the XTF file at `src` as the GeoPackage `dst` in the layout of `ili2gpkg`, replaced only
 /// on success. `models` are INTERLIS model files (`.ili`) or directories of them. The layout does
@@ -150,30 +153,73 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool) -> Result
     if model.imports.iter().any(|i| i.model != "INTERLIS") {
         return Err(unsupported("IMPORTS"));
     }
-    if !model.domains.is_empty() || !model.classes.is_empty() {
-        return Err(unsupported("domains, classes and structures outside a topic"));
+    if !model.classes.is_empty() {
+        return Err(unsupported("classes and structures outside a topic"));
     }
     let mut names: HashSet<String> = system::taken_names().collect();
     let mut tables = Vec::new();
+    let mut enums = Vec::new();
+    let mut used = TakenNames::default();
+    // SQLite keeps tables and indexes in one namespace.
+    let mut take = |name: &str| {
+        if names.insert(name.to_ascii_lowercase()) {
+            Ok(())
+        } else {
+            Err(Error::InvalidArgument(format!("the table or index '{name}' collides with another schema name")))
+        }
+    };
+    // The tables of the enumerations, of domains and of attributes, are named after those of the classes.
+    let mut deferred = Vec::new();
+    for domain in &model.domains {
+        let at = Scope { model, topic: None };
+        let name = names::model_table(&domain.name)?;
+        enums.push(domain_table(&catalog, at, domain, name, None, &model.name)?);
+        deferred.push(enums.len() - 1);
+    }
     for topic in &model.topics {
         check_topic(topic)?;
+        let at = Scope { model, topic: Some(topic) };
+        for domain in &topic.domains {
+            let name = names::table(&topic.name, &domain.name)?;
+            enums.push(domain_table(&catalog, at, domain, name, Some(&topic.name), &model.name)?);
+            deferred.push(enums.len() - 1);
+        }
         for class in &topic.classes {
-            let table = class_table(topic, class, &model.name, model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS"))?;
-            // SQLite keeps tables and indexes in one namespace.
-            for name in [table.name.clone(), tables::class_basket_index(&table.name)] {
-                if !names.insert(name.clone()) {
-                    return Err(Error::InvalidArgument(format!("the table or index '{name}' collides with another schema name")));
-                }
+            let unqualified = model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS");
+            let (table, own) = class_table(&catalog, at, class, unqualified, &mut used)?;
+            for name in [table.name.clone(), table.index.clone()] {
+                take(&name)?;
             }
+            deferred.extend(enums.len()..enums.len() + own.len());
+            enums.extend(own);
             tables.push(table);
         }
+    }
+    let mut enum_tables = HashSet::new();
+    for i in deferred {
+        if let Err(err) = take(&enums[i].name) {
+            let lower = enums[i].name.to_ascii_lowercase();
+            // `ili2gpkg` gives the model and the topic to one of two enumerations that repeat a name, whichever, so it cannot be matched.
+            if enum_tables.contains(&lower) {
+                return Err(unsupported(format_args!("two enumerations with the same table name ({})", enums[i].name)));
+            }
+            if !used.tables.contains(&lower) {
+                return Err(err);
+            }
+            enums[i].name = names::enumeration_table_of_model(&enums[i].ili)?;
+            check_table(&enums[i].name)?;
+            take(&enums[i].name)?;
+        }
+        enum_tables.insert(enums[i].name.to_ascii_lowercase());
     }
     if let Some(what) = model.unmapped {
         return Err(unsupported(what));
     }
     let report = InterlisImport { tables: tables.len(), empty_tables: tables.len(), ..Default::default() };
     let file_name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
-    Ok((system::database(&Source { name, file_name, content }, tables)?, report))
+    // `ili2gpkg` 5.3.1 writes the name of a model that imports INTERLIS as `M{ INTERLIS}` (the other imports are refused above).
+    let recorded = if model.imports.is_empty() { name.clone() } else { format!("{name}{{ INTERLIS}}") };
+    Ok((system::database(&Source { name: &recorded, file_name, content }, tables, enums)?, report))
 }
 
 fn check_topic(topic: &Topic) -> Result<()> {
@@ -183,8 +229,6 @@ fn check_topic(topic: &Topic) -> Result<()> {
         "topic inheritance"
     } else if topic.has_oid {
         "OID AS"
-    } else if !topic.domains.is_empty() {
-        "domains"
     } else if !topic.associations.is_empty() {
         "associations"
     } else {
@@ -193,34 +237,89 @@ fn check_topic(topic: &Topic) -> Result<()> {
     Err(unsupported(format_args!("{what} (topic {})", topic.name)))
 }
 
-fn class_table(topic: &Topic, class: &Class, model: &str, interlis_unqualified: bool) -> Result<ClassTable> {
-    let of = &class.name;
-    if class.is_structure || class.is_abstract || class.extended || class.extends.is_some() || class.has_oid {
-        return Err(unsupported(format_args!("structures, inheritance and OID AS ({of})")));
+/// The table of the values of a domain, which has to be an enumeration.
+fn domain_table(catalog: &Catalog, at: Scope<'_>, domain: &Domain, name: String, topic: Option<&str>, model: &str) -> Result<EnumTable> {
+    check_table(&name)?;
+    // `ili2gpkg` writes `a` before a name of the model that is a reserved word.
+    if topic.is_none() && RESERVED.split_ascii_whitespace().any(|w| w == name) {
+        return Err(unsupported(format_args!("the table name '{name}', which would be changed")));
     }
-    let table = format!("{}_{of}", topic.name).to_ascii_lowercase();
+    let Some(values) = catalog.enum_values(at, domain)? else {
+        return Err(unsupported(format_args!("a domain that is not an enumeration ({})", domain.name)));
+    };
+    let ili = match topic {
+        Some(t) => format!("{model}.{t}.{}", domain.name),
+        None => format!("{model}.{}", domain.name),
+    };
+    Ok(EnumTable { ili, name, values })
+}
+
+/// A table name that `ili2gpkg` would refuse.
+fn check_table(table: &str) -> Result<()> {
     // `t_ili2db_` names the system tables of ili2gpkg.
     if ["gpkg_", "gpkgext_", "sqlite_", "rtree_", "t_ili2db_"].iter().any(|p| table.starts_with(p)) {
         return Err(unsupported(format_args!("the table name '{table}', which is reserved by GeoPackage, SQLite or ili2gpkg")));
     }
-    if topic.name.len() > MAX_TOPIC || table.len() > MAX_TABLE || !is_plain(&table) {
-        return Err(unsupported(format_args!("the table name '{table}', which would be shortened or changed")));
+    if !is_plain(table) {
+        return Err(unsupported(format_args!("the table name '{table}', which would be changed")));
     }
+    Ok(())
+}
+
+/// The table of a class and the tables of the enumerations written in its attributes.
+fn class_table(
+    catalog: &Catalog,
+    at: Scope<'_>,
+    class: &Class,
+    interlis_unqualified: bool,
+    used: &mut TakenNames,
+) -> Result<(ClassTable, Vec<EnumTable>)> {
+    let (model, topic) = (at.model.name.as_str(), at.topic.expect("a class of a topic"));
+    let of = &class.name;
+    if class.is_structure || class.is_abstract || class.extended || class.extends.is_some() || class.has_oid {
+        return Err(unsupported(format_args!("structures, inheritance and OID AS ({of})")));
+    }
+    // A class whose table name is taken gets the model and the topic before it.
+    let mut table = names::table(&topic.name, of)?;
+    if used.tables.contains(&table) {
+        table = names::table_of_model(model, &topic.name, of)?;
+        // A third class is numbered unless its name is cut in half, which `ili2gpkg` does not return from.
+        if used.tables.contains(&table) {
+            if names::needs_half_cut(model.len() + topic.name.len(), &of.to_ascii_lowercase()) {
+                return Err(unsupported(format_args!("a third class whose table name repeats ({of}) and is cut in half")));
+            }
+            table = names::first_free(&table, &mut used.tables);
+        }
+    }
+    check_table(&table)?;
+    used.tables.insert(table.clone());
     let mut columns: Vec<Column> = Vec::new();
+    let mut enums = Vec::new();
     let mut seen: HashSet<String> = ["t_id".into(), "t_basket".into()].into();
     let mut declarations = String::new();
     for attribute in &class.attributes {
-        // `ili2gpkg` writes no column for it.
+        let path = format!("{of}.{}", attribute.name);
+        if let Type::Enumeration(e) = &attribute.ty {
+            let name = names::enumeration_table(&topic.name, of, &attribute.name)?;
+            check_table(&name)?;
+            ili::check_elements(&e.elements).map_err(|m| Error::InvalidData(format!("INTERLIS model: the attribute {path}: {m}")))?;
+            let values = ili::EnumValues::of(&e.elements, false, e.ordered);
+            enums.push(EnumTable { ili: format!("{model}.{}.{path}", topic.name), name, values });
+        }
+        // `ili2gpkg` writes no column for it, but the table of its enumeration.
         if attribute.transient {
             continue;
         }
-        let column = attribute.name.to_ascii_lowercase();
-        let taken = !seen.insert(column.clone());
-        let reserved = RESERVED.split_ascii_whitespace().any(|w| w == column);
-        if taken || reserved || column.len() > MAX_COLUMN || !is_plain(&column) {
-            return Err(unsupported(format_args!("the column name '{column}' ({of}), which would be changed")));
+        // `ili2gpkg` fails on an attribute with the name of one of the columns it adds.
+        let wanted = attribute.name.to_ascii_lowercase();
+        if !is_plain(&wanted) || wanted == "t_id" || wanted == "t_basket" {
+            return Err(unsupported(format_args!("the column name '{wanted}' ({of}), which would be changed")));
         }
-        let path = format!("{of}.{}", attribute.name);
+        // A reserved word gets an `a` before it, a long name is cut and a repeated one is numbered.
+        let reserved = RESERVED.split_ascii_whitespace().any(|w| w == wanted);
+        let wanted = if reserved { format!("a{wanted}") } else { wanted };
+        let column = names::first_free(&names::shorten(&wanted, names::MAX_NAME)?, &mut seen);
+        let mut mandatory = attribute.mandatory;
         let (sql_type, kind) = match &attribute.ty {
             _ if attribute.extended || attribute.only_mandatory => {
                 return Err(unsupported(format_args!("an attribute that extends another ({path})")));
@@ -233,29 +332,53 @@ fn class_table(topic: &Topic, class: &Class, model: &str, interlis_unqualified: 
                 (if *integer { "INTEGER" } else { "DOUBLE" }.into(), ColumnKind::Numeric { unit: unit.clone() })
             }
             Type::Boolean => ("BOOLEAN".into(), ColumnKind::Boolean),
-            // Only the types of the predefined model, which `ili2gpkg` maps as the types they are.
+            Type::Enumeration(_) => ("TEXT(255)".into(), ColumnKind::Enumeration { domain: None, tree: false }),
+            // Only the types of the predefined model, which `ili2gpkg` maps as the types they are, and the
+            // enumeration domains of the model.
             Type::Named(name) => {
-                match (if interlis_unqualified && !name.contains('.') { format!("INTERLIS.{name}") } else { name.clone() }).as_str() {
+                // A definition of the model hides the predefined one of the same name.
+                let predefined = interlis_unqualified && !name.contains('.') && !catalog.defines(at, name);
+                match (if predefined { format!("INTERLIS.{name}") } else { name.clone() }).as_str() {
                     "INTERLIS.BOOLEAN" => ("BOOLEAN".into(), ColumnKind::Boolean),
                     "INTERLIS.XMLDate" => ("DATE".into(), ColumnKind::Date),
                     "INTERLIS.XMLDateTime" => ("DATETIME".into(), ColumnKind::DateTime),
                     "INTERLIS.XMLTime" => ("TIME".into(), ColumnKind::Time),
-                    _ => return Err(unsupported(format_args!("an attribute typed by a domain or a structure ({path})"))),
+                    _ => match catalog.enumeration_domain(at, name)? {
+                        Some((domain, values)) if domain.starts_with(&format!("{model}.")) => {
+                            mandatory |= catalog.mandatory_domain(at, &attribute.ty);
+                            ("TEXT(255)".into(), ColumnKind::Enumeration { domain: Some(domain), tree: values.tree })
+                        }
+                        Some(_) => return Err(unsupported(format_args!("a domain of another model ({path})"))),
+                        None => {
+                            return Err(unsupported(format_args!(
+                                "an attribute typed by a domain or a structure that is not an enumeration ({path})"
+                            )));
+                        }
+                    },
                 }
             }
-            _ => return Err(unsupported(format_args!("an attribute that is not text, a number, a boolean, a date or a time ({path})"))),
+            _ => {
+                return Err(unsupported(format_args!(
+                    "an attribute that is not text, a number, a boolean, a date, a time or an enumeration ({path})"
+                )));
+            }
         };
-        let null = if attribute.mandatory { "NOT NULL" } else { "NULL" };
+        let null = if mandatory { "NOT NULL" } else { "NULL" };
         declarations.push_str(&format!("\n  ,{column} {sql_type} {null}"));
         columns.push(Column { ili: attribute.name.clone(), name: column, kind, display_name: attribute.display_name.clone() });
     }
+    let key = names::key_table(&table)?;
+    let (fkey, index) = (
+        names::first_free(&format!("{key}_T_basket_fkey"), &mut used.keys),
+        names::first_free(&format!("{key}_t_basket_idx"), &mut used.indexes),
+    );
     let sql = format!(
-        "CREATE TABLE {table} (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT {table}_T_basket_fkey \
+        "CREATE TABLE {table} (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT {fkey} \
          REFERENCES T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED{declarations}\n)"
     );
     let ili = format!("{model}.{}.{of}", topic.name);
     let (description, display_name) = (class.description.clone(), class.display_name.clone());
-    Ok(ClassTable { ili, name: table, sql, description, display_name, columns })
+    Ok((ClassTable { ili, name: table, index, sql, description, display_name, columns }, enums))
 }
 
 /// Whether a name can be written in a statement as it is.
@@ -320,6 +443,137 @@ mod tests {
         assert_eq!(rows(&bytes, "T_ILI2DB_CLASSNAME").iter().filter(|r| of("INTERLIS.BOOLEAN", r)).count(), 1);
         assert_eq!(rows(&bytes, "T_ILI2DB_TABLE_PROP").iter().filter(|r| of("aboolean", r)).count(), 1);
         assert_eq!(rows(&bytes, "aboolean").len(), 2);
+    }
+
+    #[test]
+    fn ili2db_writes_the_tables_of_enumerations_as_ili2gpkg() {
+        // The model and the tables are those that `ili2gpkg` 5.3.1 reads and writes.
+        let ili = "INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = DOMAIN Base = (a, b (b1, b2), c); \
+            Ext EXTENDS Base = (b.b1 (x), d); Ord = (/** first */ p, q) ORDERED; Tree = ALL OF Base; \
+            TOPIC T = CLASS C = A : MANDATORY Ext; B : (u, v); D : Ord; E : Tree; END C; END T; END M.";
+        let (bytes, _) = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.as_bytes().to_vec())]).unwrap();
+        let values = |table: &str| -> Vec<(Value, Value, Value)> {
+            rows(&bytes, table).iter().map(|r| (r[1].clone(), r[2].clone(), r[5].clone())).collect()
+        };
+        let text = |s: &str| Value::Text(s.into());
+        let leaves: Vec<_> = values("ext").into_iter().map(|r| r.0).collect();
+        assert_eq!(leaves, [text("a"), text("b.b1.x"), text("b.b2"), text("c"), text("d")]);
+        assert_eq!(values("ord"), [(text("p"), Value::Int(0), text("first")), (text("q"), Value::Int(1), Value::Null)]);
+        assert_eq!(values("t_c_b")[0].1, Value::Null);
+        assert_eq!(values("tree").len(), 5);
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        let sql = |name: &str| schema.iter().find(|(_, n, ..)| n == name).map(|r| r.4.clone()).unwrap();
+        assert!(sql("t_c").ends_with("\n  ,a TEXT(255) NOT NULL\n  ,b TEXT(255) NULL\n  ,d TEXT(255) NULL\n  ,e TEXT(255) NULL\n)"));
+        let tag = |t: &str| text(&format!("ch.ehi.ili2db.{t}"));
+        let props = rows(&bytes, "T_ILI2DB_COLUMN_PROP");
+        let has =
+            |column: &str, t: &str, setting: &str| props.iter().any(|r| r[2] == text(column) && r[3] == tag(t) && r[4] == text(setting));
+        assert!(has("a", "enumDomain", "M.Ext") && has("a", "typeKind", "ENUM") && has("b", "typeKind", "ENUM"));
+        assert!(has("e", "typeKind", "ENUMTREE") && !props.iter().any(|r| r[2] == text("e") && r[3] == tag("enumDomain")));
+        assert!(!props.iter().any(|r| r[2] == text("b") && r[3] == tag("enumDomain")));
+        let classes = rows(&bytes, "T_ILI2DB_CLASSNAME");
+        assert!(classes.contains(&vec![text("M.T.C.B"), text("t_c_b")]) && classes.contains(&vec![text("M.Ext"), text("ext")]));
+    }
+
+    #[test]
+    fn ili2db_refuses_the_domains_and_enumerations_it_does_not_write() {
+        for ili in [
+            "DOMAIN Num = 0 .. 9; TOPIC T = CLASS C = x : Num; END C; END T;",
+            "DOMAIN Base = (a, b); Plain EXTENDS Base = MANDATORY; TOPIC T = CLASS C = x : Plain; END C; END T;",
+            "DOMAIN All = (a, b); TOPIC T = CLASS C = x : All; END C; END T;",
+            "TOPIC T = DOMAIN Num = 0 .. 9; CLASS C = x : TEXT; END C; END T;",
+        ] {
+            let ili = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = {ili} END M.");
+            let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.clone().into_bytes())]).err().unwrap();
+            assert!(e.to_string().contains("not supported yet"), "{ili}: {e}");
+        }
+    }
+
+    /// The GeoPackage of a model with the definitions `body`, after the imports `imports`.
+    fn import_model(imports: &str, body: &str) -> Result<Vec<u8>> {
+        let ili = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = {imports} {body} END M.");
+        Ok(import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.into_bytes())])?.0)
+    }
+
+    #[test]
+    fn ili2db_records_a_model_that_imports_interlis_as_ili2gpkg() {
+        let topic = "TOPIC T = CLASS C = END C; END T;";
+        for (imports, name) in [
+            ("", "M"),
+            ("IMPORTS INTERLIS;", "M{ INTERLIS}"),
+            ("IMPORTS UNQUALIFIED INTERLIS;", "M{ INTERLIS}"),
+            ("IMPORTS INTERLIS; IMPORTS UNQUALIFIED INTERLIS;", "M{ INTERLIS}"),
+        ] {
+            let bytes = import_model(imports, topic).unwrap();
+            assert_eq!(rows(&bytes, "T_ILI2DB_MODEL")[0][..3], texts(&["m.ili", "2.3", name]), "{imports}");
+        }
+    }
+
+    #[test]
+    fn ili2db_a_domain_of_the_model_hides_the_predefined_type_of_its_name_as_ili2gpkg() {
+        for (body, domain) in [
+            ("DOMAIN XMLDate = (a, b); TOPIC T = CLASS C = x : XMLDate; y : INTERLIS.XMLDate; END C; END T;", "M.XMLDate"),
+            ("TOPIC T = DOMAIN XMLDate = (a, b); CLASS C = x : XMLDate; y : INTERLIS.XMLDate; END C; END T;", "M.T.XMLDate"),
+        ] {
+            let bytes = import_model("IMPORTS UNQUALIFIED INTERLIS;", body).unwrap();
+            let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+            let sql = schema.iter().find(|(_, n, ..)| n == "t_c").map(|r| r.4.clone()).unwrap();
+            assert!(sql.ends_with("\n  ,x TEXT(255) NULL\n  ,y DATE NULL\n)"), "{sql}");
+            assert!(rows(&bytes, "T_ILI2DB_COLUMN_PROP").iter().any(|r| r[4] == Value::Text(domain.into())), "{domain}");
+        }
+    }
+
+    #[test]
+    fn ili2db_writes_the_enumeration_of_a_transient_attribute_without_its_column_as_ili2gpkg() {
+        let bytes = import_model("", "TOPIC T = CLASS C = x : TEXT*3; y (TRANSIENT) : (a, b) := \"a\"; END C; END T;").unwrap();
+        assert_eq!(rows(&bytes, "t_c_y").len(), 2);
+        let schema = Db::new(bytes).unwrap().schema().unwrap();
+        let sql = schema.iter().find(|(_, n, ..)| n == "t_c").map(|r| r.4.clone()).unwrap();
+        assert!(sql.ends_with("\n  ,x TEXT(3) NULL\n)"), "{sql}");
+    }
+
+    #[test]
+    fn ili2db_numbers_the_leaves_of_an_ordered_enumeration_and_not_all_of_it_as_ili2gpkg() {
+        let body = "DOMAIN Base = (a, b (b1, b2)) ORDERED; Tree = ALL OF Base; TOPIC T = CLASS C = x : Tree; END C; END T;";
+        let bytes = import_model("", body).unwrap();
+        let seq = |table: &str| rows(&bytes, table).iter().map(|r| r[2].clone()).collect::<Vec<_>>();
+        assert_eq!(seq("base"), [Value::Int(0), Value::Int(1), Value::Int(2)]);
+        assert_eq!(seq("tree"), vec![Value::Null; 4]);
+    }
+
+    #[test]
+    fn ili2db_extends_enumerations_only_as_ili2gpkg_admits() {
+        let extend = |base: &str, extension: &str| {
+            import_model("", &format!("DOMAIN Base {base}; Ext EXTENDS Base = {extension}; TOPIC T = CLASS C = x : Ext; END C; END T;"))
+        };
+        for (base, extension, why) in [
+            ("= (a, b : FINAL)", "(c)", "FINAL"),
+            ("= (a (FINAL), b)", "(a (z))", "FINAL"),
+            ("= (a (a1 : FINAL), b)", "(a (a2))", "FINAL"),
+            ("= (a (a1 : FINAL), b)", "(a.a2 (x))", "FINAL"),
+            ("(FINAL) = (a, b)", "(c)", "FINAL"),
+            ("= (a, b)", "(a, c)", "defined again"),
+            ("= (a, b)", "(c, c)", "extended twice"),
+            ("= (a, b (b1))", "(b.b2)", "not in the base"),
+            ("= (a, b)", "(d (x.y))", "is a path"),
+            ("= (a, b, a)", "(c)", "defined twice"),
+            ("= (a.b, c)", "(d)", "is a path"),
+        ] {
+            let e = extend(base, extension).err().unwrap_or_else(|| panic!("{base} {extension}")).to_string();
+            assert!(e.contains(why), "{base} {extension}: {e}");
+        }
+        // A path may end in a new element that has elements of its own.
+        let bytes = extend("= (a, b (b1))", "(b.b2 (x))").unwrap();
+        let paths: Vec<_> = rows(&bytes, "ext").into_iter().map(|r| r[1].clone()).collect();
+        assert_eq!(paths, ["a", "b.b1", "b.b2.x"].map(|p| Value::Text(p.into())));
+        // `FINAL` still admits elements under those it has.
+        let bytes = extend("= (a, b : FINAL)", "(a (x, y))").unwrap();
+        let paths: Vec<_> = rows(&bytes, "ext").into_iter().map(|r| r[1].clone()).collect();
+        assert_eq!(paths, ["a.x", "a.y", "b"].map(|p| Value::Text(p.into())));
+        for attribute in ["(a, b, a)", "(a (p, p), b)", "(a.b, c)"] {
+            let e = import(&format!("CLASS C = x : {attribute}; END C;")).err().unwrap().to_string();
+            assert!(e.contains("the attribute C.x"), "{attribute}: {e}");
+        }
     }
 
     #[test]
@@ -462,17 +716,105 @@ mod tests {
         assert!(e.to_string().contains("two model files"), "{e}");
     }
 
+    fn names(bytes: &[u8], table: &str) -> Vec<String> {
+        let rows = rows(bytes, table);
+        rows.iter().map(|r| r.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(" ")).collect()
+    }
+
+    #[test]
+    fn ili2db_names_reserved_repeated_and_long_names_as_ili2gpkg() {
+        let columns = |topic: &str| {
+            let bytes = import(topic).unwrap().0;
+            let mut found: Vec<String> = Db::new(bytes).unwrap().schema().unwrap().into_iter().map(|r| r.1).collect();
+            // The tables and indexes of the classes are in lowercase; the system ones are not.
+            found.retain(|n| !n.bytes().any(|b| b.is_ascii_uppercase()) && !n.starts_with("gpkg_") && !n.starts_with("sqlite_"));
+            found
+        };
+        // A reserved class keeps its name; a reserved attribute gets an `a`; a repeated one is numbered.
+        let bytes = import("CLASS Order = Order : TEXT; Value : TEXT; Boolean : TEXT; Aorder : TEXT; END Order;").unwrap().0;
+        let attribute_names = names(&bytes, "T_ILI2DB_ATTRNAME");
+        for (column, ili) in [
+            ("aorder", "M.T.Order.Order"),
+            ("avalue", "M.T.Order.Value"),
+            ("aboolean", "M.T.Order.Boolean"),
+            ("aorder1", "M.T.Order.Aorder"),
+        ] {
+            assert!(attribute_names.iter().any(|r| r.contains(column) && r.contains(ili)), "{column}: {attribute_names:?}");
+        }
+        assert_eq!(columns("CLASS Order = x : TEXT; END Order;"), ["t_order", "t_order_t_basket_idx"]);
+        // A table of the enumeration of an attribute whose name a class has: it gets the model and the topic, whichever is first.
+        for topic in ["CLASS C = E : (a, b); END C; CLASS C_E = END C_E;", "CLASS C_E = END C_E; CLASS C = E : (a, b); END C;"] {
+            let found = columns(topic);
+            assert!(found.contains(&"mt_c_e".to_string()) && found.contains(&"t_c_e".to_string()), "{found:?}");
+        }
+        // A domain whose table a class has: the domain gets the model and the topic, or the model alone if it is of the model.
+        let found = columns("DOMAIN Dm = (a, b); CLASS dM = END dM;");
+        assert!(found.contains(&"mt_dm".to_string()) && found.contains(&"t_dm".to_string()), "{found:?}");
+        let bytes = import_model("", "DOMAIN T_x = (a, b); TOPIC T = CLASS X = END X; END T;").unwrap();
+        let found: Vec<String> = Db::new(bytes).unwrap().schema().unwrap().into_iter().map(|r| r.1).collect();
+        assert!(found.contains(&"m_t_x".to_string()) && found.contains(&"t_x".to_string()), "{found:?}");
+        // A third class that repeats a name is numbered; two enumerations that repeat one cannot be matched.
+        let tables = |body: &str| -> Vec<String> {
+            let bytes = import_model("", body).unwrap();
+            Db::new(bytes).unwrap().schema().unwrap().into_iter().map(|r| r.1).filter(|n| n.ends_with("_c") || n.ends_with("_c1")).collect()
+        };
+        let three =
+            "TOPIC T = CLASS A_B_C = END A_B_C; END T; TOPIC T_A = CLASS B_C = END B_C; END T_A; TOPIC T_A_B = CLASS C = END C; END T_A_B;";
+        assert_eq!(tables(three), ["t_a_b_c", "mt_a_b_c", "mt_a_b_c1"]);
+        // Three classes of one topic cut to the same name, in half: `ili2gpkg` does not return, so it is refused.
+        let long = |letter: &str| {
+            let name = format!("Cbdfghjklmnpqrstvwxzbcdfghjklmnpqrs{letter}tvwxzbcdfghjklmnpqrstvwxzbcdfghjk");
+            format!("CLASS {name} = END {name};")
+        };
+        let refused = import_model("", &format!("TOPIC T = {} {} {} END T;", long("b"), long("c"), long("d")));
+        assert!(refused.err().unwrap().to_string().contains("is cut in half"));
+        // The same with one vowel that is removed and does not leave the name short enough (V10).
+        let vowel = |letter: &str| {
+            let name = format!("Cbdfghjklmapqrstvwxzbcdfghjklmnpqrs{letter}vwxzbcdfghjklmnpqrstvwxzbcdfghjk");
+            format!("CLASS {name} = END {name};")
+        };
+        let refused = import_model("", &format!("TOPIC T = {} {} {} END T;", vowel("b"), vowel("c"), vowel("d")));
+        assert!(refused.err().unwrap().to_string().contains("is cut in half"));
+        let two = "TOPIC T = CLASS A_B = E : (a, b); END A_B; END T; TOPIC T_A = CLASS B = E : (a, b); END B; END T_A;";
+        assert!(import_model("", two).err().unwrap().to_string().contains("two enumerations"));
+        // The attribute is cut to what the class leaves, in half if it has no vowel to remove.
+        let class = "Administrativotambienterritorialregistralconsolidadounidadesespacialesdeterminadas";
+        let found = columns(&format!("CLASS {class} = Nombre : (alfa, beta); END {class};"));
+        assert!(found.iter().any(|n| n.ends_with("_nore") && n.len() == 60), "{found:?}");
+        let bytes = import("CLASS C = Ab : TEXT; AB : TEXT; aB : TEXT; Ab1 : TEXT; Ab2 : TEXT; END C;").unwrap().0;
+        let sql = Db::new(bytes).unwrap().schema().unwrap().into_iter().find(|r| r.1 == "t_c").unwrap().4;
+        for column in ["ab TEXT", "ab1 TEXT", "ab2 TEXT", "ab11 TEXT", "ab21 TEXT"] {
+            assert!(sql.contains(&format!(",{column}")), "{column}: {sql}");
+        }
+        // Two classes that are cut to the same name: the second gets the model and the topic before it, and the keys are numbered.
+        let class = |vowel: &str| {
+            format!(
+                "CLASS Cabdf{vowel}Ghjklmnpqrstvwxz{0}Bcdfghjkl = END Cabdf{vowel}Ghjklmnpqrstvwxz{0}Bcdfghjkl;",
+                "Ghjklmnpqrstvwxz".repeat(2)
+            )
+        };
+        let found = columns(&format!("{} {}", class("a"), class("e")));
+        assert_eq!(found.len(), 4, "{found:?}");
+        assert!(found.iter().any(|n| n.starts_with("mt_c") && n.len() == 60), "{found:?}");
+        // Tables that differ but give the same name to the key and the index of their `T_basket` column: the names are numbered.
+        let class = |vowel: &str| {
+            let name = format!("Cbd{vowel}Administrativotambienterritorialregistralconsolidadounidadesespacialesdeterminadas");
+            format!("CLASS {name} = END {name};")
+        };
+        let found = columns(&format!("{} {} {}", class("a"), class("e"), class("o")));
+        let numbered = |suffix: &str| found.iter().filter(|n| n.ends_with(suffix)).count();
+        assert_eq!((numbered("_idx"), numbered("_idx1"), numbered("_idx2")), (1, 1, 1), "{found:?}");
+    }
+
     #[test]
     fn ili2db_refuses_what_it_does_not_write() {
         for topic in [
-            "CLASS C = Name : TEXT; END C;",
-            "CLASS C = C : TEXT; END C;",
+            "CLASS C = T_Basket : TEXT; END C;",
             "CLASS C (ABSTRACT) = x : TEXT; END C;",
             "BASKET OID AS INTERLIS.UUIDOID; CLASS C = x : TEXT; END C;",
             "STRUCTURE S = x : TEXT; END S;",
             "DOMAIN D = TEXT*5;",
             "OID AS INTERLIS.UUIDOID; CLASS C = x : TEXT; END C;",
-            "CLASS AVeryLongClassNameThatIsShortened = END AVeryLongClassNameThatIsShortened;",
         ] {
             let e = import(topic).err().unwrap().to_string();
             assert!(e.contains("not supported yet"), "{topic}: {e}");
@@ -480,7 +822,7 @@ mod tests {
         for (attribute, why) in [
             ("x (EXTENDED) : TEXT", "extends another"),
             ("x : INTERLIS.GregorianYear", "domain or a structure"),
-            ("x : (a, b)", "not text, a number"),
+            ("x : ALL OF D", "not text, a number"),
         ] {
             let e = import(&format!("CLASS C = {attribute}; END C;")).err().unwrap().to_string();
             assert!(e.contains(why), "{attribute}: {e}");
@@ -517,9 +859,11 @@ mod tests {
         let view_topic = b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = x : TEXT; END C; END T; VIEW TOPIC Vt = VIEW V PROJECTION OF T.C; = ALL OF C; END V; END Vt; END M.";
         let e = import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), view_topic.to_vec())]).err().unwrap();
         assert!(e.to_string().contains("VIEW TOPIC"), "{e}");
-        // Index name colliding with another class's table name.
+        // Index name colliding with another class's table name or an enumeration table name.
         let index_collision = import("CLASS C = END C; CLASS C_t_basket_idx = END C_t_basket_idx;").err().unwrap();
         assert!(index_collision.to_string().contains("collides"), "{index_collision}");
+        let enum_index_collision = import("CLASS C = T_basket_idx : (a, b); END C;").err().unwrap();
+        assert!(enum_index_collision.to_string().contains("collides"), "{enum_index_collision}");
         let ili = b"INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = TOPIC T = CLASS C = END C; END T; END M.";
         let with_object = EMPTY.replace(r#"<M.T BID="b"/>"#, r#"<M.T BID="b"><M.T.C TID="1"/></M.T>"#);
         let e = import_interlis_ili2db_bytes(with_object.as_bytes(), None, &[("m.ili".into(), ili.to_vec())]).err().unwrap();

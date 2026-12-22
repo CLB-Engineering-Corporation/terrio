@@ -253,7 +253,10 @@ fn sort(py: Python<'_>, src: &Bound<'_, PyAny>, method: &str, layer: Option<Stri
 /// Clips vector features to a bbox, polygon geometry, or vector/raster template.
 ///
 /// Args:
-///     src: Vector path, Layer, VectorDataset or GeoJSON; choose one layer with layer.
+///     src: Vector path, Layer, VectorDataset or GeoJSON; choose one layer with layer. From a local
+///         FlatGeobuf, GeoPackage or GeoParquet file, with a region in the input's CRS (no crs),
+///         only the features near the region are read (as `open_vector` with `bbox`), so an
+///         invalid feature far from it is not refused.
 ///     bbox: xmin,ymin,xmax,ymax in the input CRS unless crs is supplied.
 ///     geometry: A polygon or multipolygon: WKT or GeoJSON text, a GeoJSON mapping or a Shapely
 ///         geometry. GeoJSON defaults to WGS84, WKT and Shapely to the input's CRS.
@@ -283,6 +286,75 @@ fn clip_vector(
     like_where: Option<String>,
     like_sql: Option<String>,
 ) -> PyResult<PyLayer> {
+    let region = clip_region(py, bbox, geometry, like, crs, like_layer, like_where, like_sql)?;
+    let input = if let Some(layers) = clip_inline_geojson(src) {
+        let mut layers = layers?;
+        if let Some(name) = layer {
+            layers = terrio::ops::vector_filter::select_layers(layers, &[name]).py()?;
+        }
+        if layers.len() != 1 {
+            return Err(invalid("clip_vector needs one input layer; select it with layer"));
+        }
+        layers.remove(0)
+    } else if let Ok(path) = src.extract::<std::path::PathBuf>() {
+        let path = path.to_str().ok_or_else(|| invalid("input path must be UTF-8"))?;
+        let mut layers = py
+            .detach_result(|| {
+                terrio::ops::vector_filter::open_layers(
+                    path,
+                    &terrio::VectorOpenOptions {
+                        layers: layer.into_iter().collect(),
+                        // Only the features near the region are held, not the whole file.
+                        spatial_filter: region.input_filter(path),
+                        ..Default::default()
+                    },
+                )
+            })
+            .py()?;
+        if layers.len() != 1 {
+            return Err(invalid("clip_vector needs one input layer; select it with layer"));
+        }
+        layers.remove(0)
+    } else {
+        one_layer(py, src, layer)?
+    };
+    Ok(PyLayer::from(py.detach_result(|| terrio::ops::vector_clip::clip(&input, &region)).py()?))
+}
+
+/// The clip region of `bbox`, `geometry` or `like` (exactly one), in `crs` when given, as
+/// `clip_vector` and `clip_raster` read it.
+///
+/// The warnings its construction records (a template's skipped points and lines) are issued here,
+/// whether it succeeds or fails. As in `with_warnings`, those left by earlier calls are dropped first.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn clip_region(
+    py: Python<'_>,
+    bbox: Option<[f64; 4]>,
+    geometry: Option<&Bound<'_, PyAny>>,
+    like: Option<&Bound<'_, PyAny>>,
+    crs: Option<String>,
+    like_layer: Option<String>,
+    like_where: Option<String>,
+    like_sql: Option<String>,
+) -> PyResult<terrio::ops::vector_clip::ClipRegion> {
+    let _ = terrio::warnings::take();
+    let region = build_clip_region(py, bbox, geometry, like, crs, like_layer, like_where, like_sql);
+    let warned = crate::issue_warnings(py, terrio::warnings::take());
+    let region = region?;
+    warned.map(|()| region)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_clip_region(
+    py: Python<'_>,
+    bbox: Option<[f64; 4]>,
+    geometry: Option<&Bound<'_, PyAny>>,
+    like: Option<&Bound<'_, PyAny>>,
+    crs: Option<String>,
+    like_layer: Option<String>,
+    like_where: Option<String>,
+    like_sql: Option<String>,
+) -> PyResult<terrio::ops::vector_clip::ClipRegion> {
     use terrio::ops::vector_clip::{ClipRegion, ClipTemplateOptions};
     if usize::from(bbox.is_some()) + usize::from(geometry.is_some()) + usize::from(like.is_some()) != 1 {
         return Err(invalid("provide exactly one of bbox, geometry or like"));
@@ -314,33 +386,7 @@ fn clip_vector(
             ClipRegion::from_layers(&input_layers(py, like, None)?, &template).py()?
         }
     };
-    let input = if let Some(layers) = clip_inline_geojson(src) {
-        let mut layers = layers?;
-        if let Some(name) = layer {
-            layers = terrio::ops::vector_filter::select_layers(layers, &[name]).py()?;
-        }
-        if layers.len() != 1 {
-            return Err(invalid("clip_vector needs one input layer; select it with layer"));
-        }
-        layers.remove(0)
-    } else if let Ok(path) = src.extract::<std::path::PathBuf>() {
-        let path = path.to_str().ok_or_else(|| invalid("input path must be UTF-8"))?;
-        let mut layers = py
-            .detach_result(|| {
-                terrio::ops::vector_filter::open_layers(
-                    path,
-                    &terrio::VectorOpenOptions { layers: layer.into_iter().collect(), ..Default::default() },
-                )
-            })
-            .py()?;
-        if layers.len() != 1 {
-            return Err(invalid("clip_vector needs one input layer; select it with layer"));
-        }
-        layers.remove(0)
-    } else {
-        one_layer(py, src, layer)?
-    };
-    Ok(PyLayer::from(py.detach_result(|| terrio::ops::vector_clip::clip(&input, &region)).py()?))
+    Ok(region)
 }
 
 fn clip_inline_geojson(value: &Bound<'_, PyAny>) -> Option<PyResult<Vec<Layer>>> {

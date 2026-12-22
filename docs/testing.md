@@ -28,7 +28,7 @@ The CI jobs use different reference environments:
 | Conformance subset (`ci-extended.yml`) | 3.13.3 / 9.9.0 | PRs labeled `ci:conformance-subset`, selecting suites from changed paths |
 
 Suites that require GDAL 3.13 run in extended CI or locally with that version. The Python
-tests set `TERRIO_GDAL_COMPAT=3.13` when rasterio's (or `osgeo.gdal`'s) GDAL is 3.13, so that
+tests set `TERRIO_GDAL_COMPAT=3.12` when rasterio's (or `osgeo.gdal`'s) GDAL is 3.12 or older, so that
 terrio reproduces the GDAL they compare with (see [warp](cli.md#warp)). Full conformance on
 pull requests compares the point cloud filters with PDAL's on `autzen_trim.las` only;
 scheduled and manual full runs include the Madison lidar (4 million points) too
@@ -3293,8 +3293,8 @@ The fixtures pin GDAL's behaviour where it is not obvious:
 - An overview without a color table resamples its stored values. An overview with its own
   table uses that table for Average and RMS.
 - GDAL 3.13 skips NaN values of a masked floating-point chunk (GDAL 3.12 sums them as NaN).
-  Resampled reads follow the release `TERRIO_GDAL_COMPAT` selects (3.12 by default, as
-  `terrio.rio`'s rasterio parity tests expect), and the test selects 3.13; overviews follow 3.12.
+  Resampled reads and overviews follow the release `TERRIO_GDAL_COMPAT` selects (3.13 by default),
+  and the test selects 3.13 explicitly.
   Mode fills a footprint without a valid pixel with 0 for a NaN nodata value (`GDALIsValueInRange`).
 
 Values are compared bit for bit, but GDAL 3.13.2 built by clang for arm64 (Homebrew) contracts the
@@ -4168,6 +4168,32 @@ process read characters and file size, asserts reads stay below half the file,
 and verifies the inode and untouched payload. This avoids unrelated reads from
 parallel unit tests contaminating the measurement.
 
+## Raster clipping
+
+`raster-clip` in `scripts/conformance.py` compares `terrio raster-clip` with
+`gdal raster clip` from GDAL 3.13.3 (`scripts/compare_raster_clip_with_gdal.py`) on
+`usgs_dem.tif` with a Tennessee county moved onto it, and on synthetic UTM,
+internal-mask and orthographic rasters. Cases cover bbox and `bbox_crs`; geometry
+and `--like` with `--only-bbox` and as a mask, in the raster's CRS and another;
+`--add-alpha`; outside extents refused and allowed; point, line and mixed
+templates (GDAL ignores non-areal features); raster templates; and an
+orthographic raster whose clip box is partly untransformable (32x53 at
+(4750000, 3200000)). Size, geotransform, CRS, band count, data type, nodata, mask
+flags, masks and every pixel are compared exactly; there is no tolerance. Cases
+where both programs refuse are expected rejections. Known differences are
+reported as not compared, with their differing pixels counted: an all-touched
+polygon edge through pixel corners (1 of 357 pixels; GDAL's warp-cutline path
+keeps 183, terrio 182); a cutline in another CRS, which terrio does not densify
+before reprojecting as GDAL 3.13.3 does (`GDALWARP_DENSIFY_CUTLINE=YES`;
+155 of 2,708,073 pixels, and 310 of 5,416,146 with `--add-alpha`); and the
+dataset mask of a source clipped by a polygon, which terrio applies (as
+`terrio warp` does) and GDAL 3.13.3 ignores: its warp drops a per-dataset mask
+whenever a cutline is set, with or without all-touched, leaving the hidden
+pixels' values and reading them as valid (25 of 357 pixels, all empty in terrio;
+50 of 714 with `--add-alpha`). A bbox clip of a masked source keeps the window's
+mask and is compared exactly. The reference run has 39 cases: 28 identical, 5
+expected rejections, 6 not compared, 0 differ. The script needs `osgeo` and `numpy`, not `shapely`.
+
 ## Separate-file raster tiles (#289)
 
 `raster-tiles` in `scripts/conformance.py` compares XYZ/TMS folder output with
@@ -4524,6 +4550,10 @@ coverage is Float32, while native overlay areas are binary64. Source geometry,
 attributes, feature IDs, CRS, Real output types and null weighted statistics are
 checked separately and exactly. These are numeric comparisons within tolerance,
 not pixel-identical claims.
+
+`frac_V` is compared with exactextract 0.3.0's `frac` alone (GDAL 3.13.3 has no such statistic),
+on the NLCD cases, for the four most frequent classes of the clipped raster and one value it
+lacks, within the allowance above.
 
 Quantiles (`quantile_25`, `quantile_75`), `mode`, `minority`, `variety`, `variance` and `cv`
 are compared with exactextract 0.3.0 on the same Float64 samples: quantiles, variance and cv
