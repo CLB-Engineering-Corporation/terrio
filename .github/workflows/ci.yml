@@ -74,10 +74,9 @@ jobs:
     runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@v7
-      - uses: fsfe/reuse-action@v6
-        if: github.repository == 'opengeos/terrio'
+      # The fork's runners have no Docker, and a Docker action is built when the job starts even
+      # when its step is skipped, so the fork runs the same check without fsfe/reuse-action.
       - name: Check REUSE without Docker
-        if: github.repository != 'opengeos/terrio'
         run: uvx --from 'reuse[charset-normalizer]==6.2.0' reuse lint
 
   # Known vulnerabilities (RustSec advisories) in the crates Cargo.lock and fuzz/Cargo.lock (the
