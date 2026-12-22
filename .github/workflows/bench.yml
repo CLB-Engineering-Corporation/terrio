@@ -2,22 +2,34 @@ name: bench
 
 # CPU instructions, estimated cycles (Callgrind) and peak heap (DHAT) of
 # crates/terrio/benches/instructions.rs and of the terrio commands of crates/terrio-cli/benches/cases.txt
-# (crates/terrio-cli/benches/commands.rs) under Valgrind, on
-# the pull request and on main (the merge commit's first parent), in parallel jobs; see the `bench`
-# job for how main's side is saved and the runs are split to finish in about 10 minutes. Instruction
-# counts repeat within 0.01% between runs, where timings on shared runners vary by 10–30%.
-# Informational: the job fails only when a build or a benchmarked command fails, never on a regression. bench-comment.yml
-# posts the results, which this job uploads as the `bench` artifact: a pull request from a fork gets
-# a read-only token here.
+# (crates/terrio-cli/benches/commands.rs) under Valgrind. Runs daily on `main` (schedule) to keep
+# the baseline cache warm, by hand (`workflow_dispatch`), and on pull requests opted in with the
+# label `ci:bench` or `ci:all` (when the label is added, and on each push while it stays).
+# Instruction counts repeat within 0.01% between runs, where timings on shared runners vary by
+# 10–30%. Informational: the job fails only when a build or a benchmarked command fails, never on
+# a regression. bench-comment.yml posts the results, which this job uploads as the `bench`
+# artifact: a pull request from a fork gets a read-only token here.
+#
+# On main, the `history` job keeps every run on the orphan `bench-data` branch
+# (scripts/bench_history.py), which the dashboard (docs/bench/index.html) charts, compares it with
+# the latest earlier run of main in the same environment, and adds each regression to one open
+# `perf-regression` tracker issue, a line to check per benchmark. Running the workflow by hand with
+# `ref` benchmarks and records that older commit of main instead: the bisection of a regression,
+# whose range in the tracker it narrows. Scheduled workflows of a fork
+# run once enabled in its Actions tab; everything uses the repository the workflow runs in.
 
 on:
   pull_request:
-  push:
-    branches: [main]
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    # Daily baseline benchmark on main (staggered after ci-extended.yml).
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "An older commit of main to benchmark and record (7 to 40 hex digits); empty for main's head"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -27,8 +39,8 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  # Only Rust sources, build scripts, manifests and build settings change instruction counts. When the file list is
-  # unavailable, it runs.
+  # Only Rust sources, build scripts, manifests and build settings change instruction counts. On
+  # pull requests, benchmarks are opt-in via the `ci:bench` or `ci:all` label.
   files:
     # The CLB Slurm image has no Valgrind or privileged apt.
     if: github.repository == 'opengeos/terrio'
@@ -37,15 +49,51 @@ jobs:
       pull-requests: read
     outputs:
       run: ${{ steps.changes.outputs.run }}
+      ref: ${{ steps.changes.outputs.ref }}
     steps:
       - id: changes
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          ADDED: ${{ github.event.label.name }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          REF: ${{ inputs.ref }}
+          GIT_REF: ${{ github.ref }}
         run: |
-          if [ "$EVENT" = push ]; then
+          if [ "$EVENT" = workflow_dispatch ] && [ -n "$REF" ]; then
+            # An older commit of main: a SHA, which must be one of main's ancestors (the history job
+            # checks it is on main's first-parent history before recording it).
+            if ! [[ "$REF" =~ ^[0-9a-f]{7,40}$ ]]; then
+              echo "::error::ref must be a commit SHA of 7 to 40 lowercase hex digits"
+              exit 1
+            fi
+            if [ "$GIT_REF" != refs/heads/main ]; then
+              echo "::error::Run the workflow on main to benchmark an older commit of main"
+              exit 1
+            fi
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$REF" -q .sha) || { echo "::error::No commit $REF"; exit 1; }
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...main" -q .status)
+            if [ "$status" != ahead ] && [ "$status" != identical ]; then
+              echo "::error::$sha is not on main"
+              exit 1
+            fi
+            echo "ref=$sha" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$ACTION" = labeled ]; then
+            if [ "$ADDED" != ci:bench ] && [ "$ADDED" != ci:all ]; then
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              echo "Benchmarks skipped: label $ADDED does not request benchmarks."
+              exit 0
+            fi
+          elif ! echo "$LABELS" | jq -e 'index("ci:bench") != null or index("ci:all") != null' > /dev/null 2>&1; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Benchmarks skipped: add label ci:bench (or ci:all) to run benchmarks on this PR."
             exit 0
           fi
           if ! files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" -q '.[] | .filename, (.previous_filename // empty)'); then
@@ -60,21 +108,26 @@ jobs:
           fi
 
   # main is the merge commit's first parent, as the pull request merges into it; `pr` is the merge
-  # commit. Each prints the summaries without a baseline: the `comment` job pairs them. A push to
-  # main benchmarks it once and saves its summaries under its commit, so a pull request on that
-  # commit runs only its own side; the same run saves the dependency build for pull requests.
+  # commit. Each prints the summaries without a baseline: the `comment` job pairs them. The daily
+  # run on main benchmarks it once and saves its summaries under its commit, so a pull request on
+  # that commit runs only its own side; the same run saves the dependency build for pull requests.
   bench:
     needs: files
     if: github.repository == 'opengeos/terrio' && needs.files.outputs.run == 'true'
+    concurrency:
+      group: bench-${{ matrix.side }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        side: ${{ github.event_name == 'push' && fromJSON('["main"]') || fromJSON('["main", "pr"]') }}
+        side: ${{ github.event_name == 'pull_request' && fromJSON('["main", "pr"]') || fromJSON('["main"]') }}
     env:
       SIDE: ${{ matrix.side }}
     steps:
+      # The commit `ref` names when the workflow runs by hand with it, else the event's.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.files.outputs.ref }}
           fetch-depth: 2
           persist-credentials: false
       - id: commit
@@ -92,7 +145,7 @@ jobs:
             ${{ runner.temp }}/out/main.cpu
           key: bench-main-${{ steps.commit.outputs.sha }}
       - if: steps.saved.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
         with:
           toolchain: stable
       - if: steps.saved.outputs.cache-hit != 'true'
@@ -100,11 +153,18 @@ jobs:
         with:
           shared-key: bench
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # gungraun-runner must be the version of the gungraun dev-dependency of the side checked
+      # out (Cargo.toml): main and the pull request differ when the pull request updates it.
+      - if: steps.saved.outputs.cache-hit != 'true'
+        id: gungraun
+        run: |
+          version=$(sed -n 's/^gungraun = "=\(.*\)"$/\1/p' Cargo.toml)
+          [ -n "$version" ] || { echo "::error::no pinned gungraun version in Cargo.toml"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - if: steps.saved.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
         with:
-          # The version of the gungraun dev-dependency (Cargo.toml).
-          tool: gungraun-runner@0.20.0
+          tool: gungraun-runner@${{ steps.gungraun.outputs.version }}
       - if: steps.saved.outputs.cache-hit != 'true'
         run: sudo apt-get update -q && sudo apt-get install -yq valgrind
       - if: steps.saved.outputs.cache-hit != 'true'
@@ -112,8 +172,8 @@ jobs:
         run: |
           cargo bench -p terrio --bench instructions --no-run
           cargo bench -p terrio-cli --bench commands --no-run
-          # Three Valgrind runs at once on the runner's 4 cores (counts do not depend on it): the
-          # library, and the commands split by the first letter of their name, about half each.
+          # Four Valgrind runs at once on the runner's 4 cores (counts do not depend on it): the
+          # library, and the commands split in three by the first letter of their name.
           # Callgrind simulates fixed caches, not the host's, so that the estimated cycles of main
           # and the pull request compare across runners.
           export GUNGRAUN_CALLGRIND_ARGS='--I1=32768,8,64 --D1=32768,8,64 --LL=8388608,16,64'
@@ -121,22 +181,33 @@ jobs:
           mkdir -p "$out"
           pids=()
           cargo bench -p terrio --bench instructions -- --output-format=json > "$out/lib.part" & pids+=($!)
-          cargo bench -p terrio-cli --bench commands -- '*::cli::[!r-z]*' --output-format=json > "$out/aq.part" & pids+=($!)
+          cargo bench -p terrio-cli --bench commands -- '*::cli::[!m-z]*' --output-format=json > "$out/al.part" & pids+=($!)
+          cargo bench -p terrio-cli --bench commands -- '*::cli::[m-q]*' --output-format=json > "$out/mq.part" & pids+=($!)
           cargo bench -p terrio-cli --bench commands -- '*::cli::[r-z]*' --output-format=json > "$out/rz.part" & pids+=($!)
           for pid in "${pids[@]}"; do wait "$pid"; done
           cat "$out"/*.part > "$out/$SIDE.json"
           rm "$out"/*.part
           # The CPU, which picks run-time dispatched (AVX2) code paths: the comment notes a mismatch.
           grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- > "$out/$SIDE.cpu"
-      - if: github.event_name == 'push'
+          # The environment of the history (scripts/bench_history.py): the tools, and the first CPU's
+          # vendor, model and flags.
+          { echo "rustc=$(rustc -V)"
+            echo "valgrind=$(valgrind --version)"
+            echo "gungraun=$GUNGRAUN"
+            echo "arch=$(uname -m)"
+          } > "$out/$SIDE.env"
+          awk 'NF == 0 { exit } { print }' /proc/cpuinfo > "$out/$SIDE.cpuinfo"
+        env:
+          GUNGRAUN: ${{ steps.gungraun.outputs.version }}
+      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/out/main.json
             ${{ runner.temp }}/out/main.cpu
           key: bench-main-${{ steps.commit.outputs.sha }}
-      - if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # For the comment on a pull request, and for the history on main.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-${{ matrix.side }}
           path: ${{ runner.temp }}/out
@@ -166,7 +237,7 @@ jobs:
           python3 scripts/bench_comment.py "$RUNNER_TEMP/in/pr.json" --main "$RUNNER_TEMP/in/main.json" --base "$base" --head "$HEAD_SHA" > "$RUNNER_TEMP/bench/bench.md"
           dir=$RUNNER_TEMP/in
           if ! cmp -s "$dir/main.cpu" "$dir/pr.cpu"; then
-            printf '\n<sub>main ran on%s, the pull request on%s: code dispatched by CPU features may count differently.</sub>\n' \
+            printf '\n<sub>main and the pull request used different machine models (main:%s; pull request:%s): the metrics can be noisier.</sub>\n' \
               "$(cat "$dir/main.cpu" 2>/dev/null)" "$(cat "$dir/pr.cpu")" >> "$RUNNER_TEMP/bench/bench.md"
           fi
           echo "$PR" > "$RUNNER_TEMP/bench/pr-number.txt"
@@ -176,3 +247,214 @@ jobs:
           name: bench
           path: ${{ runner.temp }}/bench
           retention-days: 7
+
+  # Records main's run on the `bench-data` branch and compares it with main's earlier runs
+  # (scripts/bench_history.py). It alone can push and open issues, and runs only main's code: on
+  # the schedule, or by hand on main (with `ref`, an older commit of main, for bisection).
+  history:
+    needs: [files, bench]
+    if: github.repository == 'opengeos/terrio' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # A daily failure here, such as GitHub's API, is not a benchmark's: the run stays green, as a
+    # failed one starts claude-fix-main.yml. Rerunning the job is safe.
+    continue-on-error: ${{ github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    concurrency:
+      group: bench-history
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      REF: ${{ needs.files.outputs.ref }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bench-main
+          path: ${{ runner.temp }}/in
+      - name: Check the commit
+        id: commit
+        run: |
+          sha=${REF:-$(git rev-parse HEAD)}
+          # Only main's first-parent history: the commits main was at, in order.
+          if ! git rev-list --first-parent origin/main | grep -qx "$sha"; then
+            echo "::error::$sha is not on main's first-parent history"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Check out bench-data
+        run: |
+          git init -q "$RUNNER_TEMP/data"
+          cd "$RUNNER_TEMP/data"
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git config "http.$GITHUB_SERVER_URL/.extraheader" "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch -q --depth=1 origin bench-data; then
+            git checkout -q -B bench-data FETCH_HEAD
+          else
+            echo "No bench-data branch yet: starting it."
+            git checkout -q --orphan bench-data
+          fi
+      - name: Record
+        id: record
+        env:
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          in=$RUNNER_TEMP/in
+          data=$RUNNER_TEMP/data
+          record() {
+            python3 scripts/bench_history.py record "$in/main.json" --sha "$SHA" --data "$data" \
+              --env "$in/main.env" --cpuinfo "$in/main.cpuinfo" --url "$RUN_URL"
+            # The exact tables' history along main, which the dashboard shows too: up to main's head,
+            # not $SHA, which is older when bisecting; a failure here leaves the record to be pushed.
+            python3 scripts/bench_suites.py --rev origin/main --out "$data/suites.json" ||
+              echo "::warning::suites.json not updated"
+          }
+          record
+          # Push, starting again from the branch's head when another run pushed first: a record is
+          # one new file, and history.json is rebuilt from the records.
+          for attempt in 1 2 3 4; do
+            git -C "$data" add -A
+            if git -C "$data" diff --cached --quiet; then
+              echo "Nothing new to push."
+              break
+            fi
+            git -C "$data" commit -q -m "Record ${SHA:0:12}"
+            if git -C "$data" push -q origin HEAD:refs/heads/bench-data; then
+              break
+            fi
+            [ "$attempt" = 4 ] && { echo "::error::Could not push bench-data"; exit 1; }
+            sleep $((attempt * 5))
+            git -C "$data" fetch -q --depth=1 origin bench-data
+            git -C "$data" reset -q --hard FETCH_HEAD
+            record
+          done
+      - name: Compare with main's earlier runs
+        id: check
+        shell: bash # pipefail
+        env:
+          SHA: ${{ steps.commit.outputs.sha }}
+          ENV_KEY: ${{ steps.record.outputs.env }}
+        run: |
+          python3 scripts/bench_history.py check --sha "$SHA" --env-key "$ENV_KEY" --data "$RUNNER_TEMP/data" --issue "$RUNNER_TEMP/issue.md" \
+            --section "$RUNNER_TEMP/section.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Dashboard: https://terrio.dev/bench/?repo=$GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
+      # One open tracker issue for every regression of main's head: a section per commit range, once
+      # (its hidden marker is searched in every perf-regression issue, open or closed, including the
+      # one-issue-per-range ones of before), and a comment with the table, which notifies the
+      # watchers. A closed tracker is not reopened: the next regression opens a new one. Not for an
+      # older commit run by hand, which narrows the tracker instead.
+      - name: Add the regression to the tracker issue
+        if: steps.check.outputs.regression == 'true' && env.REF == ''
+        env:
+          OLD: ${{ steps.check.outputs.old }}
+          NEW: ${{ steps.check.outputs.new }}
+        run: |
+          tracker=""
+          for page in $(seq 1 10); do
+            raw=$(gh api "repos/$GITHUB_REPOSITORY/issues?labels=perf-regression&state=all&per_page=100&page=$page")
+            issues=$(echo "$raw" | jq '[.[] | select(.pull_request == null)]')
+            url=$(echo "$issues" | jq -r --arg a "<!-- terrio-bench-main: $OLD $NEW -->" --arg b "<!-- terrio-bench-item: $OLD $NEW " \
+              'map(select((.body // "") | contains($a) or contains($b))) | .[0].html_url // empty')
+            if [ -n "$url" ]; then
+              echo "Already reported: $url"
+              exit 0
+            fi
+            [ -n "$tracker" ] || tracker=$(echo "$issues" |
+              jq -r 'map(select(.state == "open" and ((.body // "") | contains("<!-- terrio-bench-tracker -->")))) | .[0].number // empty')
+            [ "$(echo "$raw" | jq length)" -lt 100 ] && break
+          done
+          add() {
+            : > "$GITHUB_OUTPUT.add"
+            GITHUB_OUTPUT=$GITHUB_OUTPUT.add python3 scripts/bench_history.py tracker-add --body "$RUNNER_TEMP/tracker.md" \
+              --section "$RUNNER_TEMP/section.md" > "$RUNNER_TEMP/body.md"
+          }
+          if [ -n "$tracker" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/issues/$tracker" -q .body > "$RUNNER_TEMP/tracker.md"
+          else
+            : > "$RUNNER_TEMP/tracker.md"
+          fi
+          add
+          if grep -qx 'added=false' "$GITHUB_OUTPUT.add"; then
+            echo "Already in #$tracker"
+            exit 0
+          fi
+          grep -v '^<!-- terrio-bench-' "$RUNNER_TEMP/issue.md" > "$RUNNER_TEMP/comment.md"
+          if grep -qx 'fresh=true' "$GITHUB_OUTPUT.add"; then
+            # No open tracker, or the open one is near GitHub's body limit: a new one.
+            gh api -X POST "repos/$GITHUB_REPOSITORY/labels" -f name=perf-regression -f color=D93F0B \
+              -f description="A benchmark regressed: on a pull request (bench-comment.yml) or on main (bench.yml's history)" > /dev/null 2>&1 || true
+            tracker=$(gh api -X POST "repos/$GITHUB_REPOSITORY/issues" -f title="Performance regressions on main" \
+              -F body=@"$RUNNER_TEMP/body.md" -f "labels[]=perf-regression" -q .number)
+            url=$(gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$tracker/comments" -F body=@"$RUNNER_TEMP/comment.md" -q .html_url)
+          else
+            # The comment first: a failure after it repeats the comment on a rerun, never loses it.
+            url=$(gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$tracker/comments" -F body=@"$RUNNER_TEMP/comment.md" -q .html_url)
+            # Write over the body as it is now, so a tick or note saved since the read is kept.
+            for attempt in 1 2 3; do
+              gh api "repos/$GITHUB_REPOSITORY/issues/$tracker" -q .body > "$RUNNER_TEMP/now.md"
+              if ! cmp -s <(tr -d '\r' < "$RUNNER_TEMP/now.md") <(tr -d '\r' < "$RUNNER_TEMP/tracker.md"); then
+                cp "$RUNNER_TEMP/now.md" "$RUNNER_TEMP/tracker.md"
+                add
+                grep -qx 'added=true' "$GITHUB_OUTPUT.add" || break
+                # Full, or its marker removed, meanwhile: never write a new tracker's body over it.
+                if grep -qx 'fresh=true' "$GITHUB_OUTPUT.add"; then
+                  echo "::warning::#$tracker changed meanwhile and cannot take the range: run the job again"
+                  break
+                fi
+                continue
+              fi
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$tracker" -F body=@"$RUNNER_TEMP/body.md" > /dev/null
+              written=1
+              break
+            done
+            [ -n "${written:-}" ] || grep -qx 'added=false' "$GITHUB_OUTPUT.add" || grep -qx 'fresh=true' "$GITHUB_OUTPUT.add" ||
+              echo "::warning::#$tracker kept changing: the range is in the comment, not in the body; run the job again"
+          fi
+          echo "Added to the tracker: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+      # Bisection: an older commit run by hand narrows each range of the open tracker that holds it and
+      # still has a line to check.
+      - name: Narrow open regressions
+        if: env.REF != ''
+        env:
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          tracker=$(gh api "repos/$GITHUB_REPOSITORY/issues?labels=perf-regression&state=open&per_page=100" \
+            -q '[.[] | select(.pull_request == null and ((.body // "") | contains("<!-- terrio-bench-tracker -->")))] | .[0].number // empty')
+          if [ -n "$tracker" ]; then
+            narrow() {
+              : > "$GITHUB_OUTPUT.tracker"
+              GITHUB_OUTPUT=$GITHUB_OUTPUT.tracker python3 scripts/bench_history.py tracker-narrow --sha "$SHA" \
+                --body "$RUNNER_TEMP/tracker.md" --out "$RUNNER_TEMP/body.md" --data "$RUNNER_TEMP/data" > "$RUNNER_TEMP/narrow.md"
+            }
+            gh api "repos/$GITHUB_REPOSITORY/issues/$tracker" -q .body > "$RUNNER_TEMP/tracker.md"
+            narrow
+            if [ -s "$RUNNER_TEMP/narrow.md" ]; then
+              gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$tracker/comments" -F body=@"$RUNNER_TEMP/narrow.md" > /dev/null
+              printf '#%s: ' "$tracker" >> "$GITHUB_STEP_SUMMARY"
+              cat "$RUNNER_TEMP/narrow.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            # Write over the body as it is now, so a tick or note saved since the read is kept.
+            for attempt in 1 2 3; do
+              grep -qx 'changed=true' "$GITHUB_OUTPUT.tracker" || break
+              gh api "repos/$GITHUB_REPOSITORY/issues/$tracker" -q .body > "$RUNNER_TEMP/now.md"
+              if ! cmp -s <(tr -d '\r' < "$RUNNER_TEMP/now.md") <(tr -d '\r' < "$RUNNER_TEMP/tracker.md"); then
+                cp "$RUNNER_TEMP/now.md" "$RUNNER_TEMP/tracker.md"
+                narrow
+                continue
+              fi
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$tracker" -F body=@"$RUNNER_TEMP/body.md" > /dev/null
+              narrowed=1
+              break
+            done
+            [ -n "${narrowed:-}" ] || ! grep -qx 'changed=true' "$GITHUB_OUTPUT.tracker" ||
+              echo "::warning::#$tracker kept changing: its ranges are narrowed in the comment only"
+          fi

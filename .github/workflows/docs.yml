@@ -5,19 +5,21 @@ name: docs
 on:
   push:
     branches: [main]
+    paths: ["docs/**", "ROADMAP.md", "zensical.toml", "requirements_docs.txt", "lite/**", "web/**", "scripts/test_jupyterlite.py", ".github/workflows/docs.yml"]
   pull_request:
     paths: ["docs/**", "ROADMAP.md", "zensical.toml", "requirements_docs.txt", "lite/**", "web/**", "scripts/test_jupyterlite.py", ".github/workflows/docs.yml"]
+  schedule:
+    # Daily rebuild so terrio.dev/web picks up CLI changes without running on every Rust push.
+    - cron: "30 6 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   # PR checks must not replace a queued main deployment. Only a newer check on
   # the same PR may cancel an active build; main publishing remains serialized.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'daily' || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -25,8 +27,8 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - name: Build docs with Zensical
@@ -36,10 +38,11 @@ jobs:
           .venv/bin/zensical build
       # terrio.dev/web, also built on pull requests that change the docs or the page, so a broken
       # release build is caught before it is deployed.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
         with:
+          toolchain: stable
           targets: wasm32-wasip1
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the command line in the browser (terrio.dev/web)
         run: web/build.sh site/web
       # CLB fork: the JupyterLite site needs a release's Pyodide wheel, and this repository has no
@@ -62,7 +65,7 @@ jobs:
         run: |
           lite/.venv/bin/playwright install --with-deps chromium
           lite/.venv/bin/python scripts/test_jupyterlite.py site/lite
-      - uses: actions/upload-pages-artifact@v5
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         if: github.repository == 'opengeos/terrio' && github.event_name != 'pull_request'
         with:
           path: ./site
@@ -71,6 +74,10 @@ jobs:
     if: github.repository == 'opengeos/terrio' && github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
+    # The only job that publishes: it has no checkout, so it needs no contents access.
+    permissions:
+      pages: write
+      id-token: write
     concurrency:
       # Manual runs from other refs publish to the same Pages site too.
       group: docs-pages-deploy
@@ -80,4 +87,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

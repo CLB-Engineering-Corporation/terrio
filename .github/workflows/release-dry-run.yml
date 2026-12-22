@@ -6,7 +6,8 @@ name: Release dry run
 # platform, the source distribution, the Pyodide wheel and the command-line binaries
 # (release-build.yml, as the release builds them), the Docker image, the crates' package file
 # lists and builds (as release.yml's `crates` job, which publishes nothing in the CLB fork), the npm
-# package, and that LICENSE-THIRD-PARTY.md is up to date.
+# packages (terrio-js and terrio-crs), and that the
+# LICENSE-THIRD-PARTY.md files are up to date.
 # Run by hand before tagging a release (Actions > Release dry run > Run workflow).
 # Pull requests use the normal CI build, API, Python and WASM packaging checks.
 on:
@@ -36,7 +37,7 @@ jobs:
     runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -52,7 +53,7 @@ jobs:
     runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
         with:
           toolchain: stable
       - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
@@ -63,6 +64,8 @@ jobs:
         run: |
           cargo about generate --locked --all-features --fail about.hbs -o LICENSE-THIRD-PARTY.md
           git diff --exit-code LICENSE-THIRD-PARTY.md
+          cargo about generate --locked --all-features --fail -c about.toml -m js/crs/Cargo.toml --target wasm32-unknown-unknown js/crs/about.hbs -o js/crs/LICENSE-THIRD-PARTY.md
+          git diff --exit-code js/crs/LICENSE-THIRD-PARTY.md
 
   npm:
     runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
@@ -71,12 +74,12 @@ jobs:
       # The threaded and memory64 modules (js/build.mjs): the nightly it pins, with the standard
       # library's sources.
       # Installed first: the last toolchain installed is the default (stable).
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
         with:
           toolchain: nightly-2026-10-15
           targets: wasm32-unknown-unknown
           components: rust-src
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
@@ -92,13 +95,38 @@ jobs:
         run: |
           node js/build.mjs
           node .github/scripts/npm-notices.mjs js/pkg
+      # terrio-js, and the threaded and memory64 modules' packages built next to it, which it names
+      # as optional dependencies at its version. Each must stay under the 150 MB a package jsDelivr
+      # serves (unpacked); terrio-js 0.14.0 was over it with both modules inside.
+      - name: Check their names, versions and sizes, and pack them
+        run: |
+          expected=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "terrio") | .version')
+          for pair in pkg:terrio-js pkg-threads:terrio-js-threads pkg-memory64:terrio-js-memory64; do
+            dir=js/${pair%%:*}
+            name=$(node -p "require('./$dir/package.json').name")
+            version=$(node -p "require('./$dir/package.json').version")
+            echo "$name $version (terrio $expected)"
+            test "$name" = "${pair#*:}"
+            test "$version" = "$expected"
+            size=$(cd "$dir" && npm pack --dry-run --json | jq '[.[]][0].unpackedSize')
+            echo "$name: $size bytes unpacked"
+            test "$size" -lt 150000000 || { echo "::error::$name is $size bytes unpacked, over jsDelivr's 150 MB"; exit 1; }
+          done
+          test "$(node -p "require('./js/pkg/package.json').optionalDependencies['terrio-js-threads']")" = "$expected"
+          test "$(node -p "require('./js/pkg/package.json').optionalDependencies['terrio-js-memory64']")" = "$expected"
+      # The npm package `terrio-crs` (js/crs): the CRS engine alone, at the terrio-crs crate's
+      # version.
+      - name: Build terrio-crs as the release does, and test it
+        run: |
+          node js/crs/build.mjs
+          node --test js/tests/crs-package.test.mjs
       - name: Check its name and version, and pack it
-        working-directory: js/pkg
+        working-directory: js/pkg-crs
         run: |
           name=$(node -p "require('./package.json').name")
           version=$(node -p "require('./package.json').version")
-          expected=$(cargo metadata --no-deps --format-version 1 --manifest-path ../../Cargo.toml | jq -r '.packages[] | select(.name == "terrio") | .version')
-          echo "$name $version (terrio $expected)"
-          test "$name" = terrio-js
+          expected=$(cargo metadata --no-deps --format-version 1 --manifest-path ../../Cargo.toml | jq -r '.packages[] | select(.name == "terrio-crs") | .version')
+          echo "$name $version (terrio-crs $expected)"
+          test "$name" = terrio-crs
           test "$version" = "$expected"
           npm pack --dry-run
