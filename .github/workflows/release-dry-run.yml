@@ -1,12 +1,9 @@
 name: Release dry run
 
-# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
-
 # Builds and checks everything a release publishes, without publishing: the wheels for every
 # platform, the source distribution, the Pyodide wheel and the command-line binaries
-# (release-build.yml, as the release builds them), the Docker image, the crates' package file
-# lists and builds (as release.yml's `crates` job, which publishes nothing in the CLB fork), the npm
-# packages (terrio-js and terrio-crs), and that the
+# (release-build.yml, as the release builds them), the Docker image, the crates as `cargo publish`
+# packages and verifies them, the npm packages (terrio-js and terrio-crs), and that the
 # LICENSE-THIRD-PARTY.md files are up to date.
 # Run by hand before tagging a release (Actions > Release dry run > Run workflow).
 # Pull requests use the normal CI build, API, Python and WASM packaging checks.
@@ -21,7 +18,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # CLB fork: release-build.yml builds on macOS too, which the fork's CI policy keeps to
+  # approved release runs.
   build:
+    if: github.repository == 'opengeos/terrio'
     uses: ./.github/workflows/release-build.yml
 
   docker:
@@ -34,23 +34,21 @@ jobs:
       push: false
 
   crates:
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # The CLB fork publishes no crates. Their file lists are checked, and the build verified: the
-      # same commands as release.yml's `crates` job.
-      - name: Package terrio-crs, terrio and terrio-cli (file lists) and build them
-        run: |
-          cargo package --list --locked -p terrio-crs -p terrio -p terrio-cli
-          cargo build --locked -p terrio-crs -p terrio -p terrio-cli
+      # All three crates at once, so terrio-cli is verified against the terrio being released rather
+      # than the version on crates.io.
+      - name: Package and verify terrio-crs, terrio and terrio-cli
+        run: cargo publish --dry-run --locked -p terrio-crs -p terrio -p terrio-cli
 
   # LICENSE-THIRD-PARTY.md, which the packages ship, lists the dependencies being released.
   licenses:
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
@@ -68,7 +66,7 @@ jobs:
           git diff --exit-code js/crs/LICENSE-THIRD-PARTY.md
 
   npm:
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The threaded and memory64 modules (js/build.mjs): the nightly it pins, with the standard

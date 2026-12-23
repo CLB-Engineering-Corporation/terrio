@@ -1,7 +1,5 @@
 name: CI
 
-# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
-
 on:
   push:
     branches: [main]
@@ -44,8 +42,7 @@ jobs:
   #   a matrix: a skipped matrix job reports under its unexpanded name, and the required check
   #   would never report.
   changes:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     permissions:
       pull-requests: read
     outputs:
@@ -106,7 +103,7 @@ jobs:
             exit 0
           fi
           # The paths a file was renamed from count too.
-          if ! command -v gh >/dev/null || ! files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" -q '.[] | .filename, (.previous_filename // empty)'); then
+          if ! files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" -q '.[] | .filename, (.previous_filename // empty)'); then
             for k in code python wasm wasm_variants wasm_release publish_dry_run real-data gdal features msrv fuzz; do
               emit "$k" true
             done
@@ -218,22 +215,19 @@ jobs:
   # REUSE (https://reuse.software): every file states its copyright and licence, in an SPDX
   # header (files derived from other projects) or in REUSE.toml.
   reuse:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       # The tool from PyPI, not fsfe/reuse-action, whose image comes from Docker Hub: a failed
       # Docker Hub login (429, then 401) on the runners stopped this check on every pull request.
-      # The CLB fork's runners have uv, not pipx.
-      - run: uvx --from "reuse[charset-normalizer]>=6,<7" reuse lint
+      - run: pipx run --spec "reuse>=6,<7" reuse lint
 
   # The pull request template and the issue forms: the unfilled template gives the changelog
   # drafter no entry, and the forms have the structure GitHub's schema requires (a subset of it:
   # GitHub reports a broken form only once it is on main). Cheap, so it runs on every pull request.
   templates:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: PR template and issue forms
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -248,9 +242,8 @@ jobs:
   # without failing it. It compiles nothing and fetches the advisory database on each run, so it has
   # no cache.
   audit:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: RustSec advisories
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -270,7 +263,7 @@ jobs:
     name: Fuzz targets
     needs: changes
     if: needs.changes.outputs.fuzz == 'true'
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -287,19 +280,13 @@ jobs:
     name: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
-      # CLB fork: a runner job has 12 GiB, and two compilations of terrio at once (its library and
-      # its unit tests) need more, so cargo builds one crate at a time there.
-      - name: One compilation at a time on the CLB runners
-        if: github.repository != 'opengeos/terrio'
-        run: echo CARGO_BUILD_JOBS=1 >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       # Jobs have died of a full disk while compiling (especially on AWS-hosted runners, which
       # start with less free space than Azure-hosted runners), losing their logs: a notice records
       # the space they started with. The toolchains removed are ones these jobs do not use.
       - name: Reclaim runner disk
-        if: github.repository == 'opengeos/terrio'
         run: |
           echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
           sudo rm -rf /usr/local/lib/android &
@@ -314,8 +301,7 @@ jobs:
       # The tests run on optimized dependencies, with their debug assertions and overflow checks kept:
       # terrio's own crates, compiled at each run, are not optimized, which would take longer than
       # it saves.
-      # The CLB fork's runners keep CARGO_HOME between jobs: the checkout's own config instead.
-      - run: printf '\n[profile.dev.package."*"]\nopt-level = 3\n' >> .cargo/config.toml
+      - run: printf '\n[profile.dev.package."*"]\nopt-level = 3\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
       - uses: Swatinem/rust-cache@v2
         with:
           # The cache's own key does not cover that file.
@@ -353,19 +339,13 @@ jobs:
     name: GDAL backend (feature build)
     needs: changes
     if: needs.changes.outputs.gdal == 'true'
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
-      # CLB fork: a runner job has 12 GiB, and two compilations of terrio at once (its library and
-      # its unit tests) need more, so cargo builds one crate at a time there.
-      - name: One compilation at a time on the CLB runners
-        if: github.repository != 'opengeos/terrio'
-        run: echo CARGO_BUILD_JOBS=1 >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       # Jobs have died of a full disk while compiling (especially on AWS-hosted runners, which
       # start with less free space than Azure-hosted runners), losing their logs: a notice records
       # the space they started with. The toolchains removed are ones these jobs do not use.
       - name: Reclaim runner disk
-        if: github.repository == 'opengeos/terrio'
         run: |
           echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
           sudo rm -rf /usr/local/lib/android &
@@ -383,7 +363,6 @@ jobs:
           tool: cargo-nextest
       - uses: mamba-org/setup-micromamba@v3
         with:
-          micromamba-binary-path: ${{ runner.temp }}/micromamba-bin/micromamba
           environment-name: gdal-backend
           # The GDAL the real-data job compares with, and the drivers the tests use.
           create-args: libgdal-core=${{ env.GDAL_REFERENCE_VERSION }} proj=9.8.1 libgdal-hdf4 libgdal-hdf5 libgdal-netcdf libgdal-kea
@@ -409,7 +388,7 @@ jobs:
     name: MSRV (Rust 1.90)
     needs: changes
     if: needs.changes.outputs.msrv == 'true'
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       # The `rust-version` of Cargo.toml: keep the two in step. It is an input, not the action's ref,
@@ -435,7 +414,7 @@ jobs:
     name: API docs and packaging
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - name: Catalog changes bump the version relative to the protected base
@@ -458,13 +437,9 @@ jobs:
         run: |
           cargo test -p terrio -p terrio-crs --doc
           cargo test -p terrio --doc --features ndarray
-      # The CLB fork publishes no crates (they share upstream's names and versions). The packages'
-      # file lists are checked and the crates built instead; the other jobs test the code.
-      - name: The crates package (file lists) and build
+      - name: The crate packages and verifies
         if: needs.changes.outputs.publish_dry_run == 'true'
-        run: |
-          cargo package -p terrio-crs -p terrio -p terrio-cli --list --locked
-          cargo build -p terrio-crs -p terrio -p terrio-cli --locked
+        run: cargo publish -p terrio-crs -p terrio -p terrio-cli --dry-run --locked
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-about@0.9.2
@@ -483,21 +458,16 @@ jobs:
           cmp NOTICE crates/terrio/NOTICE
       - name: The Python sdist carries the license
         working-directory: python
-        # The CLB fork's runners have uv, not pipx.
-        env:
-          PIPX_RUN: ${{ github.repository == 'opengeos/terrio' && 'pipx run' || 'uvx' }}
         run: |
-          $PIPX_RUN maturin sdist --out dist
+          pipx run maturin sdist --out dist
           tar tzf dist/*.tar.gz > sdist.list
           grep -qx '[^/]*/python/LICENSE' sdist.list
       # As the release builds it: the notices copied in, all three files in the sdist.
       - name: The Python sdist carries the notices when they are copied in
         working-directory: python
-        env:
-          PIPX_RUN: ${{ github.repository == 'opengeos/terrio' && 'pipx run' || 'uvx' }}
         run: |
           cp ../NOTICE ../LICENSE-THIRD-PARTY.md .
-          rm -rf dist && $PIPX_RUN maturin sdist --out dist
+          rm -rf dist && pipx run maturin sdist --out dist
           python3 ../.github/scripts/check-license-files.py dist/*.tar.gz
       - name: The crates carry LICENSE and NOTICE
         run: |
@@ -515,7 +485,7 @@ jobs:
   wasm:
     needs: changes
     if: needs.changes.outputs.wasm == 'true'
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     env:
       # Use --dev on regular PRs to skip full LLVM release opts and wasm-opt; daily runs and
       # ci:wasm/ci:npm/ci:all labeled PRs build with --release.
@@ -603,13 +573,12 @@ jobs:
     name: Cargo features
     needs: changes
     if: needs.changes.outputs.features == 'true'
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-          components: clippy
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
@@ -625,17 +594,13 @@ jobs:
       # Separate invocations avoid feature unification with Terrio, which enables
       # the projection fallback for backward compatibility.
       - name: Standalone CRS configurations
-        env:
-          # The CLB runners have no clang, which the zstd C library (`libzstd`) needs for
-          # WebAssembly: the fork checks the other features there.
-          WASM_ALL_FEATURES: ${{ github.repository == 'opengeos/terrio' && '--all-features' || '--features wbprojection-fallback,grid-transport' }}
         run: |
           cargo clippy -p terrio-crs --all-targets -- -D warnings
           cargo clippy -p terrio-crs --all-targets --all-features -- -D warnings
           cargo test -p terrio-crs
           cargo test -p terrio-crs --all-features
           cargo check -p terrio-crs --target wasm32-unknown-unknown
-          cargo check -p terrio-crs $WASM_ALL_FEATURES --target wasm32-unknown-unknown
+          cargo check -p terrio-crs --all-features --target wasm32-unknown-unknown
       - name: The standalone CRS crate has no C dependency
         run: |
           set -o pipefail
@@ -661,7 +626,8 @@ jobs:
       # `vector-ops` out: its bindings must still compile.
       - name: The scientific JavaScript selection for WebAssembly
         run: cargo check -p terrio-js --no-default-features --features netcdf-hdf5 --target wasm32-unknown-unknown --locked
-      # Every default feature builds for WebAssembly without a C compiler (#180).
+      # Every default feature builds for WebAssembly without a C compiler (#180). CLB fork: the
+      # default features themselves, which are the fork's.
       - name: WebAssembly without a C toolchain
         env:
           CC: "false"
@@ -720,13 +686,8 @@ jobs:
     name: python (ubuntu-latest)
     needs: changes
     if: needs.changes.outputs.python == 'true'
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
-      # CLB fork: a runner job has 12 GiB, and two compilations of terrio at once (its library and
-      # its unit tests) need more, so cargo builds one crate at a time there.
-      - name: One compilation at a time on the CLB runners
-        if: github.repository != 'opengeos/terrio'
-        run: echo CARGO_BUILD_JOBS=1 >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
@@ -740,8 +701,7 @@ jobs:
         with:
           working-directory: python
           args: --release --out dist
-          # The CLB CI wheel is native because the Slurm image has no Docker daemon.
-          manylinux: ${{ github.repository == 'opengeos/terrio' && 'auto' || 'off' }}
+          manylinux: auto
           sccache: true
       - name: Install the wheel
         shell: bash
@@ -764,7 +724,7 @@ jobs:
   cog-sidecar-parity:
     name: external COG overview parity
     needs: python
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -793,13 +753,8 @@ jobs:
     name: real data vs GDAL
     needs: [changes, python]
     if: needs.changes.outputs.real-data == 'true'
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
-      # CLB fork: a runner job has 12 GiB, and two compilations of terrio at once (its library and
-      # its unit tests) need more, so cargo builds one crate at a time there.
-      - name: One compilation at a time on the CLB runners
-        if: github.repository != 'opengeos/terrio'
-        run: echo CARGO_BUILD_JOBS=1 >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
@@ -810,7 +765,6 @@ jobs:
       # environment plus test data. Reclaim unused pre-installed toolchains so AWS-hosted runners
       # do not run out of disk space.
       - name: Reclaim runner disk
-        if: github.repository == 'opengeos/terrio'
         run: |
           echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
           sudo rm -rf /usr/local/lib/android &
@@ -823,7 +777,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: mamba-org/setup-micromamba@v3
         with:
-          micromamba-binary-path: ${{ runner.temp }}/micromamba-bin/micromamba
           environment-name: gdal
           # The reference for the raster and vector comparisons: GDAL 3.12.2 and PROJ 9.8.1 (the
           # EPSG points come from GDAL 3.13.3 and PROJ 9.9.0, below). rasterio comes from pip (with

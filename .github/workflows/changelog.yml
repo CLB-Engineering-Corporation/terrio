@@ -1,7 +1,5 @@
 name: Changelog
 
-# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
-
 # CHANGELOG.md is written by the release pull request, not by feature pull requests, whose
 # entries at the top of `Unreleased` conflicted with every other open pull request. See
 # "Changelog" in docs/contributing.md.
@@ -15,9 +13,8 @@ permissions:
 
 jobs:
   release-only:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Changelog
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - name: Allow changelog edits only in a release pull request
         env:

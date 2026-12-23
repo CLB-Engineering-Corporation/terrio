@@ -1,12 +1,11 @@
 name: CI (macOS and Windows)
 
-# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
-
 # The Rust and Python jobs of ci.yml on macOS and Windows, which are slow: they run daily on
 # `main` (schedule), and for pull requests on demand only, by hand
 # (Actions > CI (macOS and Windows) > Run workflow) or with the label ci:macos, ci:windows or
 # ci:all (when the label is added, and on each push while it stays).
-# On the CLB fork, macOS is disabled for every event and Windows runs on a CLB runner.
+# CLB fork: macOS never runs here (the fork's CI policy keeps macOS to approved release runs),
+# so the jobs list Windows only; a literal matrix lets the fork's CI guard verify the runner.
 on:
   schedule:
     # Daily macOS and Windows run on main (staggered after ci.yml).
@@ -30,8 +29,7 @@ env:
 jobs:
   # The runners the labels or the manual run ask for: a JSON list, empty for none.
   platforms:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     outputs:
       os: ${{ steps.pick.outputs.os }}
     steps:
@@ -68,20 +66,18 @@ jobs:
 
   check:
     needs: platforms
-    if: needs.platforms.outputs.os != '[]'
+    if: contains(fromJSON(needs.platforms.outputs.os), 'windows-latest')
     concurrency:
       group: ci-platforms-check-${{ matrix.os }}-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     name: ${{ matrix.os }}
-    runs-on: ${{ github.repository == 'opengeos/terrio' && matrix.os || fromJSON('["self-hosted","Windows","X64","clb-ci-windows"]') }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.platforms.outputs.os) }}
+        os: [windows-latest]
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -95,25 +91,22 @@ jobs:
 
   python:
     needs: platforms
-    if: needs.platforms.outputs.os != '[]'
+    if: contains(fromJSON(needs.platforms.outputs.os), 'windows-latest')
     concurrency:
       group: ci-platforms-python-${{ matrix.os }}-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     name: python (${{ matrix.os }})
-    runs-on: ${{ github.repository == 'opengeos/terrio' && matrix.os || fromJSON('["self-hosted","Windows","X64","clb-ci-windows"]') }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.platforms.outputs.os) }}
+        os: [windows-latest]
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Build the wheel
-        if: github.repository == 'opengeos/terrio'
         uses: PyO3/maturin-action@v1
         env:
           # Release compilation of `terrio` on Windows can exceed sccache's 600s default idle
@@ -125,12 +118,6 @@ jobs:
           args: --release --out dist
           manylinux: auto
           sccache: true
-      - name: Build the wheel on CLB Windows
-        if: github.repository != 'opengeos/terrio'
-        working-directory: python
-        run: |
-          python -m pip install maturin==1.16.0
-          python -m maturin build --release --out dist
       - name: Install the wheel
         shell: bash
         # rasterio (with its bundled GDAL) and shapely: terrio.rio is compared with rasterio.

@@ -35,14 +35,14 @@ env:
 
 jobs:
   build:
-    # The CLB Slurm image has no Docker daemon.
-    if: github.repository == 'opengeos/terrio'
-    name: build (${{ matrix.platform.arch }})
-    runs-on: ${{ matrix.platform.os }}
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        platform:
+        # CLB fork: keyed os and arch (upstream: platform.os, platform.arch), as the fork's CI guard
+        # reads runs-on only from matrix.os.
+        include:
           - { os: ubuntu-latest, arch: amd64 }
           - { os: ubuntu-24.04-arm, arch: arm64 }
     permissions:
@@ -55,7 +55,7 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/${{ matrix.platform.arch }}
+          platforms: linux/${{ matrix.arch }}
           load: true
           tags: terrio:test
       - name: Check the image runs
@@ -63,7 +63,7 @@ jobs:
           docker run --rm terrio:test --version
           docker run --rm terrio:test formats > /dev/null
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: github.event_name != 'pull_request' && inputs.push
+        if: github.repository == 'opengeos/terrio' && github.event_name != 'pull_request' && inputs.push
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -72,30 +72,30 @@ jobs:
       # holds the build above, so this does not compile again.
       - name: Push
         id: push
-        if: github.event_name != 'pull_request' && inputs.push
+        if: github.repository == 'opengeos/terrio' && github.event_name != 'pull_request' && inputs.push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/${{ matrix.platform.arch }}
+          platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
       - name: Check the pushed image runs
-        if: github.event_name != 'pull_request' && inputs.push
+        if: github.repository == 'opengeos/terrio' && github.event_name != 'pull_request' && inputs.push
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           docker run --rm "$IMAGE@$DIGEST" --version
           docker run --rm "$IMAGE@$DIGEST" formats > /dev/null
       - name: Record the digest
-        if: github.event_name != 'pull_request' && inputs.push
+        if: github.repository == 'opengeos/terrio' && github.event_name != 'pull_request' && inputs.push
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           mkdir digests
           touch "digests/${DIGEST#sha256:}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name != 'pull_request' && inputs.push
+        if: github.repository == 'opengeos/terrio' && github.event_name != 'pull_request' && inputs.push
         with:
-          name: docker-digest-${{ matrix.platform.arch }}
+          name: docker-digest-${{ matrix.arch }}
           path: digests/*
           if-no-files-found: error
 

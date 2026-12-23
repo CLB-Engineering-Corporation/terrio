@@ -1,7 +1,5 @@
 name: Claude fix main CI
 
-# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
-
 # When a CI workflow fails on a push to main or a daily scheduled run on main, Claude diagnoses
 # the failure and either:
 #   - fix:   writes a fix with a regression test, opened as a pull request labelled `ci-fix`
@@ -67,10 +65,11 @@ jobs:
   gate:
     name: Check the failure
     if: >-
-      github.event.workflow_run.conclusion == 'failure'
+      github.repository == 'opengeos/terrio'
+      && github.event.workflow_run.conclusion == 'failure'
       && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'schedule')
       && github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {}
     outputs:
@@ -132,7 +131,7 @@ jobs:
     name: File an issue
     needs: gate
     if: needs.gate.outputs.action == 'issue'
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {}
     steps:
@@ -162,7 +161,7 @@ jobs:
     name: Diagnose and fix
     needs: gate
     if: needs.gate.outputs.action == 'fix'
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     timeout-minutes: 150
     permissions:
       contents: read
@@ -371,7 +370,7 @@ jobs:
   publish:
     name: Publish the result
     needs: fix
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions: {}
     # The push token is given only to the steps that call GitHub, not to those that read Claude's
@@ -533,7 +532,7 @@ jobs:
     name: Report a failed attempt
     needs: [gate, fix, publish]
     if: always() && needs.gate.outputs.action == 'fix' && (needs.fix.result != 'success' || needs.publish.result != 'success')
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {}
     steps:

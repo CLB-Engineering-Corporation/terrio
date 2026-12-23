@@ -1,7 +1,5 @@
 name: CI (npm and conformance)
 
-# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
-
 # The slowest Linux jobs: the npm package as the release builds it and the comparison scripts with
 # GDAL, laspy and PDAL (about half an hour each), and the HEC-RAS files of a public corpus compared
 # with h5py. They run daily on `main` (schedule) and, for pull requests, on demand only, by hand
@@ -34,8 +32,7 @@ env:
 jobs:
   # The jobs the labels or the manual run ask for.
   pick:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
@@ -131,7 +128,7 @@ jobs:
     concurrency:
       group: ci-extended-npm-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       # The threaded and memory64 modules rebuild the standard library (with atomics; for wasm64):
@@ -225,11 +222,10 @@ jobs:
     concurrency:
       group: ci-extended-conformance-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - name: Reclaim runner disk
-        if: github.repository == 'opengeos/terrio'
         run: |
           echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
           sudo rm -rf /usr/local/lib/android &
@@ -242,7 +238,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: mamba-org/setup-micromamba@v3
         with:
-          micromamba-binary-path: ${{ runner.temp }}/micromamba-bin/micromamba
           environment-name: gdal-3.13
           # GDAL 3.13.3 on PROJ 9.9.0 matches terrio-crs's EPSG tables and enables GDAL 3.13 suites.
           create-args: gdal=3.13.3 libgdal-core=3.13.3 proj=9.9.0 libgdal-arrow-parquet libgdal-jp2openjpeg libgdal-netcdf libgdal-hdf5 libgdal-grib numpy pip pytest maturin pyproj pdal laspy lazrs-python pyarrow geopandas shapely
@@ -298,11 +293,10 @@ jobs:
     concurrency:
       group: ci-extended-pr-conformance-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - name: Reclaim runner disk
-        if: github.repository == 'opengeos/terrio'
         run: |
           echo "::notice title=Free disk at start::$(df -h --output=size,used,avail . | tail -1)"
           sudo rm -rf /usr/local/lib/android &
@@ -315,7 +309,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: mamba-org/setup-micromamba@v3
         with:
-          micromamba-binary-path: ${{ runner.temp }}/micromamba-bin/micromamba
           environment-name: gdal-3.13
           create-args: gdal=3.13.3 libgdal-core=3.13.3 proj=9.9.0 libgdal-arrow-parquet libgdal-jp2openjpeg libgdal-netcdf libgdal-hdf5 libgdal-grib numpy pip pytest maturin pyproj pyarrow geopandas shapely
           cache-environment: true
@@ -375,7 +368,7 @@ jobs:
     concurrency:
       group: ci-extended-hecras-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     env:
       CORPUS_REPO: gpt-cmdr/ras-hdf-test-corpus
       CORPUS_TAG: v1.0.1

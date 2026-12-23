@@ -1,7 +1,5 @@
 name: docs
 
-# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
-
 on:
   push:
     branches: [main]
@@ -24,8 +22,7 @@ concurrency:
 
 jobs:
   build:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -43,11 +40,6 @@ jobs:
           toolchain: stable
           targets: wasm32-wasip1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # CLB fork: a runner job has 12 GiB, too little to link the whole command line with fat LTO,
-      # and the fork does not publish the page: thin LTO there, as a build check.
-      - name: Thin LTO for the web build on the CLB runners
-        if: github.repository != 'opengeos/terrio'
-        run: echo CARGO_PROFILE_WASM_RELEASE_LTO=thin >> "$GITHUB_ENV"
       - name: Build the command line in the browser (terrio.dev/web)
         run: web/build.sh site/web
       # CLB fork: the JupyterLite site needs a release's Pyodide wheel, and this repository has no
