@@ -65,6 +65,9 @@ pub mod geometry;
 #[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod hull;
 #[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
+pub mod interpolate_na;
+#[cfg(feature = "vector-ops")]
 pub(crate) mod jts_cdt;
 #[cfg(feature = "vector-ops")]
 pub(crate) mod jts_delaunay;
@@ -282,6 +285,23 @@ impl Resampling {
             }
         }
     }
+}
+
+/// Whether two paths are the same existing file, under any name: a symbolic link or a hard link
+/// to it too (the same device and inode on Unix, the same volume and file index on Windows;
+/// elsewhere, the same canonical path). A path that does not exist is not the same file as any.
+pub fn same_file(a: impl AsRef<std::path::Path>, b: impl AsRef<std::path::Path>) -> bool {
+    let (a, b) = (a.as_ref(), b.as_ref());
+    #[cfg(unix)]
+    if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+        use std::os::unix::fs::MetadataExt;
+        return x.dev() == y.dev() && x.ino() == y.ino();
+    }
+    #[cfg(windows)]
+    if ::same_file::is_same_file(a, b).unwrap_or(false) {
+        return true;
+    }
+    matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 /// Parses a GDAL data type name (`Byte`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32`, `UInt64`,
@@ -2129,6 +2149,23 @@ pub(crate) enum BandView<'a> {
 }
 
 impl<'a> BandView<'a> {
+    /// Sub-slice of this band view.
+    #[inline]
+    pub(crate) fn slice(self, range: std::ops::Range<usize>) -> Self {
+        match self {
+            Self::U8(v) => Self::U8(&v[range]),
+            Self::I8(v) => Self::I8(&v[range]),
+            Self::U16(v) => Self::U16(&v[range]),
+            Self::I16(v) => Self::I16(&v[range]),
+            Self::U32(v) => Self::U32(&v[range]),
+            Self::I32(v) => Self::I32(&v[range]),
+            Self::U64(v) => Self::U64(&v[range]),
+            Self::I64(v) => Self::I64(&v[range]),
+            Self::F32(v) => Self::F32(&v[range]),
+            Self::F64(v) => Self::F64(&v[range]),
+        }
+    }
+
     /// Band `band` (from 0) of a raster.
     pub(crate) fn of(r: &'a Raster, band: usize) -> Self {
         let n = r.rows * r.cols;
@@ -2193,23 +2230,6 @@ impl<'a> BandView<'a> {
             Self::I64(v) => of(v, nodata),
             Self::F32(v) => of(v, nodata),
             Self::F64(v) => of(v, nodata),
-        }
-    }
-
-    /// Sub-slice of this band view.
-    #[inline]
-    pub(crate) fn slice(self, range: std::ops::Range<usize>) -> Self {
-        match self {
-            Self::U8(v) => Self::U8(&v[range]),
-            Self::I8(v) => Self::I8(&v[range]),
-            Self::U16(v) => Self::U16(&v[range]),
-            Self::I16(v) => Self::I16(&v[range]),
-            Self::U32(v) => Self::U32(&v[range]),
-            Self::I32(v) => Self::I32(&v[range]),
-            Self::U64(v) => Self::U64(&v[range]),
-            Self::I64(v) => Self::I64(&v[range]),
-            Self::F32(v) => Self::F32(&v[range]),
-            Self::F64(v) => Self::F64(&v[range]),
         }
     }
 
@@ -2524,6 +2544,31 @@ pub(crate) fn transform_bounds(t: &Ct, b: (f64, f64, f64, f64), densify: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file is the same under another path, a symbolic link or a hard link; another file with the
+    /// same content, and a path that does not exist, are not.
+    #[test]
+    fn same_file_follows_links_and_never_matches_a_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (file, copy, missing) = (d.join("a.txt"), d.join("copy.txt"), d.join("missing.txt"));
+        std::fs::write(&file, "x").unwrap();
+        std::fs::copy(&file, &copy).unwrap();
+        assert!(same_file(&file, &file));
+        assert!(same_file(&file, d.join(".").join("a.txt")));
+        assert!(!same_file(&file, &copy));
+        assert!(!same_file(&missing, &missing));
+        assert!(!same_file(&file, &missing));
+        let hard = d.join("hard.txt");
+        std::fs::hard_link(&file, &hard).unwrap();
+        assert!(same_file(&file, &hard));
+        #[cfg(unix)]
+        {
+            let soft = d.join("soft.txt");
+            std::os::unix::fs::symlink(&file, &soft).unwrap();
+            assert!(same_file(&soft, &hard));
+        }
+    }
 
     /// The values `valid` marks are those that are not nodata, whatever the type, for a number and for NaN, over
     /// several threads' pieces.

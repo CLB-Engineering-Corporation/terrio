@@ -46,11 +46,51 @@ fn scoped(key: &str) -> Option<Option<String>> {
     SCOPES.with(|s| s.borrow().iter().rev().find_map(|scope| scope.get(key).cloned()))
 }
 
+/// The directory `TERRIO_TMPDIR` (else `CPL_TMPDIR`) names for temporary spool files, when one is set.
+pub(crate) fn configured_temp_dir() -> Option<std::path::PathBuf> {
+    get_any(&["TERRIO_TMPDIR", "CPL_TMPDIR"]).map(std::path::PathBuf::from)
+}
+
+/// The directory temporary spool files go in: [`configured_temp_dir`], else the system's.
+pub(crate) fn temp_dir() -> std::path::PathBuf {
+    configured_temp_dir().unwrap_or_else(std::env::temp_dir)
+}
+
+/// A new temporary folder, named from `prefix`, in [`temp_dir`]: downloads, extracted members and
+/// bytes written through a file go there, not in the system's temporary directory when
+/// `TERRIO_TMPDIR` names another.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn temp_folder(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let dir = temp_dir();
+    tempfile::Builder::new().prefix(prefix).tempdir_in(&dir).map_err(|e| in_temp_dir(&dir, e))
+}
+
 /// Whether `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` asks that nothing next to a dataset be read:
 /// GDAL then treats the dataset's directory as empty, so no `.aux.xml`, world file or other
 /// sidecar is consulted (a tile server opens untrusted assets so).
 pub fn sidecars_disabled() -> bool {
     get_any(&["TERRIO_DISABLE_READDIR_ON_OPEN", "GDAL_DISABLE_READDIR_ON_OPEN"]).is_some_and(|v| v.trim().eq_ignore_ascii_case("EMPTY_DIR"))
+}
+
+/// A new unnamed temporary file in [`temp_dir`], gone when closed. A directory that does not exist
+/// fails with an error naming it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn unnamed_temp_file() -> std::io::Result<std::fs::File> {
+    let dir = temp_dir();
+    tempfile::tempfile_in(&dir).map_err(|e| in_temp_dir(&dir, e))
+}
+
+/// A new named temporary file in [`temp_dir`], removed when dropped. A directory that does not exist
+/// fails with an error naming it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn named_temp_file() -> std::io::Result<tempfile::NamedTempFile> {
+    let dir = temp_dir();
+    tempfile::NamedTempFile::new_in(&dir).map_err(|e| in_temp_dir(&dir, e))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn in_temp_dir(dir: &std::path::Path, e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("temporary directory '{}': {e}", dir.display()))
 }
 
 /// Resolves aliases by scope first, then key order within that scope, then the environment.
@@ -156,6 +196,30 @@ pub(crate) fn with_thread_options<T>(options: ThreadOptions, f: impl FnOnce() ->
     f()
 }
 
+/// A GDAL boolean option value, case-insensitive and not trimmed: `YES`, `TRUE`, `ON` or `1` is
+/// `Some(true)`, `NO`, `FALSE`, `OFF` or `0` is `Some(false)`, anything else `None`.
+pub(crate) fn parse_bool(v: &str) -> Option<bool> {
+    let is = |words: [&str; 4]| words.iter().any(|w| v.eq_ignore_ascii_case(w));
+    if is(["YES", "TRUE", "ON", "1"]) {
+        Some(true)
+    } else if is(["NO", "FALSE", "OFF", "0"]) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether `v` is `YES`, `TRUE`, `ON` or `1`; anything else, an unknown word included, is false.
+pub(crate) fn is_yes(v: &str) -> bool {
+    parse_bool(v) == Some(true)
+}
+
+/// GDAL's `CPLTestBool` of `v`: false for `NO`, `FALSE`, `OFF` and `0`, true for anything else (an
+/// unknown word or an empty value included).
+pub(crate) fn test_bool(v: &str) -> bool {
+    parse_bool(v) != Some(false)
+}
+
 /// Runs `f` with `options` set on this thread, removing them afterwards even when `f` panics, so a
 /// failing test cannot leave them to the next on the thread.
 #[cfg(test)]
@@ -174,6 +238,40 @@ pub(crate) fn with_options<T>(options: &[(&str, &str)], f: impl FnOnce() -> T) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boolean_words_parse_as_gdal_reads_them() {
+        // (value, parse_bool, is_yes, test_bool): case-insensitive, never trimmed; an unknown word is
+        // false for `is_yes` and true for `test_bool`, as `CPLTestBool`.
+        let table: [(&str, Option<bool>, bool, bool); 21] = [
+            ("YES", Some(true), true, true),
+            ("true", Some(true), true, true),
+            ("On", Some(true), true, true),
+            ("1", Some(true), true, true),
+            ("NO", Some(false), false, false),
+            ("False", Some(false), false, false),
+            ("off", Some(false), false, false),
+            ("0", Some(false), false, false),
+            ("yEs", Some(true), true, true),
+            ("nO", Some(false), false, false),
+            ("", None, false, true),
+            (" ", None, false, true),
+            (" YES", None, false, true),
+            ("NO ", None, false, true),
+            ("maybe", None, false, true),
+            ("2", None, false, true),
+            ("-1", None, false, true),
+            ("Y", None, false, true),
+            ("ONLY", None, false, true),
+            ("TRUE\n", None, false, true),
+            ("ÉON", None, false, true),
+        ];
+        for (value, parsed, yes, tested) in table {
+            assert_eq!(parse_bool(value), parsed, "parse_bool({value:?})");
+            assert_eq!(is_yes(value), yes, "is_yes({value:?})");
+            assert_eq!(test_bool(value), tested, "test_bool({value:?})");
+        }
+    }
 
     #[test]
     fn aliases_resolve_the_innermost_scope_before_key_priority() {
@@ -274,5 +372,24 @@ mod tests {
         assert!(pop_scope());
         assert!(!pop_scope());
         assert_eq!(get(key), None);
+    }
+
+    /// Temporary files go in the directory `TERRIO_TMPDIR` names, not the system's; one that does not
+    /// exist fails, naming it.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn temporary_files_go_in_the_configured_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("spill");
+        let option = [("TERRIO_TMPDIR", dir.to_str().unwrap())];
+        with_options(&option, || {
+            assert!(unnamed_temp_file().unwrap_err().to_string().contains("spill"));
+            assert!(named_temp_file().unwrap_err().to_string().contains("spill"));
+            std::fs::create_dir(&dir).unwrap();
+            let named = named_temp_file().unwrap();
+            assert_eq!(named.path().parent(), Some(dir.as_path()));
+            drop((named, unnamed_temp_file().unwrap()));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        });
     }
 }

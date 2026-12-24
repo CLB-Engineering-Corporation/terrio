@@ -5,7 +5,8 @@ GDAL: rasters open lazily as xarray DataArrays, with rioxarray's dimensions, coo
 attributes and encoding, and the `.terrio` accessor has rioxarray's `.rio` methods.
 
 ```sh
-pip install "terrio[xarray]"   # terrio, xarray and dask
+pip install "terrio[xarray]"         # terrio, xarray and dask
+pip install "terrio[xarray,zonal]"   # and shapely, for zonal statistics of cubes
 ```
 
 ```python
@@ -60,6 +61,12 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   remote ones fetch only the tiles a window needs, with HTTP range requests; JPEG 2000, Zarr and raw-layout
   rasters (ENVI, EHdr, SRTM HGT; remote, only SRTM HGT), and local netCDF variables and HDF5 datasets
   (chunk by chunk) are also read by window; other formats are read into memory when first read.
+- **WarpedVRT.** `open_rasterio(terrio.rio.vrt.WarpedVRT(src, crs=..., resampling=...))` opens the
+  warped view as rioxarray opens a rasterio `WarpedVRT`: each window you index or each chunk is
+  warped from the source window it needs, with the VRT's own nodata, alpha and grid options. One
+  chunk is read at a time (the VRT's block cache is not thread-safe); the array cannot be pickled,
+  so use dask's threaded or synchronous scheduler. `overview_level` and rasterio's own
+  `WarpedVRT` are refused.
 - **Dask.** `chunks` (an int, a dict, `True` or `"auto"` for chunks aligned on the file's blocks,
   as rioxarray chooses them) makes dask arrays, with rioxarray's chunks. Reads are thread-safe
   and parallel: each concurrent reader borrows a terrio raster of its own (lazily read files are
@@ -104,6 +111,13 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   xarray's own `to_zarr` (the `spatial_ref` coordinate and `grid_mapping`, as rioxarray writes
   them): terrio, rioxarray and GDAL read it back (open with `decode_coords="all"`).
   `to_raster("x.zarr")` writes GeoZarr with terrio's Zarr writer, read by GDAL and rioxarray.
+  The store keeps the array's dimension names (`band` or `time`, `y`, `x`), as xarray's `to_zarr`
+  does and as well-known stores name them (EOPF, ERA5, CMIP6), and its x and y coordinate arrays
+  are named after them (the bands or times have no coordinate array: their values are not
+  stored). `dimension_names="Band,Y,X"` gives GDAL's names. When a name of the array's could not
+  be used (one that repeats the array's own name, as `x` in `x.zarr`, or one a folder cannot
+  take), the store gets GDAL's names; names given with `dimension_names=` are refused instead,
+  with the reason.
   An array in memory, or read from a file as it is written, goes to a new store a strip of rows
   at a time (about 64 MB, or one row of chunks or shards when that is larger), so that writing it
   takes little more memory than it already holds.
@@ -122,16 +136,26 @@ work too); errors have rioxarray's names (`terrio.xarray.exceptions`: `MissingCR
   the store's). The region starts and ends on chunk boundaries (shard boundaries in a sharded
   store), its end at the array's, and the array has the store's data type, nodata, CRS and grid
   there: anything else is refused before a chunk is written. The store's metadata, coordinates and
-  other arrays are not touched, a failed computation leaves the chunks written so far (a process
-  killed while it writes a chunk may leave that chunk truncated), and the array and the store are
+  other arrays are not touched, a failed computation leaves the chunks written so far (each chunk is
+  written to a temporary file and renamed over the old one, so a failed write leaves the old chunk, except in a folder that takes no new file, where the chunk is written in place and a failed write can cut it short), and the array and the store are
   scaled the same (`scale_factor`, `add_offset` in the array's `encoding`, which is what
   encodes its pixels: one only in its attributes is refused). A store of several rasters is written by the
   path of one array (with `driver="Zarr"`); a store with overviews is refused (they would be
   stale), and so are one whose rows are stored south first, one of booleans, one with a symbolic
   link in its array's directory, one whose 64-bit integer fill value a float cannot hold, and one whose chunks are
-  compressed by anything but zlib, gzip, zstd or LZ4. To append to a store (`append_dim=`) or to
-  write a region of a store in an object store, use xarray's `to_zarr`; `to_raster` writes new
-  stores there.
+  compressed by anything but zlib, gzip, zstd or LZ4. `to_raster(path, append_dim="band")` (the
+  array's leading dimension, bands or time) appends the array to the bands of such a store, as
+  `to_zarr(append_dim=...)` does, with the same checks (and its name is the store's, case aside, unless the
+  store names it `Band`, as terrio and GDAL name any leading dimension): the array covers the store's rows and
+  columns, and a last chunk (or shard) that is not full is read back and written again with the
+  new bands in it. The new shape is written last, so a computation that fails leaves a store
+  that reads as it did (with the chunks it wrote in its files; in a folder that takes no new file, the last chunk is written again in place, and a failed write can cut it short; a process killed between
+  two of the metadata documents can leave them out of step); a store without a band
+  dimension (as terrio writes a raster of one band), one whose group holds another array with the bands' dimension (a
+  coordinate array of the bands, an auxiliary coordinate, another raster of the group), and a
+  Zarr v3 group with consolidated metadata are refused, and only the colour interpretation of the bands is
+  extended. To append or write a region in an object store, use
+  xarray's `to_zarr`; `to_raster` writes new stores there.
 - **Icechunk.** The arrays of an [Icechunk](https://icechunk.io/) repository (Zarr with commits, branches
   and tags) are opened by xarray through the `icechunk` package, and `.terrio` then works on them; they
   are written the same way. `terrio.open_raster` and the CLI read a repository too, at the last
@@ -235,9 +259,9 @@ cube.red.mean("time").compute()
 
 | | Covered |
 |---|---|
-| `open_rasterio` | `filename` (paths, URLs, `terrio.rio` datasets), `parse_coordinates`, `chunks`, `cache`, `lock`, `masked`, `mask_and_scale` (with `_Unsigned`), `default_name`, `decode_times`, `decode_timedelta`, `band_as_variable`, `overview_level`; netCDF extra dimensions and ENVI metadata as coordinates |
+| `open_rasterio` | `filename` (paths, URLs, `terrio.rio` datasets and `WarpedVRT`s), `parse_coordinates`, `chunks`, `cache`, `lock`, `masked`, `mask_and_scale` (with `_Unsigned`), `default_name`, `decode_times`, `decode_timedelta`, `band_as_variable`, `overview_level`; netCDF extra dimensions and ENVI metadata as coordinates |
 | `xr.open_dataset(..., engine="terrio")`, `xr.open_dataarray` | rioxarray's backend options (`mask_and_scale=True` by default), `overview_level`, `open_kwargs`, `drop_variables` |
-| DataArray and Dataset `.terrio` | `crs`, `write_crs`, `set_crs`, `estimate_utm_crs`, `grid_mapping`, `write_grid_mapping`, `transform(recalc=)`, `write_transform`, `write_coordinate_system`, `bounds`, `transform_bounds`, `resolution`, `shape`, `width`, `height`, `count`, `x_dim`, `y_dim`, `set_spatial_dims`, `set_attrs`, `update_attrs`, `set_encoding`, `update_encoding`, `isel_window` (`pad`), `slice_xy`, `clip_box` (`crs`, `auto_expand`), `clip` (`crs`, `all_touched`, `drop`, `invert`, `from_disk`), `pad_box`, `reproject` (`dst_crs`, `resolution`, `shape`, `transform`, `resampling`, `nodata`, `chunks`), `reproject_match`, `interpolate_na` (with SciPy), `to_raster` (`driver`, `dtype`, `tags`, `windowed`, `recalc_transform`, `compute`, creation options); Datasets: `vars` |
+| DataArray and Dataset `.terrio` | `crs`, `write_crs`, `set_crs`, `estimate_utm_crs`, `grid_mapping`, `write_grid_mapping`, `transform(recalc=)`, `write_transform`, `write_coordinate_system`, `bounds`, `transform_bounds`, `resolution`, `shape`, `width`, `height`, `count`, `x_dim`, `y_dim`, `set_spatial_dims`, `set_attrs`, `update_attrs`, `set_encoding`, `update_encoding`, `isel_window` (`pad`), `slice_xy`, `clip_box` (`crs`, `auto_expand`), `clip` (`crs`, `all_touched`, `drop`, `invert`, `from_disk`), `pad_box`, `reproject` (`dst_crs`, `resolution`, `shape`, `transform`, `resampling`, `nodata`, `chunks`), `reproject_match`, `interpolate_na` (`method`, `engine`), `to_raster` (`driver`, `dtype`, `tags`, `windowed`, `recalc_transform`, `compute`, creation options); Datasets: `vars` |
 | DataArray `.terrio` only | `nodata`, `encoded_nodata`, `write_nodata` (`encoded`), `set_nodata`, `pad_xy`, `to_rasterio_dataset` |
 | `terrio.xarray` | `open_stac` (`assets`, `geometry`, `crs`, `dst_crs`, `resolution`, `like`, `resampling`, `merge_days`, `chunks`, `masked`, `mask_and_scale`), `merge_arrays`, `merge_datasets` (`bounds`, `res`, `nodata`, `method`, `crs`), `register_rio_accessor`, `set_options` (`export_grid_mapping`, `skip_missing_spatial_dims`), `crs_to_cf`, `exceptions` |
 
@@ -260,6 +284,7 @@ classes = txr.rasterize("zones.gpkg", like=dem, attribute="class_id")
 | DataArray and Dataset `.terrio`, band by band | `dem`, `sieve`, `proximity`, `fill_nodata`, `reclassify`, `viewshed` |
 | DataArray `.terrio`, a `terrio.Layer` | `polygonize`, `contour`, `footprint`, `zonal_stats` (2-D) |
 | Dataset `.terrio`, a `terrio.Layer` | `zonal_stats` (2-D variables; columns prefixed with the variables' names) |
+| Dataset `.terrio`, a Dataset | `encode_geometry` (DataArrays too), `decode_geometry`: [store a zonal cube](#save-and-open-a-cube) |
 | `terrio.xarray` | `rasterize(src, like)`: vectors burnt on the grid of a DataArray or Dataset |
 
 Zones and vectors to burn may be any vector input of terrio's Python API (a path, a `Layer`, a
@@ -267,10 +292,34 @@ GeoDataFrame, Shapely geometries, GeoJSON, WKT, bounds...; see
 [Vector inputs](python.md#vector-inputs)); geometries without a CRS of their own are in the
 array's CRS, as `clip` reads them.
 
+### Interpolating nodata
+
+`interpolate_na(method)` fills nodata pixels from all the others: `nearest` (the default),
+`linear` over their Delaunay triangulation, or `cubic` (Clough-Tocher). It runs in Rust and does
+not need SciPy. `nearest` keeps the array's data type. `linear` and `cubic` return float64 values
+(complex128 for complex data) and leave nodata outside the convex hull of the valid pixels.
+
+```python
+filled = dem.terrio.interpolate_na("linear")
+same_as_rioxarray = dem.terrio.interpolate_na("linear", engine="scipy")  # with SciPy installed
+```
+
+`engine="scipy"` calls `scipy.interpolate.griddata`, as rioxarray does. It returns float64
+values for `nearest` too, but arrays that are complex or without valid pixels keep their data type
+(without valid pixels, for `linear` and `cubic` as well). The two engines use the same methods, but the pixels of a regular grid are often equally
+near, or on one circle, where the nearest pixel and the triangles are not unique, and each engine then makes its own choice. At a single
+missing pixel, for example, `linear` averages either its left and right or its upper and lower
+neighbours. For `nearest`, Terrio takes the leftmost, then the uppermost, of equally near pixels.
+It takes coordinates within a millionth of a pixel of an even spacing as evenly spaced, and pixels
+whose width and height differ by less than a billionth as square, so that rounding does not decide.
+Coordinates may be in any order. When all the valid pixels are on one line, `linear` and `cubic`
+interpolate along it (`cubic` as a natural cubic spline), where SciPy raises an error.
+
 ### Zonal statistics of cubes
 
 On an array with other dimensions than its spatial ones (`time`, `band`...), `zonal_stats`
-reduces every 2-D slice and returns a cube indexed by the zones' geometries:
+reduces every 2-D slice and returns a cube indexed by the zones' geometries. They are Shapely
+geometries, so this needs Shapely (`pip install "terrio[xarray,zonal]"`):
 
 ```python
 ndvi = cube.terrio.zonal_stats("zones.gpkg", stats=["mean", "median"])  # (geometry, time, statistic)
@@ -290,10 +339,75 @@ too, so it no longer gives a `Layer` with `bands=`. Squeeze the dimension first
   Input dimensions or coordinates named `geometry` or `statistic` must be renamed first.
 - float32 for float32 data unless `count` or `variety` is requested, then float64
   for every statistic to preserve integer counts above 2**24 (exact through 2**53);
-  float64 for other input types. NaN where a zone has no valid pixel.
+  float64 for other input types. NaN where a zone has no valid pixel (0 for `count`, `variety`
+  and `valid_fraction`).
 - A Dataset gives one such variable per spatial variable, sharing `geometry`.
 
-Options: `stats`, `all_touched`, `fractional`, `layer` and `batch_bytes`. The cube is reduced a
+`valid_fraction` is the share of each zone, from 0 to 1, that valid pixels cover: masked pixels and
+the part of a zone outside the array are missing from it. It leaves out the dates that saw too
+little of a zone:
+
+```python
+stats = cube.terrio.zonal_stats("zones.gpkg", stats=["mean", "valid_fraction"])
+seen = stats.sel(statistic="valid_fraction", drop=True)
+ndvi = stats.sel(statistic="mean", drop=True).where(seen > 0.5)  # (geometry, time)
+```
+
+The share of each class of a land-cover map is the `mean` of a `category` dimension of 0/1
+layers. It gives `frac_V` for every class V (with `fractional=True`, the covered area of V over
+the covered valid area), with no class to name in `stats`; float32 layers agree with `frac_V`
+to float32 rounding (1.5e-8 on NLCD). Mask the pixels that are not valid, non-finite values
+included, or `lc == cat` counts them as 0:
+
+```python
+import numpy as np
+
+classes = [11, 21, 41, 42]  # or np.unique of the map
+cat = xr.DataArray(classes, dims="category", coords={"category": classes})
+nodata = lc.terrio.nodata
+valid = np.isfinite(lc) & (True if nodata is None else lc != nodata)
+onehot = (lc == cat).astype("float32").where(valid)  # (y, x, category)
+share = onehot.terrio.zonal_stats("zones.gpkg", stats=["mean"], fractional=True)
+share.sel(category=41)  # share of class 41 in each zone; a time dimension works the same way
+```
+
+One value per zone from several dates can be computed in three orders, which differ where pixels are
+masked on some dates. Choose by what should count equally:
+
+```python
+stats = cube.terrio.zonal_stats("zones.gpkg", stats=["mean", "count"])
+mean, count = (stats.sel(statistic=name, drop=True) for name in ("mean", "count"))
+
+mean.mean("time")  # each date, however few of its pixels are valid
+(mean * count).sum("time") / count.sum("time")  # each valid pixel of each date
+
+composite = cube.mean("time", keep_attrs=True)  # each place, however often it was seen
+composite.terrio.zonal_stats("zones.gpkg", stats=["mean"])  # a terrio.Layer
+```
+
+For a zone of 100 pixels, all at 0.8 on a clear date and only 10 of them valid, at 0.2, on a cloudy
+one, they give 0.5, 0.75 and 0.77. For one value per month, write
+`resample(time="MS").mean()` for `mean("time")` and `resample(time="MS").sum()` for each
+`sum("time")` in the first two. Medians and quantiles of all the
+pixels of all the dates cannot be computed from those of each date.
+
+Pixels of a grid in degrees cover less ground towards the poles, so a plain mean over a zone counts
+high latitudes too much. Weight each pixel by the cosine of its latitude:
+
+```python
+import numpy as np
+
+area = np.cos(np.deg2rad(cube.y)).broadcast_like(cube.isel(time=0, drop=True))
+means = cube.terrio.zonal_stats("zones.gpkg", stats=["weighted_mean"], weights=area)
+```
+
+For a zone from the equator to 60° N, the mean latitude is then 26.9° and not 30° (26.97° on the
+WGS 84 ellipsoid, whose pixels' areas the cosine follows to within about 1%).
+
+Options: `stats`, `all_touched`, `fractional`, `layer`, `batch_bytes` and `weights`, a 2-D
+DataArray on the cube's grid for `weighted_mean`, `weighted_sum` and `weighted_stddev`, the
+same for every slice (unused without them); its nodata or non-finite weights make a zone's
+weighted statistics NaN, as a weighting raster does. The cube is reduced a
 few slices at a time (whole dask chunks of its first other dimension), holding about
 `batch_bytes` (512 MiB by default): only the strips holding zone pixels are read, and of a dask
 array only the chunks near a zone are computed, each once. Variables of a Dataset on one grid
@@ -309,7 +423,27 @@ Limits: the zones are rasterized once per grid and strip height, and their geome
 in memory; the result is held in memory (zones × slices × statistics); strips never cross a
 dask chunk edge, so chunks
 of very uneven heights (or a prime common height) give strips of a few rows, which reads the
-same data in more, smaller pieces. Weighted statistics are not available on cubes.
+same data in more, smaller pieces. Weights that vary along the cube's other dimensions (one per
+date) are not supported; reduce each slice with its own weights.
+
+#### Save and open a cube
+
+xarray cannot write Shapely geometries. `encode_geometry` replaces them by the arrays of a CF-1.8
+polygon container, in a Dataset that `to_zarr`, `to_netcdf` or an Icechunk store takes;
+`decode_geometry` gives the cube back, its values still lazy:
+
+```python
+ndvi.rename("ndvi").terrio.encode_geometry().to_zarr("ndvi.zarr")
+ndvi = xr.open_zarr("ndvi.zarr").terrio.decode_geometry()["ndvi"]
+```
+
+`decode_geometry` also opens the Zarr cubes of [`terrio zonal-stats`](cli.md#zonal-stats), whose
+zones have the same layout; other CF stores may leave out arrays it needs. The geometries keep x and y only; exterior rings are written anticlockwise
+and holes clockwise; a multipolygon of one part comes back as a polygon. A zone with an empty
+geometry is refused. xarray writes a null text attribute as `""` and an integer one with nulls as
+float64.
+
+#### Other operations
 
 The other raster operations support two or three dimensions and compute dask arrays first;
 `zonal_stats` also supports cubes with any number of dimensions. Pixels masked
@@ -345,7 +479,7 @@ With the real files and the remote COG, 257 checks:
 | merge_arrays and merge_datasets | 3 | 1 | 2 | 0 | 0 |
 | to_raster (read back by rioxarray, terrio and rasterio) | 13 | 13 | 0 | 0 | 0 |
 | Zarr (xarray's to_zarr, GeoZarr) | 2 | 1 | 0 | 1 | 0 |
-| interpolate_na | 3 | 3 | 0 | 0 | 0 |
+| interpolate_na (`engine="scipy"`) | 3 | 3 | 0 | 0 | 0 |
 | remote COG | 1 | 0 | 1 | 0 | 0 |
 | **all** | **257** | **216** | **20** | **21** | **0** |
 

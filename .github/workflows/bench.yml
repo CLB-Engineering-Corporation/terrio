@@ -2,22 +2,21 @@ name: bench
 
 # CPU instructions, estimated cycles (Callgrind) and peak heap (DHAT) of
 # crates/terrio/benches/instructions.rs and of the terrio commands of crates/terrio-cli/benches/cases.txt
-# (crates/terrio-cli/benches/commands.rs) under Valgrind, on
-# the pull request and on main (the merge commit's first parent), in parallel jobs; see the `bench`
-# job for how main's side is saved and the runs are split to finish in about 10 minutes. Instruction
-# counts repeat within 0.01% between runs, where timings on shared runners vary by 10–30%.
-# Informational: the job fails only when a build or a benchmarked command fails, never on a regression. bench-comment.yml
-# posts the results, which this job uploads as the `bench` artifact: a pull request from a fork gets
-# a read-only token here.
+# (crates/terrio-cli/benches/commands.rs) under Valgrind. Runs daily on `main` (schedule) to keep
+# the baseline cache warm, by hand (`workflow_dispatch`), and on pull requests opted in with the
+# label `ci:bench` or `ci:all` (when the label is added, and on each push while it stays).
+# Instruction counts repeat within 0.01% between runs, where timings on shared runners vary by
+# 10–30%. Informational: the job fails only when a build or a benchmarked command fails, never on
+# a regression. bench-comment.yml posts the results, which this job uploads as the `bench`
+# artifact: a pull request from a fork gets a read-only token here.
 
+# CLB fork: no pull request benchmarks (the side matrix is computed from the event, which the
+# fork's CI guard cannot verify); the daily and manual runs on main stay.
 on:
-  pull_request:
-  push:
-    branches: [main]
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  schedule:
+    # Daily baseline benchmark on main (staggered after ci-extended.yml).
+    - cron: "0 6 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -27,11 +26,9 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  # Only Rust sources, build scripts, manifests and build settings change instruction counts. When the file list is
-  # unavailable, it runs.
+  # Only Rust sources, build scripts, manifests and build settings change instruction counts. On
+  # pull requests, benchmarks are opt-in via the `ci:bench` or `ci:all` label.
   files:
-    # The CLB Slurm image has no Valgrind or privileged apt.
-    if: github.repository == 'opengeos/terrio'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
@@ -43,9 +40,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          ADDED: ${{ github.event.label.name }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
-          if [ "$EVENT" = push ]; then
+          if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$ACTION" = labeled ]; then
+            if [ "$ADDED" != ci:bench ] && [ "$ADDED" != ci:all ]; then
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              echo "Benchmarks skipped: label $ADDED does not request benchmarks."
+              exit 0
+            fi
+          elif ! echo "$LABELS" | jq -e 'index("ci:bench") != null or index("ci:all") != null' > /dev/null 2>&1; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Benchmarks skipped: add label ci:bench (or ci:all) to run benchmarks on this PR."
             exit 0
           fi
           if ! files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" -q '.[] | .filename, (.previous_filename // empty)'); then
@@ -60,16 +71,19 @@ jobs:
           fi
 
   # main is the merge commit's first parent, as the pull request merges into it; `pr` is the merge
-  # commit. Each prints the summaries without a baseline: the `comment` job pairs them. A push to
-  # main benchmarks it once and saves its summaries under its commit, so a pull request on that
-  # commit runs only its own side; the same run saves the dependency build for pull requests.
+  # commit. Each prints the summaries without a baseline: the `comment` job pairs them. The daily
+  # run on main benchmarks it once and saves its summaries under its commit, so a pull request on
+  # that commit runs only its own side; the same run saves the dependency build for pull requests.
   bench:
     needs: files
-    if: github.repository == 'opengeos/terrio' && needs.files.outputs.run == 'true'
+    if: needs.files.outputs.run == 'true'
+    concurrency:
+      group: bench-${{ matrix.side }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        side: ${{ github.event_name == 'push' && fromJSON('["main"]') || fromJSON('["main", "pr"]') }}
+        side: ${{ github.event_name == 'pull_request' && fromJSON('["main", "pr"]') || fromJSON('["main"]') }}
     env:
       SIDE: ${{ matrix.side }}
     steps:
@@ -92,7 +106,7 @@ jobs:
             ${{ runner.temp }}/out/main.cpu
           key: bench-main-${{ steps.commit.outputs.sha }}
       - if: steps.saved.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
         with:
           toolchain: stable
       - if: steps.saved.outputs.cache-hit != 'true'
@@ -100,11 +114,18 @@ jobs:
         with:
           shared-key: bench
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # gungraun-runner must be the version of the gungraun dev-dependency of the side checked
+      # out (Cargo.toml): main and the pull request differ when the pull request updates it.
+      - if: steps.saved.outputs.cache-hit != 'true'
+        id: gungraun
+        run: |
+          version=$(sed -n 's/^gungraun = "=\(.*\)"$/\1/p' Cargo.toml)
+          [ -n "$version" ] || { echo "::error::no pinned gungraun version in Cargo.toml"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - if: steps.saved.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
         with:
-          # The version of the gungraun dev-dependency (Cargo.toml).
-          tool: gungraun-runner@0.20.0
+          tool: gungraun-runner@${{ steps.gungraun.outputs.version }}
       - if: steps.saved.outputs.cache-hit != 'true'
         run: sudo apt-get update -q && sudo apt-get install -yq valgrind
       - if: steps.saved.outputs.cache-hit != 'true'
@@ -128,7 +149,7 @@ jobs:
           rm "$out"/*.part
           # The CPU, which picks run-time dispatched (AVX2) code paths: the comment notes a mismatch.
           grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- > "$out/$SIDE.cpu"
-      - if: github.event_name == 'push'
+      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -144,7 +165,7 @@ jobs:
 
   comment:
     needs: bench
-    if: github.repository == 'opengeos/terrio' && github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -133,11 +133,19 @@ def test_predictor_yes_follows_gdal_cog(tmp_path, dtype, expected):
         np.testing.assert_array_equal(src.read(1), a)
 
 
+@pytest.mark.parametrize("key", ["TILED", "BLOCKXSIZE"])
+def test_gtiff_only_options_on_cog_warn_like_gdal(tmp_path, key):
+    # As GDAL does (and upstream since #1713): an option the COG driver does not take is
+    # reported with a warning and has no effect; the file is still written.
+    out = tmp_path / "x.tif"
+    with pytest.warns(UserWarning, match=f"driver COG does not support creation option {key}"):
+        raster(river(64, 48)).write(str(out), driver="COG", options={key: "YES" if key == "TILED" else "256"})
+    assert terrio.validate_cog(str(out))[0]
+
+
 @pytest.mark.parametrize(
     "options",
     [
-        {"TILED": "YES"},
-        {"BLOCKXSIZE": "256"},
         {"OVERVIEWS": "SOMETIMES"},
         {"COG_OVERVIEW_POLICY": "SOURCE", "RESAMPLING": "CUBIC"},
         {"COMPRESS": "DEFLATE", "OVERVIEW_COMPRESS": "LZW"},

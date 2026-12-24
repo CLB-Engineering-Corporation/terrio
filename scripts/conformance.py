@@ -55,6 +55,7 @@ Suites:
     vsi               terrio vsi list/copy/sync/move/delete vs gdal vsi, locally, in archives and on S3
                       (compare_vsi_with_gdal.py)
     vector-clip       points/lines/polygons against bbox, geometry and template clips vs GDAL
+    raster-clip       raster bbox, polygon mask and template clips, cross-CRS, alpha and outside extents vs GDAL
     topology          buffer, polygon overlay/dissolve, validity, repair and cleanup vs GEOS
     pipeline          composed raster/vector operations and saved GDALG definitions
     layer-algebra     seven polygon/line/point operations with schema and GDAL comparisons
@@ -165,6 +166,11 @@ GDAL_FREE_SUITES = frozenset(
     )
 )
 
+# Suites whose GDAL comparisons write or rewrite .aux.xml PAM sidecars inside ctx.data.
+# Run them one at a time, and before suites that recursively list or parse sidecars in ctx.data.
+DATA_WRITING_SUITES = frozenset(("summaries", "subdatasets"))
+DATA_SCANNING_SUITES = frozenset(("vsi", "pam-metadata"))
+
 
 @dataclasses.dataclass
 class Case:
@@ -210,13 +216,13 @@ class Suite:
 
 @functools.cache
 def default_gdal_compat():
-    """Return ``"3.13"`` when installed ``osgeo.gdal`` is 3.13+ and unset in env."""
+    """The compatibility mode matching the installed ``osgeo.gdal``, or None without one."""
     try:
         from osgeo import gdal
 
         parts = [int(p) for p in re.findall(r"\d+", gdal.__version__)[:2]]
-        if len(parts) == 2 and tuple(parts) >= (3, 13):
-            return "3.13"
+        if len(parts) == 2:
+            return "3.13" if tuple(parts) >= (3, 13) else "3.12"
     except Exception:  # noqa: BLE001 - optional reference binding
         return None
     return None
@@ -3690,7 +3696,7 @@ PROJ_CASES = {
             "Vertical unit of PROJ strings with +geoidgrids and +vunits", TOLERANCE,
             "PROJ 9.9.0: unit within 1e-12, up, no code",
         ),
-        "a_proj_string_beside_a_vertical_wkt_gives_its_axis": (
+        "a_proj_string_beside_a_vertical_wkt_defines_axis_order_body_and_axes": (
             "A PROJ string beside a vertical WKT defines the vertical axis", IDENTICAL,
             "PROJ 9.9.0 reading of the PROJ string: metres, up, no code",
         ),
@@ -5104,6 +5110,42 @@ def suite_vector_clip(ctx):
     return suite
 
 
+def suite_raster_clip(ctx):
+    """Raster clipping by bbox, polygon mask and template, on a real DEM and synthetic rasters."""
+    suite = Suite("raster-clip", "Raster clipping", "GDAL 3.13.3 gdal raster clip",
+                  "usgs_dem.tif with a Tennessee county moved onto it, plus synthetic UTM, internal-mask and "
+                  "orthographic rasters: bbox and bbox CRS, geometry and template with --only-bbox and as a mask "
+                  "(same and other CRS), --add-alpha, outside extents refused and allowed, point/line/mixed "
+                  "templates. Size, geotransform, CRS, band count, data type, nodata, mask flags and masks, and "
+                  "every pixel are exact. Both refusing is an expected rejection. Not compared, with the "
+                  "differing pixels counted: an all-touched edge through pixel corners, a cutline in another CRS "
+                  "(terrio's warp does not densify it as GDALWARP_DENSIFY_CUTLINE does), and the dataset mask "
+                  "of a source clipped by a polygon, which terrio applies and GDAL's cutline warp ignores.")
+    if missing_modules("osgeo", "numpy") or not shutil.which("gdal") or run(["gdal", "raster", "clip", "--help"])[0] != 0:
+        suite.skipped = "needs GDAL 3.13 with the raster clip command and numpy"
+        return suite
+    needed = ("TN_Counties.geojson", "usgs_dem.tif")
+    if any(not os.path.isfile(os.path.join(ctx.data, name)) for name in needed):
+        suite.skipped = "needs " + ", ".join(needed)
+        return suite
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_raster_clip_with_gdal.py"), ctx.data,
+                          "--terrio", ctx.terrio, "--json"])
+    try:
+        rows = json.loads(out)
+    except (ValueError, TypeError) as error:
+        suite.error = str(error) + ": " + tail(err or out)
+        return suite
+    if len(rows) != 39:
+        suite.error = f"expected 39 raster clip comparisons, got {len(rows)}"
+        return suite
+    statuses = {"identical": IDENTICAL, "expected rejection": EXPECTED_REJECTION, "not compared": NOT_COMPARED}
+    for row in rows:
+        suite.cases.append(Case("raster-clip", row["name"], statuses.get(row["status"], DIFFERS), row.get("detail", "")))
+    if code and not any(case.status == DIFFERS for case in suite.cases):
+        suite.error = tail(err or out)
+    return suite
+
+
 def suite_coverage(ctx):
     """Polygon coverage errors against GDAL on real county boundaries."""
     suite = Suite("coverage", "Polygon coverage validation", "GDAL 3.13.3 gdal vector check-coverage",
@@ -5588,6 +5630,7 @@ SUITES = OrderedDict(
         ("vector-geom", suite_vector_geom),
         ("curves", suite_curves),
         ("vector-clip", suite_vector_clip),
+        ("raster-clip", suite_raster_clip),
         ("vector-dataset", suite_vector_dataset),
         ("schema-dimensions", suite_schema_dimensions),
         ("flatgeobuf-output", suite_flatgeobuf_output),
@@ -5974,6 +6017,73 @@ def baseline_markdown(check):
     return "\n".join(lines) + "\n"
 
 
+def run_suites(names, runner, jobs):
+    """Run ``names`` through ``runner`` using up to ``jobs`` worker threads in ``names`` order.
+
+    Serializes ``DATA_WRITING_SUITES`` with respect to each other and defers
+    ``DATA_SCANNING_SUITES`` until all selected ``DATA_WRITING_SUITES`` finish so
+    concurrent GDAL PAM ``.aux.xml`` writes in the shared test data directory
+    cannot race with recursive listings or PAM sidecar reads.
+    """
+    max_workers = max(1, jobs)
+    if max_workers == 1 or len(names) <= 1:
+        return [runner(name) for name in names]
+
+    writers = [(idx, name) for idx, name in enumerate(names) if name in DATA_WRITING_SUITES]
+    scanners = [(idx, name) for idx, name in enumerate(names) if name in DATA_SCANNING_SUITES]
+    others = [
+        (idx, name)
+        for idx, name in enumerate(names)
+        if name not in DATA_WRITING_SUITES and name not in DATA_SCANNING_SUITES
+    ]
+
+    results = [None] * len(names)
+    writer_iter = iter(writers)
+    scanner_iter = iter(scanners)
+    other_iter = iter(others)
+    in_flight = {}
+    writer_active = False
+    writers_done = not writers
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+
+        def fill():
+            nonlocal writer_active, writers_done
+            while len(in_flight) < max_workers:
+                if not writer_active and not writers_done:
+                    nxt = next(writer_iter, None)
+                    if nxt is not None:
+                        idx, name = nxt
+                        in_flight[pool.submit(runner, name)] = (idx, True)
+                        writer_active = True
+                        continue
+                    writers_done = True
+                if writers_done:
+                    nxt = next(scanner_iter, None)
+                    if nxt is not None:
+                        idx, name = nxt
+                        in_flight[pool.submit(runner, name)] = (idx, False)
+                        continue
+                nxt = next(other_iter, None)
+                if nxt is not None:
+                    idx, name = nxt
+                    in_flight[pool.submit(runner, name)] = (idx, False)
+                    continue
+                break
+
+        fill()
+        while in_flight:
+            done, _ = concurrent.futures.wait(in_flight, return_when=concurrent.futures.FIRST_COMPLETED)
+            for fut in done:
+                idx, is_writer = in_flight.pop(fut)
+                results[idx] = fut.result()
+                if is_writer:
+                    writer_active = False
+            fill()
+
+    return results
+
+
 def main():
     """Runs the suites and writes the report.
 
@@ -6042,8 +6152,7 @@ def main():
         print(f"{name:<17} {state} [{s.seconds:.0f} s]", file=sys.stderr, flush=True)
         return s
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as pool:
-        suites = list(pool.map(go, names))
+    suites = run_suites(names, go, a.jobs)
 
     if a.write_baseline:
         existing = load_baseline(a.write_baseline) if Path(a.write_baseline).is_file() else baseline

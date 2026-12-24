@@ -166,25 +166,9 @@ pub(crate) fn json_max_size() -> u64 {
 
 /// The limit of [`json_max_size`] that an option sets, `None` when it is the default.
 pub(crate) fn json_max_size_set() -> Option<u64> {
-    crate::config::get_any(&["TERRIO_JSON_MAX_SIZE", "CPL_JSON_MAX_SIZE"]).and_then(|v| parse_memory_size(&v)).filter(|n| *n > 0)
-}
-
-/// A memory size as GDAL's `CPLParseMemorySize` reads one: a number of bytes, with an optional
-/// `K`, `M` or `G` (and an optional `B`) multiplying it by powers of 1024.
-fn parse_memory_size(v: &str) -> Option<u64> {
-    let v = v.trim();
-    let digits = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
-    let value: f64 = v[..digits].parse().ok()?;
-    let unit = v[digits..].trim().to_ascii_uppercase();
-    let factor = match unit.trim_end_matches('B') {
-        "" => 1u64,
-        "K" => 1 << 10,
-        "M" => 1 << 20,
-        "G" => 1 << 30,
-        _ => return None,
-    };
-    let bytes = value * factor as f64;
-    (bytes.is_finite() && bytes >= 0.0 && bytes < u64::MAX as f64).then_some(bytes as u64)
+    crate::config::get_any(&["TERRIO_JSON_MAX_SIZE", "CPL_JSON_MAX_SIZE"])
+        .and_then(|v| crate::block_cache::parse_byte_size(&v))
+        .filter(|n| *n > 0)
 }
 
 /// Settings of HTTP requests.
@@ -266,10 +250,8 @@ impl HttpOptions {
             cache_size: var("TERRIO_HTTP_CACHE_SIZE", "CPL_VSIL_CURL_CACHE_SIZE").and_then(|v| v.parse().ok()).unwrap_or(d.cache_size),
             user_agent: var("TERRIO_HTTP_USERAGENT", "GDAL_HTTP_USERAGENT").unwrap_or(d.user_agent),
             ca_bundle: crate::config::get_any(&["TERRIO_HTTP_CAINFO", "GDAL_HTTP_CAINFO"]).map(Into::into),
-            unsafe_ssl: var("TERRIO_HTTP_UNSAFESSL", "GDAL_HTTP_UNSAFESSL")
-                .is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "YES" | "ON" | "TRUE" | "1")),
-            log: var("TERRIO_HTTP_LOG", "CPL_CURL_VERBOSE")
-                .is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "YES" | "ON" | "TRUE" | "1")),
+            unsafe_ssl: var("TERRIO_HTTP_UNSAFESSL", "GDAL_HTTP_UNSAFESSL").is_some_and(|v| crate::config::is_yes(&v)),
+            log: var("TERRIO_HTTP_LOG", "CPL_CURL_VERBOSE").is_some_and(|v| crate::config::is_yes(&v)),
             // At most 64 MiB: a header, not a download.
             ingested_bytes_at_open: var("TERRIO_INGESTED_BYTES_AT_OPEN", "GDAL_INGESTED_BYTES_AT_OPEN")
                 .and_then(|v| v.parse::<u64>().ok())
@@ -808,9 +790,7 @@ impl Redirects {
     /// origin too.
     pub(crate) fn for_reads_with(get: impl Fn(&str) -> Option<String>) -> Self {
         match get(FOLLOW_CROSS_ORIGIN) {
-            Some(v) if !v.trim().is_empty() && !matches!(v.trim().to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1") => {
-                Redirects::SameOriginRead
-            }
+            Some(v) if !v.trim().is_empty() && !crate::config::is_yes(v.trim()) => Redirects::SameOriginRead,
             _ => Redirects::Any,
         }
     }
@@ -1223,10 +1203,7 @@ impl Client {
                 403 if self.refused_ok => return Ok(response),
                 429 | 500 | 502 | 503 | 504 if attempt < self.options.max_retry => {
                     // A `Retry-After` (at most a minute) is the least wait; the backoff is never shorter.
-                    let asked = header("retry-after")
-                        .as_deref()
-                        .and_then(retry_after_seconds)
-                        .map_or(Duration::ZERO, |s| Duration::from_secs(s.min(60)));
+                    let asked = retry_asked(header("retry-after").as_deref());
                     record_discarded(&self.url, &self.stats_name(), response, 0);
                     self.check_cancelled()?;
                     let wait = asked.max(self.options.retry_delay.saturating_mul(1 << attempt.min(16)));
@@ -1965,8 +1942,9 @@ impl ObjectFetcher {
         self.crossed_origin.load(Ordering::Relaxed)
     }
 
-    /// The fetcher of objects this process wrote: a 403 is then an error (an Azure token may allow writing and
-    /// listing but not reading), where a public store answers it for a missing object.
+    /// The fetcher of objects known to exist, that this process wrote or a manifest lists: a 403 is then an
+    /// error (an Azure token may allow writing and listing but not reading), where a public store answers it
+    /// for a missing object.
     pub(crate) fn of_written_objects() -> Self {
         Self { denied_is_error: true, ..Self::new() }
     }
@@ -2852,6 +2830,11 @@ pub(crate) fn list_subdirectories(dir: &Directory) -> Result<Option<Vec<String>>
     Ok(Some(out))
 }
 
+/// The wait a `Retry-After` header value asks for, at most a minute; zero without one.
+pub(crate) fn retry_asked(v: Option<&str>) -> Duration {
+    v.and_then(retry_after_seconds).map_or(Duration::ZERO, |s| Duration::from_secs(s.min(60)))
+}
+
 /// The seconds a `Retry-After` header asks to wait: a number of seconds, or an HTTP date
 /// (`Sun, 06 Nov 1994 08:49:37 GMT`) from now. `None` for a date past or a value unreadable.
 fn retry_after_seconds(v: &str) -> Option<u64> {
@@ -3009,19 +2992,10 @@ pub(crate) fn request_response(
             )));
         }
         if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < options.max_retry && !cancelled() {
-            // A rate limit's `Retry-After` (seconds or a date, at most a minute), else the backoff.
-            let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(retry_after_seconds);
-            let delay = match retry_after {
-                Some(secs) => {
-                    let delay = Duration::from_secs(secs.min(60));
-                    retry_warning(status, &url, delay, 0);
-                    delay
-                }
-                None => {
-                    retry_warning(status, &url, options.retry_delay, attempt);
-                    options.retry_delay.saturating_mul(1 << attempt.min(16))
-                }
-            };
+            // A `Retry-After` (at most a minute) is the least wait; the backoff is never shorter.
+            let asked_wait = retry_asked(response.headers().get("retry-after").and_then(|v| v.to_str().ok()));
+            let delay = asked_wait.max(options.retry_delay.saturating_mul(1 << attempt.min(16)));
+            retry_warning(status, &url, delay, 0);
             sleep_unless_cancelled(delay);
             // Cancelled while backing off: this answer is the result, and the request is not sent again.
             if !cancelled() {
@@ -4355,7 +4329,7 @@ impl RangeReader {
     /// Whether a response this reader received, at open or since, showed another validator than
     /// its open's ([`RangeReader::validator`]): the file changed on its server, and the bytes it
     /// holds may come from two versions.
-    #[cfg(any(feature = "grib", feature = "sqlite"))]
+    #[cfg(any(feature = "grib", feature = "sqlite", feature = "netcdf-hdf5"))]
     pub(crate) fn changed(&self) -> bool {
         self.peek().is_ok_and(|s| s.changed)
     }
@@ -7568,6 +7542,27 @@ pub(crate) mod tests {
         assert!(times[2] - times[0] >= Duration::from_millis(300), "asked again after {:?}", times[2] - times[0]);
     }
 
+    /// A JSON request (a STAC search, a page of an OGC API) waits as a range read does: a
+    /// `Retry-After` is the least wait, and one of zero keeps the retry delay.
+    #[test]
+    fn a_json_request_waits_for_retry_after_and_at_least_the_retry_delay() {
+        let send = |url: &str, body: Option<&[u8]>, delay: &str| {
+            crate::config::with_options(&[("TERRIO_HTTP_MAX_RETRY", "2"), ("TERRIO_HTTP_RETRY_DELAY", delay)], || {
+                request(if body.is_some() { "POST" } else { "GET" }, url, body, &[], 1000, Redirects::Any)
+            })
+        };
+        for body in [None, Some(&b"{}"[..])] {
+            let (url, times) = serve_busy("0", Duration::from_secs(60));
+            assert!(send(&url, body, "0.1").is_err());
+            let times = times.lock().unwrap();
+            assert_eq!(times.len(), 3, "the first request and two retries");
+            assert!(times[2] - times[0] >= Duration::from_millis(300), "asked again after {:?}", times[2] - times[0]);
+        }
+        let (url, times) = serve_busy("1", Duration::from_millis(900));
+        assert_eq!(send(&url, None, "0.001").unwrap().len(), 100);
+        assert_eq!(times.lock().unwrap().len(), 2, "one 429, then the retry");
+    }
+
     /// A cancelled read does not sit out a long `Retry-After`.
     #[test]
     fn a_cancel_ends_a_retry_after_wait() {
@@ -9232,6 +9227,39 @@ pub(crate) mod tests {
         ]
     }
 
+    /// The yes/no options read GDAL's words after trimming, in any case. An unknown word leaves TLS
+    /// verified and requests not printed, and keeps redirects on their origin; a blank one is unset.
+    #[test]
+    fn yes_no_options_read_gdal_words() {
+        for (value, yes) in [
+            ("YES", true),
+            ("true", true),
+            ("On", true),
+            ("1", true),
+            (" yes ", true),
+            ("NO", false),
+            ("False", false),
+            ("off", false),
+            ("0", false),
+            ("y", false),
+            ("2", false),
+            ("never", false),
+        ] {
+            for (ssl, log) in [("TERRIO_HTTP_UNSAFESSL", "TERRIO_HTTP_LOG"), ("GDAL_HTTP_UNSAFESSL", "CPL_CURL_VERBOSE")] {
+                let o = crate::config::with_options(&[(ssl, value), (log, value)], HttpOptions::from_env);
+                assert_eq!((o.unsafe_ssl, o.log), (yes, yes), "{ssl}, {log}: {value:?}");
+            }
+            let expected = if yes { Redirects::Any } else { Redirects::SameOriginRead };
+            assert_eq!(Redirects::for_reads_with(|_| Some(value.to_string())), expected, "{value:?}");
+        }
+        for value in ["", "  "] {
+            let o = crate::config::with_options(&[("TERRIO_HTTP_UNSAFESSL", value), ("TERRIO_HTTP_LOG", value)], HttpOptions::from_env);
+            assert!(!o.unsafe_ssl && !o.log, "{value:?}");
+            assert_eq!(Redirects::for_reads_with(|_| Some(value.to_string())), Redirects::Any, "{value:?}");
+        }
+        assert_eq!(Redirects::for_reads_with(|_| None), Redirects::Any);
+    }
+
     /// A read follows a redirect to another origin (another port), unless
     /// `TERRIO_HTTP_FOLLOW_CROSS_ORIGIN` is set to another value than `YES`: the redirect is then
     /// refused before anything is sent to that origin, by an error naming the option.
@@ -9367,6 +9395,9 @@ pub(crate) mod tests {
         pub(crate) requests: AtomicU64,
         /// The requests that carried `If-Range`.
         pub(crate) if_range: AtomicU64,
+        /// A validator the file takes from the request with this number on (counted from 1): a
+        /// file changed in the middle of a read.
+        pub(crate) change_at: Mutex<Option<(u64, String)>>,
     }
 
     impl Versioned {
@@ -9386,6 +9417,7 @@ pub(crate) mod tests {
             file: Mutex::new((data, validator.to_string())),
             requests: AtomicU64::new(0),
             if_range: AtomicU64::new(0),
+            change_at: Mutex::new(None),
         });
         let served = state.clone();
         std::thread::spawn(move || {
@@ -9406,7 +9438,10 @@ pub(crate) mod tests {
                     Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
                 });
                 let if_range = value("if-range");
-                served.requests.fetch_add(1, Ordering::SeqCst);
+                let n = served.requests.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some((_, validator)) = served.change_at.lock().unwrap().take_if(|(at, _)| *at <= n) {
+                    served.file.lock().unwrap().1 = validator;
+                }
                 served.if_range.fetch_add(u64::from(if_range.is_some()), Ordering::SeqCst);
                 let (data, validator) = served.file.lock().unwrap().clone();
                 let header = if validator.starts_with('"') || validator.starts_with("W/") { "ETag" } else { "Last-Modified" };
@@ -10336,11 +10371,30 @@ pub(crate) mod tests {
 
     #[test]
     fn json_documents_are_capped_as_gdal_caps_them() {
-        assert_eq!(parse_memory_size("100MB"), Some(104_857_600));
-        assert_eq!(parse_memory_size("2k"), Some(2048));
-        assert_eq!(parse_memory_size("1.5G"), Some(1_610_612_736));
-        assert_eq!(parse_memory_size("12"), Some(12));
-        assert_eq!(parse_memory_size("12 parsecs"), None);
+        let parse = crate::block_cache::parse_byte_size;
+        for (text, expected) in [
+            ("", None),
+            ("0", Some(0)),
+            ("1024", Some(1024)),
+            ("12", Some(12)),
+            ("64MB", Some(64 << 20)),
+            ("100MB", Some(104_857_600)),
+            ("2k", Some(2048)),
+            ("1GiB", None),
+            ("1.5G", Some(1_610_612_736)),
+            ("10%", None),
+            (" 2 MB ", Some(2 << 20)),
+            ("-1", None),
+            ("abc", None),
+            ("12 parsecs", None),
+            ("99999999999999999999G", None),
+            ("1e3", None),
+            ("1.", Some(1)),
+            ("5 b", Some(5)),
+            ("0.5K", Some(512)),
+        ] {
+            assert_eq!(parse(text), expected, "{text:?}");
+        }
         assert_eq!(json_max_size(), 104_857_600, "GDAL's CPL_JSON_MAX_SIZE default, 100MB");
         let doc = vec![b' '; 3000];
         let (url, _) = serve(doc.clone(), Mode::NoRanges);

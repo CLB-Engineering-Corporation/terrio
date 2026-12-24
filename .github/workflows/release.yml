@@ -1,14 +1,12 @@
 name: Release
 
-# CLB fork: runnable jobs use the clb-slurm Linux or Windows runners.
-
-# On version tags, publishes Python wheels and a source distribution to PyPI and WebAssembly to
-# npm, and attaches the Pyodide wheel and command-line binaries to the GitHub release. Both
-# registries use trusted publishing: no API tokens are stored, each registry trusts this workflow
-# and its environment (pypi, npm). CLB fork: no crates are published to crates.io (they share
-# upstream's names and versions); the `crates` job packages and builds the crates instead, as
-# release-dry-run.yml does. The artifacts are built by release-build.yml, which
-# release-dry-run.yml can run manually before a release, without publishing. Then linux-packages.yml
+# On version tags, publishes Python wheels and a source distribution to PyPI, terrio-crs,
+# terrio and terrio-cli to crates.io, and WebAssembly to npm (terrio-js, and terrio-crs when the
+# crate's version is new). Attaches the Pyodide wheel and command-line binaries to the GitHub
+# release. All three registries use trusted publishing: no API tokens are stored, each registry
+# trusts this workflow and its environment (pypi, crates-io, npm). The artifacts are built by
+# release-build.yml, which release-dry-run.yml can run manually before a release, without
+# publishing. Then linux-packages.yml
 # updates the AUR packages and builds the COPR one, with the two secrets it describes (the AUR
 # and COPR have no trusted publishing), homebrew.yml tests the cask and pushes it to the tap, with
 # the secret it describes, and docker.yml publishes the image to the GitHub Container Registry.
@@ -20,14 +18,17 @@ permissions:
   contents: read
 
 jobs:
+  # CLB fork: no job of a release runs (they publish upstream's packages, and the builds
+  # include macOS).
   build:
+    if: github.repository == 'opengeos/terrio'
     uses: ./.github/workflows/release-build.yml
 
   github-release:
     # Once the packages are on PyPI, so that a release never announces a version that is not.
     needs: [build, publish]
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
-    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    if: github.repository == 'opengeos/terrio' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     steps:
@@ -52,7 +53,7 @@ jobs:
   linux-packages:
     # The AUR and COPR packages, once the release's binaries are on GitHub.
     needs: [github-release]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.repository == 'opengeos/terrio' && startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/linux-packages.yml
     with:
       version: ${{ github.ref_name }}
@@ -63,7 +64,7 @@ jobs:
   homebrew:
     # The cask, once the release's binaries and checksums are on GitHub.
     needs: [github-release]
-    # Final releases only. The full cask matrix requires upstream's runners.
+    # Final releases only: the cask's renderer refuses a pre-release, which the tap must not offer.
     if: github.repository == 'opengeos/terrio' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     uses: ./.github/workflows/homebrew.yml
     with:
@@ -74,14 +75,13 @@ jobs:
   docker:
     # The image, once the packages are on PyPI, as for the GitHub release.
     needs: [publish]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.repository == 'opengeos/terrio' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
       packages: write
     uses: ./.github/workflows/docker.yml
 
   publish:
-    # The PyPI publisher runs as a Docker action.
     needs: [build]
     runs-on: ubuntu-latest
     if: github.repository == 'opengeos/terrio' && startsWith(github.ref, 'refs/tags/v')
@@ -104,33 +104,172 @@ jobs:
         with:
           packages-dir: dist
 
-  # CLB fork: the crates are NOT published (they share upstream's names and versions; the fork's
-  # `zstd-rust` git dependency, which once also prevented it, was replaced by upstream's `zrip`).
-  # This job checks what `cargo publish` would package and builds the crates, as
-  # release-dry-run.yml does, so a tag fails here only for a real packaging or build error. The
-  # wheels, the npm package and the command-line binaries are unaffected.
   crates:
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
-    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    if: github.repository == 'opengeos/terrio' && startsWith(github.ref, 'refs/tags/v')
+    environment: crates-io
     permissions:
+      id-token: write
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
         with:
           toolchain: stable
       # dtolnay/rust-toolchain is pinned to a master commit in every workflow: it has no release
       # tags, so Dependabot does not bump it; update all its pins together by hand.
-      # The CLB fork publishes no crates: upstream's trusted-publishing steps are replaced by a
-      # package listing and a build.
-      - name: Package terrio-crs, terrio and terrio-cli (file lists) and build them; no publish
+      # Trusted publishing cannot create a crate before it has an owner/configuration.
+      # Bootstrap terrio-crs manually and configure its trusted publisher before a tag
+      # starts any uploads in this job. See docs/crs.md for the one-time setup.
+      # Query the CDN-backed sparse index rather than crates.io's REST API, which can
+      # return HTTP 429 to shared GitHub Actions runner IPs, and treat only HTTP 404
+      # as a missing crate.
+      - name: Verify terrio-crs has been bootstrapped
         run: |
-          cargo package --list --locked -p terrio-crs -p terrio -p terrio-cli
-          cargo build --locked -p terrio-crs -p terrio -p terrio-cli
+          set -euo pipefail
+          status=$(curl --silent --show-error --retry 5 --retry-delay 5 --max-time 60 \
+            -A "terrio release (https://github.com/opengeos/terrio)" \
+            -o /dev/null -w '%{http_code}' \
+            https://index.crates.io/te/rr/terrio-crs)
+          if [ "$status" = "404" ]; then
+            echo "::error::Publish terrio-crs manually and configure its trusted publisher before tagging a release; see docs/crs.md. No crates have been uploaded by this job."
+            exit 1
+          elif [ "$status" != "200" ]; then
+            echo "::error::crates.io sparse index returned HTTP $status while checking terrio-crs. No crates have been uploaded by this job."
+            exit 1
+          fi
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      # A version already on crates.io (such as a first release published by hand, before the
+      # crates trusted this workflow) is skipped rather than failing the job.
+      - name: Publish terrio-crs, then terrio and terrio-cli
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          curl_index() {
+            local budget="${1:-60}"
+            shift
+            local max_time=$(( budget < 60 ? budget : 60 ))
+            timeout "$budget" curl --silent --show-error --retry 5 --retry-delay 5 \
+              --max-time "$max_time" --retry-max-time "$budget" \
+              -A "terrio release (https://github.com/opengeos/terrio)" "$@"
+          }
+          sparse_index_url() {
+            local lower="${1,,}"
+            local len="${#lower}"
+            if [ "$len" -eq 1 ]; then
+              printf 'https://index.crates.io/1/%s' "$lower"
+            elif [ "$len" -eq 2 ]; then
+              printf 'https://index.crates.io/2/%s' "$lower"
+            elif [ "$len" -eq 3 ]; then
+              printf 'https://index.crates.io/3/%s/%s' "${lower:0:1}" "$lower"
+            else
+              printf 'https://index.crates.io/%s/%s/%s' "${lower:0:2}" "${lower:2:2}" "$lower"
+            fi
+          }
+          # Returns 0 if crate@version is in the sparse index, 1 if absent,
+          # 2 on transient HTTP/network/timeout error, 3 on sparse-index parse error.
+          # Optional 3rd arg caps total elapsed wall time (including curl retries) in seconds.
+          crate_version_in_index() {
+            local crate="$1"
+            local version="$2"
+            local budget="${3:-60}"
+            local url
+            url=$(sparse_index_url "$crate")
+            local tmp
+            tmp=$(mktemp)
+            local status
+            status=$(curl_index "$budget" -o "$tmp" -w '%{http_code}' "$url") || {
+              echo "crates.io sparse index request failed or timed out while checking $crate $version" >&2
+              rm -f "$tmp"
+              return 2
+            }
+            if [ "$status" = "404" ]; then
+              rm -f "$tmp"
+              return 1
+            elif [ "$status" != "200" ]; then
+              echo "crates.io sparse index returned HTTP $status while checking $crate $version" >&2
+              rm -f "$tmp"
+              return 2
+            fi
+            local jq_rc=0
+            jq -s -e --arg v "$version" 'any(.[]; .vers == $v)' "$tmp" > /dev/null || jq_rc=$?
+            rm -f "$tmp"
+            if [ "$jq_rc" -eq 0 ]; then
+              return 0
+            elif [ "$jq_rc" -eq 1 ]; then
+              return 1
+            fi
+            echo "::error::Failed to parse crates.io sparse index entry for $crate $version (jq exit $jq_rc)"
+            return 3
+          }
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          for crate in terrio-crs terrio terrio-cli; do
+            version=$(echo "$metadata" | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
+            rc=0
+            crate_version_in_index "$crate" "$version" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "$crate $version is already on crates.io"
+              continue
+            elif [ "$rc" -ne 1 ]; then
+              if [ "$rc" -eq 2 ]; then
+                echo "::error::Could not query crates.io sparse index for $crate $version; rerunning this job is safe."
+              fi
+              exit 1
+            fi
+            # If a rerun races an immediately prior upload before the sparse index updates,
+            # crates.io rejects the duplicate with "already uploaded" (or Cargo's pre-upload
+            # check reports "already exists on crates.io index"). Also re-check the sparse
+            # index in case the wording changes; continue to the visibility wait below so
+            # downstream crates still wait for index visibility.
+            publish_log=$(mktemp)
+            if cargo publish -p "$crate" --locked 2>&1 | tee "$publish_log"; then
+              rm -f "$publish_log"
+            elif grep -Eq 'already uploaded|already exists on crates\.io index' "$publish_log" \
+              || crate_version_in_index "$crate" "$version"; then
+              rm -f "$publish_log"
+              echo "$crate $version is already uploaded to crates.io; waiting for index visibility"
+            else
+              rm -f "$publish_log"
+              exit 1
+            fi
+            # Cargo's own post-publish index wait times out after 60s with a warning and
+            # exit code 0, which lets the next dependent crate fail to resolve the version
+            # just uploaded. Poll the sparse index under a strict 300s deadline until the
+            # new version is actually visible (absorbing transient index errors within the
+            # budget so a brief outage does not leave a release half-published).
+            if [ "$crate" != "terrio-cli" ]; then
+              deadline=$((SECONDS + 300))
+              while true; do
+                remaining=$((deadline - SECONDS))
+                if [ "$remaining" -gt 0 ]; then
+                  rc=0
+                  crate_version_in_index "$crate" "$version" "$remaining" || rc=$?
+                  if [ "$rc" -eq 0 ]; then
+                    echo "$crate $version is visible in the crates.io sparse index"
+                    break
+                  elif [ "$rc" -eq 3 ]; then
+                    exit 1
+                  elif [ "$rc" -eq 2 ]; then
+                    echo "::warning::Transient crates.io sparse index error while waiting for $crate $version; retrying within deadline."
+                  fi
+                  remaining=$((deadline - SECONDS))
+                fi
+                if [ "$remaining" -le 0 ]; then
+                  echo "::error::Timed out after 300s waiting for $crate $version to appear in the crates.io sparse index. Earlier crates in this job may already be uploaded; rerunning this job is safe."
+                  exit 1
+                fi
+                sleep_for=$(( remaining < 10 ? remaining : 10 ))
+                echo "Waiting for $crate $version in crates.io sparse index (${remaining}s remaining)..."
+                sleep "$sleep_for"
+              done
+            fi
+          done
 
   npm:
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
-    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    if: github.repository == 'opengeos/terrio' && startsWith(github.ref, 'refs/tags/v')
     environment: npm
     permissions:
       id-token: write
@@ -140,12 +279,12 @@ jobs:
       # The threaded and memory64 modules (js/build.mjs): the nightly it pins, with the standard
       # library's sources.
       # Installed first: the last toolchain installed is the default (stable).
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
         with:
           toolchain: nightly-2026-10-15
           targets: wasm32-unknown-unknown
           components: rust-src
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
@@ -163,12 +302,80 @@ jobs:
         run: |
           node js/build.mjs
           node .github/scripts/npm-notices.mjs js/pkg
+      # terrio-js-threads and terrio-js-memory64 first: terrio-js names them as optional
+      # dependencies at its version, so they are on npm before it is.
+      - name: Publish each package unless this version is already on npm
+        run: |
+          for dir in js/pkg-threads js/pkg-memory64 js/pkg; do
+            name=$(node -p "require('./$dir/package.json').name")
+            version=$(node -p "require('./$dir/package.json').version")
+            if npm view "$name@$version" version > /dev/null 2>&1; then
+              echo "$name $version is already on npm"
+            else
+              (cd "$dir" && npm publish --access public)
+            fi
+          done
+
+  # The npm package `terrio-crs`: the CRS engine alone (js/crs), at the terrio-crs crate's
+  # version, so a release that leaves the crate's version alone publishes nothing here. A job of
+  # its own: terrio-js is published whatever happens to it. Ordered after `npm` so the two jobs
+  # sharing the `npm` environment finish in creation order and the newest deployment stays
+  # active on GitHub's Deployments page; it still runs if `npm` fails, unless the run is cancelled.
+  npm-crs:
+    needs: npm
+    runs-on: ubuntu-latest
+    if: "!cancelled() && github.repository == 'opengeos/terrio' && startsWith(github.ref, 'refs/tags/v')"
+    environment: npm
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; toolchain set by input
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        with:
+          tool: wasm-pack@0.15.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # As the npm job: trusted publishing needs npm 11.5.1 or later, and the version is pinned.
+      - run: npm install -g npm@12.2.2
+      # A trusted publisher is configured on a package that exists: the first version is
+      # published by hand (docs/crs.md). Until then there is nothing this job can publish to.
+      - name: Check that terrio-crs has been bootstrapped on npm
+        id: bootstrap
+        run: |
+          # Only npm's 404 says the package is missing: an outage or a network error fails the job.
+          if out=$(npm view terrio-crs name 2>&1); then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          elif ! grep -q E404 <<< "$out"; then
+            echo "$out" >&2
+            echo "::error::npm could not be asked whether terrio-crs is published. Nothing was published by this job."
+            exit 1
+          else
+            echo "::warning::terrio-crs is not on npm yet: publish its first version by hand and configure its trusted publisher (docs/crs.md). Nothing was published by this job."
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build the package (browsers, bundlers, and Node.js through init)
+        if: steps.bootstrap.outputs.published == 'true'
+        run: |
+          node js/crs/build.mjs
+          node --test js/tests/crs-package.test.mjs
       - name: Publish unless this version is already on npm
-        working-directory: js/pkg
+        if: steps.bootstrap.outputs.published == 'true'
+        working-directory: js/pkg-crs
         run: |
           version=$(node -p "require('./package.json').version")
-          if npm view "terrio-js@$version" version > /dev/null 2>&1; then
-            echo "terrio-js $version is already on npm"
+          if out=$(npm view "terrio-crs@$version" version 2>&1); then
+            echo "terrio-crs $version is already on npm"
+          elif ! grep -q E404 <<< "$out"; then
+            echo "$out" >&2
+            echo "::error::npm could not be asked whether terrio-crs $version is published. Nothing was published by this job."
+            exit 1
           else
             npm publish --access public
           fi

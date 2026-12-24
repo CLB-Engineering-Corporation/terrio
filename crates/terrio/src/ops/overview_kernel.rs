@@ -1134,14 +1134,14 @@ mod simd {
 }
 
 /// Verification-only entry points exposing the exact production 2x2 `u8`/`u16` AVERAGE kernels
-/// (scalar, [`Average::row_scalar`], AVX2, and AVX-512F) for exhaustive equivalence testing.
+/// (scalar, `Average::row_scalar`, AVX2, and AVX-512F) for exhaustive equivalence testing.
 ///
 /// For every integer input tuple `(a, b, c, d)` in `0..=65535`, `scalar_u8_u16_unmasked` computes
-/// `((s + 2) >> 2)` while [`Average::row_scalar`] computes `(s / 4.0 + 0.5).floor()`; because
+/// `((s + 2) >> 2)` while `Average::row_scalar` computes `(s / 4.0 + 0.5).floor()`; because
 /// `s / 4.0` is dyadic and exact in IEEE-754 `f64`, `floor((s + 2) / 4) == floor(s / 4 + 0.5)`
 /// holds identically for all `s in 0..=262140`.
 ///
-/// Callers invoking `avx2_*` or `avx512f_*` directly must gate on [`has_avx2`] / [`has_avx512f`].
+/// Callers invoking `avx2_*` or `avx512f_*` directly must gate on `has_avx2` / `has_avx512f`.
 #[doc(hidden)]
 pub mod verify_avg2x2 {
     use super::*;
@@ -1212,7 +1212,7 @@ pub mod verify_avg2x2 {
         super::scalar_u8_u16_masked(r0, r1, v0, v1, has_nodata, work_nodata, replacement, out);
     }
 
-    /// Calls production [`Average::row_scalar`] on a 2-row factor-of-2 strip (`u8` or `u16`).
+    /// Calls production `Average::row_scalar` on a 2-row factor-of-2 strip (`u8` or `u16`).
     pub fn row_scalar_u8_u16(
         r0: &[f64],
         r1: &[f64],

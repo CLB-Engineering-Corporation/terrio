@@ -87,7 +87,7 @@ pub struct Args {
     /// with the GDAL backend only; GDAL drivers also take `--lco` as GDAL defines it.
     #[arg(long = "dsco", value_name = "KEY=VALUE")]
     dataset_options: Vec<String>,
-    /// A raster creation option, as GDAL names it: `KEY=VALUE` (Zarr: FORMAT=ZARR_V2|ZARR_V3, BLOCKSIZE=Y,X (Band,Y,X with several bands), SHARD_SIZE (v3), BLOSC_CNAME, BLOSC_CLEVEL, BLOSC_SHUFFLE, BLOSC_BLOCKSIZE, LZ4_ACCELERATION, OVERVIEW_LEVELS, MULTISCALES_LAYOUT=GDAL|LEVEL_GROUPS, MULTISCALES_LEVEL_NAMES;
+    /// A raster creation option, as GDAL names it: `KEY=VALUE` (Zarr: FORMAT=ZARR_V2|ZARR_V3, BLOCKSIZE=Y,X (Band,Y,X with several bands), SHARD_SIZE (v3), BLOSC_CNAME, BLOSC_CLEVEL, BLOSC_SHUFFLE, BLOSC_BLOCKSIZE, LZ4_ACCELERATION, OVERVIEW_LEVELS, MULTISCALES_LAYOUT=GDAL|LEVEL_GROUPS, MULTISCALES_LEVEL_NAMES, DIMENSION_NAMES=Band,Y,X;
     /// netCDF: FORMAT=NC|NC2|NC5; PMTiles and MBTiles: TILE_FORMAT, RESAMPLING, OVERVIEW_RESAMPLING,
     /// ZOOM_LEVEL_STRATEGY, MINZOOM, MAXZOOM, QUALITY, NAME, DESCRIPTION, TYPE).
     #[arg(long = "co", value_name = "KEY=VALUE")]
@@ -443,8 +443,13 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
                 ..Default::default()
             };
             // A source without a geotransform gives an output without one, unless reprojected.
-            if let Some(source) = source_reader.filter(|_| a.t_srs.is_none()) {
-                source.keep_unreferenced(&mut opts, &a.output);
+            if let Some(source) = &source_reader {
+                if a.t_srs.is_none() {
+                    source.keep_unreferenced(&mut opts, &a.output);
+                }
+                source.keep_source_mask(&mut opts, &a.output);
+            } else {
+                opts.keep_source_mask(&a.output, &[&a.input]);
             }
             terrio::write_raster_dataset(&r, &a.output, &opts)
         }

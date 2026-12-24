@@ -1549,7 +1549,6 @@ fn remote_geopackages_stream_by_range() {
         });
     }
     let bytes = crate::drivers::vector::geopackage::to_bytes(&[big]).unwrap();
-    let size = bytes.len();
     let big_local = dir.path().join("big.gpkg").to_string_lossy().into_owned();
     std::fs::write(&big_local, &bytes).unwrap();
     let (base, seen) = crate::http::test_server(bytes);
@@ -1560,6 +1559,239 @@ fn remote_geopackages_stream_by_range() {
     });
     let requests = seen.lock().unwrap().len();
     assert!(requests <= 150, "a full read of overflowing rows took {requests} requests for {size} bytes");
+}
+
+/// `open_vector` with a bbox reads a remote GeoPackage by range requests where its R-trees find
+/// few rows, and the features, fields and CRS of the local read: rows with overflow pages, two
+/// layers, an empty result, one thread. What a download serves as well is downloaded (a bbox
+/// holding the layers' extent or finding most rows, a table without an R-tree, a range of features,
+/// a raster-only file), as before.
+#[cfg(all(remote, feature = "sqlite"))]
+#[test]
+fn remote_geopackage_bbox_open_vector_reads_by_range() {
+    let _guard = crate::http::cache_test_guard();
+    let rows = |name: &str, n: i64, step: f64, pad: fn(i64) -> usize| {
+        let mut layer = Layer::new(name);
+        layer.add_field(FieldDef::new("name", FieldType::Text));
+        for i in 0..n {
+            layer.push(Feature {
+                fid: i as u64,
+                geometry: Some(Geometry::point(i as f64 * step, 0.0)),
+                attributes: vec![FieldValue::Text(format!("row {i} {}", "x".repeat(pad(i))))],
+            });
+        }
+        layer
+    };
+    // Every 97th row of the first layer is longer than a page.
+    let layers = [rows("points", 20_000, 1.0, |i| if i % 97 == 0 { 6000 } else { 100 }), rows("other", 2000, 10.0, |_| 100)];
+    let bytes = crate::drivers::vector::geopackage::to_bytes(&layers).unwrap();
+    let size = bytes.len();
+    // The same file with a table renamed (to a name of the same length): a layer without an R-tree,
+    // and a file without feature counts.
+    let renamed = |from: &[u8], to: &[u8]| {
+        let mut bytes = bytes.clone();
+        let mut renamed = 0;
+        for at in 0..bytes.len() - from.len() {
+            if &bytes[at..at + from.len()] == from {
+                bytes[at..at + from.len()].copy_from_slice(to);
+                renamed += 1;
+            }
+        }
+        assert!(renamed > 0);
+        bytes
+    };
+    let unindexed = renamed(b"rtree_points_geom_node", b"rtree_points_geom_nodx");
+    let uncounted = renamed(b"gpkg_ogr_contents", b"gpkg_ogr_contentz");
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name).to_string_lossy().into_owned();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    // (requests, bytes) the server saw since the last call: a request without a range is a download.
+    let fetched = |seen: &std::sync::Mutex<Vec<Option<String>>>, size: usize| {
+        let sizes: Vec<usize> = std::mem::take(&mut *seen.lock().unwrap())
+            .iter()
+            .map(|r| match r.as_deref() {
+                None => size,
+                Some(r) => {
+                    let (a, b) = r.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    b.parse::<usize>().unwrap().min(size - 1) + 1 - a.parse::<usize>().unwrap()
+                }
+            })
+            .collect();
+        (sizes.len(), sizes.iter().sum::<usize>())
+    };
+    // Each file: its local copy, its URL and the requests its server saw.
+    let mut files = Vec::new();
+    for (name, bytes) in [("indexed", bytes), ("unindexed", unindexed), ("uncounted", uncounted)] {
+        let local = write(&format!("{name}.gpkg"), &bytes);
+        let (base, seen) = crate::http::test_server(bytes);
+        files.push((format!("{base}/{name}.gpkg"), local, seen));
+    }
+    let [(indexed_url, indexed_local, _), (unindexed_url, unindexed_local, _), (uncounted_url, uncounted_local, _)] = &files[..] else {
+        unreachable!()
+    };
+    let first_only = vec!["points".to_string()];
+    let small = Some((5000.0, -1.0, 5400.0, 1.0));
+    // (name, URL, local file, options, whether the read is by range).
+    let cases: Vec<(&str, &str, &str, VectorOpenOptions, bool)> = vec![
+        ("small box", indexed_url, indexed_local, VectorOpenOptions { spatial_filter: small, ..Default::default() }, true),
+        (
+            "one layer",
+            indexed_url,
+            indexed_local,
+            VectorOpenOptions { spatial_filter: small, layers: first_only, ..Default::default() },
+            true,
+        ),
+        (
+            "empty box",
+            indexed_url,
+            indexed_local,
+            VectorOpenOptions { spatial_filter: Some((1e6, 1e6, 1e6 + 1.0, 1e6 + 1.0)), ..Default::default() },
+            true,
+        ),
+        (
+            "box holding the extent",
+            indexed_url,
+            indexed_local,
+            VectorOpenOptions { spatial_filter: Some((-1.0, -1.0, 30_000.0, 1.0)), ..Default::default() },
+            false,
+        ),
+        (
+            "box finding most rows",
+            indexed_url,
+            indexed_local,
+            VectorOpenOptions { spatial_filter: Some((-1.0, -1.0, 15_000.0, 1.0)), ..Default::default() },
+            false,
+        ),
+        ("no R-tree", unindexed_url, unindexed_local, VectorOpenOptions { spatial_filter: small, ..Default::default() }, false),
+        ("no feature counts", uncounted_url, uncounted_local, VectorOpenOptions { spatial_filter: small, ..Default::default() }, false),
+        (
+            "a range of features",
+            indexed_url,
+            indexed_local,
+            VectorOpenOptions { spatial_filter: small, skip_features: 1, max_features: Some(5), ..Default::default() },
+            false,
+        ),
+        ("no box", indexed_url, indexed_local, VectorOpenOptions::default(), false),
+    ];
+    for threads in [8, 1] {
+        crate::par::with_thread_limit(threads, || {
+            for (name, url, local, options, by_range) in &cases {
+                crate::http::clear_cache();
+                let seen = &files.iter().find(|f| f.0 == **url).unwrap().2;
+                let want = crate::open_vector(local, options).unwrap();
+                let got = crate::open_vector(url, options).unwrap();
+                let (requests, read) = fetched(seen, size);
+                assert_eq!(want.layers.len(), got.layers.len(), "{name}");
+                for (want, got) in want.layers.iter().zip(&got.layers) {
+                    same_features(want, got);
+                    assert_eq!(want.extent, got.extent, "{name}");
+                }
+                if *by_range {
+                    assert!(read * 5 < size && requests <= 40, "{name}: {requests} requests, {read} of {size} bytes");
+                } else {
+                    // The whole file, once (some requests to open it first).
+                    assert!(read < size + size / 2, "{name}: {read} of {size} bytes");
+                    assert!(read >= size, "{name}: {read} of {size} bytes, fewer than the file holds");
+                }
+            }
+        });
+    }
+    // The first case finds rows (the others check what is left out).
+    let found = crate::open_vector(indexed_local, &cases[0].3).unwrap();
+    assert_eq!(found.layers[0].features.len(), 401);
+    assert_eq!(found.layers[1].features.len(), 41);
+    // A GeoPackage of rasters only is read whole, not asked of itself again.
+    let tiles = {
+        let cfg = crate::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: crate::DataType::U8, ..Default::default() };
+        let mut ds = crate::RasterDataset::new(crate::Raster::from_data(cfg, vec![1.0; 64]).unwrap(), false);
+        ds.set_geo_transform([0.0, 1.0, 0.0, 8.0, 0.0, -1.0]);
+        let path = dir.path().join("tiles.gpkg").to_string_lossy().into_owned();
+        crate::write_raster_dataset(&ds, &path, &Default::default()).unwrap();
+        std::fs::read(path).unwrap()
+    };
+    let (base, _) = crate::http::test_server(tiles);
+    let options = VectorOpenOptions { spatial_filter: small, ..Default::default() };
+    assert!(read_remote_gpkg_in(&format!("{base}/tiles.gpkg"), &options).unwrap().is_none());
+    assert!(crate::open_vector(&format!("{base}/tiles.gpkg"), &options).is_err());
+}
+
+/// Catches a remote GeoPackage read by range from two versions of the file: its validator changes
+/// at the last request of the read, and the read fails, as the download it replaces fails, instead
+/// of reading one version's rows through another's R-tree. And a URL with a query selects its one
+/// layer by the file's name, not by the query's last `/` segment, as the download does.
+#[cfg(all(remote, feature = "sqlite"))]
+#[test]
+fn remote_geopackage_read_by_range_is_pinned_and_ignores_the_query() {
+    use std::sync::atomic::Ordering;
+    let _guard = crate::http::cache_test_guard();
+    let mut layer = Layer::new("pts");
+    layer.add_field(FieldDef::new("name", FieldType::Text));
+    for i in 0..20_000i64 {
+        layer.push(Feature {
+            fid: i as u64,
+            geometry: Some(Geometry::point(i as f64, 0.0)),
+            attributes: vec![FieldValue::Text(format!("row {i} {}", "x".repeat(100)))],
+        });
+    }
+    let bytes = crate::drivers::vector::geopackage::to_bytes(&[layer]).unwrap();
+    let small = VectorOpenOptions { spatial_filter: Some((5000.0, -1.0, 5400.0, 1.0)), ..Default::default() };
+    crate::par::with_thread_limit(1, || {
+        // A weak validator, so that no `If-Range` turns the change into a whole file.
+        let (base, served) = crate::http::tests::serve_versioned(bytes.clone(), "W/\"1\"");
+        let url = format!("{base}/points.gpkg");
+        let mut counts = Vec::new();
+        for _ in 0..2 {
+            crate::http::clear_cache();
+            let before = served.requests.load(Ordering::SeqCst);
+            assert_eq!(crate::open_vector(&url, &small).unwrap().layers[0].features.len(), 401);
+            counts.push(served.requests.load(Ordering::SeqCst) - before);
+        }
+        assert_eq!(counts[0], counts[1], "the same read, the same requests");
+        assert!(counts[0] > 2, "read by range: {counts:?}");
+        crate::http::clear_cache();
+        let before = served.requests.load(Ordering::SeqCst);
+        *served.change_at.lock().unwrap() = Some((before + counts[0], "W/\"2\"".to_string()));
+        let error = crate::open_vector(&url, &small).unwrap_err();
+        assert!(error.to_string().contains("changed while it was being read"), "{error}");
+        // The rows streamed in batches, as a conversion reads them.
+        let streamed = || {
+            let mut rows = 0;
+            for reader in open_layers(&url, &Default::default(), 1000)? {
+                rows += reader.read_all()?.features.len();
+            }
+            crate::Result::Ok(rows)
+        };
+        crate::http::clear_cache();
+        let before = served.requests.load(Ordering::SeqCst);
+        assert_eq!(streamed().unwrap(), 20_000);
+        let count = served.requests.load(Ordering::SeqCst) - before;
+        assert!(count > 2, "read by range: {count}");
+        crate::http::clear_cache();
+        let before = served.requests.load(Ordering::SeqCst);
+        *served.change_at.lock().unwrap() = Some((before + count, "W/\"3\"".to_string()));
+        let error = streamed().unwrap_err();
+        assert!(error.to_string().contains("changed while it was being read"), "{error}");
+        // Opened again after the change, as for the next layer: not a file of another format.
+        crate::http::clear_cache();
+        let (mut reader, http) = open_remote_gpkg(&crate::http::Remote::Url(url.clone())).unwrap();
+        *served.change_at.lock().unwrap() = Some((0, "W/\"4\"".to_string()));
+        std::io::Seek::seek(&mut reader, std::io::SeekFrom::End(-1)).unwrap();
+        std::io::Read::read_exact(&mut reader, &mut [0]).unwrap();
+        let error = sqlite::FileDb::open_remote_with(reader, &http, None, true).err().unwrap();
+        assert!(error.to_string().contains("changed while it was being read"), "{error:?}");
+    });
+    let (base, seen) = crate::http::test_server(bytes);
+    let url = format!("{base}/points.gpkg?sig=a/y");
+    crate::http::clear_cache();
+    let by_stem = VectorOpenOptions { layers: vec!["points".to_string()], ..small.clone() };
+    assert_eq!(crate::open_vector(&url, &by_stem).unwrap().layers[0].features.len(), 401);
+    let ranges = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(ranges.iter().all(Option::is_some) && ranges.len() <= 40, "read by range: {ranges:?}");
+    let by_query = VectorOpenOptions { layers: vec!["y".to_string()], ..small };
+    assert!(crate::open_vector(&url, &by_query).is_err(), "the query's last segment is not the file's name");
 }
 
 /// Moves each interior page that sits above leaves to the place of its last leaf (and the leaf to
@@ -3456,4 +3688,87 @@ mod remote_write {
             });
         });
     }
+}
+
+/// A layer is chosen by the file's name, or by its table's, whatever query or fragment the URL
+/// carries (a signed URL may hold a `/`): the same layers come back, whole, in a bounding-box read
+/// and as a stream, as from the file read locally. A name that no layer has is refused without
+/// showing the query.
+#[cfg(all(remote, feature = "sqlite", feature = "flatgeobuf"))]
+#[test]
+fn remote_layer_is_chosen_by_name_whatever_the_urls_query() {
+    let _guard = crate::http::cache_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let points = |rows: i64| {
+        let mut layer = Layer::new("pts");
+        layer.add_field(FieldDef::new("name", FieldType::Text));
+        for i in 0..rows {
+            layer.push(Feature {
+                fid: i as u64,
+                geometry: Some(Geometry::point(i as f64, 0.0)),
+                attributes: vec![FieldValue::Text(format!("row {i} {}", "x".repeat(100)))],
+            });
+        }
+        layer
+    };
+    let suffixes = ["", "?v=1.2", "?sig=a/y", "?sig=a%2Fy", "#part", "?sig=a/y#part"];
+    let mut wrong = Vec::new();
+    for (ext, rows, near) in [("gpkg", 20_000, (5000.0, -1.0, 5400.0, 1.0)), ("fgb", 4_000, (1000.0, -1.0, 1400.0, 1.0))] {
+        let local = dir.path().join(format!("points.{ext}")).to_string_lossy().into_owned();
+        crate::write_vector(&[points(rows)], &local, &Default::default()).unwrap();
+        let (base, seen) = crate::http::test_server(std::fs::read(&local).unwrap());
+        // What a read gives: its feature count, or its error.
+        let outcomes = |path: &str, options: &VectorOpenOptions, k: usize| -> Vec<std::result::Result<usize, String>> {
+            crate::http::clear_cache();
+            let out = dir.path().join(format!("out{k}.geojsonl"));
+            let converted = convert(path, out.to_str().unwrap(), &ConvertOptions { open: options.clone(), ..Default::default() })
+                .map(|_| std::fs::read_to_string(&out).unwrap().lines().count());
+            let _ = std::fs::remove_file(&out);
+            crate::http::clear_cache();
+            let streamed = open_layers(path, options, 100).and_then(|readers| {
+                readers.into_iter().map(|r| r.read_all().map(|l| l.features.len())).sum::<crate::error::Result<usize>>()
+            });
+            crate::http::clear_cache();
+            let opened = crate::open_vector(path, options).map(|d| d.layers.iter().map(|l| l.features.len()).sum());
+            [converted, streamed, opened].map(|r| r.map_err(|e| e.to_string())).to_vec()
+        };
+        for (i, name) in [None, Some("points"), Some("pts"), Some("nope")].into_iter().enumerate() {
+            for bbox in [None, Some(near)] {
+                let options = VectorOpenOptions {
+                    layers: name.map(|n| vec![n.to_string()]).unwrap_or_default(),
+                    spatial_filter: bbox,
+                    ..Default::default()
+                };
+                let want = outcomes(&local, &options, 0);
+                for (j, suffix) in suffixes.iter().enumerate() {
+                    let url = format!("{base}/{i}{}/points.{ext}{suffix}", bbox.is_some() as u8);
+                    for (op, (got, want)) in outcomes(&url, &options, j + 1).iter().zip(&want).enumerate() {
+                        let same = match (got, want) {
+                            (Ok(a), Ok(b)) => a == b,
+                            (Err(a), Err(b)) => a.contains("no layer named") == b.contains("no layer named"),
+                            _ => false,
+                        };
+                        let shows_query = matches!(got, Err(e) if e.contains("sig=") || e.contains("v=1.2") || e.contains("#part"));
+                        if !same || shows_query {
+                            let op = ["convert", "open_layers", "open_vector"][op];
+                            wrong.push(format!("{ext} {op} layer {name:?} bbox {} {suffix:?}: {got:?}, not {want:?}", bbox.is_some()));
+                        }
+                    }
+                }
+            }
+        }
+        // The requests are those of the same read without a query.
+        let options = VectorOpenOptions { layers: vec!["points".into()], spatial_filter: Some(near), ..Default::default() };
+        let mut counts = Vec::new();
+        for suffix in ["", "?sig=a/y"] {
+            crate::http::clear_cache();
+            seen.lock().unwrap().clear();
+            crate::open_vector(&format!("{base}/count{ext}/points.{ext}{suffix}"), &options).unwrap();
+            counts.push(seen.lock().unwrap().len());
+        }
+        if counts[0] != counts[1] {
+            wrong.push(format!("{ext} requests differ with a query: {counts:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }

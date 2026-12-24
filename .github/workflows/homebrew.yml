@@ -38,8 +38,6 @@ permissions:
 
 jobs:
   render:
-    # Cask installation and publication are upstream release checks.
-    if: github.repository == 'opengeos/terrio'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.render.outputs.version }}
@@ -68,14 +66,15 @@ jobs:
           path: tap/Casks/terrio.rb
 
   test:
-    if: github.repository == 'opengeos/terrio'
     name: test (${{ matrix.os }})
     needs: [render]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm]
+        # CLB fork: Linux only (upstream also macos-latest and macos-15-intel); the fork's CI
+        # policy keeps macOS to approved release runs.
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       # Pinned to a commit, as this job gates the one that publishes.
       - uses: Homebrew/actions/setup-homebrew@9938643fc0d849caeb9950072e7d54294e160eb2 # 2026.12.14.1

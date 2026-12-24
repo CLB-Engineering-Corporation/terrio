@@ -4,7 +4,7 @@
 use crate::Detach;
 use crate::PyResultExt;
 use crate::invalid;
-use crate::ops::{finish_raster, input_raster, raster_path, vector_write_options, write_mode};
+use crate::ops::{finish_raster_from, input_raster, keep_py_source_mask, raster_path, vector_write_options, write_mode};
 use crate::raster::PyRaster;
 use crate::raster::write_options;
 use crate::vector::PyLayer;
@@ -54,7 +54,7 @@ fn unscale(
     let o = UnscaleOptions { output_type: ot.map(parse_data_type).transpose().py()? };
     let ds = input_raster(py, src)?;
     let out = py.detach_result(|| terrio::ops::pixel::unscale(&ds, &o)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[src])
 }
 
 /// Replaces nodata values with an alpha band, like `terrio nodata-to-alpha` (GDAL's
@@ -97,7 +97,7 @@ fn nodata_to_alpha(
     let o = NodataToAlphaOptions { nodata };
     let ds = input_raster(py, src)?;
     let out = py.detach_result(|| terrio::ops::pixel::nodata_to_alpha(&ds, &o)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[src])
 }
 
 /// Maps values or ranges of values to new values, like `terrio reclassify` (GDAL's
@@ -140,7 +140,7 @@ fn reclassify(
     let o = ReclassifyOptions { mapping, output_type: ot.map(parse_data_type).transpose().py()? };
     let ds = input_raster(py, src)?;
     let out = py.detach_result(|| terrio::ops::pixel::reclassify(&ds, &o)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[src])
 }
 
 /// One vector feature per pixel, like `terrio as-features` (GDAL's `gdal raster as-features`).
@@ -234,7 +234,8 @@ fn blend(
     if let (Some(dst), Some(c), Some(v)) = (dst, raster_path(src)?, raster_path(overlay)?) {
         let same = |p: &str| std::fs::canonicalize(p).ok().zip(std::fs::canonicalize(dst).ok()).is_some_and(|(a, b)| a == b);
         if !same(&c) && !same(&v) {
-            let options = write_options(format, compress, tile_size, bigtiff)?;
+            let mut options = write_options(format, compress, tile_size, bigtiff)?;
+            keep_py_source_mask(&mut options, dst, &[src, overlay]);
             py.detach_result(|| {
                 let (mut c, mut v) = (terrio::open_raster_lazy(&c)?, terrio::open_raster_lazy(&v)?);
                 terrio::ops::blend::blend_to_path(&mut c, &mut v, &o, dst, &options)
@@ -244,7 +245,7 @@ fn blend(
         }
     }
     let base = input_raster(py, src)?;
-    let overlay = input_raster(py, overlay)?;
-    let out = py.detach_result(|| terrio::ops::blend::blend(&base, &overlay, &o)).py()?;
-    finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
+    let overlay_ds = input_raster(py, overlay)?;
+    let out = py.detach_result(|| terrio::ops::blend::blend(&base, &overlay_ds, &o)).py()?;
+    finish_raster_from(py, out, dst, format, compress, tile_size, bigtiff, options, &[src, overlay])
 }

@@ -236,7 +236,7 @@ fn bytes_of(n: usize, size: usize) -> Result<usize> {
 /// on the pool's, which do not see its scoped options.
 fn big_chunks_allowed() -> bool {
     crate::config::get_any(&["TERRIO_ZARR_ALLOW_BIG_TILE_SIZE", "ZARR_ALLOW_BIG_TILE_SIZE"])
-        .is_some_and(|v| !matches!(v.trim().to_ascii_uppercase().as_str(), "NO" | "FALSE" | "OFF" | "0"))
+        .is_some_and(|v| crate::config::test_bool(v.trim()))
 }
 
 /// The most bytes `codec` encodes `n` bytes into: four more for a CRC32C checksum; for a
@@ -2810,6 +2810,27 @@ fn subdatasets(group: &Node) -> Vec<(String, String)> {
     out
 }
 
+/// Whether an array of the group other than `own` has `dim` among its dimension names (v2 `_ARRAY_DIMENSIONS`,
+/// v3 `dimension_names`). Only the names are read: an array whose data type or codecs terrio cannot decode counts.
+fn other_array_has_dimension(group: &Node, own: &str, dim: &str) -> bool {
+    if !is_group(group) {
+        return false;
+    }
+    group.children().into_iter().filter(|name| name != own).any(|name| {
+        let node = group.join(&name);
+        let names = match node.json(".zattrs") {
+            Ok(Some(attrs)) if attrs["_ARRAY_DIMENSIONS"].is_array() => attrs["_ARRAY_DIMENSIONS"].clone(),
+            _ => node
+                .json("zarr.json")
+                .ok()
+                .flatten()
+                .filter(|m| m["node_type"] == "array")
+                .map_or(Value::Null, |m| m["dimension_names"].clone()),
+        };
+        names.as_array().is_some_and(|names| names.iter().any(|n| n == dim))
+    })
+}
+
 /// The arrays of a group: `(name, metadata)`, sorted by name.
 fn group_arrays(node: &Node) -> Vec<(String, Array)> {
     node.children().into_iter().filter_map(|name| Some((name.clone(), read_array(&node.join(&name)).ok()?))).collect()
@@ -4541,10 +4562,17 @@ fn put_le(data: Samples, size: usize, start: usize, dst: &mut [u8]) {
 const CHUNK_BATCH_BYTES: usize = 1 << 30;
 
 /// How many chunks that each hold `peak_bytes` while they are written (the chunk and what its
-/// compression holds) are written in parallel at once: all that [`CHUNK_BATCH_BYTES`] holds, and at
-/// least one.
-fn chunks_in_flight(peak_bytes: usize) -> usize {
-    (CHUNK_BATCH_BYTES / peak_bytes.max(1)).max(1)
+/// compression holds) are written in parallel at once: all that [`CHUNK_BATCH_BYTES`] holds, or
+/// when the process can use less (`usable`, [`usable_memory`]; `None`: unknown), half of what it
+/// can use beyond the `block_bytes` of samples being written, which are held besides the chunks,
+/// and at least one.
+///
+/// [`usable_memory`]: crate::dataset::fallible::usable_memory
+fn chunks_in_flight(peak_bytes: usize, block_bytes: usize, usable: Option<u64>) -> usize {
+    let held = usable.map_or(CHUNK_BATCH_BYTES, |m| {
+        usize::try_from(m.saturating_sub(block_bytes as u64) / 2).unwrap_or(usize::MAX).min(CHUNK_BATCH_BYTES)
+    });
+    (held / peak_bytes.max(1)).max(1)
 }
 
 /// Writes the chunks of `a` (the whole array, or a block of it that starts at the chunk `origin` of
@@ -4572,11 +4600,13 @@ fn write_chunks(dir: &Destination, a: &NewArray, compressor: &Compressor, versio
     let skips_fill = fill_value.is_some() && nd > 0 && matches!(a.data, Samples::Typed(_));
     // Chunks are built, compressed and written in parallel, in batches that hold at most
     // [`CHUNK_BATCH_BYTES`] of chunks and their compressed copies at once (a `BLOCKSIZE` makes chunks
-    // of up to 1 GiB): one batch is all the chunks, except for large ones.
+    // of up to 1 GiB), fewer in a process with little memory ([`chunks_in_flight`]): one batch is
+    // all the chunks, except for large ones.
     let total = grid.iter().product::<usize>();
     let chunk_bytes = chunk_len * size;
     // A chunk, and its compressed copy (Blosc: its buffer, a block and a stream).
-    let batch = chunks_in_flight(chunk_bytes.saturating_add(blosc.as_ref().map_or(chunk_bytes, |b| b.peak_bytes(chunk_bytes, size))));
+    let peak = chunk_bytes.saturating_add(blosc.as_ref().map_or(chunk_bytes, |b| b.peak_bytes(chunk_bytes, size)));
+    let batch = chunks_in_flight(peak, a.shape.iter().product::<usize>().saturating_mul(size), crate::dataset::fallible::usable_memory());
     // The chunk of the chunk grid index `idx`.
     let build_chunk = |idx: &[usize]| -> Result<Vec<u8>> {
         // Fallibly: a `BLOCKSIZE` allows chunks of up to 1 GiB, which the machine may not hold.
@@ -4919,6 +4949,123 @@ fn array_extent(r: &Raster, block: Option<&[usize]>) -> (Vec<usize>, Vec<usize>)
     (shape, chunks)
 }
 
+/// Why `names[i]` cannot name a directory of a store beside those named before it (`None`: it can), on any
+/// volume a store may be copied to.
+fn directory_name_problem(names: &[String], i: usize) -> Option<&'static str> {
+    // Windows' device names, which no file or directory can take, an extension or not: `COM` and
+    // `LPT` take a digit from 1 to 9 or a superscript 1, 2 or 3.
+    let device = |n: &str| {
+        let stem = n.split('.').next().unwrap_or(n).trim_end().to_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$")
+            || ["COM", "LPT"].iter().any(|p| {
+                stem.strip_prefix(p).is_some_and(|d| matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+            })
+    };
+    // Names compared as case-insensitive volumes compare them: case folded (`Σ`, `σ` and `ς` alike; `ß` as `ss`).
+    let folded = |n: &str| n.to_uppercase().to_lowercase();
+    let n = names[i].as_str();
+    Some(if n.is_empty() {
+        "is empty"
+    } else if n.contains(['/', '\\']) {
+        "has a path separator in it"
+    } else if n.contains(['<', '>', ':', '"', '|', '?', '*']) || n.chars().any(char::is_control) {
+        "has a character Windows refuses in it"
+    } else if n.contains(['#', '%']) {
+        "has '#' or '%' in it, which a URL of the store reads otherwise"
+    } else if n.starts_with('.') {
+        "starts with '.'"
+    } else if n.ends_with('.') {
+        "ends with '.', which Windows leaves out"
+    } else if n.to_lowercase() == "zarr.json" {
+        "is the group's metadata file"
+    } else if device(n) {
+        "is a Windows device name"
+    } else if names[..i].iter().any(|m| folded(m) == folded(n)) {
+        // Unicode case aside, as APFS and NTFS fold it (their normalization is not checked).
+        "repeats another name, its case aside"
+    } else {
+        return None;
+    })
+}
+
+/// The names of a written array's dimensions: terrio's `DIMENSION_NAMES` (bands, rows, columns; rows and columns
+/// for one band), which also name the coordinate arrays, or GDAL's (`Band`, then `Y` and `X`, or `y` and `x` with
+/// the CF convention).
+struct DimensionNames {
+    band: String,
+    y: String,
+    x: String,
+}
+
+impl DimensionNames {
+    fn new(given: Option<&str>, bands: usize, array: &str, conv: Convention) -> Result<Self> {
+        let (y, x) = if conv == Convention::Cf { ("y", "x") } else { ("Y", "X") };
+        let Some(given) = given else {
+            // The array is named after the store: a coordinate array of the same name would overwrite it. Where
+            // names keep their case (Linux), `x` beside `X` is two directories and is written as before; macOS and
+            // Windows volumes ignore case, so there the names are compared case folded.
+            let same = |a: &str, b: &str| {
+                if cfg!(any(target_os = "macos", windows)) { a.to_lowercase() == b.to_lowercase() } else { a == b }
+            };
+            if same(array, y) || same(array, x) {
+                return Err(Error::InvalidArgument(format!(
+                    "the array '{array}' (named after the store) has the name of a coordinate array of the store: rename the store or pass DIMENSION_NAMES"
+                )));
+            }
+            // The grid mapping variable the CF convention adds beside the array.
+            if conv == Convention::Cf && same(array, "spatial_ref") {
+                return Err(Error::InvalidArgument(format!(
+                    "the array '{array}' (named after the store) is the name of the grid mapping variable the CF convention adds: rename the store"
+                )));
+            }
+            return Ok(Self { band: "Band".into(), y: y.into(), x: x.into() });
+        };
+        let names: Vec<&str> = given.split(',').map(str::trim).collect();
+        let n = if bands == 1 { 2 } else { 3 };
+        if names.len() != n {
+            return Err(Error::InvalidArgument(format!(
+                "DIMENSION_NAMES takes {n} names separated by commas ({}), not '{given}'",
+                if bands == 1 { "rows, columns: one band" } else { "bands, rows, columns" }
+            )));
+        }
+        let band = (bands > 1).then(|| names[0]);
+        let (yn, xn) = (names[n - 2], names[n - 1]);
+        // The rows' and columns' names are coordinate arrays' directories, beside the array's (its name first);
+        // the bands' is no directory, but repeats neither.
+        let dirs: Vec<String> = [array, yn, xn].map(String::from).to_vec();
+        let folded = |n: &str| n.to_uppercase().to_lowercase();
+        let lower = |n: &str| n.to_ascii_lowercase();
+        let problem = (1..3)
+            .find_map(|i| directory_name_problem(&dirs, i).map(|why| (dirs[i].clone(), why)))
+            .or_else(|| {
+                // The grid mapping variable of the CF convention, and GDAL's overview groups.
+                band.into_iter()
+                    .chain([yn, xn])
+                    .find(|n| lower(n) == "spatial_ref" || lower(n).starts_with("ovr_"))
+                    .map(|n| (n.to_string(), "is the name of an array or a group the writer adds"))
+            })
+            .or_else(|| {
+                // The array's name too: xarray opens no array with a dimension of its own name.
+                let repeated = |b: &str| b.is_empty() || [array, yn, xn].iter().any(|n| folded(n) == folded(b));
+                band.filter(|b| repeated(b)).map(|b| (b.to_string(), "is empty or repeats another name, its case aside"))
+            })
+            .or_else(|| {
+                // A reader finds the rows and columns by these names.
+                (X_NAMES.contains(&lower(yn).as_str()) || Y_NAMES.contains(&lower(xn).as_str()))
+                    .then(|| (format!("{yn},{xn}"), "would be read as the other axis (rows named as columns, or columns as rows)"))
+            })
+            .or_else(|| {
+                // Nor the bands by a row's or a column's name, which the reader would take for that axis.
+                band.filter(|b| X_NAMES.contains(&lower(b).as_str()) || Y_NAMES.contains(&lower(b).as_str()))
+                    .map(|b| (b.to_string(), "would be read as the rows or the columns"))
+            });
+        if let Some((name, why)) = problem {
+            return Err(Error::InvalidArgument(format!("DIMENSION_NAMES '{given}': '{name}' {why} (the array is '{array}')")));
+        }
+        Ok(Self { band: band.unwrap_or("Band").into(), y: yn.into(), x: xn.into() })
+    }
+}
+
 /// Writes a raster as the array `name` of the group `dir`, with its coordinate arrays (and grid
 /// mapping variable), adding their metadata to `meta` under `prefix`; its chunks too, unless `stream`.
 #[allow(clippy::too_many_arguments)]
@@ -4933,13 +5080,14 @@ fn write_level(
     band_metadata: &[crate::BandMetadata],
     version: Version,
     conv: Convention,
+    names: &DimensionNames,
     stream: bool,
     meta: &mut serde_json::Map<String, Value>,
     prefix: &str,
 ) -> Result<()> {
-    let (xname, yname) = if conv == Convention::Cf { ("x", "y") } else { ("X", "Y") };
+    let (xname, yname) = (names.x.as_str(), names.y.as_str());
     let (shape, chunks) = array_extent(r, block);
-    let dims = if r.bands == 1 { json!([yname, xname]) } else { json!(["Band", yname, xname]) };
+    let dims = if r.bands == 1 { json!([yname, xname]) } else { json!([names.band, yname, xname]) };
     let colors: Vec<_> = (0..r.bands)
         .map(|i| band_metadata.get(i).and_then(|b| b.color_interp.as_deref()).unwrap_or(if r.bands == 1 { "Gray" } else { "Undefined" }))
         .collect();
@@ -5094,13 +5242,7 @@ fn overview_levels(r: &Raster, nodata: Option<f64>, factors: &[usize], resamplin
 /// until the raster fits in 256 pixels, as GDAL's default levels).
 fn overview_factors(v: &str, cols: usize, rows: usize) -> Result<Vec<usize>> {
     if v.eq_ignore_ascii_case("AUTO") {
-        let mut out = Vec::new();
-        let mut f = 2;
-        while cols.max(rows).div_ceil(f / 2) > 256 {
-            out.push(f);
-            f *= 2;
-        }
-        return Ok(out);
+        return Ok(crate::ops::overview::automatic_levels(cols, rows, 256));
     }
     if v.eq_ignore_ascii_case("NONE") || v.is_empty() {
         return Ok(Vec::new());
@@ -5167,42 +5309,10 @@ fn level_groups(co: &[(String, String)], cols: usize, rows: usize) -> Result<Opt
             if names.len() == 1 { "" } else { "s" }
         )));
     }
-    // Windows' device names, which no file or directory can take, an extension or not: `COM` and
-    // `LPT` take a digit from 1 to 9 or a superscript 1, 2 or 3.
-    let device = |n: &str| {
-        let stem = n.split('.').next().unwrap_or(n).trim_end().to_uppercase();
-        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$")
-            || ["COM", "LPT"].iter().any(|p| {
-                stem.strip_prefix(p).is_some_and(|d| matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
-            })
-    };
-    // Names compared as case-insensitive volumes compare them: case folded (`Σ`, `σ` and `ς` alike; `ß` as `ss`).
-    let folded = |n: &str| n.to_uppercase().to_lowercase();
-    for (i, n) in names.iter().enumerate() {
-        let lower = n.to_lowercase();
-        let why = if n.is_empty() {
-            "is empty"
-        } else if n.contains(['/', '\\']) {
-            "has a path separator in it"
-        } else if n.contains(['<', '>', ':', '"', '|', '?', '*']) || n.chars().any(char::is_control) {
-            "has a character Windows refuses in it"
-        } else if n.contains(['#', '%']) {
-            "has '#' or '%' in it, which a URL of the store reads otherwise"
-        } else if n.starts_with('.') {
-            "starts with '.'"
-        } else if n.ends_with('.') {
-            "ends with '.', which Windows leaves out"
-        } else if lower == "zarr.json" {
-            "is the group's metadata file"
-        } else if device(n) {
-            "is a Windows device name"
-        } else if names[..i].iter().any(|m| folded(m) == folded(n)) {
-            // Unicode case aside, as APFS and NTFS fold it (their normalization is not checked).
-            "repeats another level's name, its case aside"
-        } else {
-            continue;
-        };
-        return Err(Error::InvalidArgument(format!("MULTISCALES_LEVEL_NAMES '{v}': '{n}' {why}")));
+    for i in 0..names.len() {
+        if let Some(why) = directory_name_problem(&names, i) {
+            return Err(Error::InvalidArgument(format!("MULTISCALES_LEVEL_NAMES '{v}': '{}' {why}", names[i])));
+        }
     }
     Ok(Some(names))
 }
@@ -5256,7 +5366,8 @@ fn shard_option(r: &Raster, co: &[(String, String)], version: Version, block: Op
 /// `ZSTD_LEVEL` (see [`compressor`]); `BLOSC` and `LZ4` (v2) with their options, `BLOCKSIZE`
 /// (the chunk size; see the `encode` module) and terrio's `SHARD_SIZE` (v3: the shards holding
 /// the chunks); `GEOREFERENCING_CONVENTION` (`GDAL`, `SPATIAL_PROJ` or `CF`), and terrio's
-/// `OVERVIEW_LEVELS`, `OVERVIEW_RESAMPLING`, `MULTISCALES_LAYOUT` and `MULTISCALES_LEVEL_NAMES`.
+/// `OVERVIEW_LEVELS`, `OVERVIEW_RESAMPLING`, `MULTISCALES_LAYOUT`, `MULTISCALES_LEVEL_NAMES` and
+/// `DIMENSION_NAMES` (see [`DimensionNames`]).
 pub(crate) fn write_with(
     r: &Raster,
     nodata: Option<f64>,
@@ -5309,6 +5420,7 @@ fn write_store(
         return Err(Error::InvalidArgument(format!("{} already exists", path.shown())));
     }
     let name = path.array_name();
+    let names = DimensionNames::new(opt("DIMENSION_NAMES"), r.bands, &name, conv)?;
     let mut meta = serde_json::Map::new();
 
     // The overviews, each resampled from the level above it (see the `pyramid` module); written
@@ -5378,7 +5490,7 @@ fn write_store(
                 proj_attrs(&s, &mut root);
             }
             conventions.push(convention("spatial", SPATIAL_UUID, "spatial"));
-            root["spatial:dimensions"] = json!(["Y", "X"]);
+            root["spatial:dimensions"] = json!([names.y, names.x]);
         }
         root["zarr_conventions"] = json!(conventions);
         root["multiscales"] = json!({"layout": layout, "resampling_method": resampling.name()});
@@ -5400,12 +5512,15 @@ fn write_store(
                 band_metadata,
                 version,
                 conv,
+                &names,
                 stream,
                 &mut meta,
                 &format!("{group}/"),
             )?;
         }
-        None => write_level(path, &name, r, nodata, &compressor, block, shard, band_metadata, version, conv, stream, &mut meta, "")?,
+        None => {
+            write_level(path, &name, r, nodata, &compressor, block, shard, band_metadata, version, conv, &names, stream, &mut meta, "")?
+        }
     }
     for ((_, l, _), group) in levels.iter().zip(overviews) {
         let dir = path.join(group)?;
@@ -5421,6 +5536,7 @@ fn write_store(
             band_metadata,
             version,
             conv,
+            &names,
             stream,
             &mut meta,
             &format!("{group}/"),
@@ -5511,7 +5627,8 @@ pub struct ZarrWriter {
     removed: std::sync::RwLock<bool>,
     /// Whether [`ZarrWriter::finish`] wrote the overviews, and the metadata documents of an object store.
     finished: std::sync::atomic::AtomicBool,
-    /// Whether [`ZarrWriter::finish`] was called on a store in an object store, which then takes no more blocks.
+    /// Whether the writer takes no more blocks: [`ZarrWriter::finish`] was called on a store in an object store,
+    /// or [`ZarrWriter::stop`] after a failure.
     closed: std::sync::atomic::AtomicBool,
     /// Whether the store existed before ([`ZarrWriter::open`]): it is never removed.
     existing: bool,
@@ -5519,6 +5636,9 @@ pub struct ZarrWriter {
     zarr_format: u8,
     /// The array's attributes of a store that existed (an object, empty for one without, or created).
     attributes: Value,
+    /// The array's dimension names of a store that existed, as its metadata has them (empty for one without, or
+    /// created).
+    dimension_names: Vec<String>,
 }
 
 impl Drop for ZarrWriter {
@@ -5678,6 +5798,7 @@ impl ZarrWriter {
             existing: false,
             zarr_format: if version == Version::V3 { 3 } else { 2 },
             attributes: json!({}),
+            dimension_names: Vec::new(),
         })
     }
 
@@ -5692,6 +5813,27 @@ impl ZarrWriter {
     /// `(rows, columns)`, it has overviews (they would be left stale), or its chunks are encoded otherwise (Blosc,
     /// a byte shuffle, big-endian samples, a transposition, a value-changing codec, other chunk keys...).
     pub fn open(path: &str) -> Result<Self> {
+        Self::open_growing(path, 0)
+    }
+
+    /// Opens the store at `path` as [`ZarrWriter::open`] does, grown by `bands` along its first dimension (its bands):
+    /// the blocks of the new bands are written with [`ZarrWriter::write_block`], the last one rewritten whole when
+    /// the old bands do not end on a block, and [`ZarrWriter::finish`] then writes the new shape (and the colour
+    /// interpretation of the bands) in the store's metadata, which readers see as it was until then (each document is replaced by a
+    /// renamed one, but a process killed between two of them can leave them out of step).
+    ///
+    /// # Errors
+    /// When `bands` is 0, or [`ZarrWriter::open`] refuses the store, or its array is not 3-D (a raster of one band is
+    /// stored without a band dimension), has another array along the bands in its group (a coordinate, say: it would be left short), or its
+    /// group holds consolidated metadata of Zarr v3 (it would be left stale).
+    pub fn append(path: &str, bands: usize) -> Result<Self> {
+        if bands == 0 {
+            return Err(Error::InvalidArgument("there is no band to append".into()));
+        }
+        Self::open_growing(path, bands)
+    }
+
+    fn open_growing(path: &str, grow: usize) -> Result<Self> {
         let dir = Destination::new(Path::new(path));
         if dir.is_remote() {
             return Err(Error::Unsupported("blocks are written into a Zarr store on this machine only".into()));
@@ -5808,15 +5950,101 @@ impl ZarrWriter {
             Ok(true) => return Err(unsupported("it holds a symbolic link, which a chunk written there would follow")),
             Err(e) => return Err(unsupported(&format!("its directories cannot all be listed, to check for symbolic links ({e})"))),
         }
+        let (mut shape, mut documents) = (array.shape.clone(), Vec::new());
+        let (root_node, root_str) = (Node::local(Path::new(root)), root);
         let root = Destination::new(Path::new(root));
         let array_dir = if key.is_empty() { root.clone() } else { root.join(key)? };
+        if grow > 0 {
+            if nd != 3 {
+                return Err(unsupported("its array has no band dimension (a raster of one band is stored without one)"));
+            }
+            if array.shape[0].checked_add(grow).is_none_or(|n| n > MAX_BANDS) {
+                return Err(unsupported(&format!("it would hold more than {MAX_BANDS} bands, which terrio does not read")));
+            }
+            // Each group above the array, up to the store's root: a reader takes coordinates from any of them, and
+            // a group below the root is itself a store whose consolidated metadata the append would leave stale.
+            let bands = array.dims.first().filter(|d| !d.is_empty());
+            let (mut own, mut above) = (array.node.name(), array.node.parent());
+            while let Some(g) = above {
+                if bands.is_some_and(|d| other_array_has_dimension(&g, &own, d)) {
+                    return Err(unsupported("another array of its group has the dimension of its bands, and would be left short"));
+                }
+                let dir = Path::new(root_str).join(g.store_and_key().1);
+                let consolidated = std::fs::symlink_metadata(dir.join(".zmetadata")).is_ok()
+                    || crate::memfs::read(&dir.join("zarr.json"))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .is_some_and(|m| !m["consolidated_metadata"].is_null());
+                if g.parent().is_some() && consolidated {
+                    return Err(unsupported("a group above its array holds consolidated metadata, which would be left stale"));
+                }
+                (own, above) = (g.name(), g.parent());
+            }
+            // The one document written outside the array's directory, checked for links above.
+            if std::fs::symlink_metadata(Path::new(root_str).join(".zmetadata")).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(unsupported("its consolidated metadata is a symbolic link, which the new shape would be written through"));
+            }
+            // Read as it is: the store's own nodes hide it.
+            let group =
+                crate::memfs::read(&Path::new(root_str).join("zarr.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            if group.is_some_and(|g| !g["consolidated_metadata"].is_null()) {
+                return Err(unsupported("its group holds consolidated metadata, which would be left stale"));
+            }
+            shape[0] += grow;
+            let new_bands = shape[0];
+            // The colour interpretation of each band, as a new raster of several bands has it.
+            let grown = |attrs: &mut Value| -> bool {
+                match attrs.get_mut("COLOR_INTERPRETATION").and_then(Value::as_array_mut) {
+                    Some(colors) => {
+                        colors.resize(new_bands, json!("Undefined"));
+                        true
+                    }
+                    None => false,
+                }
+            };
+            // Each document as it is, with the new shape: a store's own order (the array's, then the consolidated
+            // metadata that readers open first).
+            let prefix = if key.is_empty() { String::new() } else { format!("{key}/") };
+            // One that cannot be read as consolidated metadata is left as it is.
+            let mut consolidated = if version == Version::V2 {
+                root_node.json(".zmetadata").ok().flatten().filter(|c| c["metadata"].is_object())
+            } else {
+                None
+            };
+            if array.node.json(".zarray")?.is_some() {
+                let mut doc = array.node.json(".zarray")?.unwrap_or_default();
+                doc["shape"][0] = json!(new_bands);
+                let mut attrs = array.node.json(".zattrs")?.unwrap_or_else(|| json!({}));
+                let colors = grown(&mut attrs);
+                if let Some(c) = consolidated.as_mut() {
+                    c["metadata"][format!("{prefix}.zarray")] = doc.clone();
+                    if colors {
+                        c["metadata"][format!("{prefix}.zattrs")] = attrs.clone();
+                    }
+                }
+                documents.push((array_dir.join(".zarray")?, doc));
+                if colors {
+                    documents.push((array_dir.join(".zattrs")?, attrs));
+                }
+                documents.extend(consolidated.map(|c| root.join(".zmetadata").map(|d| (d, c))).transpose()?);
+            } else {
+                let mut doc = array.node.json("zarr.json")?.unwrap_or_default();
+                doc["shape"][0] = json!(new_bands);
+                if doc["attributes"].is_object() {
+                    grown(&mut doc["attributes"]);
+                }
+                documents.push((array_dir.join("zarr.json")?, doc));
+            }
+        }
+        let documents =
+            documents.into_iter().map(|(file, doc)| (file, serde_json::to_string_pretty(&doc).unwrap_or_default().into_bytes())).collect();
         Ok(Self {
             dir,
             array_dir,
-            documents: Vec::new(),
+            documents,
             version,
             compressor: (codec, Value::Null, None),
-            shape: array.shape.clone(),
+            shape,
             chunks,
             data_type: array.data_type,
             fill: array.fill,
@@ -5829,12 +6057,19 @@ impl ZarrWriter {
             zarr_format: if document(".zarray").is_some() { 2 } else { 3 },
             // Zarr v3 documents may have no `attributes`.
             attributes: if array.attrs.is_object() { array.attrs.clone() } else { json!({}) },
+            dimension_names: array.dims.clone(),
         })
     }
 
     /// The attributes of the array of a store opened with [`ZarrWriter::open`], as JSON (an object, empty when it has none).
     pub fn attributes(&self) -> String {
         self.attributes.to_string()
+    }
+
+    /// The array's dimension names of a store opened with [`ZarrWriter::open`] or [`ZarrWriter::append`], as its
+    /// metadata has them (empty when it has none).
+    pub fn dimension_names(&self) -> &[String] {
+        &self.dimension_names
     }
 
     /// The Zarr format of the store: 2 or 3.
@@ -5903,7 +6138,9 @@ impl ZarrWriter {
         }
         // Readers may already open the store, and would read the fill value for a chunk whose upload fails.
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(Error::InvalidArgument("no block is written to an object store once `finish` was called".into()));
+            return Err(Error::InvalidArgument(
+                "no block is written to a store once `finish` was called on an object store, nor after `stop`".into(),
+            ));
         }
         // Overviews written before this block are stale until `finish` writes them again.
         if !self.levels.is_empty() {
@@ -6058,6 +6295,13 @@ impl ZarrWriter {
         Ok(())
     }
 
+    /// Takes no more blocks, after a failure, once the blocks being written have ended: a block that ends later (a
+    /// computation's other threads) would overwrite what is written next, a retry.
+    pub fn stop(&self) {
+        let _none = self.removed.write().unwrap_or_else(|e| e.into_inner());
+        self.closed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Removes the store, after a failure that leaves it incomplete (the writer is then of no use): once the
     /// blocks being written have ended, and no other is written.
     ///
@@ -6081,6 +6325,30 @@ impl ZarrWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `AUTO` levels are the automatic levels of an overview build: the loop it replaced, for
+    /// sizes around each power of two and the 256 limit, and for huge ones.
+    #[test]
+    fn auto_overview_levels_halve_until_256_pixels() {
+        let old = |cols: usize, rows: usize| {
+            let mut out = Vec::new();
+            let mut f = 2;
+            while cols.max(rows).div_ceil(f / 2) > 256 {
+                out.push(f);
+                f *= 2;
+            }
+            out
+        };
+        let edges = [0, 1, 2, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 65_536, 1 << 40, usize::MAX / 4];
+        let sizes: Vec<usize> = (1..=5000).step_by(7).chain(edges).collect();
+        for &c in &sizes {
+            for &r in sizes.iter().step_by(5).chain(&edges) {
+                assert_eq!(overview_factors("AUTO", c, r).unwrap(), old(c, r), "{c}x{r}");
+                assert_eq!(overview_factors("auto", r, c).unwrap(), old(r, c), "{r}x{c}");
+            }
+        }
+        assert_eq!(overview_factors("AUTO", 1000, 300).unwrap(), vec![2, 4]);
+    }
 
     /// A local store is read while every thread of the pool waits for a lock the reading thread
     /// holds (a raster shared with the pool's tasks): the read does not wait for the pool.
@@ -6474,6 +6742,34 @@ mod tests {
                 band_dim_metadata(&array, &[0, 1], |_| read_array(&coordinate).ok())
             });
             assert_eq!(metadata.iter().any(|(key, value)| key == "BAND_1_DIM_time_VALUE" && value == "7"), has_values);
+        }
+    }
+
+    /// `ZARR_ALLOW_BIG_TILE_SIZE` is read as GDAL's `CPLTestBool` after trimming: only `NO`,
+    /// `FALSE`, `OFF` and `0` (any case) refuse; an unknown word is true; an empty or blank value
+    /// counts as unset, so it refuses.
+    #[test]
+    fn big_chunks_setting_reads_gdal_words_trimmed() {
+        for key in ["TERRIO_ZARR_ALLOW_BIG_TILE_SIZE", "ZARR_ALLOW_BIG_TILE_SIZE"] {
+            for (value, allowed) in [
+                ("YES", true),
+                ("true", true),
+                ("On", true),
+                ("1", true),
+                ("maybe", true),
+                ("2", true),
+                (" yes ", true),
+                ("NO", false),
+                ("false", false),
+                ("Off", false),
+                ("0", false),
+                (" no ", false),
+                ("\toff\n", false),
+                ("", false),
+                ("  ", false),
+            ] {
+                assert_eq!(crate::config::with_options(&[(key, value)], big_chunks_allowed), allowed, "{key}={value:?}");
+            }
         }
     }
 
@@ -7600,11 +7896,59 @@ mod tests {
     /// Chunks written at once are bounded by their bytes: a chunk of 1 GiB (the most `BLOCKSIZE` gives) goes alone.
     #[test]
     fn large_chunks_are_written_in_small_batches() {
-        assert_eq!(chunks_in_flight(2 << 30), 1);
-        assert_eq!(chunks_in_flight(512 << 20), 2);
-        assert_eq!(chunks_in_flight(2 * 128 * 1024), 4096);
-        assert_eq!(chunks_in_flight(0), 1 << 30);
-        assert_eq!(chunks_in_flight(usize::MAX), 1);
+        assert_eq!(chunks_in_flight(2 << 30, 0, None), 1);
+        assert_eq!(chunks_in_flight(512 << 20, 0, None), 2);
+        assert_eq!(chunks_in_flight(2 * 128 * 1024, 0, None), 4096);
+        assert_eq!(chunks_in_flight(0, 0, None), 1 << 30);
+        assert_eq!(chunks_in_flight(usize::MAX, 0, None), 1);
+    }
+
+    /// In a process that can use little memory, chunks are written fewer at a time: half what is left
+    /// of the usable memory beyond the samples being written, and one at the least. Their files are
+    /// the same, with or without shards.
+    #[test]
+    fn chunks_are_written_in_parallel_only_while_they_fit_in_half_the_usable_memory() {
+        let mib = 1usize << 20;
+        // Chunks of 64 MiB, 128 MiB with their compressed copies, in a process that can use 1 GiB:
+        // a block of 256 MiB leaves 768 MiB, half of it 3 chunks; with no memory left, one.
+        assert_eq!(chunks_in_flight(128 * mib, 256 * mib, Some(1 << 30)), 3);
+        assert_eq!(chunks_in_flight(128 * mib, 2 << 30, Some(1 << 30)), 1);
+        assert_eq!(chunks_in_flight(128 * mib, 0, Some(1 << 30)), 4);
+        // Plenty of memory, or an unknown amount: the 1 GiB of the batch.
+        assert_eq!(chunks_in_flight(128 * mib, 256 * mib, Some(64 << 30)), 8);
+        assert_eq!(chunks_in_flight(128 * mib, 256 * mib, None), 8);
+        assert_eq!(chunks_in_flight(128 * mib, usize::MAX, None), 8);
+
+        let values: Vec<u16> = (0..2 * 90 * 70).map(|i| if i % 7 == 0 { 0 } else { (i % 1013) as u16 + 1 }).collect();
+        let r = common::make_raster(
+            70,
+            90,
+            2,
+            RasterData::U16(values),
+            [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+            CrsInfo { epsg: Some(32631), ..Default::default() },
+            Some(0.0),
+        )
+        .unwrap();
+        let ds = RasterDataset::with_driver(r, RasterDriver::Zarr, true);
+        let dir = tempfile::tempdir().unwrap();
+        for (case, (shard, compression)) in [(None, "ZSTD"), (Some("band=2,y=32,x=32"), "ZSTD"), (None, "BLOSC")].into_iter().enumerate() {
+            let mut creation_options = vec![("FORMAT".to_string(), "ZARR_V3".to_string()), ("BLOCKSIZE".into(), "1,16,16".into())];
+            creation_options.extend(shard.map(|s| ("SHARD_SIZE".to_string(), s.to_string())));
+            let options = crate::RasterWriteOptions { compression: Some(compression.into()), creation_options, ..Default::default() };
+            let write = |name: &str, usable: Option<u64>| {
+                let path = dir.path().join(name);
+                std::fs::create_dir(&path).unwrap();
+                let path = path.join("a.zarr");
+                crate::dataset::fallible::with_usable_memory(usable, || crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options))
+                    .unwrap();
+                tree(&path)
+            };
+            let free = write(&format!("free{case}"), Some(64 << 30));
+            assert!(free.len() > 10, "{} files", free.len());
+            // Some(1): the memory left is nothing, one chunk at a time.
+            assert_eq!(write(&format!("small{case}"), Some(1)), free, "case {case}");
+        }
     }
 
     /// The files of a store, by path relative to it, with their bytes.
@@ -7834,6 +8178,77 @@ mod tests {
         refused(&write("overviews", &[("OVERVIEW_LEVELS", "2")]), "overviews");
         refused(&write("blosc", &[("COMPRESS", "BLOSC")]), "compressed other than");
         refused(&dir.path().join("missing.zarr"), "does not exist");
+    }
+
+    /// Bands appended to an existing store (its last chunk, which is not full, written again with them) give the
+    /// files of the store written whole, byte for byte, once `finish` wrote the new shape, which readers do not see
+    /// before; a store that cannot take bands is refused.
+    #[test]
+    fn bands_appended_to_an_existing_store_give_the_store_written_whole() {
+        let (cols, rows, old, all) = (40, 24, 3, 5);
+        let crs = CrsInfo { epsg: Some(32631), ..Default::default() };
+        let values: Vec<u16> = (0..all * rows * cols).map(|i| (i % 1013) as u16 + 10).collect();
+        for (version, compress, nodata, bands_per_chunk) in [
+            ("ZARR_V2", "ZSTD", Some(9.0), 2),
+            ("ZARR_V3", "GZIP", None, 2),
+            ("ZARR_V2", "NONE", None, 4),
+            ("ZARR_V3", "NONE", Some(0.0), 1),
+        ] {
+            let raster = |bands: usize| {
+                let r = common::make_raster(
+                    cols,
+                    rows,
+                    bands,
+                    RasterData::U16(values[..bands * rows * cols].to_vec()),
+                    [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+                    crs.clone(),
+                    nodata,
+                )
+                .unwrap();
+                RasterDataset::with_driver(r, RasterDriver::Zarr, nodata.is_some())
+            };
+            let options = crate::RasterWriteOptions {
+                compression: Some(compress.into()),
+                creation_options: vec![("FORMAT".into(), version.into()), ("BLOCKSIZE".into(), format!("{bands_per_chunk},16,16"))],
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let [at, whole] = ["at", "whole"].map(|name| {
+                let path = dir.path().join(name).join("a.zarr");
+                std::fs::create_dir(path.parent().unwrap()).unwrap();
+                path
+            });
+            crate::write_raster_dataset(&raster(old), at.to_str().unwrap(), &options).unwrap();
+            crate::write_raster_dataset(&raster(all), whole.to_str().unwrap(), &options).unwrap();
+            let writer = ZarrWriter::append(at.to_str().unwrap(), all - old).unwrap();
+            // The block of the last chunk of bands: the bands that were there, and the new ones.
+            let unit = writer.block_shape()[0];
+            let first = old - old % unit;
+            writer.write_block([first, 0, 0], [all - first, rows, cols], &RasterData::U16(values[first * rows * cols..].to_vec())).unwrap();
+            let name = format!("{version} {compress} {nodata:?} {bands_per_chunk}");
+            assert_eq!(locate(&Node::local(&at)).unwrap().0.shape[0], old, "{name}: shape before finish");
+            writer.finish().unwrap();
+            assert_eq!(tree(&at), tree(&whole), "{name}");
+            assert_eq!(locate(&Node::local(&at)).unwrap().0.shape[0], all, "{name}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.zarr");
+        let raster = common::make_raster(
+            cols,
+            rows,
+            1,
+            RasterData::U16(vec![5; cols * rows]),
+            [500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0],
+            crs,
+            None,
+        )
+        .unwrap();
+        let options = crate::RasterWriteOptions { creation_options: vec![("BLOCKSIZE".into(), "16,16".into())], ..Default::default() };
+        crate::write_raster_dataset(&RasterDataset::with_driver(raster, RasterDriver::Zarr, false), path.to_str().unwrap(), &options)
+            .unwrap();
+        let e = |bands| ZarrWriter::append(path.to_str().unwrap(), bands).err().unwrap().to_string();
+        assert!(e(1).contains("no band dimension"), "{}", e(1));
+        assert!(e(0).contains("no band to append"), "{}", e(0));
     }
 
     /// A store written block by block, in any order, holds the same files, byte for byte, as the whole
@@ -10047,6 +10462,98 @@ mod tests {
         }
     }
 
+    /// `DIMENSION_NAMES` names the array's dimensions and its coordinate arrays, in v2 and v3, with GeoZarr's
+    /// `spatial:dimensions` too, and the store reads as the one written with GDAL's names; wrong names are refused.
+    #[test]
+    fn dimension_names_name_the_dimensions_and_coordinate_arrays() {
+        let (cols, rows) = (16usize, 12usize);
+        let values: Vec<u16> = (0..3 * rows * cols).map(|i| i as u16).collect();
+        let gt = [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0];
+        let r = common::make_raster(cols, rows, 3, RasterData::U16(values.clone()), gt, CrsInfo::from_epsg(32632), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, co: &[(&str, &str)]| {
+            let p = dir.path().join(format!("{name}.zarr"));
+            let co: Vec<(String, String)> = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            write_with(&r, None, &p, None, &co, &[]).map(|()| p)
+        };
+        for format in ["ZARR_V2", "ZARR_V3"] {
+            let co = [("FORMAT", format), ("GEOREFERENCING_CONVENTION", "SPATIAL_PROJ"), ("DIMENSION_NAMES", "time, lat ,lon")];
+            let p = write(&format!("t{format}"), &co).unwrap();
+            let array = p.join(format!("t{format}"));
+            let dims = if format == "ZARR_V2" {
+                serde_json::from_slice::<Value>(&std::fs::read(array.join(".zattrs")).unwrap()).unwrap()["_ARRAY_DIMENSIONS"].clone()
+            } else {
+                serde_json::from_slice::<Value>(&std::fs::read(array.join("zarr.json")).unwrap()).unwrap()["dimension_names"].clone()
+            };
+            assert_eq!(dims, json!(["time", "lat", "lon"]), "{format}");
+            assert!(p.join("lat").exists() && p.join("lon").exists() && !p.join("X").exists(), "{format}");
+            let gdal = write(&format!("g{format}"), &co[..2]).unwrap();
+            let (a, b) = (read(&p).unwrap().raster, read(&gdal).unwrap().raster);
+            assert_eq!(a.data.as_u16_slice(), Some(&values[..]), "{format}");
+            assert_eq!(b.data.as_u16_slice(), Some(&values[..]), "{format}");
+            assert_eq!(crate::geo_transform(&a), crate::geo_transform(&b), "{format}");
+            assert_eq!(a.crs.epsg, Some(32632), "{format}");
+        }
+        for wrong in
+            ["lat,lon", "time,lat,LAT", "time,,lon", "time,a/b,lon", "time,y,TDims", "time,zarr.json,x", "time,a#b,x", "time,con,x"]
+                .into_iter()
+                .chain([
+                    "time,C:y,x",
+                    "time,spatial_ref,x",
+                    "time,y,ovr_2x",
+                    "LAT,lat,lon",
+                    ",lat,lon",
+                    "time,x,y",
+                    "time,lon,lat",
+                    "latitude,y,x",
+                    "LON,lat,x",
+                    "TDims,y,x",
+                    "spatial_ref,y,x",
+                ])
+        {
+            let err = write("tdims", &[("DIMENSION_NAMES", wrong)]).unwrap_err().to_string();
+            assert!(err.starts_with("DIMENSION_NAMES"), "{wrong}: {err}");
+        }
+        // The bands' name is no directory: one a directory could not take is kept.
+        let p = write("band", &[("DIMENSION_NAMES", "a#b,lat,lon")]).unwrap();
+        let attrs: Value = serde_json::from_slice(&std::fs::read(p.join("band").join(".zattrs")).unwrap()).unwrap();
+        assert_eq!(attrs["_ARRAY_DIMENSIONS"], json!(["a#b", "lat", "lon"]));
+    }
+
+    /// A store named like one of GDAL's default coordinate arrays (`X`, `Y`, or `x`, `y` with the CF convention) is refused before anything is written, not left with the coordinate array over the raster.
+    #[test]
+    fn default_dimension_names_refuse_a_store_named_like_a_coordinate_array() {
+        let gt = [500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0];
+        let make = |bands: usize| {
+            let data = RasterData::U16((0..bands * 6 * 8).map(|i| i as u16).collect());
+            common::make_raster(8, 6, bands, data, gt, CrsInfo::from_epsg(32632), None).unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let write = |r: &Raster, name: &str, co: &[(&str, &str)]| {
+            let p = dir.path().join(format!("{name}.zarr"));
+            let co: Vec<(String, String)> = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            write_with(r, None, &p, None, &co, &[]).map(|()| p)
+        };
+        let cf = [("GEOREFERENCING_CONVENTION", "CF")];
+        let (one, three) = (make(1), make(3));
+        for (name, co) in [("X", &[][..]), ("x", &cf[..]), ("Y", &[][..]), ("y", &cf[..]), ("spatial_ref", &cf[..])] {
+            let err = write(&one, name, co).unwrap_err().to_string();
+            assert!(err.contains("rename the store"), "{name} {co:?}: {err}");
+            assert!(!dir.path().join(format!("{name}.zarr")).exists(), "{name} {co:?}: left a store behind");
+        }
+        // `x` beside `X` is one directory where names ignore case (macOS and Windows volumes).
+        let folds = cfg!(any(target_os = "macos", windows));
+        for (r, name, co) in [(&three, "x", &[][..]), (&one, "X", &cf[..])] {
+            assert_eq!(write(r, name, co).is_err(), folds, "{name} {co:?}");
+        }
+        // Names that do not collide are written as before: `Band` (xarray opens it).
+        for (r, name, co) in [(&one, "dem", &[][..]), (&three, "Band", &[][..]), (&one, "spatial_ref", &[][..]), (&one, "ovr_2x", &[][..])]
+        {
+            let p = write(r, name, co).unwrap();
+            assert_eq!(read(&p).unwrap().raster.data.as_u16_slice().unwrap().len(), r.data.as_u16_slice().unwrap().len(), "{name}");
+        }
+    }
+
     /// `MULTISCALES_LAYOUT=LEVEL_GROUPS` writes every level, the full resolution first, in a group
     /// of its own (`0`, `1`... or `MULTISCALES_LEVEL_NAMES`) under the multiscales group, each
     /// layout entry with its position, as the convention's examples lay them out: opened at the
@@ -10151,7 +10658,7 @@ mod tests {
             (
                 "repeated",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "a,a")],
-                "MULTISCALES_LEVEL_NAMES 'a,a': 'a' repeats another level's name, its case aside",
+                "MULTISCALES_LEVEL_NAMES 'a,a': 'a' repeats another name, its case aside",
             ),
             (
                 "parent",
@@ -10161,17 +10668,17 @@ mod tests {
             (
                 "case",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "R10m,r10m")],
-                "MULTISCALES_LEVEL_NAMES 'R10m,r10m': 'r10m' repeats another level's name, its case aside",
+                "MULTISCALES_LEVEL_NAMES 'R10m,r10m': 'r10m' repeats another name, its case aside",
             ),
             (
                 "unicode",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "Ré,ré")],
-                "MULTISCALES_LEVEL_NAMES 'Ré,ré': 'ré' repeats another level's name, its case aside",
+                "MULTISCALES_LEVEL_NAMES 'Ré,ré': 'ré' repeats another name, its case aside",
             ),
             (
                 "sigma",
                 vec![("OVERVIEW_LEVELS", "2"), ("MULTISCALES_LAYOUT", "LEVEL_GROUPS"), ("MULTISCALES_LEVEL_NAMES", "Σ,ς")],
-                "MULTISCALES_LEVEL_NAMES 'Σ,ς': 'ς' repeats another level's name, its case aside",
+                "MULTISCALES_LEVEL_NAMES 'Σ,ς': 'ς' repeats another name, its case aside",
             ),
             (
                 "url",

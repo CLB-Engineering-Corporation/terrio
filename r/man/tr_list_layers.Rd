@@ -7,7 +7,8 @@
 tr_list_layers(x)
 }
 \arguments{
-\item{x}{A file path or \code{terrio_vect}.}
+\item{x}{A file path, remote URL (on native builds with the \code{remote}
+feature enabled), or \code{terrio_vect}.}
 }
 \value{
 A character vector of layer names.
@@ -17,6 +18,6 @@ Lists the layer names of a vector file or \code{terrio_vect}, as Python's
 \code{terrio.list_layers()} does.
 }
 \examples{
-v <- tr_vect("POINT (-99.13 19.43)", crs = "EPSG:4326")
+v <- tr_vector("POINT (-99.13 19.43)", crs = "EPSG:4326")
 tr_list_layers(v)
 }

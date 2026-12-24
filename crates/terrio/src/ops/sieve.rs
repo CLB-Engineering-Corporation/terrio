@@ -16,7 +16,7 @@
 //! between equally large neighbours are broken the same way. Masked pixels (the band's nodata
 //! by default) are left unchanged and neither merge nor take part in merges.
 //!
-//! Areas are labelled over runs of equal pixels ([`super::rle_ccl`]) read in the band's own type,
+//! Areas are labelled over runs of equal pixels (the private `rle_ccl` module) read in the band's own type,
 //! and their neighbours are compared run by run, at the pixel where GDAL's scan first meets each
 //! pair of runs: the outcome is GDAL's, in a few bytes per pixel.
 
@@ -382,8 +382,8 @@ mod tests {
         assert_eq!(eight.raster.get(0, 1, 1), 5.0);
     }
 
-    /// The implementation before run-length labelling (terrio 20b10ee3), kept to check that the
-    /// output does not change by a bit.
+    /// The implementation before run-length labelling, unchanged, kept to check that the output
+    /// does not change by a bit.
     mod reference {
         use super::super::super::{Grid, build_raster};
         use super::super::{SieveMask, SieveOptions, nodata_mask};
@@ -638,7 +638,7 @@ mod tests {
                             let want = reference::sieve(&ds, &o).unwrap();
                             let got = sieve(&ds, &o).unwrap();
                             assert!(same(&got, &want), "{dt:?} {w}x{h} eight={eight} threshold={threshold}");
-                            let one = crate::par::with_max_threads(Some(1), || sieve(&ds, &o).unwrap());
+                            let one = crate::par::with_thread_limit(1, || sieve(&ds, &o).unwrap());
                             assert!(same(&one, &got), "1T vs NT {dt:?} {w}x{h}");
                             cases += 1;
                         }

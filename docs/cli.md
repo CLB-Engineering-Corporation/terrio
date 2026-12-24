@@ -54,6 +54,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`identify`](#identify) | Identify many datasets from their headers |
 | [`info`](#info) | Summarize a raster, vector dataset or point cloud |
 | [`interlis-import`](#interlis-import) | Import an INTERLIS 2.3 file as a GeoPackage |
+| [`interpolate-na`](#interpolate-na) | Fill missing pixels from all the valid ones |
 | [`is-valid`](#vector-topology) | Report the validity of each feature's geometry |
 | [`layer-algebra`](#vector-topology) | Polygon, line and point layer algebra (seven operations) |
 | [`lineref`](#lineref) | Linear referencing (like ogrlineref) |
@@ -83,6 +84,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`polygonize`](#polygonize) | Turn a raster band into polygons |
 | [`preview`](#preview) | Draw a raster or vector dataset as a PNG or in the terminal |
 | [`proximity`](#proximity) | Compute the distance to the nearest target pixel |
+| [`raster-clip`](#raster-clipping) | Clip a raster to a bbox, geometry or template |
 | [`raster-index`](#rastervector-indexes-and-gti-creation) | Create a raster footprint index, with optional GTI metadata |
 | [`rasterize`](#rasterize) | Burn vector geometries into a raster |
 | [`reclassify`](#reclassify) | Map values or ranges of values to new values |
@@ -312,14 +314,19 @@ terrio formats [--json]
 ## crs
 
 ```sh
-terrio crs CRS [--wkt | --projjson | --proj4 | --proj4-gdal | --wkt1-strict]
+terrio crs CRS [--wkt] [--json]
+terrio crs CRS [--projjson | --proj4 | --proj4-gdal | --wkt1-strict]
 terrio crs SRC --to DST [--s_coord_epoch YEAR] [--t_coord_epoch YEAR] X Y [X Y ...]
 echo "X Y [Z [T]]" | terrio crs SRC --to DST [--s_coord_epoch YEAR] [--t_coord_epoch YEAR]
 ```
 
 As `gdaltransform`: lines of standard input with a height transform it too, with a time (a decimal
 year) use it for time-dependent transformations, and a point that cannot be transformed prints
-`transformation failed.`. Datum shift grids and geoid models are used when they can be found (see
+`transformation failed.`. Without `--to`, prints the CRS's label, name, geographic/geocentric flags,
+axis order, body, conversion parameters and, for a vertical or compound CRS, its vertical axis (name,
+EPSG code when known, direction, unit and metres per unit). `--json` prints that description as a JSON
+object (including `axes`, `vertical_axis` for vertical or compound CRSs, and `wkt` when `--wkt` is also
+given). Datum shift grids and geoid models are used when they can be found (see
 [Coordinate Systems](crs.md#datum-shift-grids)). `--projjson` prints only the CRS as PROJJSON, so that
 `terrio crs CRS --projjson > crs.json` writes a PROJJSON file (see
 [Writing PROJJSON](crs.md#writing-projjson)); it cannot be combined with `--to` or `--wkt`.
@@ -1236,8 +1243,10 @@ RPC transformer when they have neither a geotransform nor GCPs, or with `--rpc` 
 for a source with RPCs, 5 more source pixels are read around each chunk, an RPC DEM makes the
 transformations exact (`--et 0`) and samples every edge point, and a GeoTIFF output is warped only
 where the source's footprint falls. `--wo SOURCE_EXTRA=n`, `--wo SAMPLE_STEPS=ALL` and
-`--wo SKIP_NOSOURCE=NO` set those warp options (other warp options are ignored, with a warning). On ICEYE images with a Copernicus DEM, the output
-grids and pixels follow `gdalwarp`. `--overview` (`--ovr`) selects `AUTO` (the default),
+`--wo SKIP_NOSOURCE=NO` set those warp options, and `--wo CUTLINE_ALL_TOUCHED=YES` keeps
+every pixel a `--cutline` touches (other warp options are ignored, with a warning).
+On ICEYE images with a Copernicus DEM, the output grids and pixels follow `gdalwarp`.
+`--overview` (`--ovr`) selects `AUTO` (the default),
 `AUTO-n` (n levels finer), `NONE` (full resolution), or a stored level numbered from 0.
 The target grid is always planned from full-resolution metadata before choosing source
 overviews. Downsampling remote COGs therefore fetches coarse tiles instead of full-resolution
@@ -1478,8 +1487,8 @@ approximation threshold 0.125, after one warmup and over three measured runs;
 other grids, kernels and storage can have different costs.
 
 GDAL 3.13 changed warp kernel scales and the bilinear/cubic downsampling threshold.
-`warp --kernel-version 3.13` selects that arithmetic; without the option, warp follows
-`TERRIO_GDAL_COMPAT` (`3.12` or `3.13`), else `3.12`. To reproduce the corresponding
+`warp --kernel-version 3.12` selects the earlier arithmetic; without the option, warp follows
+`TERRIO_GDAL_COMPAT` (`3.12` or `3.13`), else `3.13`. To reproduce the corresponding
 GDAL chunk-dependent sampling, also pass `--grid-invariant false`, or set
 `TERRIO_WARP_GRID=GDAL`. An explicit `--grid-invariant true` overrides that setting.
 Terrio's chunk-dependent source windows of kernels other than `sum` also reach a pole of the
@@ -1508,8 +1517,8 @@ Materialize output to preserve those choices across readers with different setti
 The native `TERRIO_WARP_GRID` selector accepts `GDAL` or `STABLE`, ignoring case;
 an unknown value records a warning and selects stable sampling.
 
-`TERRIO_GDAL_COMPAT=3.13` reproduces the other GDAL 3.13 behaviors terrio follows
-where releases differ:
+By default terrio also reproduces the other GDAL 3.13 behaviors where releases differ;
+`TERRIO_GDAL_COMPAT=3.12` selects GDAL 3.12's:
 
 - warp working types start from the source's type (an Int8 source stays Int8);
 - resampled reads and overviews give NaN pixels of masked floating-point chunks no weight;
@@ -1578,8 +1587,11 @@ spools need no space on the system drive. The output's drive needs room for them
 of the COG, as well as the COG while it is written, and a slow or network drive writes them at its
 speed. `TERRIO_TMPDIR` (or `CPL_TMPDIR`) names another directory for them. An output through a
 symbolic link, or a `/dev/stdout` redirected to a file, spools beside the file it names; a pipe or
-device spools in the system's temporary directory. Other temporary storage still uses the system's
-temporary directory: zip members extracted to be read and remote inputs downloaded whole.
+device spools in the system's temporary directory. Zip members extracted to be read, remote inputs
+downloaded whole and copies to an object store spooled to a file use the `TERRIO_TMPDIR` (or
+`CPL_TMPDIR`) directory too, else the system's; a directory named there that does not exist fails
+them, naming it. Point cloud writers, the OSM reader, SOZip writes and the spill files of vector
+conversions use it as well.
 The spool directory must be writable even when replacing an existing writable output file;
 choose an override directory when the output directory does not permit creating files.
 
@@ -2520,6 +2532,25 @@ quadrant candidate is less than one pixel beyond the distance limit; Terrio foll
 that behavior. Complex bands are unsupported. Standard raster output
 options (`--format`, `--compress`, `--co`, etc.) apply.
 
+## interpolate-na
+
+```sh
+terrio interpolate-na dem.tif filled.tif --method linear
+terrio interpolate-na image.tif filled.tif --band 2 --mask validity.tif
+```
+
+Fills the missing pixels of one band from all its valid ones, without a search distance, as
+rioxarray's `interpolate_na` does. `--method` is `nearest` (the default, which keeps the band's
+type), `linear` over the Delaunay triangulation of the valid pixels, or `cubic` (Clough-Tocher).
+`linear` and `cubic` write Float64 and leave nodata outside the convex hull of the valid pixels
+(pixels without a nodata value to write stay unchanged). When the valid pixels are all on a line,
+they interpolate along it. Of equally near pixels, `nearest` takes the leftmost, then the uppermost.
+
+Distances are in the raster's coordinates, so non-square pixels are taken into account. Rotated
+rasters are supported, sheared ones and complex bands are not. The mask, the output and its options
+are those of [`fill-nodata`](#fill-nodata), which follows GDAL and
+combines the closest pixel of each quadrant.
+
 ## sieve
 
 ```sh
@@ -3055,8 +3086,9 @@ terrio zonal-stats zones.gpkg ndvi.zarr --inputs s2.csv --stats mean,median
   without one of the bands holds NaN for it; two rows on the same time and label are an error.
 - The zones are stored as CF-1.8 polygon geometries with a CF grid mapping of their CRS, their
   fields and FIDs (`feature_id`) as coordinates along `geometry`: xarray opens the store, and
-  cf_xarray and xvec decode the geometries. A zone without a polygon geometry is an error, as
-  CF cannot store it.
+  [`.terrio.decode_geometry()`](xarray.md#save-and-open-a-cube) gives the geometries back. A zone
+  without a polygon geometry is an error, as CF cannot store it.
+- `--weights` gives the weighted statistics of every cell, as in a layer.
 - `--t-srs`, `--decimal-places`, `--nln`, `--append` and `--overwrite` do not apply, and the zones
   input must have one layer.
 
@@ -3073,8 +3105,12 @@ there).
 Default statistics are `count,min,max,mean,sum,stddev`. Also available: `variance`, `cv`
 (standard deviation over mean, null when the mean is 0), `median`, `quantile_P` for a
 percentage P from 0 to 100 (`quantile_25`, `quantile_2.5`), `mode` (alias `majority`: the value
-covering most of the zone, ties to the larger value), `minority` (ties to the smaller value)
-and `variety` (the number of distinct values). Quantiles interpolate linearly between the
+covering most of the zone, ties to the larger value), `minority` (ties to the smaller value),
+`variety` (the number of distinct values), `valid_fraction` (the share of the zone that its valid
+pixels cover, from 0 to 1: see below) and `frac_V` (the share of the zone's valid pixels,
+or of their coverage with `--fractional`, equal to the value V: `frac_41` for a land-cover
+class, 0 when V is absent, as exactextract's `frac`; V is compared exactly, so a Float32
+raster's non-integer value must be given as its Float32 value). Quantiles interpolate linearly between the
 closest ranks, as numpy's default, so `quantile_50` equals `median`. Standard deviation and
 variance use the population definition. Fields are `FILE_STEM_bN_STATISTIC`,
 `PREFIX_bN_STATISTIC` when one `--prefix` is supplied per raster, or `TIME_LABEL_STATISTIC`
@@ -3090,8 +3126,14 @@ boundary rules. `--all-touched` includes every touched pixel. Holes are excluded
 zones are evaluated independently, so a pixel can contribute to multiple zones. Declared nodata
 and non-finite values are excluded; alpha bands and external masks are not applied implicitly.
 With no valid contributing pixels, including null/empty geometries and zones outside the raster,
-`count` and `variety` are 0 and every other statistic is null. Source geometry, Z/M, attributes and CRS remain
+`count`, `variety` and `valid_fraction` are 0 and every other statistic is null. Source geometry, Z/M, attributes and CRS remain
 unchanged by default. All non-null geometries must be polygons or multipolygons.
+
+`valid_fraction` tells how much of a zone the other statistics saw: the share of its pixels (of
+their coverage with `--fractional`) that are valid. The part of a zone outside the raster is missing
+from it too: across the raster's edge, that share is multiplied by the share of the zone's area that
+is on the raster. A zone half covered by clouds, or cut in half by the edge, gets 0.5, and 1 means
+that the whole zone is on the raster and every pixel valid.
 
 `--t-srs CRS` reprojects output zones after statistics are computed, so it does not change
 pixel membership or the analytical grid. The input must declare a CRS, and output reprojection
@@ -3113,7 +3155,7 @@ processed in parallel (`RAYON_NUM_THREADS` sets the number of threads). Memory f
 strip size and the number of threads, not the raster size: each raster being reduced holds up
 to five strips of about 8 MB of its bands, or of a whole row of blocks when that is larger (a
 row of 1024-row blocks of ten UInt16 bands 10,980 columns wide is 225 MB), and one raster is
-reduced per thread. Median, quantiles, mode, minority and variety also keep each zone's values
+reduced per thread. Median, quantiles, mode, minority, variety and `frac_V` also keep each zone's values
 from the strip of its first row to that of its last: 8 bytes per pixel and band (16 with
 `--fractional`), and while a zone finishes, one band's values binned by value (16 bytes per
 distinct value, or per pixel with `--fractional`, plus 8 for the ranks of a binary median or
@@ -3663,8 +3705,14 @@ or `25D` suffix), or a combination of `--multi`/`--single`, `--linear`/`--curve`
 `--dim XY|XYZ|XYM|XYZM` (added Z and M values are 0). Conversions that cannot be made leave the
 geometry type as it is (OGR may still apply the target's dimensions); `--skip` drops those
 features. `--layer-only` changes only the declared layer type, `--feature-only` only the
-geometries. `--linear` approximates circular arcs at GDAL's default 4° step; `--curve` promotes
-linear lines and polygons to `COMPOUNDCURVE`, `CURVEPOLYGON`, `MULTICURVE` or `MULTISURFACE`.
+geometries. With `--layer-only --geometry-type TYPE` or `--geometry-type GEOMETRY`, a
+GeoPackage output declares that type; a feature that does not fit it is an error (GDAL writes
+such a file with a warning, although the GeoPackage specification does not allow it). With
+`--layer-only` and another option (`--multi`, `--dim`...), it declares the type its features
+share. `--append` to an existing layer keeps that layer's declaration, and other formats
+declare the type their features share. `--linear` approximates circular arcs at GDAL's default
+4° step; `--curve` promotes linear lines and polygons to `COMPOUNDCURVE`, `CURVEPOLYGON`,
+`MULTICURVE` or `MULTISURFACE`.
 Polyhedral/TIN types (`TIN`, `TRIANGLE`, `POLYHEDRALSURFACE`) are refused. GeoPackage writers,
 WKB exports and GeoArrow exports store M values (writers for formats without measure support drop
 them, and Shapefile ZIP writing refuses M coordinates), and the declared Z/M of a layer follows
@@ -3694,6 +3742,39 @@ Not supported: GDAL's `--active-layer`, `--active-geometry` and `--geometry-fiel
 layers have one geometry), `--use-tempfile` for `sort`, and the `--skip-errors`, `--upsert`
 and creation-option flags of `gdal vector` writes.
 
+## Raster clipping
+
+`terrio raster-clip` follows `gdal raster clip` (GDAL 3.13.3). It keeps the part of a
+north-up raster inside a bounding box, a polygon/multipolygon (WKT or GeoJSON) or a
+template dataset:
+
+```sh
+terrio raster-clip dem.tif clipped.tif --bbox 500055,4439720,500255,4439900
+terrio raster-clip dem.tif clipped.tif --bbox=-105,40,-104.9,40.1 --bbox-crs EPSG:4326
+terrio raster-clip dem.tif clipped.tif --geometry 'POLYGON ((...))' --geometry-crs EPSG:32613
+terrio raster-clip dem.tif clipped.tif --like counties.gpkg --like-where "NAME = 'Davidson'" --add-alpha
+```
+
+Supply exactly one of `--bbox`, `--geometry` or `--like` (with `--like-layer`,
+`--like-where` or `--like-sql`); CRS rules are those of `vector-clip`. A rectangle
+(a bbox, `--only-bbox`, or a polygon that is an axis-aligned rectangle) selects the
+pixel window it covers. A polygon masks the
+window of its envelope: pixels the polygon touches keep their values and the others
+become nodata (0 when the raster has none). `--add-alpha` adds an alpha band that is 0
+outside the polygon. A region reaching beyond the raster is an error unless
+`--allow-bbox-outside-source`. Rotated and bottom-up rasters, and rasters whose columns
+run east to west, are not supported. An extent with a CRS on a raster without one is
+taken in the raster's coordinates, with a warning, as in GDAL. When a polygon edge
+passes exactly through a pixel corner, the pixels kept can differ from GDAL's (by one
+pixel in the conformance case). A source with a dataset mask keeps the window's mask in
+a GeoTIFF or COG output and is refused for any other format (as `convert`); a polygon
+clip applies the mask instead (masked pixels become nodata or alpha 0), which GDAL's
+cutline warp does not.
+
+Known gaps: a raster without a geotransform is clipped in the fallback pixel grid
+terrio's reader gives it, where GDAL refuses it; custom dataset metadata is not kept,
+nor band metadata on a polygon clip, where GDAL keeps both.
+
 ## Vector clipping
 
 `terrio vector-clip` clips points, lines and polygons to a bounding box, a
@@ -3715,9 +3796,10 @@ without densification, so edges are straight in the input CRS after reprojection
 as in GDAL vector clipping. `--layer` selects input
 layers. A vector template's polygons are unioned, with `--like-layer`,
 `--like-where` or `--like-sql` selecting/filtering its features. SQL uses Terrio's
-existing documented vector SELECT subset. A filter selecting no polygonal features,
-or a template containing only null geometries, produces an empty output with
-success status. Raster templates use rectangular
+existing documented vector SELECT subset. A template point or line is skipped with a
+warning, as in GDAL. A template with no polygon, including a filter selecting no
+polygonal features or a template of only null geometries, is an error ("no clipping
+geometry found", as GDAL's), and nothing is written. Raster templates use rectangular
 bounds, including rotated-grid bounds; lazy raster pixels are not decoded.
 
 Polygon holes and boundary points/lines are included. Null/empty intersections
@@ -3741,8 +3823,10 @@ Z/M of its two segments; a vertex lying on another segment gives its own Z/M to
 the meeting.
 
 Invalid geometries are refused; repair them first with
-`make-valid`. Exact inclusion at a transformed boundary can differ from GDAL by
-a few floating-point units. Reprojection does not snap input points to the
+`make-valid`. From a local FlatGeobuf, GeoPackage or GeoParquet file, only the
+features near a `--bbox` or WKT region given in the input's CRS are read, so an
+invalid geometry far from it is not refused. Exact inclusion at a transformed
+boundary can differ from GDAL by a few floating-point units. Reprojection does not snap input points to the
 transformed boundary. If a polygon result cannot be
 reconstructed as valid geometry at floating precision, clipping returns an error
 rather than silently dropping features or accepting the coarser integer-grid result.
@@ -3856,9 +3940,9 @@ Ordinary updates retain the in-place transaction path, with the
 existing atomic rewrite fallback when in-place editing is unsupported.
 
 General CLI writers currently infer geometry declarations and do not expose a
-`preserve_declared_geometry_type` flag. `simplify-coverage` enables declaration
-preservation for its GeoPackage output. This is a scope limit of the general
-CLI/MCP writer options; the simplification operation itself preserves declarations
+`preserve_declared_geometry_type` flag. `simplify-coverage`, and `set-geom-type` with
+`--layer-only --geometry-type TYPE` or `--geometry-type GEOMETRY`, enable declaration
+preservation for their GeoPackage output. This is a scope limit of the general CLI/MCP writer options; the simplification operation itself preserves declarations
 across all public surfaces.
 
 Retained simplified vertices keep their Z values; GEOS drops M values from active
@@ -4211,13 +4295,21 @@ Before other tokens (the keywords
 of the file it is ignored, and the plain import ignores it everywhere.
 
 It is a first step: the transfer file must be empty (baskets are not recorded), and only classes with
-`TEXT`, `MTEXT`, numeric, `BOOLEAN`, `INTERLIS.XMLDate`, `INTERLIS.XMLDateTime` and `INTERLIS.XMLTime`
-attributes are written. A numeric type is `INTEGER` when its bounds are whole numbers and `DOUBLE`
-otherwise, and its unit is recorded as ili2gpkg does; a boolean also gives the table `aboolean`. Anything
-else is an error, among it objects in the file, `--epsg`, other types (enumerations and
-geometries), inheritance, associations, structures, domains, `OID AS`, imports other than
+`TEXT`, `MTEXT`, numeric, `BOOLEAN`, `INTERLIS.XMLDate`, `INTERLIS.XMLDateTime`, `INTERLIS.XMLTime` and
+enumeration attributes are written. A numeric type is `INTEGER` when its bounds are whole numbers and `DOUBLE`
+otherwise, and its unit is recorded as ili2gpkg does; a boolean also gives the table `aboolean`. An
+enumeration, written in the attribute or in a domain of the model or of a topic (also `EXTENDS` or `ALL OF`
+another), is a `TEXT(255)` column and gives a table of its values as ili2gpkg writes it: a hierarchy is
+flattened to its leaves (`b.b1`), the `/** */` comment before a value is its description, and `ORDERED` and
+`CIRCULAR` number the values. ili2gpkg writes the tables of the enumerations in no fixed order, and
+terrio writes them by name. Anything else is an error, among it objects in the file, `--epsg`, geometries,
+domains that are not enumerations, inheritance, associations, structures, `OID AS`, imports other than
 `INTERLIS`, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
-shorten or change. The model file must hold one model, in UTF-8 without a byte order mark,
+change in a way terrio does not write (two enumerations whose tables have the same name, which ili2gpkg
+numbers in no fixed order; a third class that repeats a name that is cut in half, which ili2gpkg does not
+return from; a model and a topic of more than 17 letters on a repeated table, or a repeated enumeration table name that would be
+cut; `T_Basket` or `T_Id` as an attribute, with which ili2gpkg fails). Long, reserved and repeated names are
+written as ili2gpkg writes them. The model file must hold one model, in UTF-8 without a byte order mark,
 and no other file given may define that model differently.
 Constraints are accepted without being checked, and a `TRANSIENT` attribute has no column, as in
 ili2gpkg.

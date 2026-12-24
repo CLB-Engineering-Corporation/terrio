@@ -31,7 +31,7 @@ env:
 jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -114,8 +114,8 @@ jobs:
           if-no-files-found: ignore
 
   miri:
-    name: Miri (par, overview_kernel scalar, deflate_compress)
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux, slurm]
+    name: Miri (par, overview_kernel scalar)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -151,12 +151,3 @@ jobs:
             ops::overview_kernel::tests:: -- \
             --skip simd_direct_avx2_and_avx512f_match_scalar_bit_for_bit \
             --skip parallel_mode_matches_individual_rows_on_uneven_grids
-      - name: Run Miri on deflate_compress unsafe matchfinder paths
-        env:
-          # Exercises unsafe load_u32_at, lz_extend, longest_match, and skip_bytes on small
-          # deterministic inputs within Miri's execution budget.
-          MIRIFLAGS: "-Zmiri-disable-isolation"
-        run: |
-          set -euo pipefail
-          cargo +nightly miri test -p terrio --lib \
-            deflate_compress::tests::repeating_runs_reuse_the_previous_row

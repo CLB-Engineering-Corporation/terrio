@@ -8,14 +8,14 @@ use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
 
 /// Expected schema version of the CLI catalog.
-const EXPECTED_SCHEMA_VERSION: &str = "0.1.49";
+const EXPECTED_SCHEMA_VERSION: &str = "0.1.57";
 
 /// Digest of the canonical catalog for the current `schema_version`.
 ///
 /// CLB fork: the fork's commands have options upstream's do not (`sample --lazy`,
 /// `calc --max-memory`, `dem shaded-relief`, `proximity --method` among them), so this is the
 /// digest of the fork's catalog at upstream's schema version, which is left as upstream numbers it.
-const CATALOG_SHA256: &str = "35956b64b561b14e5dd251225548a3841f8970fba25720e7d16eeed0b0ba8676";
+const CATALOG_SHA256: &str = "b97d6305b2d1236af86c0b294539aa170af0ea21bbb2b2fa1e6a759cb6125bbf";
 
 /// Rebuilds every object with its keys sorted, so the digest does not depend on whether
 /// `serde_json`'s `preserve_order` feature is enabled by the crates built alongside this one.
