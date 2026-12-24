@@ -340,7 +340,18 @@ fn invalid_reason(g: &Geometry) -> Option<String> {
     if let Err(e) = finite(g) {
         return Some(e.to_string());
     }
-    collapsed_reason(g).or_else(|| to_geo(g).check_validation().err().map(|e| e.to_string()))
+    collapsed_reason(g).or_else(|| without_negative_zero(to_geo(g)).check_validation().err().map(|e| e.to_string()))
+}
+
+/// `geo`'s validation sweep sorts and checks segment intervals with `total_cmp`, which orders
+/// `-0.0` before `0.0`, but stops its scan with `>`, which treats them as equal. A segment
+/// ending at `-0.0` beside one starting at `0.0` then trips its `debug_assert!` (georust/geo,
+/// `algorithm/sweep/mod.rs`); release builds give the right answer either way. Adding `0.0`
+/// turns `-0.0` into `0.0` and leaves every other value exactly as it was.
+fn without_negative_zero(mut g: geo::Geometry<f64>) -> geo::Geometry<f64> {
+    use geo::MapCoordsInPlace;
+    g.map_coords_in_place(|c| geo::Coord { x: c.x + 0.0, y: c.y + 0.0 });
+    g
 }
 
 fn collapsed_reason(g: &Geometry) -> Option<String> {
@@ -631,5 +642,22 @@ mod tests {
         let data = map_layer(&layer, |_| Err(Error::InvalidData("polygon repair failed".into()))).unwrap_err();
         assert!(matches!(data, Error::InvalidData(_)));
         assert_eq!(data.to_string(), "feature 42: polygon repair failed");
+    }
+
+    #[test]
+    fn negative_zero_vertices_validate_without_tripping_geo_sweep() {
+        // A segment ending at x = -0.0 beside one starting at x = 0.0: geo's sweep used to hit
+        // its debug assertion here. Both polygons are valid, and their ±0 twins agree.
+        let ring = |pts: &[(f64, f64)]| pts.iter().map(|&(x, y)| Coord::xy(x, y)).collect::<Vec<_>>();
+        let star = [(4.0, -1.0), (-0.0, -3.5), (-4.0, -4.0), (-2.0, -9.0), (0.0, -12.0), (5.0, -8.0), (4.0, -1.0)];
+        let g = Geometry::polygon(ring(&star), vec![]);
+        assert!(require_valid(&g, 0).is_ok());
+        let flipped: Vec<_> = star.iter().map(|&(x, y)| (if x == 0.0 { -x } else { x }, y)).collect();
+        let g = Geometry::polygon(ring(&flipped), vec![]);
+        assert!(require_valid(&g, 0).is_ok());
+        // A bowtie through ±0 is still refused.
+        let bowtie = [(-0.0, 0.0), (2.0, -2.0), (2.0, 0.0), (0.0, -2.0), (-0.0, 0.0)];
+        let g = Geometry::polygon(ring(&bowtie), vec![]);
+        assert!(require_valid(&g, 0).is_err());
     }
 }
