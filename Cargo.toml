@@ -78,10 +78,11 @@ zrip = { version = "0.8.25", default-features = false, features = ["std", "simd"
 # (every HEC-RAS geometry and plan file, among others) and old fill value messages
 # (roteiro-gis/netcdf-rust#95). Keep netcdf-reader and the direct hdf5-reader on compatible
 # release lines: Terrio passes their shared Storage types between them. The HEC-RAS engine
-# owns its reader and may pin an older release; allow both rather than blocking these updates
-# on an engine release. Its HDF5 types do not cross Terrio's engine API boundary.
-netcdf-reader = { version = "0.13.0", default-features = false, features = ["netcdf4"] }
-hdf5-reader = { version = "0.13.0", default-features = false }
+# owns its reader and pins it exactly; its HDF5 types do not cross Terrio's engine API boundary,
+# so a different pin only costs a second copy. Keep these on the engine's release (fast-hdf 0.5.3
+# pins =0.13.1) so `cargo tree -d` shows one hdf5-reader: update the engine first, then these.
+netcdf-reader = { version = "0.13.1", default-features = false, features = ["netcdf4"] }
+hdf5-reader = { version = "0.13.1", default-features = false }
 # Native incremental NetCDF-4 encoding, with pure-Rust DEFLATE only.
 rust-hdf5 = { version = "=0.8.4", default-features = false, features = ["deflate", "threadsafe"] }
 # HEC-RAS geometry and plan HDF files (the `hecras` feature): the read-only engine behind
@@ -89,8 +90,9 @@ rust-hdf5 = { version = "=0.8.4", default-features = false, features = ["deflate
 # terrio's driver only translates its values. 0.3.0 was the first release with the Arrow layer API;
 # 0.5.1's `arrow` feature takes Arrow 58 to 60; the CLB fork stays on Arrow 59, the Arrow of the
 # fast-hdf exporters FIM-commander uses, so their record batches pass to `terrio::geoparquet` as
-# they are (upstream is on 58).
-ras-commander-fast-hdf = { version = "0.5.1", default-features = false, features = ["hdf", "mesh", "results"] }
+# they are (upstream is on 58). 0.5.3 moves the engine to hdf5-reader 0.13.1 (one copy with the
+# direct reader above, and no lru 0.16, which RUSTSEC-2026-0253 flags).
+ras-commander-fast-hdf = { version = "0.5.3", default-features = false, features = ["hdf", "mesh", "results"] }
 # The portable decoder: the same pixels on every platform, closer to libjpeg's than its SIMD paths.
 jpeg-decoder = { version = "0.3", default-features = false, features = ["platform_independent"] }
 # Test fixture generator for progressive and CMYK/YCCK JPEG decoder tests (dev-dependency only).
