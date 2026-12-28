@@ -10,8 +10,8 @@ LICENSE-THIRD-PARTY.md`, from `about.toml`.
 
 ## Overview
 
-- Apache License 2.0 (261)
-- MIT License (73)
+- Apache License 2.0 (259)
+- MIT License (71)
 - ISC License (20)
 - BSD 3-Clause "New" or "Revised" License (18)
 - BSD 2-Clause "Simplified" License (9)
@@ -6276,10 +6276,8 @@ Used by:
 - [geozero 0.15.1](https://github.com/georust/geozero)
 - [graviola 0.4.6](https://github.com/ctz/graviola/)
 - [half 2.7.1](https://github.com/VoidStarKat/half-rs)
-- [hdf5-core 0.12.1](https://github.com/roteiro-gis/netcdf-rust)
-- [hdf5-core 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
-- [hdf5-reader 0.12.1](https://github.com/roteiro-gis/netcdf-rust)
-- [hdf5-reader 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
+- [hdf5-core 0.13.1](https://github.com/roteiro-gis/netcdf-rust)
+- [hdf5-reader 0.13.1](https://github.com/roteiro-gis/netcdf-rust)
 - [i_overlay 9.2.1](https://github.com/iShape-Rust/iOverlay)
 - [image-webp 0.2.5](https://github.com/image-rs/image-webp)
 - [itoa 1.0.18](https://github.com/dtolnay/itoa)
@@ -6303,8 +6301,8 @@ Used by:
 - [libc 0.2.191](https://github.com/rust-lang/libc)
 - [miniz_oxide 0.8.9](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide)
 - [miniz_oxide 0.9.1](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide)
-- [netcdf-core 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
-- [netcdf-reader 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
+- [netcdf-core 0.13.1](https://github.com/roteiro-gis/netcdf-rust)
+- [netcdf-reader 0.13.1](https://github.com/roteiro-gis/netcdf-rust)
 - [paste 1.0.15](https://github.com/dtolnay/paste)
 - [pco 1.1.0](https://github.com/pcodec/pcodec)
 - [pin-project-lite 0.2.19](https://github.com/taiki-e/pin-project-lite)
@@ -8213,7 +8211,7 @@ THIS SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.2](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.3](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 Supercluster 8.0.1: ISC License
@@ -8242,7 +8240,7 @@ THIS SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.2](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.3](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 # MIT License
@@ -8623,7 +8621,6 @@ THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR I
 
 Used by:
 
-- [lru 0.16.4](https://github.com/jeromefroe/lru-rs.git)
 - [lru 0.19.0](https://github.com/jeromefroe/lru-rs.git)
 
 ```text
@@ -8943,7 +8940,7 @@ SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.2](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.3](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 MIT License
@@ -9247,7 +9244,7 @@ SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.2](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.3](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 MIT License
@@ -9661,7 +9658,6 @@ SOFTWARE.
 
 Used by:
 
-- [lz4_flex 0.11.6](https://github.com/pseitz/lz4_flex)
 - [lz4_flex 0.14.2](https://github.com/pseitz/lz4_flex)
 
 ```text

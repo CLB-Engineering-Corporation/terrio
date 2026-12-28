@@ -5,6 +5,11 @@
 Changes of the CLB fork (CLB-Engineering-Corporation/terrio) on top of upstream 0.15.0 and the
 commits after it up to de44da66 (synced 2026-12-19). Upstream's own entries are below, unchanged.
 
+- One HDF5 reader again (CLB fork, 2026-12-27): `ras-commander-fast-hdf` moves to 0.5.3, which
+  pins `hdf5-reader` 0.13.1, and the direct `netcdf-reader`/`hdf5-reader` move to 0.13.1 with it.
+  The `hecras` build no longer compiles a second reader (0.12.1) or `lru` 0.16.4, which
+  RUSTSEC-2026-0253 flags. 0.13.1 refuses, as libhdf5 does, malformed dataspaces and storage
+  that runs past the end of the file, and reads fractal-heap objects that 0.13.0 failed on.
 - Faster `polygonize` and `sieve` (CLB fork, 2026-12-19), with the same output bit for bit:
   regions are labelled over runs of equal pixels in parallel strips, read in the band's own type
   (no `f64` copies), and the sieve compares neighbours run by run in GDAL's scan order and
