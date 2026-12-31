@@ -18,6 +18,8 @@ mod catalog;
 mod citygml;
 #[path = "../cityjson.rs"]
 mod cityjson;
+#[path = "../cog_area_matched_streamed.rs"]
+mod cog_area_matched_streamed;
 #[path = "../cog_copy_overviews.rs"]
 mod cog_copy_overviews;
 #[path = "../cog_statistics.rs"]
