@@ -99,6 +99,39 @@ pub(crate) fn valid_azure_account(account: &str) -> bool {
     (3..=24).contains(&account.len()) && account.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
+/// `name` without the `/vsicurl/` prefixes that [`Location::parse`] drops.
+pub(crate) fn without_vsicurl(mut name: &str) -> &str {
+    while let Some(rest) = name.strip_prefix("/vsicurl/") {
+        name = rest;
+    }
+    name
+}
+
+/// Why a `gs://` or `az://` name (or its `/vsigs/` or `/vsiaz/` form) names no object: a
+/// `user:password@` before its bucket, container or account.
+pub(crate) fn invalid_store_location(name: &str) -> Option<String> {
+    let bare = without_vsicurl(name);
+    let (path, store, part) = if let Some(path) = bare.strip_prefix("gs://").or_else(|| bare.strip_prefix("/vsigs/")) {
+        (path, "Google Cloud Storage", "bucket")
+    } else {
+        (bare.strip_prefix("az://").or_else(|| bare.strip_prefix("/vsiaz/"))?, "Azure", "container or account")
+    };
+    use crate::vsi::listing::{names_a_container, names_a_store};
+    let valid = if store != "Azure" {
+        names_a_store(path)
+    } else if crate::config::get("AZURE_STORAGE_ACCOUNT").is_some() {
+        names_a_container(path)
+    } else {
+        // The account comes from the path, before the container.
+        names_a_store(path) && names_a_container(path.split_once('/').map_or("", |(_, rest)| rest))
+    };
+    if valid {
+        return None;
+    }
+    let name = crate::vsi::redact_diagnostic_location(name);
+    Some(format!("'{name}' is not a valid {store} location: the name of its {part} holds a colon, an at sign or a percent sign"))
+}
+
 /// Why a name that looks like an Azure location is not one, for names [`Location::parse`] leaves
 /// local because they would otherwise reach a host other than an Azure Blob Storage endpoint.
 fn invalid_azure_location(name: &str) -> Option<String> {
@@ -178,6 +211,18 @@ pub(crate) fn shown_path(path: &Path) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// How `path` is shown when it is written as a location (a URL, a `/vsi<name>/` prefix, or a
+/// subdataset name wrapping one), and `None` when it is an ordinary local path.
+#[cfg(fs)]
+pub(crate) fn shown_location_path(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    if is_local_name(&text, MAX_SUBFILE_DEPTH) && !wraps_location(&text) {
+        None
+    } else {
+        Some(crate::vsi::redact_diagnostic_location(&text).into_owned())
+    }
+}
+
 /// Whether `name` is a subdataset name whose file is written as a location: `PREFIX:` parts of
 /// letters, digits and `_` (the first of two characters or more, unlike a drive letter), then,
 /// after an optional `"`, a non-local name (`NETCDF:"gcs://...":var`, `HDF5:"ftp://...":/path`,
@@ -237,7 +282,9 @@ fn invalid_subfile_location(name: &str) -> Option<String> {
 /// virtual path left as `Location::Local` by [`Location::parse`].
 pub(crate) fn check_local_not_invalid_vsi(path: &Path) -> Result<()> {
     let name = path.to_string_lossy();
-    if let Some(reason) = invalid_azure_location(&name).or_else(|| invalid_subfile_location(&name)) {
+    if let Some(reason) =
+        invalid_store_location(&name).or_else(|| invalid_azure_location(&name)).or_else(|| invalid_subfile_location(&name))
+    {
         return Err(Error::InvalidArgument(reason));
     }
     Ok(())
@@ -485,6 +532,8 @@ impl Location {
                 return Location::Local(PathBuf::from(input));
             }
             Location::S3 { bucket: bucket.to_string(), key: key.to_string() }
+        } else if invalid_store_location(input).is_some() {
+            Location::Local(PathBuf::from(input))
         } else if let Some(rest) = input.strip_prefix("gs://") {
             Location::Url(format!("https://storage.googleapis.com/{rest}"))
         } else if let Some(rest) = input.strip_prefix("az://") {
@@ -779,6 +828,17 @@ fn resolve_location(loc: &Location) -> Result<LocalPath> {
 }
 
 impl Location {
+    /// Whether this location reads over HTTP/S3 rather than the local filesystem.
+    #[cfg(remote)]
+    pub(crate) fn is_remote(&self) -> bool {
+        match self {
+            Location::Url(_) | Location::S3 { .. } => true,
+            Location::Local(_) => false,
+            Location::Zip { archive, .. } => archive.is_remote(),
+            Location::Subfile { source, .. } => source.is_remote(),
+        }
+    }
+
     /// How a refusal names a remote location: its URL without the query (which may hold a
     /// signature) and without the marker of an `az://` blob's token requests, or `s3://bucket/key`.
     #[cfg(remote)]
@@ -1247,7 +1307,8 @@ fn select_entries(names: &[String], inner: &str) -> Option<Vec<usize>> {
     if let Some(i) = names.iter().position(|n| n == inner) {
         let (dir, file) = split(inner);
         let stem = Path::new(&file).file_stem().and_then(|s| s.to_str()).unwrap_or(&file).to_string();
-        let sidecar = |(d, f): (String, String)| d == dir && (f == stem || f.starts_with(&format!("{stem}.")));
+        let sidecar =
+            |(d, f): (String, String)| d == dir && (f == stem || f.starts_with(&format!("{stem}.")) || f == format!("{stem}_rpc.txt"));
         let siblings = names.iter().enumerate().filter(|&(j, n)| j != i && !n.ends_with('/') && sidecar(split(n))).map(|(j, _)| j);
         return Some(std::iter::once(i).chain(siblings).collect());
     }
@@ -1974,49 +2035,77 @@ impl Seek for RemoteArchive {
 ///
 /// `BufReader::seek` discards the buffer, so a reader that seeks before each small read (the
 /// `tiff` crate at every tag, a JPEG 2000 header scan at every box) reads a whole buffer from the
-/// file each time, the same bytes again and again.
-pub struct NearSeek<R>(std::io::BufReader<R>);
+/// file each time, the same bytes again and again. The position is remembered too: a file is
+/// otherwise asked for it at every seek.
+pub struct NearSeek<R> {
+    inner: std::io::BufReader<R>,
+    /// The position in the stream, once known.
+    at: Option<u64>,
+}
 
 impl<R: std::io::Read> NearSeek<R> {
     /// A reader over `inner`, with `BufReader`'s default capacity.
     pub fn new(inner: R) -> Self {
-        Self(std::io::BufReader::new(inner))
+        Self { inner: std::io::BufReader::new(inner), at: None }
     }
 
     /// A reader over `inner` that buffers `capacity` bytes.
     pub fn with_capacity(capacity: usize, inner: R) -> Self {
-        Self(std::io::BufReader::with_capacity(capacity, inner))
+        Self { inner: std::io::BufReader::with_capacity(capacity, inner), at: None }
     }
 
     /// The wrapped reader.
     pub fn get_ref(&self) -> &R {
-        self.0.get_ref()
+        self.inner.get_ref()
     }
 }
 
 impl<R: std::io::Read> std::io::Read for NearSeek<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        std::io::Read::read(&mut self.0, buf)
+        // Not known after an error.
+        let at = self.at.take();
+        let n = std::io::Read::read(&mut self.inner, buf)?;
+        self.at = at.and_then(|at| at.checked_add(n as u64));
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Read + std::io::Seek> NearSeek<R> {
+    fn position(&mut self) -> std::io::Result<u64> {
+        match self.at {
+            Some(at) => Ok(at),
+            None => std::io::Seek::stream_position(&mut self.inner),
+        }
     }
 }
 
 impl<R: std::io::Read + std::io::Seek> std::io::Seek for NearSeek<R> {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        match pos {
-            std::io::SeekFrom::Start(target) => {
-                let current = std::io::Seek::stream_position(&mut self.0)?;
-                match i64::try_from(i128::from(target) - i128::from(current)) {
-                    Ok(delta) => self.0.seek_relative(delta)?,
-                    Err(_) => return std::io::Seek::seek(&mut self.0, pos),
+        let current = match pos {
+            std::io::SeekFrom::End(_) => 0,
+            _ => self.position()?,
+        };
+        // Not known after an error.
+        self.at = None;
+        let at = match pos {
+            std::io::SeekFrom::Start(target) => match i64::try_from(i128::from(target) - i128::from(current)) {
+                Ok(delta) => {
+                    self.inner.seek_relative(delta)?;
+                    target
                 }
-                Ok(target)
-            }
+                Err(_) => std::io::Seek::seek(&mut self.inner, pos)?,
+            },
             std::io::SeekFrom::Current(delta) => {
-                self.0.seek_relative(delta)?;
-                std::io::Seek::stream_position(&mut self.0)
+                self.inner.seek_relative(delta)?;
+                match current.checked_add_signed(delta) {
+                    Some(at) => at,
+                    None => std::io::Seek::stream_position(&mut self.inner)?,
+                }
             }
-            std::io::SeekFrom::End(_) => std::io::Seek::seek(&mut self.0, pos),
-        }
+            std::io::SeekFrom::End(_) => std::io::Seek::seek(&mut self.inner, pos)?,
+        };
+        self.at = Some(at);
+        Ok(at)
     }
 }
 
@@ -2051,8 +2140,71 @@ fn split_stac_source(rest: &str, options_have_equals: bool) -> (&str, Option<&st
     (rest, None, false)
 }
 
+/// Where the address starts after the scheme of a URL, plain or in a `/vsi` name.
+pub(crate) fn url_scheme_end(rest: &str) -> Option<usize> {
+    let mut offset = 0;
+    loop {
+        let tail = &rest[offset..];
+        if has_url_scheme(tail) {
+            return tail.find("://").map(|i| offset + i + 3);
+        }
+        if has_vsi_prefix(tail)
+            && let Some(slash) = tail[1..].find('/')
+        {
+            offset += slash + 2;
+            continue;
+        }
+        return None;
+    }
+}
+
+pub(crate) fn is_existing_zarr_store(path: &Path) -> bool {
+    #[cfg(feature = "zarr")]
+    {
+        crate::drivers::zarr::is_zarr(path)
+    }
+    #[cfg(not(feature = "zarr"))]
+    {
+        path.exists()
+    }
+}
+
+pub(crate) fn strip_icechunk_prefix(s: &str) -> &str {
+    if s.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("ICECHUNK:")) { &s[9..] } else { s }
+}
+
+/// Splits the unquoted body after `ZARR:` into `(store, optional_array_path)`,
+/// skipping a leading URL scheme (`scheme://` or `/vsi.../scheme://`) or Windows drive prefix
+/// (`C:`), and never splitting inside a URL query (`?`) or fragment (`#`).
+pub(crate) fn split_unquoted_zarr(rest: &str) -> (&str, Option<&str>) {
+    let bytes = rest.as_bytes();
+    let (after_prefix, is_url) = if let Some(scheme_end) = url_scheme_end(rest) {
+        (scheme_end, true)
+    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (cfg!(windows) || rest[2..].contains(":/")) {
+        (2, false)
+    } else {
+        (0, false)
+    };
+    let search = if is_url {
+        let limit = rest[after_prefix..].find(['?', '#']).map_or(rest.len(), |i| after_prefix + i);
+        &rest[after_prefix..limit]
+    } else {
+        &rest[after_prefix..]
+    };
+    if let Some(rel) = search.find(":/") {
+        let at = after_prefix + rel;
+        if at > 0 {
+            let array = &rest[at + 1..];
+            if !array.starts_with("//") {
+                return (&rest[..at], Some(array));
+            }
+        }
+    }
+    (rest, None)
+}
+
 /// Resolves a local path for a reader that a language binding reopens later (or the local backing
-/// path inside a supported lazy raster selector such as `NETCDF:`, `HDF5:`, `ZARR:`, `GPKG:`,
+/// path inside a supported lazy raster selector such as `NETCDF:`, `HDF5:`, `HDF4_EOS:`, `ZARR:`, `GPKG:`,
 /// `GTI:`, `STACTA:`, `STACIT:`, `STAC:`, or `item.json!asset`, or the archive of a member of a
 /// local zip file) to an absolute path so spare readers opened after a working-directory change
 /// still target the same dataset; remote URLs and other `/vsi` paths are kept as given.
@@ -2106,6 +2258,12 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
             }
             return (path.to_owned(), !is_relative_local(file));
         }
+    } else if let Some((prefix, file, selector)) = crate::drivers::hdf4_name_parts(path) {
+        return match absolutize_local(file) {
+            Some(abs) if abs.contains('"') => (path.to_owned(), false),
+            Some(abs) => (format!("{prefix}\"{abs}\"{selector}"), true),
+            None => (path.to_owned(), !is_relative_local(file)),
+        };
     } else if let Some(name) = trimmed.get(..9).filter(|p| p.eq_ignore_ascii_case("ICECHUNK:")).map(|_| &trimmed[9..]) {
         let (repository, revision) = name.rfind('?').map_or((name, ""), |at| name.split_at(at));
         return match absolutize_local(repository) {
@@ -2117,7 +2275,7 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
         .filter(|p| p.eq_ignore_ascii_case("ZARR:"))
         .and_then(|_| trimmed[5..].strip_prefix("\"/vsiicechunk/{")?.split_once("}\""))
     {
-        let repository = repository.strip_prefix("ICECHUNK:").unwrap_or(repository);
+        let repository = strip_icechunk_prefix(repository);
         let (name, reopens) = absolutize_reader_path(&format!("ICECHUNK:{repository}"));
         return (format!("{}\"/vsiicechunk/{{{}}}\"{array}", &trimmed[..5], &name[9..]), reopens);
     } else if let Some(rest) = trimmed.get(..5).filter(|p| p.eq_ignore_ascii_case("ZARR:")).map(|_| &trimmed[5..])
@@ -2135,23 +2293,34 @@ pub fn absolutize_reader_path(path: &str) -> (String, bool) {
                 return (path.to_owned(), !is_relative_local(store));
             }
         } else {
-            if let Some(abs) = absolutize_local(rest) {
-                if !abs.starts_with('"') {
-                    return (format!("{prefix}{abs}"), true);
+            let (store, array) = if matches!(Location::parse(rest), Location::Local(p) if is_existing_zarr_store(&p)) {
+                (rest, None)
+            } else {
+                split_unquoted_zarr(rest)
+            };
+            let suffix = array.map_or(String::new(), |a| format!(":{a}"));
+            if let Some(abs) = absolutize_local(store) {
+                let unquoted = format!("{abs}{suffix}");
+                if !abs.starts_with('"') && split_unquoted_zarr(&unquoted) == (abs.as_str(), array) {
+                    return (format!("{prefix}{unquoted}"), true);
                 }
                 if !abs.contains('"') {
-                    return (format!("{prefix}\"{abs}\""), true);
+                    return (format!("{prefix}\"{abs}\"{suffix}"), true);
                 }
                 return (path.to_owned(), false);
             }
-            return (path.to_owned(), !is_relative_local(rest));
+            return (path.to_owned(), !is_relative_local(store));
         }
     } else if let Some(rest) = path.get(..5).filter(|p| p.eq_ignore_ascii_case("GPKG:")).map(|_| &path[5..]) {
-        if let Some((file, table)) = rest.rsplit_once(':')
+        let parsed = if let Some(quoted) = rest.strip_prefix('"') { quoted.split_once("\":") } else { rest.rsplit_once(':') };
+        if let Some((file, table)) = parsed
             && !file.is_empty()
             && !table.is_empty()
         {
             if let Some(abs) = absolutize_local(file) {
+                if table.contains(':') {
+                    return if abs.contains('"') { (path.to_owned(), false) } else { (format!("{}\"{abs}\":{table}", &path[..5]), true) };
+                }
                 return (format!("{}{abs}:{table}", &path[..5]), true);
             }
             return (path.to_owned(), !is_relative_local(file));
@@ -2493,6 +2662,10 @@ mod tests {
                 "/vsisubfile/0_10,/vsicurl/https://example.com/a.tif?sig=FAKE",
                 "/vsisubfile/0_10,/vsicurl/https://example.com/a.tif?<redacted>",
             ),
+            ("/vsis3/user:FAKE@bucket/a.tif", "/vsis3/bucket/a.tif"),
+            ("/vsiaz_streaming/user:FAKE@container/a.tif", "/vsiaz_streaming/container/a.tif"),
+            ("NETCDF:\"/vsigs/user:FAKE@bucket/a.nc\":var", "NETCDF:\"/vsigs/bucket/a.nc\":var"),
+            ("data/vsis3/a@b/c.tif", "data/vsis3/a@b/c.tif"),
             ("/vsi?token=literal.tif", "/vsi?token=literal.tif"),
             ("/vsi/cut?token=literal.tif", "/vsi/cut?token=literal.tif"),
             ("/vsi-data/cut?token=literal.tif", "/vsi-data/cut?token=literal.tif"),
@@ -2958,8 +3131,8 @@ mod tests {
     #[test]
     fn near_seek_keeps_its_buffer_across_seeks_inside_it() {
         use std::io::{Read, Seek, SeekFrom};
-        /// Counts the reads of the bytes it wraps.
-        struct Counting(std::io::Cursor<Vec<u8>>, usize);
+        /// Counts the reads of the bytes it wraps, and its seeks.
+        struct Counting(std::io::Cursor<Vec<u8>>, usize, usize);
         impl Read for Counting {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 self.1 += 1;
@@ -2968,11 +3141,12 @@ mod tests {
         }
         impl Seek for Counting {
             fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.2 += 1;
                 self.0.seek(pos)
             }
         }
         let bytes: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
-        let mut r = NearSeek::with_capacity(4096, Counting(std::io::Cursor::new(bytes.clone()), 0));
+        let mut r = NearSeek::with_capacity(4096, Counting(std::io::Cursor::new(bytes.clone()), 0, 0));
         let at = |r: &mut NearSeek<Counting>, pos: SeekFrom, expected: u64| {
             assert_eq!(r.seek(pos).unwrap(), expected);
             let mut b = [0u8; 8];
@@ -2986,13 +3160,21 @@ mod tests {
         assert_eq!(r.get_ref().1, 1, "one read fills the buffer for every seek inside it");
         at(&mut r, SeekFrom::Current(-8), 0);
         at(&mut r, SeekFrom::Current(92), 100);
-        assert_eq!(r.get_ref().1, 1);
+        assert_eq!((r.get_ref().1, r.get_ref().2), (1, 1), "asked for its position once");
         // Outside the buffer, and from the end: read again.
         at(&mut r, SeekFrom::Start(50_000), 50_000);
         assert_eq!(r.get_ref().1, 2);
         at(&mut r, SeekFrom::End(-16), 99_984);
         assert_eq!(r.get_ref().1, 3);
         assert_eq!(r.stream_position().unwrap(), 99_992);
+        // The end, and past it.
+        let mut b = [0u8; 16];
+        assert_eq!((r.read(&mut b).unwrap(), r.read(&mut b).unwrap()), (8, 0));
+        assert_eq!(r.stream_position().unwrap(), 100_000);
+        at(&mut r, SeekFrom::Start(8), 8);
+        // Before the start: an error, and the position is still known.
+        assert!(r.seek(SeekFrom::Current(-100)).is_err());
+        at(&mut r, SeekFrom::Current(0), 16);
     }
 
     #[test]
@@ -3159,5 +3341,65 @@ mod tests {
         assert_eq!(shown_local_path(&chain), chain);
         assert!(wraps_location("AA:a:b:ftp://user:SECRET@host/file.tif"));
         assert!(!wraps_location("C:\\data\\file.tif"));
+    }
+
+    #[test]
+    fn split_unquoted_zarr_handles_local_drive_and_url_selectors() {
+        assert_eq!(split_unquoted_zarr("rel.zarr:/arr"), ("rel.zarr", Some("/arr")));
+        assert_eq!(split_unquoted_zarr("/tmp/store.zarr:/grp/arr"), ("/tmp/store.zarr", Some("/grp/arr")));
+        assert_eq!(split_unquoted_zarr("C:/data/store.zarr:/var"), ("C:/data/store.zarr", Some("/var")));
+        assert_eq!(split_unquoted_zarr("https://host:8080/a.zarr:/v"), ("https://host:8080/a.zarr", Some("/v")));
+        assert_eq!(split_unquoted_zarr("/vsicurl/https://host/a.zarr:/v"), ("/vsicurl/https://host/a.zarr", Some("/v")));
+        assert_eq!(split_unquoted_zarr("/vsicurl//vsicurl/https://host/a.zarr:/v"), ("/vsicurl//vsicurl/https://host/a.zarr", Some("/v")));
+        assert_eq!(split_unquoted_zarr("https://host/a.zarr"), ("https://host/a.zarr", None));
+        assert_eq!(split_unquoted_zarr("https://host/a.zarr?token=a:/b"), ("https://host/a.zarr?token=a:/b", None));
+        assert_eq!(split_unquoted_zarr("https://host/a.zarr#frag:/v"), ("https://host/a.zarr#frag:/v", None));
+        assert_eq!(split_unquoted_zarr("/vsicurl/https://host/a.zarr?sig=x:/y"), ("/vsicurl/https://host/a.zarr?sig=x:/y", None));
+        assert_eq!(
+            split_unquoted_zarr("/vsicurl//vsicurl/https://host/a.zarr?sig=x:/y"),
+            ("/vsicurl//vsicurl/https://host/a.zarr?sig=x:/y", None)
+        );
+        #[cfg(not(windows))]
+        assert_eq!(split_unquoted_zarr("a:/temp"), ("a", Some("/temp")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("rel.zarr");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join(".zgroup"), b"{\"zarr_format\":2}").unwrap();
+        let Some(rel) = pathdiff_relative(&store) else { return };
+        let abs = std::path::absolute(&rel).unwrap();
+        let (resolved, can_reopen) = absolutize_reader_path(&format!("ZARR:{}:/v", rel.display()));
+        assert!(can_reopen);
+        assert_eq!(resolved, format!("ZARR:{}:/v", abs.display()));
+
+        let ic = dir.path().join("repo.icechunk");
+        std::fs::create_dir_all(&ic).unwrap();
+        if let Some(rel_ic) = pathdiff_relative(&ic) {
+            let abs_ic = std::path::absolute(&rel_ic).unwrap();
+            let (resolved_ic, can_reopen_ic) =
+                absolutize_reader_path(&format!("ZARR:\"/vsiicechunk/{{icechunk:{}?tag=v1}}\":/dem", rel_ic.display()));
+            assert!(can_reopen_ic);
+            assert_eq!(resolved_ic, format!("ZARR:\"/vsiicechunk/{{{}?tag=v1}}\":/dem", abs_ic.display()));
+        }
+
+        #[cfg(unix)]
+        {
+            let colon_parent = dir.path().join("run:");
+            let colon_store = colon_parent.join("cube.zarr");
+            std::fs::create_dir_all(&colon_store).unwrap();
+            std::fs::write(colon_store.join(".zgroup"), b"{\"zarr_format\":2}").unwrap();
+            if let Some(rel_colon) = pathdiff_relative(&colon_store) {
+                let abs_colon = std::path::absolute(&rel_colon).unwrap();
+                let (resolved_colon, can_reopen_colon) = absolutize_reader_path(&format!("ZARR:{}", rel_colon.display()));
+                assert!(can_reopen_colon);
+                assert_eq!(resolved_colon, format!("ZARR:\"{}\"", abs_colon.display()));
+            }
+            // A non-Zarr directory whose name matches `<store>:/v` must not shadow the selector.
+            let decoy_dir = dir.path().join("rel.zarr:/v");
+            std::fs::create_dir_all(&decoy_dir).unwrap();
+            let (resolved_sel, can_reopen_sel) = absolutize_reader_path(&format!("ZARR:{}:/v", rel.display()));
+            assert!(can_reopen_sel);
+            assert_eq!(resolved_sel, format!("ZARR:{}:/v", abs.display()));
+        }
     }
 }

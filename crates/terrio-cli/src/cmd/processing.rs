@@ -72,6 +72,25 @@ impl VectorOutput {
         self.write_with_geometry_types(layers, false)
     }
 
+    /// Refuses an output that is there, without `--append` or `--overwrite`.
+    pub(crate) fn check_new(&self) -> Result<()> {
+        if !self.append && !self.overwrite && terrio::vsi::vector_output_exists(&self.output, self.driver()?)? {
+            return Err(Error::InvalidArgument("output exists; use --append or --overwrite explicitly".into()));
+        }
+        Ok(())
+    }
+
+    /// How to treat an existing output.
+    pub(crate) fn mode(&self) -> WriteMode {
+        if self.append {
+            WriteMode::Append
+        } else if self.overwrite {
+            WriteMode::Overwrite
+        } else {
+            WriteMode::Create
+        }
+    }
+
     /// Writes the layers; with `preserve`, a GeoPackage declares each layer's own geometry type.
     pub(crate) fn write_with_geometry_types(&self, mut layers: Vec<Layer>, preserve: bool) -> Result<()> {
         if let Some(name) = &self.nln {
@@ -85,19 +104,12 @@ impl VectorOutput {
             .as_deref()
             .map(|f| VectorDriver::from_name(f).ok_or_else(|| Error::InvalidArgument(format!("unknown vector format '{f}'"))))
             .transpose()?;
-        let mode = if self.append {
-            WriteMode::Append
-        } else if self.overwrite {
-            WriteMode::Overwrite
-        } else {
-            WriteMode::Create
-        };
         let preserve_declared_geometry_type = preserve && self.driver()? == Some(VectorDriver::GPKG);
         write_vector_with_mode(
             &layers,
             &self.output,
             &terrio::VectorWriteOptions { driver, preserve_declared_geometry_type, ..Default::default() },
-            mode,
+            self.mode(),
         )
     }
 }
@@ -111,18 +123,15 @@ pub struct GeometryArgs {
 }
 
 pub fn centroid(a: GeometryArgs) -> Result<()> {
-    let layers = a.input.open()?.iter().map(terrio::ops::geometry::centroids).collect::<Result<Vec<_>>>()?;
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Centroid)
 }
 
 pub fn singlepart(a: GeometryArgs) -> Result<()> {
-    let layers = a.input.open()?.iter().map(terrio::ops::geometry::singleparts).collect();
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Singlepart)
 }
 
 pub fn vertices(a: GeometryArgs) -> Result<()> {
-    let layers = a.input.open()?.iter().map(terrio::ops::geometry::vertices).collect();
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Vertices)
 }
 
 #[derive(clap::Args)]
@@ -140,9 +149,11 @@ pub struct BufferArgs {
 }
 
 pub fn buffer(a: BufferArgs) -> Result<()> {
-    let options = terrio::ops::topology::BufferOptions { distance: a.distance, quadrant_segments: a.quadrant_segments };
-    let layers = a.input.open()?.iter().map(|l| terrio::ops::topology::buffer(l, &options)).collect::<Result<_>>()?;
-    a.output.write(layers)
+    super::vector_geom::run_op(
+        &a.input,
+        &a.output,
+        terrio::ops::vector_geom::GeometryOp::Buffer { distance: a.distance, quadrant_segments: a.quadrant_segments },
+    )
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -205,12 +216,11 @@ pub fn dissolve(a: DissolveArgs) -> Result<()> {
 }
 
 pub fn validity(a: GeometryArgs) -> Result<()> {
-    a.output.write(a.input.open()?.iter().map(terrio::ops::topology::validity).collect())
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Validity)
 }
 
 pub fn make_valid(a: GeometryArgs) -> Result<()> {
-    let layers = a.input.open()?.iter().map(terrio::ops::topology::make_valid).collect::<Result<_>>()?;
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::MakeValid)
 }
 
 #[derive(clap::Args)]
@@ -225,9 +235,7 @@ pub struct CleanArgs {
 }
 
 pub fn clean(a: CleanArgs) -> Result<()> {
-    let options = terrio::ops::topology::CleanOptions { snap_grid: a.snap_grid };
-    let layers = a.input.open()?.iter().map(|l| terrio::ops::topology::clean(l, &options)).collect::<Result<_>>()?;
-    a.output.write(layers)
+    super::vector_geom::run_op(&a.input, &a.output, terrio::ops::vector_geom::GeometryOp::Clean { snap_grid: a.snap_grid })
 }
 
 #[derive(clap::Args)]
@@ -319,8 +327,9 @@ pub struct SampleArgs {
     /// `zonal-stats` reads them lazily, by block.
     #[arg(long = "raster", value_name = "PATH")]
     rasters: Vec<String>,
-    /// Bands from every raster, from 1, comma-separated. By default, band 1.
-    #[arg(short = 'b', long = "band", value_delimiter = ',', default_value = "1")]
+    /// Bands from every raster, from 1, comma-separated. By default, band 1 for `sample` and every
+    /// band for `zonal-stats`.
+    #[arg(short = 'b', long = "band", value_delimiter = ',')]
     bands: Vec<usize>,
     /// Output field prefix, one per --raster in the same order. By default, its file stem.
     /// Base field names are PREFIX_bN; zonal statistics append the statistic name.
@@ -363,9 +372,10 @@ pub fn sample(args: PointSampleArgs) -> Result<()> {
     let options =
         SampleOptions { dst_srs: a.t_srs.as_deref().map(terrio::crs::SpatialRef::parse).transpose()?, decimal_places: a.decimal_places };
     let (rasters, prefixes) = sample_sources(&a)?;
+    let bands = if a.bands.is_empty() { &[1][..] } else { &a.bands };
     let mut inputs = Vec::new();
     for (i, raster) in rasters.iter().enumerate() {
-        for &band in &a.bands {
+        for &band in bands {
             inputs.push(SampleInput { field_name: format!("{}_b{band}", prefixes[i]), raster, band });
         }
     }
@@ -386,10 +396,12 @@ fn sample_lazy(args: PointSampleArgs) -> Result<()> {
         strict_transform_errors: args.strict_transform_errors,
         window_size: args.sample_window_size,
     };
+    // As the eager path: band 1 unless bands are selected.
+    let bands = if a.bands.is_empty() { vec![1] } else { a.bands.clone() };
     let mut layers = Vec::new();
     for mut layer in a.input.open()? {
         for (raster, prefix) in rasters.iter_mut().zip(&prefixes) {
-            for &band in &a.bands {
+            for &band in &bands {
                 let mut inputs = [LazySampleInput { field_name: format!("{prefix}_b{band}"), raster, band }];
                 layer = terrio::ops::sample::sample_lazy_owned(layer, &mut inputs, &options)?;
             }
@@ -455,9 +467,9 @@ pub struct ZonalArgs {
     weight_band: usize,
     /// A CSV table of labelled inputs, with a header: `path` (required), and optional `time`
     /// (such as 2024-07-01), `label` (such as B04) and `band` (a band number; by default each
-    /// --band). Table rows naming the same path, or a --raster path, share its read. Labelled rows name
+    /// --band, or every band without --band). Table rows naming the same path, or a --raster path, share its read. Labelled rows name
     /// fields TIME_LABEL_STATISTIC (TIME_LABEL_bN_STATISTIC when a row without `band` takes
-    /// several --band); others FILE_STEM_bN_STATISTIC. Quote fields containing commas.
+    /// several bands); others FILE_STEM_bN_STATISTIC. Quote fields containing commas.
     #[arg(long, value_name = "FILE")]
     inputs: Option<String>,
 }
@@ -618,53 +630,70 @@ pub fn zonal(a: ZonalArgs) -> Result<()> {
     if rasters.is_empty() && rows.is_empty() {
         return Err(Error::InvalidArgument("give at least one --raster or an --inputs table".into()));
     }
-    // (path, bands) in first-appearance order: --raster paths, then table rows by path.
-    let mut plan: Vec<(String, Vec<ZonalBand>)> = rasters
-        .iter()
-        .zip(&prefixes)
-        .map(|(path, prefix)| {
-            (path.clone(), a.sources.bands.iter().map(|&band| ZonalBand::new(band, format!("{prefix}_b{band}"))).collect())
-        })
-        .collect();
-    let mut by_path: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (i, (path, _)) in plan.iter().enumerate() {
-        by_path.entry(path.clone()).or_insert(i);
-    }
-    for row in rows {
-        let bands = row.band.map_or_else(|| a.sources.bands.clone(), |b| vec![b]);
-        let stem = std::path::Path::new(&row.path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
-        let labelled =
-            terrio::ops::zonal::labelled_bands(&bands, row.time.as_deref(), row.label.as_deref(), |band| format!("{stem}_b{band}"));
-        match by_path.get(&row.path) {
-            Some(&i) => plan[i].1.extend(labelled),
-            None => {
-                by_path.insert(row.path.clone(), plan.len());
-                plan.push((row.path, labelled));
-            }
-        }
-    }
-    if cube {
+    // A cube's checks come before any raster is opened: the store is written once every statistic
+    // is done.
+    let cube_zones = if cube {
         let layers = a.sources.input.open()?;
         let [layer] = layers.as_slice() else {
             return Err(Error::InvalidArgument(format!("a Zarr cube output takes one zone layer; the input has {}", layers.len())));
         };
         let output = &a.sources.output.output;
-        // Checked before any raster is read: the store is written once every statistic is done.
         if std::path::Path::new(output).exists() {
             return Err(Error::InvalidArgument(format!("{output} already exists")));
         }
         terrio::ops::zonal_cube::check_zones(layer)?;
+        Some(layers)
+    } else {
+        None
+    };
+    // Paths in first-appearance order: --raster paths, then table rows by path.
+    let mut by_path: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, path) in rasters.iter().enumerate() {
+        by_path.entry(path).or_insert(i);
+    }
+    let mut paths: Vec<&str> = rasters.iter().map(String::as_str).collect();
+    let row_sources: Vec<usize> = rows
+        .iter()
+        .map(|row| {
+            *by_path.entry(&row.path).or_insert_with(|| {
+                paths.push(&row.path);
+                paths.len() - 1
+            })
+        })
+        .collect();
+    // Paths: each raster is open only while it is read, so lists of thousands of files stay
+    // within the open-file limit. Their headers tell the bands that no --band selects.
+    let mut inputs: Vec<ZonalRaster> = paths.into_iter().map(|path| ZonalRaster::Path(path.into())).collect();
+    if a.sources.bands.is_empty() {
+        inputs = super::quiet(|| ZonalRaster::with_headers(inputs))?;
+    }
+    let mut sources: Vec<ZonalSource> = inputs.into_iter().map(|raster| ZonalSource { raster, bands: Vec::new() }).collect();
+    let selected = |source: &ZonalSource| match source.raster.band_count() {
+        Some(count) => (1..=count).collect(),
+        None => a.sources.bands.clone(),
+    };
+    for (source, prefix) in sources.iter_mut().zip(&prefixes) {
+        source.bands = selected(source).into_iter().map(|band| ZonalBand::new(band, format!("{prefix}_b{band}"))).collect();
+    }
+    for (row, source) in rows.iter().zip(row_sources) {
+        let source = &mut sources[source];
+        let bands = row.band.map_or_else(|| selected(source), |b| vec![b]);
+        let stem = std::path::Path::new(&row.path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
+        let labelled =
+            terrio::ops::zonal::labelled_bands(&bands, row.time.as_deref(), row.label.as_deref(), |band| format!("{stem}_b{band}"));
+        source.bands.extend(labelled);
+    }
+    if let Some([layer]) = cube_zones.as_deref() {
+        let output = &a.sources.output.output;
         let name = std::path::Path::new(output.trim_end_matches(['/', '\\'])).file_stem().and_then(|s| s.to_str()).unwrap_or("statistics");
-        let mut sources: Vec<ZonalSource> =
-            plan.into_iter().map(|(path, bands)| ZonalSource { raster: ZonalRaster::Path(path), bands }).collect();
         let cube = super::quiet(|| terrio::ops::zonal_cube::zonal_cube(layer, &mut sources, &options, name))?;
         return cube.write_zarr(output);
     }
-    let columns: usize = plan.iter().map(|(_, b)| b.len()).sum::<usize>() * options.stats.len();
+    let columns: usize = sources.iter().map(|s| s.bands.len()).sum::<usize>() * options.stats.len();
     // Every feature holds a value per column: a bound for every format (FlatGeobuf's own).
     if columns > MAX_COLUMNS {
         return Err(Error::InvalidArgument(format!(
-            "zonal statistics would add {columns} columns; at most {MAX_COLUMNS} are written: request fewer statistics or inputs"
+            "zonal statistics would add {columns} columns; at most {MAX_COLUMNS} are written: request fewer statistics, bands or inputs"
         )));
     }
     let layers = a.sources.input.open()?;
@@ -672,14 +701,10 @@ pub fn zonal(a: ZonalArgs) -> Result<()> {
         && let Some(l) = layers.iter().find(|l| l.schema.len() + columns + 2 > GPKG_MAX_COLUMNS)
     {
         return Err(Error::InvalidArgument(format!(
-            "zonal statistics would add {columns} columns to {} (layer '{}'); GeoPackage allows {GPKG_MAX_COLUMNS}: request fewer statistics or inputs, or write FlatGeobuf or Parquet",
+            "zonal statistics would add {columns} columns to {} (layer '{}'); GeoPackage allows {GPKG_MAX_COLUMNS}: request fewer statistics, bands or inputs, or write FlatGeobuf or Parquet",
             a.sources.output.output, l.name
         )));
     }
-    // Paths: each raster is open only while it is read, so lists of thousands of files stay
-    // within the open-file limit.
-    let mut sources: Vec<ZonalSource> =
-        plan.into_iter().map(|(path, bands)| ZonalSource { raster: ZonalRaster::Path(path), bands }).collect();
     let layers = super::quiet(|| layers.iter().map(|l| zonal_stats(l, &mut sources, &options)).collect::<Result<Vec<_>>>())?;
     a.sources.output.write(layers)
 }
@@ -769,6 +794,7 @@ pub fn contour(a: ContourArgs) -> Result<()> {
     // Read by window a strip of rows at a time: a large DEM is never held whole. An input the
     // lazy reader refuses, or a `GDAL:` path, is read whole, as `terrio translate` opens inputs.
     let mut src = super::quiet(|| terrio::open_raster_lazy_or_whole(&a.input))?.into_lazy();
+    let defaults = terrio::ops::contour::ContourOptions::default();
     let options = terrio::ops::contour::ContourOptions {
         band: a.band,
         interval: a.interval,
@@ -782,9 +808,16 @@ pub fn contour(a: ContourArgs) -> Result<()> {
         with_z: a.with_z,
         nodata: a.nodata,
         ignore_nodata: a.ignore_nodata,
-        ..Default::default()
+        layer_name: a.output.nln.clone().unwrap_or(defaults.layer_name),
     };
-    a.output.write(vec![terrio::ops::contour::contour_lazy(&mut src, &options)?])
+    // `--append` and `--overwrite` update an existing file with the whole layer; otherwise the file is
+    // created, or replaced, as the lines are finished.
+    if a.output.append || a.output.overwrite {
+        return a.output.write(vec![terrio::ops::contour::contour_lazy(&mut src, &options)?]);
+    }
+    let driver = a.output.driver()?;
+    let write = terrio::VectorWriteOptions { driver, ..Default::default() };
+    terrio::ops::contour::contour_to_path(&mut src, &options, &a.output.output, &write)
 }
 
 #[cfg(test)]
@@ -861,11 +894,38 @@ pub fn simplify_coverage(a: SimplifyCoverageArgs) -> Result<()> {
     a.output.write_with_geometry_types(layers, true)
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum LayerAlgebraOperation {
+    Intersection,
+    Union,
+    #[value(name = "sym-difference", alias = "symmetric-difference")]
+    SymmetricDifference,
+    Identity,
+    Update,
+    Clip,
+    Erase,
+}
+
+impl From<LayerAlgebraOperation> for terrio::ops::layer_algebra::LayerAlgebraOperation {
+    fn from(op: LayerAlgebraOperation) -> Self {
+        match op {
+            LayerAlgebraOperation::Intersection => Self::Intersection,
+            LayerAlgebraOperation::Union => Self::Union,
+            LayerAlgebraOperation::SymmetricDifference => Self::SymmetricDifference,
+            LayerAlgebraOperation::Identity => Self::Identity,
+            LayerAlgebraOperation::Update => Self::Update,
+            LayerAlgebraOperation::Clip => Self::Clip,
+            LayerAlgebraOperation::Erase => Self::Erase,
+        }
+    }
+}
+
 /// Attribute-preserving polygon, line and point layer algebra.
 #[derive(clap::Args)]
 pub struct LayerAlgebraArgs {
     /// intersection, union, sym-difference, identity, update, clip or erase.
-    operation: terrio::ops::layer_algebra::LayerAlgebraOperation,
+    #[arg(value_enum)]
+    operation: LayerAlgebraOperation,
     #[command(flatten)]
     input: VectorInput,
     /// Method vector dataset, in the input CRS.
@@ -886,12 +946,7 @@ pub struct LayerAlgebraArgs {
     method_prefix: Option<String>,
 }
 pub fn layer_algebra(a: LayerAlgebraArgs) -> Result<()> {
-    if !a.output.append
-        && !a.output.overwrite
-        && (std::fs::symlink_metadata(&a.output.output).is_ok() || terrio::vsi::stat(&a.output.output)?.is_some())
-    {
-        return Err(Error::InvalidArgument("output exists; use --append or --overwrite explicitly".into()));
-    }
+    a.output.check_new()?;
     let right = super::quiet(|| {
         terrio::open_vector(&a.method, &terrio::VectorOpenOptions { layers: a.method_layer.into_iter().collect(), ..Default::default() })
     })?;
@@ -907,9 +962,28 @@ pub fn layer_algebra(a: LayerAlgebraArgs) -> Result<()> {
         .input
         .open()?
         .iter()
-        .map(|l| terrio::ops::layer_algebra::layer_algebra(l, &right.layers[0], a.operation, &options))
+        .map(|l| terrio::ops::layer_algebra::layer_algebra(l, &right.layers[0], a.operation.into(), &options))
         .collect::<Result<Vec<_>>>()?;
     a.output.write(layers)
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum CoverageMergeStrategy {
+    LongestBorder,
+    MaxArea,
+    MinArea,
+    MinIndex,
+}
+
+impl From<CoverageMergeStrategy> for terrio::ops::coverage_clean::CoverageMergeStrategy {
+    fn from(strategy: CoverageMergeStrategy) -> Self {
+        match strategy {
+            CoverageMergeStrategy::LongestBorder => Self::LongestBorder,
+            CoverageMergeStrategy::MaxArea => Self::MaxArea,
+            CoverageMergeStrategy::MinArea => Self::MinArea,
+            CoverageMergeStrategy::MinIndex => Self::MinIndex,
+        }
+    }
 }
 
 /// Polygon coverage cleaning, with inactive-layer copying.
@@ -926,8 +1000,8 @@ pub struct CleanCoverageArgs {
     #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
     snapping_distance: f64,
     /// Assign overlaps by longest-border, max-area, min-area or min-index.
-    #[arg(long, default_value = "longest-border")]
-    merge_strategy: terrio::ops::coverage_clean::CoverageMergeStrategy,
+    #[arg(long, value_enum, default_value_t = CoverageMergeStrategy::LongestBorder)]
+    merge_strategy: CoverageMergeStrategy,
     /// Fill enclosed gaps with inscribed diameter at most this width; zero disables filling.
     #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     maximum_gap_width: f64,
@@ -936,7 +1010,7 @@ pub fn clean_coverage(a: CleanCoverageArgs) -> Result<()> {
     let input = a.input.open()?;
     let options = terrio::ops::coverage_clean::CoverageCleanOptions {
         snapping_distance: a.snapping_distance,
-        merge_strategy: a.merge_strategy,
+        merge_strategy: a.merge_strategy.into(),
         maximum_gap_width: a.maximum_gap_width,
     };
     let layers = terrio::ops::coverage_clean::clean_coverage_layers(&input, a.active_layer.as_deref(), &options)?;
@@ -965,5 +1039,91 @@ mod inputs_tests {
         assert!(!vsicurl.contains("s3cr3t"), "must not retain VSI userpwd: {vsicurl}");
         let url_with_vsicurl_path = footprint_location("https://alice:s3cr3t@example.org/vsicurl?url=https://example.net/a.tif");
         assert_eq!(url_with_vsicurl_path, "https://example.org/vsicurl");
+    }
+}
+
+#[cfg(test)]
+mod enum_args_tests {
+    use clap::{Args, Parser};
+    use terrio::ops::coverage_clean::CoverageMergeStrategy as CoreMergeStrategy;
+    use terrio::ops::layer_algebra::LayerAlgebraOperation as CoreLayerAlgebraOp;
+
+    #[derive(Parser)]
+    struct WrapLayerAlgebra {
+        #[command(flatten)]
+        args: super::LayerAlgebraArgs,
+    }
+
+    #[derive(Parser)]
+    struct WrapCleanCoverage {
+        #[command(flatten)]
+        args: super::CleanCoverageArgs,
+    }
+
+    fn possible_values(cmd: &clap::Command, id: &str) -> Vec<String> {
+        cmd.get_arguments()
+            .find(|a| a.get_id().as_str() == id)
+            .unwrap_or_else(|| panic!("missing arg {id}"))
+            .get_value_parser()
+            .possible_values()
+            .into_iter()
+            .flatten()
+            .map(|v| v.get_name().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn layer_algebra_operation_exposes_possible_values_and_parses_aliases() {
+        let cmd = super::LayerAlgebraArgs::augment_args(clap::Command::new("layer-algebra"));
+        assert_eq!(possible_values(&cmd, "operation"), ["intersection", "union", "sym-difference", "identity", "update", "clip", "erase"]);
+
+        for (raw, expected) in [
+            ("intersection", CoreLayerAlgebraOp::Intersection),
+            ("union", CoreLayerAlgebraOp::Union),
+            ("sym-difference", CoreLayerAlgebraOp::SymmetricDifference),
+            ("symmetric-difference", CoreLayerAlgebraOp::SymmetricDifference),
+            ("identity", CoreLayerAlgebraOp::Identity),
+            ("update", CoreLayerAlgebraOp::Update),
+            ("clip", CoreLayerAlgebraOp::Clip),
+            ("erase", CoreLayerAlgebraOp::Erase),
+        ] {
+            let parsed = WrapLayerAlgebra::try_parse_from(["layer-algebra", raw, "in.geojson", "method.geojson", "out.geojson"])
+                .unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
+            assert_eq!(CoreLayerAlgebraOp::from(parsed.args.operation), expected);
+        }
+
+        for bad in ["invalid", "Intersection", "SYM-DIFFERENCE"] {
+            assert!(
+                WrapLayerAlgebra::try_parse_from(["layer-algebra", bad, "in.geojson", "method.geojson", "out.geojson"]).is_err(),
+                "expected {bad} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_coverage_merge_strategy_exposes_possible_values_and_parses_all() {
+        let cmd = super::CleanCoverageArgs::augment_args(clap::Command::new("clean-coverage"));
+        assert_eq!(possible_values(&cmd, "merge_strategy"), ["longest-border", "max-area", "min-area", "min-index"]);
+
+        let default_parsed = WrapCleanCoverage::try_parse_from(["clean-coverage", "in.geojson", "out.geojson"]).unwrap();
+        assert_eq!(CoreMergeStrategy::from(default_parsed.args.merge_strategy), CoreMergeStrategy::LongestBorder);
+
+        for (raw, expected) in [
+            ("longest-border", CoreMergeStrategy::LongestBorder),
+            ("max-area", CoreMergeStrategy::MaxArea),
+            ("min-area", CoreMergeStrategy::MinArea),
+            ("min-index", CoreMergeStrategy::MinIndex),
+        ] {
+            let parsed = WrapCleanCoverage::try_parse_from(["clean-coverage", "in.geojson", "out.geojson", "--merge-strategy", raw])
+                .unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
+            assert_eq!(CoreMergeStrategy::from(parsed.args.merge_strategy), expected);
+        }
+
+        for bad in ["bad", "MaxArea", "MAX-AREA"] {
+            assert!(
+                WrapCleanCoverage::try_parse_from(["clean-coverage", "in.geojson", "out.geojson", "--merge-strategy", bad]).is_err(),
+                "expected {bad} to fail"
+            );
+        }
     }
 }

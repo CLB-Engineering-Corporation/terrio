@@ -68,8 +68,11 @@ def rasters(tmp: Path) -> terrio.Raster:
     ct: list[tuple[int, int, int, int]] | None = r.color_table
     cats: list[str] = r.band_categories(1)
     rat: dict[str, Any] | None = r.band_rat(1)
+    descs: list[str | None] = r.band_descriptions
+    r.assign_crs("EPSG:32610")
+    r.assign_band_descriptions(["red", None])
     print(dtype, nodata, crs, wkt is not None, x0, xres, y0, yres, res, driver, overviews, lazy)
-    print(min_x, min_y, max_x, max_y, ct, cats, rat)
+    print(min_x, min_y, max_x, max_y, ct, cats, rat, descs)
 
     band1 = r.read(1)
     window = r.read([1, 2], window=(0, 0, 4, 3))
@@ -118,7 +121,24 @@ def rasters(tmp: Path) -> terrio.Raster:
     albers = terrio.list_crs("albers", authority="EPSG", kind=["projected"])
     picked: str = f"{albers[0]['authority']}:{albers[0]['code']}"
     bounds = albers[0]["bounds"]
-    print(picked, albers[0]["name"], albers[0]["deprecated"], bounds[0] if bounds else None)
+    crs_meta: dict[str, Any] = terrio.crs_info("EPSG:4326")
+    same_crs: bool = terrio.crs_equals("EPSG:4326", "OGC:CRS84", ignore_axis_order=True)
+    proj4: str | None = terrio.crs_to_proj4("EPSG:32610")
+    proj4_gdal: str | None = terrio.crs_to_proj4_gdal("EPSG:32610")
+    projjson: str = terrio.crs_to_projjson("EPSG:4326")
+    wkt1: str | None = terrio.crs_to_wkt1_strict("EPSG:4326")
+    print(
+        picked,
+        albers[0]["name"],
+        albers[0]["deprecated"],
+        bounds[0] if bounds else None,
+        crs_meta["name"],
+        same_crs,
+        proj4,
+        proj4_gdal,
+        len(projjson),
+        wkt1,
+    )
     xs, ys = terrio.transform_points(
         [500000.0],
         [4100000.0],
@@ -150,6 +170,9 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
         raster: A raster to polygonize.
     """
     layer = terrio.Layer.from_geojson(POLYGONS, name="parcels", crs="EPSG:32610")
+    kind_name: str = "POINT"
+    array_layer: terrio.Layer = terrio.Layer.from_arrays([[0.0, 0.0]], geometry_type=kind_name)
+    assert array_layer.geometry_type == "Point"
     simplified: terrio.Layer = terrio.simplify_coverage(layer, 1.0, preserve_boundary=True)
     simplified.to_bytes("coverage.gpkg", preserve_declared_geometry_type=True)
     copied: terrio.VectorDataset = terrio.simplify_coverage([layer], 1.0, active_layer="parcels")
@@ -241,6 +264,11 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
     _ = clipped_raster.width
     algebra: terrio.Layer = terrio.layer_algebra(layer, layer, "identity")
     _ = algebra.to_geojson()
+    joined: terrio.Layer = terrio.spatial_join(layer, layer, predicate="within", how="left")
+    _ = joined.to_geojson()
+    parcels = str(tmp / "parcels.parquet")
+    layer.write(parcels)
+    terrio.spatial_join(parcels, layer, str(tmp / "joined.parquet"))
 
     contours: terrio.Layer = terrio.contour(raster, interval=10, with_z=True)
     bands: terrio.Layer = terrio.contour(
@@ -254,7 +282,26 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
     dissolved: terrio.Layer = terrio.dissolve(layer)
     checked: terrio.Layer = terrio.check_geometry(layer)
     repaired: terrio.Layer = terrio.make_valid(layer)
-    print(len(contours), len(footprint), len(buffered), len(dissolved), len(checked), len(repaired))
+    centroids: terrio.Layer = terrio.centroid(layer)
+    verts: terrio.Layer = terrio.vertices(layer)
+    cleaned_layer: terrio.Layer = terrio.clean(layer, snap_grid=0.01)
+    overlaid: terrio.Layer = terrio.overlay(layer, layer, "intersection")
+    sampled: terrio.Layer = terrio.sample(
+        centroids, [raster], bands=[1], prefixes=["dem"], dst_srs="EPSG:32610", decimal_places=2
+    )
+    print(
+        len(contours),
+        len(footprint),
+        len(buffered),
+        len(dissolved),
+        len(checked),
+        len(repaired),
+        len(centroids),
+        len(verts),
+        len(cleaned_layer),
+        len(overlaid),
+        len(sampled),
+    )
 
     gpkg = str(tmp / "parcels.gpkg")
     layer.write(gpkg)
@@ -404,6 +451,8 @@ def points(tmp: Path) -> None:
     )
     tiles: list[terrio.PointCloud] = pc.splitter(100.0) + pc.chipper(5000)
     merged = terrio.merge_points([pc, more, *tiles])
+    indexed: int = terrio.build_vpc([path], str(tmp / "tiles.vpc"))
+    print(indexed, terrio.open_points(str(tmp / "tiles.vpc")).point_count)
     pc.write(str(tmp / "ept" / "ept.json"), ept_data_type="binary")
     terrio.convert_points(path, str(tmp / "ept2" / "ept.json"), ept_data_type="zstandard")
     tin = pc.grid(1.0, method="linear", radius=0.0)
@@ -567,7 +616,9 @@ def main() -> None:
             raster, max_distance=20, interpolation="nearest", smoothing_iterations=1
         )
         assert filled_dem.read(1).shape == raster.read(1).shape
-        interpolated: terrio.Raster = terrio.interpolate_na(raster, method="linear")
+        interpolated: terrio.Raster = terrio.interpolate_na(
+            raster, method="linear", nan_missing=True
+        )
         assert interpolated.read(1).shape == raster.read(1).shape
         vectors(tmp, raster)
         points(tmp)

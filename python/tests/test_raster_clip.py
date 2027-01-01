@@ -139,14 +139,15 @@ def test_region_arguments_are_checked(src, kwargs):
         terrio.clip_raster(src, **kwargs)
 
 
-def test_warp_cutline_all_touched_keeps_a_superset_of_centre_pixels(src):
-    kwargs = {"cutline": TRIANGLE_UTM, "crop_to_cutline": True, "dstnodata": 255}
-    centre = terrio.warp(src, **kwargs).read(1)
-    touched = terrio.warp(src, cutline_all_touched=True, **kwargs).read(1)
-    assert centre.shape == touched.shape
-    assert ((centre != 255) <= (touched != 255)).all() and (touched != 255).sum() > (
-        centre != 255
-    ).sum()
+def test_warp_crop_to_cutline_all_touched_grows_to_the_touched_pixels(src):
+    # gdalwarp -cutline c.geojson -crop_to_cutline [-wo CUTLINE_ALL_TOUCHED=YES] (GDAL 3.13.3)
+    kwargs = {"cutline": TRIANGLE_UTM, "crop_to_cutline": True}
+    centre = terrio.warp(src, **kwargs)
+    assert summary(centre) == (19, 17, 1, (500060.0, 4439930.0), 148, 58799)
+    touched = terrio.warp(src, cutline_all_touched=True, **kwargs)
+    assert summary(touched) == (21, 17, 1, (500050.0, 4439930.0), 183, 61904)
+    # The centre pixels are among the touched ones, one column in from the wider grid's edges.
+    assert (touched.read(1)[:, 1:-1] != 255)[centre.read(1) != 255].all()
 
 
 def test_path_src_clips_like_the_raster(src, tmp_path):
@@ -191,15 +192,11 @@ def test_bbox_clip_of_a_masked_source_keeps_the_window_mask_in_a_geotiff(masked_
         assert np.array_equal(d.read_masks(1), mask[10:30, 5:25])
 
 
-def test_bbox_clip_of_a_masked_source_refuses_a_format_without_masks_and_a_raster(
-    masked_path, tmp_path
-):
+def test_bbox_clip_of_a_masked_source_refuses_a_format_without_masks(masked_path, tmp_path):
     path, _, _ = masked_path
     with pytest.raises(Exception, match="does not preserve dataset masks; write GeoTIFF or COG"):
         terrio.clip_raster(path, str(tmp_path / "out.png"), bbox=BBOX)
     assert not (tmp_path / "out.png").exists()
-    with pytest.raises(Exception, match="pass dst"):
-        terrio.clip_raster(path, bbox=BBOX)
 
 
 def test_polygon_clip_of_a_masked_source_makes_the_masked_pixels_nodata(masked_path):
@@ -214,20 +211,29 @@ def test_polygon_clip_of_a_masked_source_makes_the_masked_pixels_nodata(masked_p
     assert (got[~sub] != 0).any()
 
 
-def test_a_lazy_raster_clips_with_its_mask_as_its_path_does(masked_path, tmp_path):
+@pytest.mark.parametrize("opened", ["path", "lazy", "whole"])
+def test_bbox_clip_of_a_masked_source_returns_the_window_mask(masked_path, tmp_path, opened):
+    path, pixels, mask = masked_path
+    source = path if opened == "path" else terrio.open_raster(path, lazy=opened == "lazy")
+    for dst in (None, str(tmp_path / "out.tif")):
+        out = terrio.clip_raster(source, dst, bbox=BBOX)
+        assert np.array_equal(out.read(1), pixels[10:30, 5:25])
+        assert np.array_equal(out.read_mask(), mask[10:30, 5:25])
+
+
+@pytest.mark.parametrize("lazy", [True, False])
+def test_an_opened_raster_clips_with_its_mask_as_its_path_does(masked_path, tmp_path, lazy):
     import terrio.rio as rio
 
     path, pixels, mask = masked_path
-    lazy = terrio.open_raster(path, lazy=True)
-    with pytest.raises(Exception, match="pass dst"):
-        terrio.clip_raster(lazy, bbox=BBOX)
-    out = str(tmp_path / "lazy.tif")
-    terrio.clip_raster(lazy, out, bbox=BBOX)
+    raster = terrio.open_raster(path, lazy=lazy)
+    out = str(tmp_path / "opened.tif")
+    terrio.clip_raster(raster, out, bbox=BBOX)
     with rio.open(out) as d:
         assert np.array_equal(d.read(1), pixels[10:30, 5:25])
         assert np.array_equal(d.read_masks(1), mask[10:30, 5:25])
     tri = "POLYGON((500000 4499600,500300 4499600,500000 4499900,500000 4499600))"
-    a = terrio.clip_raster(lazy, geometry=tri, geometry_crs="EPSG:32631").read(1)
+    a = terrio.clip_raster(raster, geometry=tri, geometry_crs="EPSG:32631").read(1)
     b = terrio.clip_raster(path, geometry=tri, geometry_crs="EPSG:32631").read(1)
     assert np.array_equal(a, b)
     assert (a[mask[10:40, 0:30] == 0] == 0).all()
@@ -313,3 +319,16 @@ def test_a_template_collection_with_a_point_widens_only_bbox_and_cannot_mask(src
     assert out.transform[0] == 500050.0 and out.transform[3] == 4439930.0
     with pytest.raises(Exception, match="cutline"):
         terrio.clip_raster(src, like=gj)
+
+
+def test_warp_and_clip_keep_metadata_items_unless_told_not_to(src, tmp_path):
+    path = str(tmp_path / "items.tif")
+    src.write(path, metadata={"SENSOR": "ETM"})
+
+    def sensor(r):
+        return dict(r.metadata).get("SENSOR")
+
+    assert sensor(terrio.warp(path, t_srs="EPSG:4326")) == "ETM"
+    assert sensor(terrio.warp(path, t_srs="EPSG:4326", copy_metadata=False)) is None
+    assert sensor(terrio.clip_raster(path, bbox=[500055, 4439720, 500255, 4439900])) == "ETM"
+    assert sensor(terrio.clip_raster(path, geometry=TRIANGLE_UTM)) == "ETM"

@@ -11,13 +11,18 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(contour, m)?)?;
     m.add_function(wrap_pyfunction!(footprint, m)?)?;
     m.add_function(wrap_pyfunction!(buffer, m)?)?;
+    m.add_function(wrap_pyfunction!(centroid, m)?)?;
+    m.add_function(wrap_pyfunction!(clean, m)?)?;
     m.add_function(wrap_pyfunction!(dissolve, m)?)?;
     m.add_function(wrap_pyfunction!(check_geometry, m)?)?;
     m.add_function(wrap_pyfunction!(make_valid, m)?)?;
+    m.add_function(wrap_pyfunction!(overlay, m)?)?;
+    m.add_function(wrap_pyfunction!(sample, m)?)?;
     m.add_function(wrap_pyfunction!(zonal_stats, m)?)?;
     m.add_class::<PyZonalReducer>()?;
     m.add_class::<PyZonalStream>()?;
     m.add_function(wrap_pyfunction!(singlepart, m)?)?;
+    m.add_function(wrap_pyfunction!(vertices, m)?)?;
     Ok(())
 }
 
@@ -118,9 +123,9 @@ fn vector_op(
     layer: Option<String>,
     apply: impl FnOnce(&terrio::Layer) -> terrio::Result<terrio::Layer> + Send,
 ) -> PyResult<PyLayer> {
-    let input = crate::vector_geom::one_layer(py, src, layer)?;
+    let (input, list_types) = crate::vector_geom::layer_with_list_types(py, src, layer, "layer")?;
     let inner = py.detach_result(|| apply(&input)).py()?;
-    Ok(PyLayer::from(inner))
+    Ok(PyLayer { inner, style_table: Default::default(), list_types })
 }
 
 /// Planar buffer in CRS units, preserving attributes and feature IDs.
@@ -152,7 +157,8 @@ fn make_valid(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>) -> 
 }
 
 /// Summarize raster bands for polygon zones; rasters are read lazily, by block.
-/// Prefix defaults are raster1, raster2, etc.; fields are PREFIX_bN_STATISTIC.
+/// `bands` defaults to every band of each raster. Prefix defaults are raster1, raster2, etc.;
+/// fields are PREFIX_bN_STATISTIC.
 #[pyfunction]
 #[pyo3(signature=(zones, rasters, *, bands=None, prefixes=None, stats=None, all_touched=false, t_srs=None, decimal_places=None, layer=None, fractional=false, weights=None, weight_band=1))]
 #[allow(clippy::too_many_arguments)]
@@ -171,7 +177,7 @@ fn zonal_stats(
     weights: Option<&Bound<'_, PyAny>>,
     weight_band: usize,
 ) -> PyResult<PyLayer> {
-    use terrio::ops::zonal::{Statistic, ZonalBand, ZonalOptions, ZonalSource, ZonalWeight};
+    use terrio::ops::zonal::{Statistic, ZonalOptions, ZonalRaster, ZonalSource, ZonalWeight};
     if prefixes.as_ref().is_some_and(|p| p.iter().any(|p| p.trim().is_empty())) {
         return Err(pyo3::exceptions::PyValueError::new_err("raster field prefixes cannot be empty"));
     }
@@ -191,7 +197,6 @@ fn zonal_stats(
         decimal_places,
     };
     let zones = crate::vector_geom::one_layer(py, zones, layer)?;
-    let bands = bands.unwrap_or_else(|| vec![1]);
     // A DataFrame of labelled rows becomes its records; a dict is one labelled row.
     let items = if rasters.hasattr("to_dict")? && !rasters.is_instance_of::<pyo3::types::PyDict>() {
         rasters.call_method1("to_dict", ("records",))?.extract::<Vec<Bound<'_, PyAny>>>()?
@@ -220,27 +225,23 @@ fn zonal_stats(
     let key = |raster: &Bound<'_, PyAny>| -> PyResult<Key> {
         Ok(crate::ops::raster_path(raster)?.map_or(Key::Object(raster.as_ptr() as usize), Key::Path))
     };
-    let mut sources: Vec<ZonalSource> = Vec::new();
-    let mut source_slots: Vec<Vec<usize>> = Vec::new();
-    let mut next_slot = 0usize;
+    // The source of each input, and its own band, time and label.
+    type Input = (usize, Option<usize>, Option<String>, Option<String>);
+    let mut inputs: Vec<Input> = Vec::new();
+    let mut opened: Vec<ZonalRaster> = Vec::new();
     let mut seen: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
-    for (item, prefix) in items.iter().zip(&prefixes) {
+    let mut source_of = |raster: &Bound<'_, PyAny>| -> PyResult<usize> {
+        let k = key(raster)?;
+        if let Some(&i) = seen.get(&k) {
+            return Ok(i);
+        }
+        opened.push(zonal_raster(py, raster)?);
+        seen.insert(k, opened.len() - 1);
+        Ok(opened.len() - 1)
+    };
+    for item in &items {
         let Ok(row) = item.cast::<pyo3::types::PyDict>() else {
-            let item_bands: Vec<ZonalBand> = bands.iter().map(|&band| ZonalBand::new(band, format!("{prefix}_b{band}"))).collect();
-            let slots: Vec<usize> = (next_slot..next_slot + item_bands.len()).collect();
-            next_slot += item_bands.len();
-            let k = key(item)?;
-            match seen.get(&k) {
-                Some(&i) => {
-                    sources[i].bands.extend(item_bands);
-                    source_slots[i].extend(slots);
-                }
-                None => {
-                    seen.insert(k, sources.len());
-                    sources.push(ZonalSource { raster: zonal_raster(py, item)?, bands: item_bands });
-                    source_slots.push(slots);
-                }
-            }
+            inputs.push((source_of(item)?, None, None, None));
             continue;
         };
         // None, NaN, NaT (which differ from themselves) and pandas' NA, a DataFrame's missing
@@ -268,30 +269,33 @@ fn zonal_stats(
         };
         let time = get("time")?.map(text).transpose()?;
         let label = get("label")?.map(text).transpose()?;
-        let row_bands = match get("band")? {
-            // A DataFrame's band column is float when some row has none: 2.0 is band 2.
-            Some(b) => vec![
+        // A DataFrame's band column is float when some row has none: 2.0 is band 2.
+        let band = get("band")?
+            .map(|b| {
                 b.extract::<usize>()
-                    .or_else(|e| b.extract::<f64>().ok().filter(|f| f.fract() == 0.0 && *f >= 1.0).map(|f| f as usize).ok_or(e))?,
-            ],
-            None => bands.clone(),
+                    .or_else(|e| b.extract::<f64>().ok().filter(|f| f.fract() == 0.0 && *f >= 1.0).map(|f| f as usize).ok_or(e))
+            })
+            .transpose()?;
+        inputs.push((source_of(&raster)?, band, time, label));
+    }
+    // Without `bands`, the header of each raster tells its bands, and is kept for the statistics.
+    if bands.is_none() {
+        opened = crate::with_warnings(py, || ZonalRaster::with_headers(opened))?;
+    }
+    let mut sources: Vec<ZonalSource> = opened.into_iter().map(|raster| ZonalSource { raster, bands: Vec::new() }).collect();
+    let mut source_slots: Vec<Vec<usize>> = vec![Vec::new(); sources.len()];
+    let mut next_slot = 0usize;
+    for ((source, band, time, label), prefix) in inputs.into_iter().zip(&prefixes) {
+        let selected = match (band, &bands) {
+            (Some(band), _) => vec![band],
+            (None, Some(bands)) => bands.clone(),
+            (None, None) => (1..=sources[source].raster.band_count().unwrap_or(1)).collect(),
         };
-        let row_bands =
-            terrio::ops::zonal::labelled_bands(&row_bands, time.as_deref(), label.as_deref(), |band| format!("{prefix}_b{band}"));
-        let slots: Vec<usize> = (next_slot..next_slot + row_bands.len()).collect();
-        next_slot += row_bands.len();
-        let k = key(&raster)?;
-        match seen.get(&k) {
-            Some(&i) => {
-                sources[i].bands.extend(row_bands);
-                source_slots[i].extend(slots);
-            }
-            None => {
-                seen.insert(k, sources.len());
-                sources.push(ZonalSource { raster: zonal_raster(py, &raster)?, bands: row_bands });
-                source_slots.push(slots);
-            }
-        }
+        // An input without a time or a label is named by its prefix.
+        let named = terrio::ops::zonal::labelled_bands(&selected, time.as_deref(), label.as_deref(), |band| format!("{prefix}_b{band}"));
+        source_slots[source].extend(next_slot..next_slot + named.len());
+        next_slot += named.len();
+        sources[source].bands.extend(named);
     }
     let positions: Vec<usize> = source_slots.into_iter().flatten().collect();
     let inner = crate::with_warnings(py, || terrio::ops::zonal::zonal_stats_with_band_order(&zones, &mut sources, &options, &positions))?;
@@ -524,4 +528,122 @@ fn zonal_raster(py: Python<'_>, src: &Bound<'_, PyAny>) -> PyResult<terrio::ops:
 #[pyo3(signature=(src, *, layer=None))]
 fn singlepart(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>) -> PyResult<PyLayer> {
     vector_op(py, src, layer, |layer| Ok(terrio::ops::geometry::singleparts(layer)))
+}
+
+/// Planar XY centroids, preserving attributes, feature IDs and CRS.
+#[pyfunction]
+#[pyo3(signature=(src, *, layer=None))]
+fn centroid(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>) -> PyResult<PyLayer> {
+    vector_op(py, src, layer, terrio::ops::geometry::centroids)
+}
+
+/// Extract every vertex as a Point feature with `source_fid` and `vertex_index` fields.
+#[pyfunction]
+#[pyo3(signature=(src, *, layer=None))]
+fn vertices(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>) -> PyResult<PyLayer> {
+    vector_op(py, src, layer, |layer| Ok(terrio::ops::geometry::vertices(layer)))
+}
+
+/// Clean geometries by removing duplicate consecutive vertices, closing rings, dropping
+/// collapsed parts and repairing invalid polygons, with optional XY grid snapping (`snap_grid`).
+#[pyfunction]
+#[pyo3(signature=(src, *, snap_grid=0.0, layer=None))]
+fn clean(py: Python<'_>, src: &Bound<'_, PyAny>, snap_grid: f64, layer: Option<String>) -> PyResult<PyLayer> {
+    vector_op(py, src, layer, |input| topology::clean(input, &topology::CleanOptions { snap_grid }))
+}
+
+/// Polygon overlay (`intersection`, `union`, `difference` or `symmetric-difference`/`xor`).
+/// Both layers must share the same CRS; output fields are prefixed `a_`/`b_` with
+/// `a_source_fid` and `b_source_fid`.
+#[pyfunction]
+#[pyo3(signature=(a, b, operation="intersection", *, layer=None, overlay_layer=None))]
+fn overlay(
+    py: Python<'_>,
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+    operation: &str,
+    layer: Option<String>,
+    overlay_layer: Option<String>,
+) -> PyResult<PyLayer> {
+    let op: topology::OverlayOperation = operation.parse().py()?;
+    let (left, left_lists) = crate::vector_geom::layer_with_list_types(py, a, layer, "layer")?;
+    let (right, right_lists) = crate::vector_geom::layer_with_list_types(py, b, overlay_layer, "overlay_layer")?;
+    let inner = py.detach_result(|| topology::overlay(&left, &right, op)).py()?;
+    let mut merged_lists = BTreeMap::new();
+    for (src_field, dst_field) in left.schema.fields().iter().zip(inner.schema.fields()) {
+        if let Some(&t) = left_lists.get(&src_field.name) {
+            merged_lists.insert(dst_field.name.clone(), t);
+        }
+    }
+    for (src_field, dst_field) in right.schema.fields().iter().zip(inner.schema.fields().iter().skip(left.schema.len())) {
+        if let Some(&t) = right_lists.get(&src_field.name) {
+            merged_lists.insert(dst_field.name.clone(), t);
+        }
+    }
+    Ok(PyLayer { inner, style_table: Default::default(), list_types: std::sync::Arc::new(merged_lists) })
+}
+
+/// Sample one or more raster bands at vector points (nearest-neighbour).
+/// `bands` defaults to `[1]`; `prefixes` defaults to `raster1`, `raster2`, ... (`PREFIX_bN`).
+/// Optional `dst_srs` reprojects the output points after sampling; `decimal_places` (0-15)
+/// rounds newly sampled values.
+#[pyfunction]
+#[pyo3(signature=(points, rasters, *, bands=None, prefixes=None, dst_srs=None, decimal_places=None, layer=None))]
+#[allow(clippy::too_many_arguments)]
+fn sample(
+    py: Python<'_>,
+    points: &Bound<'_, PyAny>,
+    rasters: &Bound<'_, PyAny>,
+    bands: Option<Vec<i64>>,
+    prefixes: Option<Vec<String>>,
+    dst_srs: Option<String>,
+    decimal_places: Option<i64>,
+    layer: Option<String>,
+) -> PyResult<PyLayer> {
+    use terrio::ops::sample::{SampleInput, SampleOptions};
+    if prefixes.as_ref().is_some_and(|p| p.iter().any(|p| p.trim().is_empty())) {
+        return Err(pyo3::exceptions::PyValueError::new_err("raster field prefixes cannot be empty"));
+    }
+    let decimal_places = decimal_places
+        .map(|d| {
+            u8::try_from(d)
+                .ok()
+                .filter(|&v| v <= 15)
+                .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("decimal_places must be between 0 and 15"))
+        })
+        .transpose()?;
+    let bands = match bands {
+        Some(raw) => raw
+            .into_iter()
+            .map(|b| {
+                usize::try_from(b)
+                    .ok()
+                    .filter(|&v| v >= 1)
+                    .ok_or_else(|| pyo3::exceptions::PyValueError::new_err(format!("band numbers start at 1, got {b}")))
+            })
+            .collect::<PyResult<Vec<usize>>>()?,
+        None => vec![1],
+    };
+    let items = crate::ops::raster_items(rasters)?;
+    if items.is_empty() {
+        return Err(pyo3::exceptions::PyValueError::new_err("sampling needs at least one raster"));
+    }
+    let prefixes = prefixes.unwrap_or_else(|| (1..=items.len()).map(|i| format!("raster{i}")).collect());
+    if prefixes.len() != items.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err("give one prefix per raster, or omit prefixes"));
+    }
+    let opened = items.iter().map(|item| input_raster(py, item)).collect::<PyResult<Vec<_>>>()?;
+    let options =
+        SampleOptions { dst_srs: dst_srs.as_deref().map(terrio::crs::SpatialRef::parse_literal).transpose().py()?, decimal_places };
+    let (points, list_types) = crate::vector_geom::layer_with_list_types(py, points, layer, "layer")?;
+    let inner = crate::with_warnings(py, || {
+        let mut inputs = Vec::with_capacity(opened.len() * bands.len());
+        for (i, raster) in opened.iter().enumerate() {
+            for &band in &bands {
+                inputs.push(SampleInput { field_name: format!("{}_b{band}", prefixes[i]), raster: raster.as_ref(), band });
+            }
+        }
+        terrio::ops::sample::sample_with_options(&points, &inputs, &options)
+    })?;
+    Ok(PyLayer { inner, style_table: Default::default(), list_types })
 }

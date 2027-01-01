@@ -294,6 +294,27 @@ impl TileArchive {
         }
     }
 
+    /// The first tile of zoom level `z` that has bytes, of the tiles `present` lists for MBTiles, whose
+    /// rows may hold none (a NULL tile_data). A damaged tile is passed over; if no tile has bytes, the
+    /// first error is reported.
+    pub(crate) fn first_tile(&mut self, z: u8, present: &[(u32, u32)]) -> Result<Option<Vec<u8>>> {
+        let m = match &mut self.inner {
+            Inner::Pm(r) => return r.first_tile(z),
+            Inner::Mb(m) => m,
+        };
+        let mut error = None;
+        for &(x, y) in present {
+            match m.tile(z, x, y) {
+                Ok(Some(t)) => return Ok(Some(t)),
+                Ok(None) => {}
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+        error.map_or(Ok(None), Err)
+    }
+
     /// The driver name, as GDAL names it.
     pub fn driver_name(&self) -> &'static str {
         match self.kind() {

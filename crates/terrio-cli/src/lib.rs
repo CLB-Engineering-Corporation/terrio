@@ -164,6 +164,10 @@ enum Command {
     /// validate_cloud_optimized_geotiff.py): only headers and chunk offsets are read. The exit
     /// status is 1 when the file is not a valid COG.
     ValidateCog(cmd::validate_cog::Args),
+    /// Create STAC metadata.
+    ///
+    /// Creates the STAC Items of rasters (like rio stac) and point clouds.
+    Stac(cmd::stac::Args),
     /// Write raster pixels as XYZ text (like gdal2xyz.py).
     ///
     /// Writes one line of coordinates and band values per pixel.
@@ -205,6 +209,10 @@ enum Command {
     Overlay(cmd::processing::OverlayArgs),
     /// Polygon, line and point layer algebra (seven operations).
     LayerAlgebra(cmd::processing::LayerAlgebraArgs),
+    /// Join the fields of another layer by location.
+    ///
+    /// Writes a feature for each match, as GeoPandas' sjoin; the input is read a part at a time.
+    SpatialJoin(cmd::spatial_join::Args),
     /// Chain raster and vector operations.
     ///
     /// Runs without serialized intermediate files; loads and saves GDALG.
@@ -559,6 +567,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         }
         return 0;
     }
+    let stdout_is_new = cmd::check_stdout_is_new(args.get(1..).unwrap_or_default());
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(e) => {
@@ -567,6 +576,10 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
             return e.exit_code();
         }
     };
+    if let Err(error) = stdout_is_new {
+        eprintln!("terrio: {error}");
+        return 1;
+    }
     if cli._json_usage {
         eprintln!("JSON usage is not available for this command");
         return 2;
@@ -575,6 +588,9 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
     // permitting a definition to name an arbitrary grid file outside that lookup policy.
     if std::env::var_os("TERRIO_MCP_TOOL").is_some() {
         terrio::crs::confine_grid_search_paths();
+    }
+    if cmd::is_mcp_restricted() {
+        terrio::pointcloud::confine_vpc_tiles();
     }
     let threads = cli.threads;
     let run_command = || match cli.command {
@@ -614,6 +630,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         Command::Compare(a) => cmd::compare::run(a),
         Command::PixelInfo(a) => cmd::pixel_info::run(a),
         Command::ValidateCog(a) => cmd::validate_cog::run(a),
+        Command::Stac(a) => cmd::stac::run(a),
         Command::Xyz(a) => cmd::xyz::run(a),
         Command::Sample(a) => cmd::processing::sample(a),
         Command::Contour(a) => cmd::processing::contour(a),
@@ -624,6 +641,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         Command::RasterClip(a) => cmd::raster_clip::run(a),
         Command::Overlay(a) => cmd::processing::overlay(a),
         Command::LayerAlgebra(a) => cmd::processing::layer_algebra(a),
+        Command::SpatialJoin(a) => cmd::spatial_join::run(a),
         Command::Pipeline(a) => cmd::pipeline::run(a),
         Command::Dissolve(a) => cmd::processing::dissolve(a),
         Command::IsValid(a) => cmd::processing::validity(a),

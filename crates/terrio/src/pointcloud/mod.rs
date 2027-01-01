@@ -41,6 +41,8 @@ pub mod las;
 pub mod names;
 mod ply;
 mod read;
+mod stac_fields;
+pub(crate) mod stac_item;
 mod values;
 pub mod vector;
 mod vpc;
@@ -54,7 +56,7 @@ pub use ept_append::{EptAppender, append_points};
 pub use las::{ExtraBytes, LasHeader, Vlr, standard_value_type};
 pub use read::{DEFAULT_CHUNK_POINTS, PointChunks, PointCloudReader, open_points, open_points_bytes, open_points_sparse};
 pub use values::{Dimension, ValueType, Values};
-pub use vpc::build_vpc;
+pub use vpc::{build_vpc, confine_vpc_tiles};
 pub use waveform::{WavePacketDescriptor, Waveform};
 pub use write::{PlyEncoding, PointFormat, PointWriteOptions, PointWriter, from_dimensions, write_points, write_points_bytes};
 
@@ -449,8 +451,10 @@ pub struct PointReadOptions {
     /// COPC: read the levels needed for this point spacing, in CRS units (as PDAL's
     /// `readers.copc` `resolution`). Other formats: ignored.
     pub resolution: Option<f64>,
-    /// At most about this many points: COPC files are read down to the deepest octree level that
-    /// keeps the count within it; other files are thinned by keeping every n-th point.
+    /// At most about this many points: COPC and EPT datasets are read down to the deepest octree level
+    /// that keeps the count within it, where a node partly in the filter's `bounds` counts for the share
+    /// of its area inside, before the filter's other conditions; other files are thinned by keeping
+    /// every n-th point.
     pub max_points: Option<u64>,
 }
 
@@ -460,15 +464,20 @@ pub fn read_points(path: &str, options: &PointReadOptions) -> Result<PointCloud>
     open_points(path)?.read(options)
 }
 
-/// Whether a path names a point cloud, by its name: `.las`, `.laz` (and `.copc.laz`), `.ply`,
-/// `.e57`, an EPT dataset's `ept.json`, or an `ept://` path.
+/// Whether a path names a point cloud, by its name: `.las`, `.laz` (and `.copc.laz`), `.vpc`,
+/// `.ply`, `.e57`, an EPT dataset's `ept.json`, or an `ept://` path.
 pub fn is_point_cloud_path(path: &str) -> bool {
     if path.starts_with("ept://") {
         return true;
     }
     let name = crate::vfs::Location::parse(path).dataset_name().to_ascii_lowercase();
     let name = name.split(['?', '#']).next().unwrap_or_default();
-    name.ends_with(".las") || name.ends_with(".laz") || name.ends_with(".ply") || name.ends_with(".e57") || name == "ept.json"
+    name.ends_with(".las")
+        || name.ends_with(".laz")
+        || name.ends_with(".vpc")
+        || name.ends_with(".ply")
+        || name.ends_with(".e57")
+        || name == "ept.json"
 }
 
 /// How to convert a point cloud.
@@ -555,21 +564,6 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     crate::write_vector(&[layer], dst, &Default::default())
 }
 
-/// Whether two paths are the same file (hard links included).
-#[cfg(unix)]
-fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-        _ => false,
-    }
-}
-
-#[cfg(not(unix))]
-fn same_file(_: &std::path::Path, _: &std::path::Path) -> bool {
-    false
-}
-
 /// The template of a reader's points, as converted (the CRS assigned or reprojected into), and
 /// the reprojection of the points.
 pub(crate) fn source_template(reader: &mut PointCloudReader, options: &ConvertOptions) -> Result<(PointCloud, Option<Reprojection>)> {
@@ -604,9 +598,9 @@ pub(crate) fn source_template(reader: &mut PointCloudReader, options: &ConvertOp
 /// Converts chunk by chunk.
 fn convert_streaming(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     let mut reader = open_points(src)?;
+    reader.start_chunks(&options.read, options.chunk_points)?;
     let (template, transformer) = source_template(&mut reader, options)?;
     let mut writer = PointWriter::create(dst, &template, &options.write)?;
-    reader.start_chunks(&options.read, options.chunk_points)?;
     while let Some(mut chunk) = reader.next_chunk()? {
         if let Some(t) = &transformer {
             chunk.transform_coords(t)?;
@@ -615,16 +609,12 @@ fn convert_streaming(src: &str, dst: &str, options: &ConvertOptions) -> Result<(
     }
     writer.finish_with_waveforms(&mut reader)?;
     // Points that keep their waveforms in a `.wdp` file next to the input keep them next to the
-    // output (unless that is the same file).
+    // output (unless that is the same file: both are paths, never the names of subdatasets).
     if let Some(wdp) = reader.waveform_file()
         && PointFormat::for_path(dst).is_some_and(|f| matches!(f, PointFormat::Las | PointFormat::Laz))
     {
         let target = std::path::Path::new(dst).with_extension("wdp");
-        let same = match (std::fs::canonicalize(wdp), std::fs::canonicalize(&target)) {
-            (Ok(a), Ok(b)) => a == b || same_file(&a, &b),
-            _ => false,
-        };
-        if !same {
+        if !crate::ops::same_literal_file(wdp, &target) {
             std::fs::copy(wdp, target)?;
         }
     }

@@ -205,7 +205,7 @@ impl StagedNetcdf {
             use std::os::unix::fs::PermissionsExt;
             directory_builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        let directory = directory_builder.tempdir_in(parent)?;
+        let directory = directory_builder.tempdir_in(parent).map_err(|e| crate::dataset::staging_error(parent, e))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -223,7 +223,7 @@ impl StagedNetcdf {
             // Apply the caller's umask at creation, as for an ordinary output file.
             builder.permissions(std::fs::Permissions::from_mode(0o666));
         }
-        let file = builder.tempfile_in(directory.path())?;
+        let file = builder.tempfile_in(directory.path()).map_err(|e| crate::dataset::staging_error(parent, e))?;
         #[cfg(unix)]
         let final_permissions = {
             use std::os::unix::fs::PermissionsExt;
@@ -456,18 +456,11 @@ fn netcdf_metadata_with_options(
         attrs
             .iter()
             .filter(|(name, _)| {
-                !matches!(
-                    name.as_str(),
-                    "CLASS"
-                        | "NAME"
-                        | "DIMENSION_LIST"
-                        | "REFERENCE_LIST"
-                        | "_Netcdf4Coordinates"
-                        | "_Netcdf4Dimid"
-                        | "_ARRAY_DIMENSIONS"
-                        | "_terrio_dimensions"
-                        | "_terrio_attribute_types"
-                )
+                !ZARR_STORAGE_ATTRIBUTES.contains(&name.as_str())
+                    && !matches!(
+                        name.as_str(),
+                        "CLASS" | "NAME" | "DIMENSION_LIST" | "REFERENCE_LIST" | "_Netcdf4Coordinates" | "_Netcdf4Dimid"
+                    )
             })
             // netCDF has no null, so a `null` attribute of any source is left out rather than
             // written as the text "null": a Zarr attribute set to `null`, or one the netCDF
@@ -713,8 +706,7 @@ fn netcdf_metadata_with_options(
         taken.insert(name.clone());
         file.datatypes.push((name, compound(t)));
     }
-    let all = file.attrs.iter().chain(file.group_attrs.iter().flat_map(|(_, a)| a)).chain(file.datasets.iter().flat_map(|d| &d.attrs));
-    if let Some(a) = all.into_iter().find(|a| !hdf5_write::attribute_fits(a)) {
+    if let Some(a) = hdf5_write::oversized_attribute(&file) {
         return Err(bad(format!("attribute {} is too large for a netCDF-4 object header (64 KiB)", a.name)));
     }
     if let Some((name, _)) = file.datatypes.iter().find(|(_, t)| !hdf5_write::datatype_fits(t)) {

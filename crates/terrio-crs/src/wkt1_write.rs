@@ -74,7 +74,7 @@ pub(crate) fn from_proj(s: &str) -> Option<String> {
     // datum (its EPSG code identified, its geographic CRS).
     let faithful = |wkt: &str| {
         // uncut: stored or built WKT
-        described && Def::new(&SpatialRef::from_wkt_text(wkt)).is_ok_and(|read| read.same_conversion(&own) && read.same_datum(&own))
+        described && Def::shared(&SpatialRef::from_wkt_text(wkt)).is_ok_and(|read| read.same_conversion(&own) && read.same_datum(&own))
     };
     if own.is_geocentric() {
         let root = super::wkt1::parse(&geogcs)?;
@@ -257,7 +257,7 @@ pub(crate) fn strict(sr: &SpatialRef) -> Option<String> {
     // A PROJ string can lose a conversion (EPSG's ellipsoidal Equidistant Cylindrical becomes
     // `+proj=eqc`, which WKT 1's Equirectangular is read as): the WKT 1 must read back as the CRS.
     // uncut: stored or built WKT
-    let same = Def::new(&SpatialRef::from_wkt_text(&w)).is_ok_and(|read| read.same_conversion(&own));
+    let same = Def::shared(&SpatialRef::from_wkt_text(&w)).is_ok_and(|read| read.same_conversion(&own));
     (same && super::wkt1::parse(&w).is_some_and(|root| plain(&root, None))).then_some(w)
 }
 
@@ -977,13 +977,8 @@ mod tests {
     }
 
     #[test]
-    fn fallback_methods_require_the_feature() {
-        let result = from_proj("+proj=hammer +ellps=WGS84 +units=m");
-        if cfg!(feature = "wbprojection-fallback") {
-            let w = result.unwrap();
-            assert!(w.contains("PROJECTION[\"custom_proj4\"]") && w.contains("+proj=hammer +ellps=WGS84 +units=m +wktext +no_defs"), "{w}");
-        } else {
-            assert!(result.is_none());
-        }
+    fn methods_without_a_wkt1_name_are_written_as_their_proj_string() {
+        let w = from_proj("+proj=hammer +ellps=WGS84 +units=m").unwrap();
+        assert!(w.contains("PROJECTION[\"custom_proj4\"]") && w.contains("+proj=hammer +ellps=WGS84 +units=m +wktext +no_defs"), "{w}");
     }
 }

@@ -27,6 +27,9 @@ fn raster(path: &Path, origin: f64) {
 /// that takes the link).
 type Case<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], Option<&'a str>);
 
+/// A subdataset, whose file the commands find in its name.
+const NETCDF: &str = r#"NETCDF:"n.nc":Band1"#;
+
 /// The commands over every kind of source and link, each with the name the source is given, the
 /// name of the hard link and the arguments that write the link.
 #[test]
@@ -36,9 +39,15 @@ fn hard_link_outputs_are_refused_where_they_would_destroy_the_source() {
     let cases: &[Case] = &[
         ("mosaic -f VRT", "a.tif", "l.tif", &["mosaic", "-f", "VRT", "a.tif", "b.tif", "l.tif"], Some(vrt)),
         ("mosaic .vrt", "a.tif", "l.vrt", &["mosaic", "a.tif", "b.tif", "l.vrt"], Some(vrt)),
+        ("mosaic of netCDF", "n.nc", "l.vrt", &["mosaic", NETCDF, "l.vrt"], Some(vrt)),
+        ("color-relief of netCDF", "n.nc", "l.vrt", &["dem", "color-relief", NETCDF, "c.txt", "l.vrt"], Some("cannot replace the DEM")),
+        ("pixel-info of netCDF", "n.nc", "l.csv", &["pixel-info", NETCDF, "1", "1", "-o", "l.csv"], Some(output)),
+        ("pixel-info of HDF5", "n.nc", "l.csv", &["pixel-info", "HDF5:n.nc://Band1", "1", "1", "-o", "l.csv"], Some(output)),
+        ("enhance of netCDF", "n.nc", "l.tif", &["enhance", NETCDF, "--equalize", "l.tif"], Some("the output must not be the input")),
         ("enhance --config", "a.tif", "l.txt", &["enhance", "a.tif", "--equalize", "--config", "l.txt"], Some("the config output must not be the input")),
         ("enhance raster", "a.tif", "l.tif", &["enhance", "a.tif", "--equalize", "l.tif"], Some("the output must not be the input")),
         ("pixel-info raster", "a.tif", "l.csv", &["pixel-info", "a.tif", "1", "1", "-o", "l.csv"], Some(output)),
+        ("pixel-info selector-named link", "a.tif", r#"NETCDF:"other.nc":Band1"#, &["pixel-info", "a.tif", "1", "1", "-o", r#"NETCDF:"other.nc":Band1"#], Some(output)),
         ("pixel-info dataset", "p.geojson", "l.geojson", &["pixel-info", "a.tif", "--position-dataset", "p.geojson", "-o", "l.geojson"], Some(output)),
         ("export-schema", "p.geojson", "l.json", &["export-schema", "p.geojson", "-o", "l.json", "--overwrite"], Some(output)),
         // Kept: read whole first, or written by a temporary file and renamed.
@@ -54,6 +63,8 @@ fn hard_link_outputs_are_refused_where_they_would_destroy_the_source() {
         let d = dir.path();
         raster(&d.join("a.tif"), 0.);
         raster(&d.join("b.tif"), 60.);
+        assert!(run(&["translate", "a.tif", "n.nc"], d).0);
+        std::fs::write(d.join("c.txt"), "0 0 0 0\n255 255 255 255\n").unwrap();
         std::fs::write(d.join("p.geojson"), r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"a":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#).unwrap();
         // The link carries the extension the command takes its output format from.
         std::fs::hard_link(d.join(source), d.join(link)).unwrap();
@@ -71,4 +82,23 @@ fn hard_link_outputs_are_refused_where_they_would_destroy_the_source() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn hdf4_subdataset_vrt_mosaic_refuses_to_overwrite_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../terrio/tests/data/hdf4/grids.hdf");
+    let hdf = d.join("grids.hdf");
+    let link = d.join("link.vrt");
+    std::fs::copy(&fixture, &hdf).unwrap();
+    std::fs::hard_link(&hdf, &link).unwrap();
+    let before = std::fs::read(&hdf).unwrap();
+    let subdataset = format!(r#"HDF4_EOS:EOS_GRID:"{}":"MOD Grid":yx"#, hdf.display());
+    for args in [vec!["mosaic", "-f", "VRT", &subdataset, "grids.hdf"], vec!["mosaic", &subdataset, "link.vrt"]] {
+        let (ok, stderr) = run(&args, d);
+        assert!(!ok, "expected refusal for {args:?}");
+        assert!(stderr.contains("a virtual mosaic cannot overwrite one of its sources"), "{stderr}");
+        assert_eq!(std::fs::read(&hdf).unwrap(), before, "source was overwritten for {args:?}");
+    }
 }

@@ -6,6 +6,7 @@ pub mod curve;
 pub mod error;
 pub mod feature;
 pub mod geometry;
+pub mod ragged;
 pub mod schema;
 
 pub use crate::drivers::vector::geojson::to_feature_collection_string as to_geojson_string;
@@ -115,7 +116,7 @@ pub fn to_wkb(g: &Geometry) -> Vec<u8> {
     out
 }
 
-fn ordinate_eq(a: f64, b: f64) -> bool {
+pub(crate) fn ordinate_eq(a: f64, b: f64) -> bool {
     a == b || (a.is_nan() && b.is_nan())
 }
 

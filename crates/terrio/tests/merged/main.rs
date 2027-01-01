@@ -24,10 +24,14 @@ mod cog_copy_overviews;
 mod cog_statistics;
 #[path = "../color_table_categories_rat.rs"]
 mod color_table_categories_rat;
+#[path = "../compound_crs_vector.rs"]
+mod compound_crs_vector;
 #[path = "../crs_compat.rs"]
 mod crs_compat;
 #[path = "../csv_writing.rs"]
 mod csv_writing;
+#[path = "../custom_crs_prj.rs"]
+mod custom_crs_prj;
 #[path = "../deep_wkt_sinks.rs"]
 mod deep_wkt_sinks;
 #[path = "../dem_calc_real_data.rs"]
@@ -58,6 +62,8 @@ mod geopackage;
 mod geoparquet_arrow;
 #[path = "../geoparquet_bbox_geometry.rs"]
 mod geoparquet_bbox_geometry;
+#[path = "../geoparquet_write_lists.rs"]
+mod geoparquet_write_lists;
 #[path = "../georeferencing.rs"]
 mod georeferencing;
 #[path = "../geotiff_complex.rs"]
@@ -76,6 +82,9 @@ mod gpkg_layers_writer;
 mod gpkg_tables;
 #[path = "../grib.rs"]
 mod grib;
+#[cfg(feature = "hdf4")]
+#[path = "../hdf4.rs"]
+mod hdf4;
 #[path = "../hdf5_compound.rs"]
 mod hdf5_compound;
 #[path = "../hdf_products.rs"]
@@ -114,6 +123,8 @@ mod multidim;
 mod oapif_service;
 #[path = "../operation_band_nodata.rs"]
 mod operation_band_nodata;
+#[path = "../operations_are_not_crs.rs"]
+mod operations_are_not_crs;
 #[path = "../ops_correctness.rs"]
 mod ops_correctness;
 #[path = "../ops_real_data.rs"]
@@ -177,6 +188,8 @@ mod stac_geozarr;
 mod stacta;
 #[path = "../tiff_limits.rs"]
 mod tiff_limits;
+#[path = "../tiff_tile_reuse.rs"]
+mod tiff_tile_reuse;
 #[cfg(feature = "vector-ops")]
 #[path = "../topology.rs"]
 mod topology;

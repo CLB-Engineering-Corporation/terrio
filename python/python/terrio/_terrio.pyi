@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Literal, Protocol, TypeAlias, TypedDict, final, overload
 
 import numpy as np
-from numpy.typing import DTypeLike, NDArray
+from numpy.typing import ArrayLike, DTypeLike, NDArray
 
 # PyO3 sets `__all__` to the names added to the module.
 __all__ = [
@@ -19,6 +19,8 @@ __all__ = [
     "refresh_overviews",
     "update_raster",
     "validate_cog",
+    "create_stac_pointcloud",
+    "create_stac_raster",
     "validate_gpkg",
     "check_dataset",
     "identify",
@@ -62,6 +64,7 @@ __all__ = [
     "clip_raster",
     "clip_vector",
     "layer_algebra",
+    "spatial_join",
     "rasterize",
     "raster_index",
     "raster_tiles",
@@ -115,12 +118,17 @@ __all__ = [
     "unscale",
     "blend",
     "buffer",
+    "centroid",
     "check_geometry",
+    "clean",
     "contour",
     "dissolve",
     "footprint",
     "make_valid",
+    "overlay",
+    "sample",
     "singlepart",
+    "vertices",
     "zonal_stats",
     "ZonalReducer",
     "ZonalStream",
@@ -143,6 +151,7 @@ __all__ = [
     "convert_points",
     "merge_points",
     "append_points",
+    "build_vpc",
     "tiff_tags",
     "tiff_infers_cog_layout",
     "gdal_compat",
@@ -215,6 +224,7 @@ __all__ = [
     "_interpolate_na",
     "_nearest_valid",
     "_redact_diagnostic_location",
+    "_ensure_local_output",
     "usable_memory",
     "_set_http_retry_logger",
     "_redact_diagnostic_location",
@@ -333,6 +343,23 @@ class GeoTiffWriter:
     ) -> None: ...
     def close(self) -> None: ...
     def _discard(self) -> None: ...
+    def _replace_header(
+        self,
+        transform: Sequence[float],
+        crs: str | None = None,
+        nodata: float | None = None,
+        metadata: Mapping[str, Any] | Sequence[tuple[Any, Any]] | None = None,
+        *,
+        compress: str | None = None,
+        options: Mapping[str, str] | None = None,
+        band_metadata: Sequence[Mapping[str, Any]] | None = None,
+        colormap: Sequence[tuple[int, int, int, int]] | None = None,
+        gcps: Sequence[tuple[float, float, float, float, float]] | None = None,
+        rpc: Sequence[float] | None = None,
+        mask: bool = False,
+    ) -> None: ...
+    def _write_late_mask(self, mask: NDArray[Any]) -> None: ...
+    def _finish_incomplete(self) -> None: ...
 
 @final
 class CogWriter:
@@ -421,6 +448,8 @@ class Raster:
     def geolocation(self) -> list[tuple[str, str]] | None: ...
     @property
     def band_metadata(self) -> list[dict[str, Any]]: ...
+    @property
+    def band_descriptions(self) -> list[str | None]: ...
     def band_color_table(self, band: int = 1) -> list[tuple[int, int, int, int]] | None: ...
     def band_categories(self, band: int = 1) -> list[str]: ...
     def band_rat(self, band: int = 1) -> dict[str, Any] | None: ...
@@ -440,6 +469,8 @@ class Raster:
     def crs(self) -> str | None: ...
     @property
     def crs_wkt(self) -> str | None: ...
+    def assign_crs(self, crs: str | None = None) -> None: ...
+    def assign_band_descriptions(self, descriptions: Sequence[str | None]) -> None: ...
     @property
     def transform(self) -> tuple[float, float, float, float, float, float]: ...
     @property
@@ -463,6 +494,7 @@ class Raster:
     def _tiff_block_range(
         self, band: int, x: int, y: int, overview: int | None = None
     ) -> tuple[int, int] | None: ...
+    def _prefetch_window(self, window: _Window, overview: int | None = None) -> None: ...
     def read(
         self,
         band: int | Sequence[int] | None = None,
@@ -533,6 +565,15 @@ class Raster:
         metadata: Mapping[str, Any] | Sequence[tuple[Any, Any]] | None = None,
         *,
         complex_dtype: str | None = None,
+        _keep_nodata: bool = False,
+    ) -> Raster: ...
+    @staticmethod
+    def _from_pixels_of(
+        path: str,
+        transform: Sequence[float],
+        crs: str | None,
+        nodata: float | None,
+        metadata: Mapping[str, Any] | Sequence[tuple[Any, Any]] | None,
     ) -> Raster: ...
     def write(
         self,
@@ -683,6 +724,16 @@ class Layer:
     @staticmethod
     def from_arrow(
         data: _ArrowData | _SupportsGeoInterface, name: str | None = None, crs: str | None = None
+    ) -> Layer: ...
+    @staticmethod
+    def from_arrays(
+        coords: ArrayLike,
+        offsets: ArrayLike | tuple[ArrayLike, ...] | None = None,
+        fields: dict[str, Any] | None = None,
+        *,
+        geometry_type: str = "Polygon",
+        name: str = "layer",
+        crs: str | None = None,
     ) -> Layer: ...
     @staticmethod
     def from_geojson(
@@ -1145,6 +1196,8 @@ def pyogrio_read(
     encoding: str | None = None,
     where: str | None = None,
     summarize: bool = False,
+    columns: Sequence[str] | None = None,
+    bbox: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]: ...
 def open_bytes(
     data: bytes | bytearray, filename: str, lazy: bool = False
@@ -1412,6 +1465,7 @@ def _redact_diagnostic_location(location: str) -> str:
     """
     ...
 
+def _ensure_local_output(path: str) -> None: ...
 def _set_warp_nodata_logger(callback: object) -> None: ...
 def _polygons_to_cf(
     wkb: list[bytes],
@@ -1559,6 +1613,7 @@ def warp(
     init: Raster | None = None,
     _sum_scale: float = 1.0,
     periodic_longitude: bool | None = None,
+    copy_metadata: bool = True,
     progress: Callable[[float], object] | None = None,
 ) -> Raster: ...
 def mosaic(
@@ -1849,6 +1904,7 @@ def interpolate_na(
     band: int = 1,
     mask: _RasterSource | os.PathLike[str] | None = None,
     method: str = "nearest",
+    nan_missing: bool = False,
     format: str | None = None,
     compress: str | None = None,
     tile_size: int | None = None,
@@ -2037,6 +2093,7 @@ def convert_points(
     append: bool = False,
 ) -> None: ...
 def merge_points(clouds: Sequence[PointCloud]) -> PointCloud: ...
+def build_vpc(inputs: Sequence[str], dst: str) -> int: ...
 def append_points(
     dataset: str,
     inputs: Sequence[str],
@@ -2135,6 +2192,7 @@ def suggested_grid(
     gcp_method: str = "auto",
     rpc: Mapping[str, str] | None = None,
     rpc_options: Mapping[str, str] | None = None,
+    transform_options: Mapping[str, str] | None = None,
 ) -> tuple[tuple[float, float, float, float, float, float], int, int]: ...
 def warped_vrt_type(
     src_type: str,
@@ -2188,6 +2246,7 @@ class RegionWarp:
         source_extra: int | None = None,
         sample_steps_all: bool = False,
         resolve_working_type: bool = False,
+        transform_options: Mapping[str, str] | None = None,
     ) -> RegionWarp: ...
     def source_window(self, region: _Window) -> _Window | None: ...
     def warp(
@@ -2700,6 +2759,7 @@ def vsi_write(path: str, data: bytes) -> None:
     """Write a file (local, /vsimem/, S3 or Azure), replacing it."""
     ...
 
+@overload
 def concat(
     srcs: Sequence[Any],
     dst: str | None = None,
@@ -2713,10 +2773,40 @@ def concat(
     src_crs: str | None = None,
     dst_crs: str | None = None,
     format: str | None = None,
-) -> VectorDataset:
-    """Concatenate vector datasets (gdal vector concat, ogrmerge.py)."""
-    ...
-
+    load: Literal[True] = True,
+) -> VectorDataset: ...
+@overload
+def concat(
+    srcs: Sequence[Any],
+    dst: str,
+    *,
+    layers: list[str] | None = None,
+    mode: Literal["merge-per-layer-name", "stack", "single"] = "merge-per-layer-name",
+    output_layer: str | None = None,
+    source_layer_field_name: str | None = None,
+    source_layer_field_content: str | None = None,
+    field_strategy: Literal["union", "intersection"] = "union",
+    src_crs: str | None = None,
+    dst_crs: str | None = None,
+    format: str | None = None,
+    load: Literal[False],
+) -> None: ...
+@overload
+def concat(
+    srcs: Sequence[Any],
+    dst: str,
+    *,
+    layers: list[str] | None = None,
+    mode: Literal["merge-per-layer-name", "stack", "single"] = "merge-per-layer-name",
+    output_layer: str | None = None,
+    source_layer_field_name: str | None = None,
+    source_layer_field_content: str | None = None,
+    field_strategy: Literal["union", "intersection"] = "union",
+    src_crs: str | None = None,
+    dst_crs: str | None = None,
+    format: str | None = None,
+    load: bool,
+) -> VectorDataset | None: ...
 def partition(
     src: Any,
     dst: str,
@@ -2870,6 +2960,54 @@ def refresh_overviews(
     external: bool = False,
     ignore_cog_layout_break: bool = False,
 ) -> list[tuple[int, int]]: ...
+def create_stac_pointcloud(
+    src: str | os.PathLike[str],
+    dst: str | os.PathLike[str] | None = None,
+    *,
+    id: str | None = None,
+    datetime: str | None = None,
+    start_datetime: str | None = None,
+    end_datetime: str | None = None,
+    collection: str | None = None,
+    collection_url: str | None = None,
+    properties: dict[str, Any] | None = None,
+    a_srs: str | None = None,
+    with_proj: bool = False,
+    with_pointcloud: bool = False,
+    with_classification: bool = False,
+    extensions: Sequence[str] | None = None,
+    asset_name: str = "data",
+    asset_href: str | None = None,
+    asset_media_type: str | None = None,
+    asset_roles: Sequence[str] | None = None,
+    stats: Literal["exact", "none"] = "exact",
+    densify_geom: int = 0,
+    geom_precision: int | None = None,
+) -> dict[str, Any]: ...
+def create_stac_raster(
+    src: str | os.PathLike[str] | Raster,
+    dst: str | os.PathLike[str] | None = None,
+    *,
+    id: str | None = None,
+    datetime: str | None = None,
+    start_datetime: str | None = None,
+    end_datetime: str | None = None,
+    collection: str | None = None,
+    collection_url: str | None = None,
+    properties: dict[str, Any] | None = None,
+    a_srs: str | None = None,
+    with_proj: bool = False,
+    with_raster: bool = False,
+    with_eo: bool = False,
+    extensions: Sequence[str] | None = None,
+    asset_name: str = "data",
+    asset_href: str | None = None,
+    asset_media_type: str | None = None,
+    asset_roles: Sequence[str] | None = None,
+    stats: Literal["exact", "sample", "none"] = "exact",
+    densify_geom: int = 0,
+    geom_precision: int | None = None,
+) -> dict[str, Any]: ...
 def validate_cog(
     path: str | os.PathLike[str] | bytes,
     *,
@@ -3271,6 +3409,29 @@ def layer_algebra(
 ) -> Layer:
     """Attribute-preserving planar XY layer algebra, with matching input CRS."""
     ...
+
+@overload
+def spatial_join(
+    left: Any,
+    right: Any,
+    dst: None = None,
+    *,
+    predicate: Literal["intersects", "within", "contains"] = "intersects",
+    how: Literal["inner", "left"] = "inner",
+    layer: str | None = None,
+    right_layer: str | None = None,
+) -> Layer: ...
+@overload
+def spatial_join(
+    left: Any,
+    right: Any,
+    dst: str,
+    *,
+    predicate: Literal["intersects", "within", "contains"] = "intersects",
+    how: Literal["inner", "left"] = "inner",
+    layer: str | None = None,
+    right_layer: str | None = None,
+) -> None: ...
 @final
 class PipelineResult:
     @property
@@ -3409,11 +3570,14 @@ def zonal_stats(
 ) -> Layer:
     """Summarize bands for polygon zones; rasters are read lazily, by block.
 
+    ``bands`` are the bands of each raster, numbered from 1: every band by default, as ``gdal
+    raster zonal-stats`` takes them.
     ``rasters`` items are paths or ``Raster`` objects, or labelled dicts with keys
     ``raster`` (required), ``time``, ``label`` and ``band`` (or a pandas DataFrame with
     those columns; None and NaN are missing values). Labelled fields are named
     ``TIME_LABEL_STATISTIC``, or ``TIME_LABEL_bN_STATISTIC`` for a label over several
-    ``bands``; dicts naming the path or Raster of an earlier item or dict share its read.
+    bands (a dict without ``band`` takes ``bands``, or every band when ``bands`` is ``None``);
+    dicts naming the path or Raster of an earlier item or dict share its read.
     Statistics: count, min, max, mean, sum, stddev, variance, cv, median, quantile_P (P from 0
     to 100), mode (majority), minority, variety, valid_fraction (the share of the zone covered
     by valid pixels), frac_V (the share of the zone equal to the value V, such as frac_41), and
@@ -3505,6 +3669,42 @@ class ZonalStream:
 
 def singlepart(src: Any, *, layer: str | None = None) -> Layer:
     """Split multipart/collection geometry recursively; output IDs start at one."""
+    ...
+
+def centroid(src: Any, *, layer: str | None = None) -> Layer:
+    """Planar XY centroids, preserving attributes, feature IDs and CRS."""
+    ...
+
+def vertices(src: Any, *, layer: str | None = None) -> Layer:
+    """Extract every vertex as a Point feature with `source_fid` and `vertex_index`."""
+    ...
+
+def clean(src: Any, *, snap_grid: float = 0.0, layer: str | None = None) -> Layer:
+    """Clean geometries and repair invalid polygons, optionally snapping to `snap_grid`."""
+    ...
+
+def overlay(
+    a: Any,
+    b: Any,
+    operation: str = "intersection",
+    *,
+    layer: str | None = None,
+    overlay_layer: str | None = None,
+) -> Layer:
+    """Polygon overlay (`intersection`, `union`, `difference`, `symmetric-difference`/`xor`)."""
+    ...
+
+def sample(
+    points: _VectorSource,
+    rasters: str | os.PathLike[str] | Raster | Sequence[str | os.PathLike[str] | Raster],
+    *,
+    bands: Sequence[int] | None = None,
+    prefixes: Sequence[str] | None = None,
+    dst_srs: str | None = None,
+    decimal_places: int | None = None,
+    layer: str | None = None,
+) -> Layer:
+    """Sample one or more raster bands at vector points (nearest-neighbour)."""
     ...
 @final
 class SpectralCube:

@@ -47,6 +47,11 @@ pub(super) fn prefixed(prefix: &str, name: &str, limit: usize) -> Result<String>
     Ok(format!("{prefix}_{}", shorten(name, limit.saturating_sub(prefix.len() + 1))?))
 }
 
+/// The INTERLIS name of `rest` in a topic; the classes outside a topic (a topic with no name) are named by the model.
+pub(super) fn ili(model: &str, topic: &str, rest: &str) -> String {
+    if topic.is_empty() { format!("{model}.{rest}") } else { format!("{model}.{topic}.{rest}") }
+}
+
 /// The name of the table of a domain of the model, in lowercase.
 pub(super) fn model_table(name: &str) -> Result<String> {
     shorten(&name.to_ascii_lowercase(), MAX_NAME)
@@ -93,6 +98,14 @@ pub(super) fn enumeration_table_of_model(ili: &str) -> Result<String> {
     name.map(|n| n.to_ascii_lowercase())
         .filter(|n| n.len() <= MAX_NAME)
         .ok_or_else(|| unsupported(format_args!("the name of the table '{ili}', which repeats another and would be cut")))
+}
+
+/// The name of the table of a geometry column of a class beyond the first: the table of the class, and the attribute cut to what is left.
+pub(super) fn side_table(table: &str, attribute: &str) -> Result<String> {
+    let Some(room) = MAX_NAME.checked_sub(table.len() + 1).filter(|&r| r > 0) else {
+        return Err(unsupported(format_args!("a side geometry table for '{table}.{attribute}', whose class table leaves no room")));
+    };
+    Ok(format!("{table}_{}", shorten(&attribute.to_ascii_lowercase(), room)?))
 }
 
 /// The table in the name of a key or an index.
@@ -151,5 +164,16 @@ mod tests {
         assert_eq!(first_free("ab", &mut taken), "ab3");
         assert_eq!(first_free("ab1", &mut taken), "ab11");
         assert_eq!(first_free("x", &mut taken), "x");
+    }
+
+    #[test]
+    fn side_table_refuses_a_class_table_that_leaves_no_room_for_the_attribute() {
+        assert_eq!(side_table("t_c", "Geom").unwrap(), "t_c_geom");
+        let full = "a".repeat(MAX_NAME);
+        assert!(side_table(&full, "geom").is_err());
+        let nearly_full = "a".repeat(MAX_NAME - 1);
+        assert!(side_table(&nearly_full, "geom").is_err());
+        let tight = "a".repeat(MAX_NAME - 2);
+        assert_eq!(side_table(&tight, "geom").unwrap(), format!("{tight}_m"));
     }
 }

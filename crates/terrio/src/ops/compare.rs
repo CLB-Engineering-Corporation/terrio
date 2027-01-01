@@ -248,6 +248,9 @@ fn mdi_items(e: &crate::ops::vrt::xml::Element) -> Vec<(String, String)> {
 
 /// The file and subdataset of a GDAL subdataset name: `NETCDF:"file.nc":var`, `HDF5:file.h5://ds`.
 fn split_subdataset(name: &str) -> Option<(&str, &str)> {
+    if let Some((_, file, sub)) = crate::drivers::hdf4_name_parts(name) {
+        return Some((file, sub.strip_prefix(':')?));
+    }
     let (prefix, rest) = name.split_once(':')?;
     if prefix.len() < 2 || !prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;
@@ -523,9 +526,9 @@ fn compare_metadata(out: &mut Comparison, ctx: &Ctx, domain: &str, a: &[(String,
     }
 }
 
-/// The band of a `BAND_<n>#<key>` item, as terrio's netCDF reader names band items in the
+/// The band of a `BAND_<n>#<key>` item, as terrio's netCDF and GRIB readers name band items in the
 /// dataset's metadata, and its key.
-fn band_item(key: &str) -> Option<(usize, &str)> {
+pub(crate) fn band_item(key: &str) -> Option<(usize, &str)> {
     let (band, key) = key.strip_prefix("BAND_")?.split_once('#')?;
     Some((band.parse().ok()?, key))
 }

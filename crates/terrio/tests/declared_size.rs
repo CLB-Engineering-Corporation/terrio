@@ -61,9 +61,16 @@ fn freed(n: usize) {
     LIVE.fetch_sub(n, Ordering::Relaxed);
 }
 
-/// Injection used only by the isolated index-reservation failure regression.
+/// Injection used only by the isolated failure regressions: allocations of these sizes are refused.
 #[cfg(unix)]
 static REFUSE_FROM: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[cfg(unix)]
+static REFUSE_TO: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[cfg(unix)]
+fn is_refused(size: usize) -> bool {
+    (REFUSE_FROM.load(Ordering::Relaxed)..=REFUSE_TO.load(Ordering::Relaxed)).contains(&size)
+}
 
 /// `std::alloc::System`'s smallest alignment on Unix: the C allocator's own aligns to it.
 #[cfg(unix)]
@@ -75,7 +82,7 @@ const MIN_ALIGN: usize = 16;
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
-        if layout.size() >= REFUSE_FROM.load(Ordering::Relaxed) {
+        if is_refused(layout.size()) {
             return std::ptr::null_mut();
         }
         let ptr = if layout.align() <= MIN_ALIGN && layout.align() <= layout.size() {
@@ -92,7 +99,7 @@ unsafe impl GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
-        if layout.size() >= REFUSE_FROM.load(Ordering::Relaxed) {
+        if is_refused(layout.size()) {
             return std::ptr::null_mut();
         }
         if layout.align() <= MIN_ALIGN && layout.align() <= layout.size() {
@@ -114,7 +121,7 @@ unsafe impl GlobalAlloc for Counting {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         LARGEST.fetch_max(new_size, Ordering::Relaxed);
-        if new_size >= REFUSE_FROM.load(Ordering::Relaxed) {
+        if is_refused(new_size) {
             return std::ptr::null_mut();
         }
         let new: *mut u8 = if layout.align() <= MIN_ALIGN && layout.align() <= new_size {
@@ -605,6 +612,13 @@ fn sample(driver: RasterDriver, dir: &Path, side: usize) -> Option<(String, Vec<
             terrio::write_raster_dataset(&three(), path.to_str().unwrap(), &nc4).unwrap();
             (path.to_str().unwrap().to_string(), none)
         }
+        // terrio writes none.
+        RasterDriver::HDF4 => {
+            let path = dir.join("hdf4/x.hdf");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, hdf4_of(3, side, side)).unwrap();
+            (path.to_str().unwrap().to_string(), none)
+        }
         // Imagine files are written through GDAL, and read by terrio's own reader.
         #[cfg(feature = "gdal")]
         RasterDriver::HFA => (write(dir, "hfa/x.img", &three(), None), none),
@@ -648,6 +662,28 @@ fn sample(driver: RasterDriver, dir: &Path, side: usize) -> Option<(String, Vec<
         }
         _ => return None,
     })
+}
+
+/// An HDF4 file of one scientific dataset of `bands` x `rows` x `cols` bytes, stored as they are.
+fn hdf4_of(bands: usize, rows: usize, cols: usize) -> Vec<u8> {
+    let be32 = |n: usize| (n as u32).to_be_bytes();
+    // Its elements: the type of the numbers (UInt8), the dimensions, the group of the two others,
+    // and the values.
+    let mut dimensions = vec![0, 3];
+    [bands, rows, cols].iter().for_each(|&n| dimensions.extend(be32(n)));
+    dimensions.extend([0, 106, 0, 1].repeat(4));
+    let group = [701_u16, 1, 702, 1].iter().flat_map(|n| n.to_be_bytes()).collect();
+    let values = (0..bands * rows * cols).map(|i| (i % 100) as u8).collect();
+    let elements: [(u16, Vec<u8>); 4] = [(106, vec![1, 21, 8, 1]), (701, dimensions), (720, group), (702, values)];
+    // The magic number, and one block of descriptors with no next one.
+    let mut file = vec![0x0e, 3, 0x13, 1, 0, elements.len() as u8, 0, 0, 0, 0];
+    let mut at = file.len() + 12 * elements.len();
+    for (tag, bytes) in &elements {
+        file.extend(tag.to_be_bytes().into_iter().chain([0, 1]).chain(be32(at)).chain(be32(bytes.len())));
+        at += bytes.len();
+    }
+    elements.iter().for_each(|(_, bytes)| file.extend(bytes));
+    file
 }
 
 /// A VRT of `width` x `height` pixels holding the `cols` x `rows` raster of `bands` bands at
@@ -2801,6 +2837,38 @@ fn failed_tiff_index_reservation_preserves_existing_destination() {
     );
     assert_eq!(largest, 8 << 20, "the injected reservation must be attempted");
     assert_eq!(std::fs::read(path).unwrap(), b"existing contents");
+}
+
+/// A lossy WebP image is read when the allocator refuses the fast decoder's lines of chroma (x86-64):
+/// the read goes on with the other decoder. An allocation that cannot fail would end the process.
+#[test]
+#[cfg(unix)]
+fn a_webp_image_is_read_when_its_chroma_lines_are_refused() {
+    const CHILD: &str = "TERRIO_TEST_WEBP_REFUSAL";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_webp_image_is_read_when_its_chroma_lines_are_refused", "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{}\n{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    let _serial = serial();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wide.webp");
+    let path = path.to_str().unwrap();
+    // The widest there is: each line takes a number of bytes that nothing else asks for.
+    let mut options = RasterWriteOptions { driver: Some(RasterDriver::WEBP), ..Default::default() };
+    options.creation_options.push(("LOSSLESS".into(), "NO".into()));
+    terrio::write_raster_dataset(&raster(16383, 4, 3, DataType::U8, 4326, (0.0, 1.0, 0.001)), path, &options).unwrap();
+    let expected = terrio::open_raster(path).unwrap().raster.data.to_f64_vec();
+    REFUSE_TO.store(16385, Ordering::Relaxed);
+    REFUSE_FROM.store(16385, Ordering::Relaxed);
+    let read = terrio::open_raster(path);
+    REFUSE_FROM.store(usize::MAX, Ordering::Relaxed);
+    REFUSE_TO.store(usize::MAX, Ordering::Relaxed);
+    assert!(read.unwrap().raster.data.to_f64_vec() == expected);
 }
 
 /// The child writer's memory accounting excludes pages inherited before exec (GDAL 3.13.3 reference).

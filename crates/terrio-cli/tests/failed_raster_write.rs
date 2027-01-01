@@ -88,12 +88,13 @@ fn terrio_on_a_small_disk(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// A whole GeoTIFF or COG write (`calc` gathers its output) over an existing file is staged beside
-/// it: a write that fails (the disk full) leaves that file, its `.aux.xml` and `.msk` as they were,
-/// and one that succeeds replaces them, through a symlink too.
+/// A GeoTIFF or COG written over an existing file, whole (`calc --projwin` gathers its output) or a
+/// strip at a time (`calc`), is staged beside it: a write that fails (the disk full) leaves that
+/// file, its `.aux.xml` and `.msk` as they were, and one that succeeds replaces them, through a
+/// symlink too.
 #[cfg(unix)]
 #[test]
-fn a_whole_write_over_an_existing_file_that_fails_leaves_it() {
+fn a_write_over_an_existing_file_that_fails_leaves_it() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let made = terrio(dir, &["create-raster", "old.tif", "--size", "40,40", "--burn", "7"]);
@@ -103,14 +104,19 @@ fn a_whole_write_over_an_existing_file_that_fails_leaves_it() {
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
     let old = std::fs::read(dir.join("old.tif")).unwrap();
     let aux = "<PAMDataset><Metadata><MDI key=\"note\">kept</MDI></Metadata></PAMDataset>";
-    let calc = |out: &str, format: &str| -> Vec<String> {
-        ["calc", "-A", "src.tif", "--calc", "A+1", "--type", "Float32", "--compress", "NONE", "--overwrite", "-f", format, out]
-            .map(String::from)
-            .to_vec()
+    let calc = |out: &str, format: &str, whole: bool| -> Vec<String> {
+        let mut args =
+            ["calc", "-A", "src.tif", "--calc", "A+1", "--type", "Float32", "--compress", "NONE", "--overwrite", "-f", format, out]
+                .map(String::from)
+                .to_vec();
+        if whole {
+            args.extend(["--projwin", "0", "0", "600", "-600"].map(String::from));
+        }
+        args
     };
-    for format in ["GTiff", "COG"] {
+    for (format, whole) in [("GTiff", false), ("GTiff", true), ("COG", false), ("COG", true)] {
         // What a write to a new file gives, to compare with.
-        let fresh = terrio(dir, &calc("fresh.tif", format).iter().map(String::as_str).collect::<Vec<_>>());
+        let fresh = terrio(dir, &calc("fresh.tif", format, whole).iter().map(String::as_str).collect::<Vec<_>>());
         assert!(fresh.status.success(), "{format}: {}", String::from_utf8_lossy(&fresh.stderr));
         let fresh_bytes = std::fs::read(dir.join("fresh.tif")).unwrap();
         for symlink in [false, true] {
@@ -127,8 +133,8 @@ fn a_whole_write_over_an_existing_file_that_fails_leaves_it() {
                 std::fs::write(dir.join("out.tif.msk"), b"stale").unwrap();
                 real
             };
-            let case = format!("{format}, symlink {symlink}");
-            let args = calc("out.tif", format);
+            let case = format!("{format}, whole {whole}, symlink {symlink}");
+            let args = calc("out.tif", format, whole);
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
             let real = prepare();
@@ -148,5 +154,106 @@ fn a_whole_write_over_an_existing_file_that_fails_leaves_it() {
             assert!(!dir.join("out.tif.aux.xml").exists() && !dir.join("out.tif.msk").exists(), "{case}: stale sidecars kept");
             assert!(terrio::open_raster(dir.join("out.tif").to_str().unwrap()).is_ok(), "{case}");
         }
+    }
+}
+
+/// `terrio calc` writing to `/dev/stdout` (or `/proc/self/fd/1` on Linux) redirected to a file
+/// writes the GeoTIFF rather than discarding it through `quiet`'s stdout gag.
+#[cfg(unix)]
+#[test]
+fn calc_writes_to_redirected_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let made = terrio(dir, &["create-raster", "src.tif", "--size", "16,16", "--burn", "4"]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let mut targets = vec!["/dev/stdout"];
+    if Path::new("/proc/self/fd/1").exists() {
+        targets.push("/proc/self/fd/1");
+    }
+    for (i, target) in targets.iter().enumerate() {
+        let out_path = dir.join(format!("stdout_{i}.tif"));
+        let file = std::fs::File::create(&out_path).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_terrio"))
+            .current_dir(dir)
+            .args(["calc", "-A", "src.tif", "--calc", "A+1", "-f", "GTiff", target])
+            .stdout(std::process::Stdio::from(file))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{target}: {}", String::from_utf8_lossy(&output.stderr));
+        let ds = terrio::open_raster(out_path.to_str().unwrap()).unwrap();
+        assert_eq!((ds.raster.cols, ds.raster.rows), (16, 16), "{target}");
+        assert_eq!(ds.raster.get(0, 0, 0), 5.0, "{target}");
+    }
+}
+
+/// The other commands write to a redirected standard output what they write to a file.
+#[cfg(unix)]
+#[test]
+fn commands_write_to_standard_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let made = terrio(dir, &["create-raster", "src.tif", "--size", "16,16", "--burn", "4", "--bbox", "0,0,16,16", "--crs", "EPSG:32631"]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    std::fs::write(dir.join("colors.txt"), "0 0 0 0\n10 200 100 50\n").unwrap();
+    std::fs::write(
+        dir.join("a.geojson"),
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#,
+    )
+    .unwrap();
+    let commands: [(&str, &[&str]); 10] = [
+        ("GTiff", &["translate", "src.tif", "OUT"]),
+        ("GTiff", &["warp", "src.tif", "OUT"]),
+        ("GTiff", &["mosaic", "src.tif", "src.tif", "OUT"]),
+        ("GTiff", &["dem", "hillshade", "src.tif", "OUT"]),
+        ("GTiff", &["dem", "color-relief", "src.tif", "colors.txt", "OUT"]),
+        ("GTiff", &["neighbors", "src.tif", "OUT", "--method", "mean", "--kernel", "equal"]),
+        ("GTiff", &["enhance", "src.tif", "OUT", "--src-scale", "0", "10"]),
+        ("GTiff", &["clean-collar", "src.tif", "OUT"]),
+        ("GTiff", &["create-raster", "OUT", "--size", "4,4", "--overwrite"]),
+        ("GeoJSON", &["edit", "a.geojson", "OUT", "--crs", "EPSG:4326", "--overwrite"]),
+    ];
+    for (format, command) in commands {
+        let to = |output: &'static str| -> Vec<&str> {
+            command.iter().map(|a| if *a == "OUT" { output } else { a }).chain(["-f", format]).collect()
+        };
+        let file = terrio(dir, &to("out"));
+        assert!(file.status.success(), "{command:?}: {}", String::from_utf8_lossy(&file.stderr));
+        let redirected = Command::new(env!("CARGO_BIN_EXE_terrio"))
+            .current_dir(dir)
+            .args(to("/dev/stdout"))
+            .stdout(std::fs::File::create(dir.join("redirected")).unwrap())
+            .output()
+            .unwrap();
+        assert!(redirected.status.success(), "{command:?}: {}", String::from_utf8_lossy(&redirected.stderr));
+        let [file, redirected] = ["out", "redirected"].map(|f| std::fs::read(dir.join(f)).unwrap());
+        assert!(!file.is_empty() && file == redirected, "{command:?}: {} bytes, not {}", redirected.len(), file.len());
+        std::fs::remove_file(dir.join("out")).unwrap();
+    }
+}
+
+/// Appended to a file that has content, a dataset would replace it.
+#[cfg(unix)]
+#[test]
+fn standard_output_appended_to_a_file_keeps_its_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let made = terrio(dir, &["create-raster", "src.tif", "--size", "16,16", "--burn", "4"]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    std::fs::write(dir.join("a.geojson"), r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+    std::os::unix::fs::symlink("/dev/stdout", dir.join("alias")).unwrap();
+    let commands: [&[&str]; 5] = [
+        &["translate", "src.tif", "/dev/stdout", "-f", "GTiff"],
+        &["translate", "src.tif", "alias", "-f", "PNG"],
+        &["calc", "-A", "src.tif", "--calc", "A+1", "-f", "GTiff", "/dev/stdout"],
+        &["calc", "-A", "src.tif", "--calc", "A+1", "-f", "GTiff", "--outfile=/dev/stdout"],
+        &["convert", "a.geojson", "/dev/stdout", "-f", "GeoJSON"],
+    ];
+    for command in commands {
+        std::fs::write(dir.join("log"), "kept").unwrap();
+        let log = std::fs::OpenOptions::new().append(true).open(dir.join("log")).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_terrio")).current_dir(dir).args(command).stdout(log).output().unwrap();
+        assert!(!output.status.success(), "{command:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("has content"), "{command:?}");
+        assert_eq!(std::fs::read(dir.join("log")).unwrap(), b"kept", "{command:?}");
     }
 }

@@ -219,7 +219,7 @@ fn decode_tile(b: &[u8], mut check: impl FnMut(TileLayout) -> Result<()>) -> Res
         let size = d.output_buffer_size().ok_or_else(|| err(&"too large"))?;
         check(TileLayout::new(w as usize, h as usize, bands, Some(size), Some(0)))?;
         let mut buf = fallible::filled(size, 0u8, "a GeoPackage WebP tile")?;
-        d.read_image(&mut buf).map_err(|e| err(&e))?;
+        super::webp::decode::read_image(b, &mut d, &mut buf).map_err(|e| err(&e))?;
         return Ok((w as usize, h as usize, bands, tile_values(buf.len(), buf.into_iter().map(f64::from))?));
     }
     Err(err(&"unsupported tile format (PNG, JPEG, WebP and TIFF are supported)"))
@@ -296,10 +296,13 @@ pub(crate) fn subdatasets(path: &str) -> Vec<(String, String)> {
     named_tables(path, rasters)
 }
 
-/// Splits a GDAL GeoPackage subdataset name, `GPKG:<path>:<table>`.
+/// Splits a GDAL GeoPackage subdataset name, `GPKG:<path>:<table>`, whose path can be in quotes.
 pub(crate) fn parse_subdataset(name: &str) -> Option<(String, String)> {
     let rest = name.strip_prefix("GPKG:").or_else(|| name.strip_prefix("gpkg:"))?;
-    let (file, table) = rest.rsplit_once(':')?;
+    let (file, table) = match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split_once("\":")?,
+        None => rest.rsplit_once(':')?,
+    };
     (!file.is_empty() && !table.is_empty()).then(|| (file.to_string(), table.to_string()))
 }
 
@@ -1026,7 +1029,7 @@ fn crs_for_srs(db: &impl Tables, id: i64) -> Result<Option<CrsInfo>> {
     if org.eq_ignore_ascii_case("EPSG")
         && let Some(code) = i(&t, row, "organization_coordsys_id").filter(|c| *c > 0)
     {
-        return Ok(Some(crate::crs::epsg_crs_info(code as u32)));
+        return Ok(Some(crate::raster::CrsInfo::from_epsg(code as u32)));
     }
     Ok(None)
 }

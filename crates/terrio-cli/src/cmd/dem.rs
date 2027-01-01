@@ -170,6 +170,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
     if vrt && (colors.is_none() || shaded) {
         return Err(Error::InvalidArgument("VRT output is only supported for color-relief".into()));
     }
+    terrio::__private::ensure_vrt_local_output(output, a.out.format.as_deref())?;
     // Only outputs written a strip at a time take a memory budget, as in Python.
     if a.max_memory.is_some() && (vrt || same_file(input, output)) {
         return Err(Error::InvalidArgument(
@@ -182,7 +183,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         (None, Some(product)) if same_file(input, output) => return a.out.write_from(&dem(&open(input)?, product, &o)?, output, &[input]),
         (None, Some(product)) => {
             let mut src = open_lazy(input)?;
-            return super::quiet(|| dem_to_path(&mut src, product, &o, output, &a.out.options()?)).map_err(cli_flag_names);
+            return super::quiet_write(output, || dem_to_path(&mut src, product, &o, output, &a.out.options()?)).map_err(cli_flag_names);
         }
         (Some(colors), None) => colors,
         _ => unreachable!("color-relief alone takes a color file"),
@@ -195,9 +196,10 @@ pub fn run(a: Args) -> terrio::Result<()> {
             .map_err(super::redact_color_parse_error)
             .map_err(cli_flag_names)?;
         if shaded {
-            return super::quiet(|| shaded_relief_to_path(&mut src, &map, &o, &blend, output, &a.out.options()?)).map_err(cli_flag_names);
+            return super::quiet_write(output, || shaded_relief_to_path(&mut src, &map, &o, &blend, output, &a.out.options()?))
+                .map_err(cli_flag_names);
         }
-        return super::quiet(|| color_relief_to_path(&mut src, &map, &o, output, &a.out.options()?)).map_err(cli_flag_names);
+        return super::quiet_write(output, || color_relief_to_path(&mut src, &map, &o, output, &a.out.options()?)).map_err(cli_flag_names);
     }
     let ds = open(input)?;
     let map = ColorMap::parse(&text, &ds, o.band, pam_statistics(input, o.band)).map_err(super::redact_color_parse_error)?;

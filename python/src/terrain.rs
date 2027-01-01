@@ -8,7 +8,7 @@ use crate::{PyResultExt, invalid};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use terrio::RasterDataset;
-use terrio::ops::calc::{CalcExtent, CalcInput, CalcNodata, CalcOptions, CalcPathInput};
+use terrio::ops::calc::{CalcBand, CalcExtent, CalcInput, CalcNodata, CalcOptions};
 use terrio::ops::dem::{ColorMap, ColorSelection, DemOptions, DemProduct, GradientAlg, HillshadeBlend, Shading, TriAlg, pam_statistics};
 use terrio::ops::parse_data_type;
 use terrio::ops::proximity::{ProximityOptions, parse_values};
@@ -28,6 +28,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 /// Computes a terrain product of a DEM, like `terrio dem` (GDAL's `gdaldem`).
+///
+/// An option set for a product that does not use it raises `InvalidArgumentError`; its default
+/// value is accepted for every product.
 ///
 /// Args:
 ///     src: The DEM: a path or a `Raster`.
@@ -60,7 +63,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 ///     percent: Slope as a percentage rather than in degrees.
 ///     trigonometric: Aspect as a trigonometric angle rather than an azimuth.
 ///     zero_for_flat: Aspect of 0 rather than nodata on flat areas.
-///     compute_edges: Compute values at the edges and next to nodata too.
+///     compute_edges: Compute values at the edges and next to nodata too (not for color relief).
 ///     alpha: Add an alpha band (color relief).
 ///     exact_color_entry: Only color values with an entry in the color file (color relief).
 ///     nearest_color_entry: Use the nearest entry's color rather than interpolating (color
@@ -149,8 +152,36 @@ fn dem(
         return Err(invalid("hillshade_strength applies to shaded-relief"));
     }
     let blend = HillshadeBlend { strength: hillshade_strength.unwrap_or(HillshadeBlend::default().strength) };
+    let kernel_version = terrio::ops::warp::KernelVersion::parse(kernel_version).py()?;
+    // CLB fork: a shaded relief takes the hillshade's options and the color relief's, so only
+    // upstream's products are checked here.
+    if !shaded {
+        terrio::ops::dem::check_options_apply(
+            product,
+            &[
+                ("z", z != 1.0),
+                ("scale", scale.is_some()),
+                ("xscale", xscale.is_some()),
+                ("yscale", yscale.is_some()),
+                ("azimuth", azimuth.is_some()),
+                ("altitude", altitude.is_some()),
+                ("combined", combined),
+                ("multidirectional", multidirectional),
+                ("igor", igor),
+                ("percent", percent),
+                ("trigonometric", trigonometric),
+                ("zero_for_flat", zero_for_flat),
+                ("compute_edges", compute_edges),
+                ("alpha", alpha),
+                ("exact_color_entry", exact_color_entry),
+                ("nearest_color_entry", nearest_color_entry),
+                ("kernel_version", kernel_version != terrio::ops::warp::KernelVersion::Gdal312),
+            ],
+        )
+        .py()?;
+    }
     let mut o = DemOptions {
-        kernel_version: terrio::ops::warp::KernelVersion::parse(kernel_version).py()?,
+        kernel_version,
         band,
         z,
         scale,
@@ -193,12 +224,15 @@ fn dem(
     }
     let path = raster_path(src)?;
     let vrt_out = match (format, dst) {
-        (Some(f), _) => f.eq_ignore_ascii_case("VRT"),
+        (Some(f), _) => terrio::formats::RasterDriver::from_name(f) == Some(terrio::formats::RasterDriver::VRT),
         (None, Some(d)) => d.to_ascii_lowercase().ends_with(".vrt"),
         (None, None) => false,
     };
     if vrt_out && creation_options.is_some() {
         return Err(invalid("creation options do not apply to a VRT output"));
+    }
+    if let Some(out_path) = dst {
+        terrio::__private::ensure_vrt_local_output(out_path, format).py()?;
     }
     // A path to a path: read and written a strip of rows at a time.
     if let (Some(src_path), Some(out_path), false) = (path.as_deref(), dst, vrt_out) {
@@ -287,18 +321,17 @@ fn dem(
 ///     compress: GeoTIFF/COG compression, for `dst`.
 ///     tile_size: GeoTIFF/COG tile size, for `dst`.
 ///     bigtiff: Write a BigTIFF, for `dst`.
-///     max_memory_mib: With input paths and `dst`: about how much memory (MiB) the strips of
-///         rows hold (256 by default). Such a calculation is read and written a strip at a time,
-///         with the values of the calculation in memory.
 ///     **inputs: The inputs (paths or `Raster`s) and their bands (`<name>_band`, from 1).
 ///     options: Format-specific creation options, as with `Raster.write(options=...)`.
 ///
 /// Returns:
-///     Raster: The result, in memory; opened lazily from `dst` when the inputs are paths.
+///     Raster: The result, in memory; opened lazily from `dst` when the inputs are paths. Paths to
+///         a GeoTIFF or COG `dst` are read and written a strip of rows at a time (GeoTIFF inputs
+///         of the same extent; others are read whole).
 #[pyfunction]
 #[pyo3(signature = (
     calc, dst=None, *, r#type=None, nodata=None, hide_nodata=false, extent=None, projwin=None, all_bands=None,
-    projection_check=false, format=None, compress=None, tile_size=None, bigtiff=false, options=None, max_memory_mib=None,
+    projection_check=false, format=None, compress=None, tile_size=None, bigtiff=false, options=None,
     **inputs
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -318,7 +351,6 @@ fn calc(
     tile_size: Option<u32>,
     bigtiff: bool,
     options: Option<std::collections::BTreeMap<String, String>>,
-    max_memory_mib: Option<f64>,
     inputs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyRaster> {
     let exprs: Vec<String> = match calc.extract::<String>() {
@@ -344,9 +376,6 @@ fn calc(
     // Paths (`str` or `os.PathLike`); `None` when an input is a `Raster`.
     let paths: Option<Vec<String>> = given.iter().map(|(_, v)| crate::ops::raster_path(v)).collect::<PyResult<Option<Vec<_>>>>()?;
     let streamed = dst.is_some() && !vrt_out && !given.is_empty() && paths.is_some();
-    if max_memory_mib.is_some() && !streamed {
-        return Err(invalid("max_memory_mib applies when the inputs and dst are paths"));
-    }
     let mut named: Vec<(String, std::sync::Arc<RasterDataset>)> = Vec::new();
     if !streamed {
         for (key, v) in &given {
@@ -387,20 +416,31 @@ fn calc(
         projwin,
         all_bands,
         projection_check,
-        max_memory_mib,
     };
     let band_of = |n: &str| bands.iter().rev().find(|(m, _)| m == n).map_or(1, |(_, b)| *b);
-    // Paths to a path: read and written a strip of rows at a time.
+    // CLB fork: paths to a path through `calc_to_path`, which reads GeoTIFF inputs and writes
+    // a GeoTIFF or COG a strip of rows at a time. Each file is opened once.
     if let (true, Some(out_path), Some(_)) = (streamed, dst, &paths) {
-        let inputs: Vec<CalcPathInput> = given
-            .iter()
-            .map(|(n, v)| Ok(CalcPathInput { name: n.clone(), path: crate::ops::raster_path(v)?.unwrap_or_default(), band: band_of(n) }))
-            .collect::<PyResult<_>>()?;
+        let mut files: Vec<String> = Vec::new();
+        let mut inputs: Vec<CalcBand> = Vec::new();
+        for (n, v) in &given {
+            let p = crate::ops::raster_path(v)?.unwrap_or_default();
+            let source = match files.iter().position(|q| *q == p) {
+                Some(i) => i,
+                None => {
+                    files.push(p);
+                    files.len() - 1
+                }
+            };
+            inputs.push(CalcBand { name: n.clone(), source, band: band_of(n) });
+        }
         let mut options = crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, options)?;
         let sources: Vec<&Bound<'_, PyAny>> = given.iter().map(|(_, v)| v).collect();
         crate::ops::keep_py_source_mask(&mut options, out_path, &sources);
         let out = crate::with_warnings(py, || {
-            terrio::ops::calc::calc_to_path(&inputs, &o, out_path, &options)?;
+            let mut lazy = files.iter().map(|p| terrio::open_raster_lazy(p)).collect::<terrio::Result<Vec<_>>>()?;
+            terrio::ops::calc::calc_to_path(&mut lazy, &inputs, &o, out_path, &options)?;
+            drop(lazy);
             terrio::open_raster_lazy(out_path)
         })?;
         return Ok(PyRaster { inner: out });
@@ -708,6 +748,7 @@ fn raster_and_validity<'py>(
 ///     method: "nearest", "linear" (over the Delaunay triangulation of the valid pixels) or
 ///         "cubic" (Clough-Tocher). The last two leave nodata outside the convex hull of the
 ///         valid pixels.
+///     nan_missing: Also fill the NaN pixels, whatever the mask and the nodata value say.
 ///     format: Output format for dst.
 ///     compress: GeoTIFF compression for dst.
 ///     tile_size: GeoTIFF tile size for dst.
@@ -718,8 +759,8 @@ fn raster_and_validity<'py>(
 ///     Raster: One band, with the source's nodata and georeferencing, and its type for "nearest"
 ///         or Float64 for the other methods.
 #[pyfunction]
-#[pyo3(signature = (src, dst=None, *, band=1, mask=None, method="nearest", format=None, compress=None,
-    tile_size=None, bigtiff=false, options=None))]
+#[pyo3(signature = (src, dst=None, *, band=1, mask=None, method="nearest", nan_missing=false, format=None,
+    compress=None, tile_size=None, bigtiff=false, options=None))]
 #[allow(clippy::too_many_arguments)]
 fn interpolate_na(
     py: Python<'_>,
@@ -728,6 +769,7 @@ fn interpolate_na(
     band: usize,
     mask: Option<&Bound<'_, PyAny>>,
     method: &str,
+    nan_missing: bool,
     format: Option<&str>,
     compress: Option<String>,
     tile_size: Option<u32>,
@@ -737,7 +779,7 @@ fn interpolate_na(
     use terrio::ops::interpolate_na::{InterpolateNaMethod, InterpolateNaOptions};
     let method = InterpolateNaMethod::parse(method).py()?;
     let (ds, bytes) = raster_and_validity(py, src, mask)?;
-    let interpolation = InterpolateNaOptions { band, mask: bytes.as_deref(), method };
+    let interpolation = InterpolateNaOptions { band, mask: bytes.as_deref(), method, nan_missing };
     let out = crate::with_warnings(py, || terrio::ops::interpolate_na::interpolate_na(&ds, &interpolation))?;
     let mut sources = vec![src];
     sources.extend(mask);
@@ -792,10 +834,13 @@ fn pansharpen(
         extent: PansharpenExtent::parse(spat_adjust).py()?,
         output_type: ot.map(parse_data_type).transpose().py()?,
     };
-    let virtual_output = format.is_some_and(|v| v.eq_ignore_ascii_case("VRT"))
+    let virtual_output = format.is_some_and(|v| terrio::formats::RasterDriver::from_name(v) == Some(terrio::formats::RasterDriver::VRT))
         || (format.is_none() && dst.is_some_and(|v| std::path::Path::new(v).extension().is_some_and(|e| e.eq_ignore_ascii_case("vrt"))));
     if virtual_output && creation_options.is_some() {
         return Err(invalid("creation options do not apply to a VRT output"));
+    }
+    if let Some(out_path) = dst {
+        terrio::__private::ensure_vrt_local_output(out_path, format).py()?;
     }
     let pan_path = crate::ops::raster_path(pan)?;
     let items = if spectral.extract::<std::path::PathBuf>().is_ok() || spectral.cast::<PyRaster>().is_ok() {

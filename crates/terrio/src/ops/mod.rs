@@ -287,11 +287,14 @@ impl Resampling {
     }
 }
 
-/// Whether two paths are the same existing file, under any name: a symbolic link or a hard link
-/// to it too (the same device and inode on Unix, the same volume and file index on Windows;
-/// elsewhere, the same canonical path). A path that does not exist is not the same file as any.
-pub fn same_file(a: impl AsRef<std::path::Path>, b: impl AsRef<std::path::Path>) -> bool {
-    let (a, b) = (a.as_ref(), b.as_ref());
+/// The file that a subdataset is in, by its name, when it names one.
+fn subdataset_file(path: &std::path::Path) -> Option<&std::path::Path> {
+    let (_, file, _) = vrt::subdataset_parts(path.to_str()?).ok()??;
+    Some(std::path::Path::new(file))
+}
+
+/// [`same_file`], of the paths as they are: no name is taken for a subdataset's.
+pub(crate) fn same_literal_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     #[cfg(unix)]
     if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
         use std::os::unix::fs::MetadataExt;
@@ -302,6 +305,27 @@ pub fn same_file(a: impl AsRef<std::path::Path>, b: impl AsRef<std::path::Path>)
         return true;
     }
     matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Whether two paths are the same existing file, under any name: a symbolic link or a hard link
+/// to it too (the same device and inode on Unix, the same volume and file index on Windows;
+/// elsewhere, the same canonical path). The name of a subdataset (`HDF4_SDS:UNKNOWN:"a.hdf":0`,
+/// `NETCDF:"a.nc":v`) stands for the file it is in as well as any literal file of that name. A
+/// path that does not exist is not the same file as any.
+pub fn same_file(a: impl AsRef<std::path::Path>, b: impl AsRef<std::path::Path>) -> bool {
+    let (a, b) = (a.as_ref(), b.as_ref());
+    let (fa, fb) = (subdataset_file(a), subdataset_file(b));
+    same_literal_file(a, b)
+        || fa.is_some_and(|fa| same_literal_file(fa, b))
+        || fb.is_some_and(|fb| same_literal_file(a, fb))
+        || matches!((fa, fb), (Some(fa), Some(fb)) if same_literal_file(fa, fb))
+}
+
+/// Whether writing `output` would overwrite any of `inputs` (the same file, a symlink or hard
+/// link to it, or a path inside a directory input). Subdataset names (`HDF4_*`, `NETCDF`, `HDF5`,
+/// `ZARR`, `GPKG`) are resolved to their containing file.
+pub fn overwrites(output: &str, inputs: &[String]) -> bool {
+    strips::overwrites(output, inputs)
 }
 
 /// Parses a GDAL data type name (`Byte`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32`, `UInt64`,
@@ -402,13 +426,12 @@ pub(crate) fn convert_value(v: f64, dt: DataType) -> f64 {
                 return 0.0;
             }
             let (lo, hi) = type_range(dt);
-            v.round().clamp(lo, hi)
+            crate::pixel::fast_round(v).clamp(lo, hi)
         }
     }
 }
 
-/// Above or at 2^52 every IEEE-754 `f64` is already an integer.
-pub(crate) const TWO_52: f64 = 4_503_599_627_370_496.0;
+pub(crate) use crate::pixel::TWO_52;
 
 /// `x.floor() as i64` for finite `x` within `i64` range, avoiding an out-of-line libm `floor`
 /// call on baseline x86-64 builds.
@@ -2108,7 +2131,7 @@ pub(crate) fn apply_gt(gt: &[f64; 6], x: f64, y: f64) -> (f64, f64) {
 pub(crate) fn crs_info(srs: &SpatialRef) -> CrsInfo {
     match srs.epsg {
         Some(code) => {
-            let mut c = crate::crs::epsg_crs_info(code);
+            let mut c = crate::raster::CrsInfo::from_epsg(code);
             c.wkt = crate::crs::raster_crs_wkt(&srs.to_crs_info()).or(c.wkt);
             c
         }
@@ -2417,8 +2440,8 @@ pub(crate) fn bands_data(bands: &[Vec<f64>], n: usize, data_type: DataType, conv
     data
 }
 
-/// A raster with the size, georeferencing (rotated geotransforms, GCPs and geolocation arrays
-/// included), CRS and dataset metadata of `ds`, and new bands: `data` holds `nbands` bands of
+/// A raster with the size, georeferencing (rotated geotransforms, an absent one, GCPs and geolocation
+/// arrays included), CRS and dataset metadata of `ds`, and new bands: `data` holds `nbands` bands of
 /// `ds`'s size. Band properties and nodata values are left for the caller to set.
 pub(crate) fn derived(ds: &RasterDataset, data: RasterData, nbands: usize) -> Result<RasterDataset> {
     let r = &ds.raster;
@@ -2451,7 +2474,33 @@ pub(crate) fn derived_header(ds: &RasterDataset, data_type: DataType, nbands: us
     out.affine = ds.affine;
     out.gcps = ds.gcps.clone();
     out.geolocation = ds.geolocation.clone();
-    out
+    out.unreferenced_as(ds)
+}
+
+/// [`build_raster_data`] on a grid of any geotransform: south-up, mirrored and rotated ones too.
+pub(crate) fn build_affine_raster_data(
+    grid: Grid,
+    data: RasterData,
+    nbands: usize,
+    nodata: Option<f64>,
+    srs: &SpatialRef,
+) -> Result<RasterDataset> {
+    let (stored, gt) = stored_grid(grid);
+    let mut ds = build_raster_data(stored, data, nbands, nodata, srs)?;
+    if let Some(gt) = gt {
+        ds.set_geo_transform(gt);
+    }
+    Ok(ds)
+}
+
+/// `grid` with a north-up geotransform, as rasters are built, and its own geotransform when it
+/// is not north-up, to set on the raster after.
+pub(crate) fn stored_grid(grid: Grid) -> (Grid, Option<[f64; 6]>) {
+    if crate::is_north_up(&grid.geo_transform) {
+        (grid, None)
+    } else {
+        (Grid { geo_transform: [0.0, 1.0, 0.0, grid.height as f64, 0.0, -1.0], ..grid }, Some(grid.geo_transform))
+    }
 }
 
 /// Builds a raster dataset from its values (`nbands` bands, band after band), of their type.
@@ -2562,6 +2611,18 @@ mod tests {
         let hard = d.join("hard.txt");
         std::fs::hard_link(&file, &hard).unwrap();
         assert!(same_file(&file, &hard));
+        let text = file.to_str().unwrap();
+        for name in [
+            format!("HDF4_SDS:UNKNOWN:\"{text}\":0"),
+            format!("NETCDF:\"{text}\":v"),
+            format!("HDF5:\"{text}\"://v"),
+            format!("ZARR:\"{text}\":/v"),
+            format!("ZARR:{text}:/v"),
+            format!("GPKG:{text}:tiles"),
+        ] {
+            assert!(same_file(&name, &hard) && same_file(&hard, &name), "{name}");
+            assert!(!same_file(&name, &copy) && !same_file(&name, &missing), "{name}");
+        }
         #[cfg(unix)]
         {
             let soft = d.join("soft.txt");
@@ -2701,10 +2762,11 @@ mod tests {
         assert!((c - 3.0).abs() < 1e-12 && (r - 4.0).abs() < 1e-12);
     }
 
-    /// The writers that stage their output beside it or create its directory refuse an output that
-    /// is not a local file before creating anything, and name it without its credentials: an
-    /// `s3://`, `gs://` or `https://` name is not written under the working directory, which would
-    /// read it as `s3:/bucket/...`, `gs:/...` or `https:/...`.
+    /// The writers that stage their output beside it or create its directory, and those that write a
+    /// VRT file or an RPF table of contents themselves, refuse an output that is not a local file
+    /// before creating anything, and name it without its credentials: an `s3://`, `gs://` or
+    /// `https://` name is not written under the working directory, which would read it as
+    /// `s3:/bucket/...`, `gs:/...` or `https:/...`.
     #[cfg(all(feature = "netcdf-hdf5", feature = "zarr"))]
     #[test]
     fn writers_refuse_remote_outputs_before_creating_anything() {
@@ -2772,12 +2834,37 @@ mod tests {
         let s3_userinfo_tif = "s3://user:FAKE-TOKEN@bucket/dir/out.tif";
         let az_userinfo_zarr = "az://user:FAKE-TOKEN@account/container/out.zarr";
         let s3_userinfo_zip = "s3://user:FAKE-TOKEN@bucket/dir/parts.zip";
+        let vsi_userinfo = ["s3", "gs", "az", "s3_streaming"]
+            .map(|s| (format!("/vsi{s}/user:FAKE-TOKEN@bucket/out.tif"), format!("/vsi{s}/bucket/out.tif")));
         let vsis3_streaming_tif = "/vsis3_streaming/bucket/dir/out.tif?X-Amz-Signature=FAKE-TOKEN";
         let subdataset_https_nc = "NETCDF:\"https://user:FAKE-TOKEN@example.com/x.nc\":var";
         let upper_https_zarr = "HTTPS://user:FAKE-TOKEN@example.com/dir/out.zarr";
         // A remote destination with options a plan refuses: the destination is refused first.
         let no_tiles = raster_tile::TileOptions { max_tiles: 0, ..Default::default() };
         let https_retiled = "https://user:FAKE-TOKEN@example.com/dir/retiled";
+        // The writers of VRT files and of an RPF table of contents, which write the file itself rather
+        // than through a raster writer. A copy without bands, which its XML would refuse, is refused
+        // as an output first.
+        let header = lazy.header();
+        let mosaic_vrt = mosaic::build_vrt(&[mosaic::MosaicSource { path: tif.into(), ds: &header }], &Default::default(), None).unwrap();
+        let copy_vrt = vrt::VrtCopySpec {
+            source: tif.into(),
+            source_base_dir: None,
+            width: 2,
+            height: 2,
+            srs: None,
+            geo_transform: None,
+            metadata: Vec::new(),
+            metadata_domains: Vec::new(),
+            gcps: Vec::new(),
+            gcp_srs: None,
+            bands: Vec::new(),
+            has_mask: false,
+            mask_block_size: (2, 2),
+        };
+        let pansharpen_vrt = pansharpen::vrt::PansharpenVrt::from_paths(tif, &[(tif.into(), 1)], &Default::default()).unwrap();
+        let https_vrt = "https://user:FAKE-TOKEN@example.com/dir/out.vrt";
+        let https_toc = "https://user:FAKE-TOKEN@example.com/dir/A.TOC";
         let errors = [
             ("Dataset::write(.zarr)", "https://example.com/dir/out.zarr", cube.write(https_zarr).err()),
             ("Dataset::write(.nc)", "https://example.com/dir/out.nc", cube.write(https_nc).err()),
@@ -2861,11 +2948,35 @@ mod tests {
             ),
             ("Dataset::write(subdataset https)", "NETCDF:\"https://example.com/x.nc\":var", cube.write(subdataset_https_nc).err()),
             ("Dataset::write(uppercase HTTPS)", "HTTPS://example.com/dir/out.zarr", cube.write(upper_https_zarr).err()),
+            (
+                "warp_to_path(.vrt)",
+                "https://example.com/dir/out.vrt",
+                warp::warp_to_path(&[tif.into()], &Default::default(), https_vrt, &Default::default()).err(),
+            ),
+            ("VrtDataset::write", "s3://bucket/dir/out.vrt", mosaic_vrt.write("s3://bucket/dir/out.vrt").err()),
+            ("VrtCopySpec::write", "gs://bucket/dir/out.vrt", copy_vrt.write("gs://bucket/dir/out.vrt").err()),
+            ("PansharpenVrt::write", "az://account/container/out.vrt", pansharpen_vrt.write("az://account/container/out.vrt").err()),
+            (
+                "rpftoc::create",
+                "https://example.com/dir/A.TOC",
+                rpftoc::create(dir.path(), Some(Path::new(https_toc)), &Default::default(), false).err(),
+            ),
         ];
-        for (writer, shown, error) in errors {
+        let vsi_errors = vsi_userinfo
+            .iter()
+            .map(|(name, shown)| (name.as_str(), shown.as_str(), crate::write_raster(&raster, name, &Default::default()).err()));
+        for (writer, shown, error) in errors.into_iter().chain(vsi_errors) {
             let error = error.unwrap_or_else(|| panic!("{writer} wrote an output that is not local"));
             assert!(matches!(error, crate::Error::Unsupported(_)), "{writer}: {error}");
             assert_eq!(error.to_string(), format!("cannot write to '{shown}': only local outputs are supported"), "{writer}");
+        }
+        // The frames of an RPF table of contents are read from a local directory, not from a location.
+        let inputs =
+            [("s3://bucket/frames", "s3://bucket/frames"), ("https://user:FAKE-TOKEN@example.com/frames", "https://example.com/frames")];
+        for (input, shown) in inputs {
+            let error = rpftoc::create(Path::new(input), None, &Default::default(), false).unwrap_err();
+            assert!(matches!(error, crate::Error::Unsupported(_)), "{input}: {error}");
+            assert_eq!(error.to_string(), format!("cannot index '{shown}': RPF frames are read from local directories only"));
         }
         for root in ROOTS {
             assert!(!Path::new(root).exists(), "a writer created '{root}' in the working directory");
@@ -2886,6 +2997,111 @@ mod tests {
         let local = dir.path().join("parts.zip");
         partition::partition_to_dir(&[layer], local.to_str().unwrap(), &parts, &geojson, Default::default()).unwrap();
         assert!(local.join(".terrio-partition").is_file());
+        // Bare local archive-named VRT outputs stay writable across the VRT writers.
+        let mosaic_zip = dir.path().join("mosaic.zip");
+        mosaic_vrt.write(mosaic_zip.to_str().unwrap()).unwrap();
+        assert!(std::fs::read_to_string(&mosaic_zip).unwrap().contains("<VRTDataset"));
+        let pansharpen_zip = dir.path().join("pansharpen.zip");
+        pansharpen_vrt.write(pansharpen_zip.to_str().unwrap()).unwrap();
+        assert!(std::fs::read_to_string(&pansharpen_zip).unwrap().contains("<VRTDataset"));
+        let warp_zip = dir.path().join("warp.zip");
+        let vrt_opts = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::VRT), ..Default::default() };
+        warp::warp_to_path(&[tif.into()], &Default::default(), warp_zip.to_str().unwrap(), &vrt_opts).unwrap();
+        assert!(std::fs::read_to_string(&warp_zip).unwrap().contains("<VRTDataset"));
+        // Query-suffixed remote `.vrt` destinations are refused before reading a missing source.
+        let missing = dir.path().join("does-not-exist.tif").to_string_lossy().into_owned();
+        let query_vrt = "https://user:FAKE-TOKEN@example.com/dir/out.vrt?sig=SECRET";
+        let err = warp::warp_to_path(&[missing], &Default::default(), query_vrt, &Default::default()).unwrap_err();
+        assert!(matches!(err, crate::Error::Unsupported(_)), "{err}");
+        assert_eq!(err.to_string(), "cannot write to 'https://example.com/dir/out.vrt?<redacted>': only local outputs are supported");
+    }
+
+    /// A name terrio reads as a local path but written as a location (`ftp://...`, a scheme it does
+    /// not read) is staged in its directory as any local output is. When that directory is missing,
+    /// the error names it as terrio names locations, without its userinfo, rather than by the
+    /// absolute staging path, which repeats the name as given; a local directory keeps that path.
+    #[cfg(all(feature = "netcdf-hdf5", not(target_family = "wasm")))]
+    #[test]
+    fn staging_errors_name_a_directory_written_as_a_location_without_its_userinfo() {
+        use std::path::Path;
+        let dir = tempfile::tempdir().unwrap();
+        let x = crate::multidim::Dimension { name: "x".into(), path: "/x".into(), size: 2, unlimited: false, indexing_variable: None };
+        let info = crate::multidim::ArrayInfo {
+            name: "value".into(),
+            path: "/value".into(),
+            data_type: DataType::U8,
+            dimensions: vec![x.clone()],
+            chunks: None,
+            attributes: serde_json::json!({}),
+            coordinates: Vec::new(),
+        };
+        let mut root = crate::multidim::Group::new("/");
+        root.dimensions.push(x);
+        root.arrays.push(crate::multidim::Array::from_bytes(info, vec![1, 2]).unwrap());
+        let cube = crate::multidim::Dataset { driver: "Memory".into(), root };
+        // On Windows, `:` in `ftp://...` triggers an invalid-name error before staging.
+        #[cfg(unix)]
+        {
+            let tif = dir.path().join("in.tif");
+            let tif = tif.to_str().unwrap();
+            let raster = crate::raster::Raster::from_data_native(
+                crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U8, ..Default::default() },
+                crate::raster::RasterData::U8(vec![1; 4]),
+            )
+            .unwrap();
+            crate::write_raster(&raster, tif, &Default::default()).unwrap();
+            let mut lazy = crate::open_raster_lazy(tif).unwrap();
+            let index =
+                tile_index::raster_index(&[tile_index::RasterIndexSource::open_path(tif, tif).unwrap()], &Default::default()).unwrap();
+            for ftp in ["ftp://user:FAKE-TOKEN@example.com/dir", "ftp://example.com/dir"] {
+                #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))]
+                let mut errors = vec![
+                    ("Dataset::write(.nc)", cube.write(&format!("{ftp}/out.nc")).err()),
+                    ("NetcdfWriter::create", crate::multidim::NetcdfWriter::create(format!("{ftp}/new.nc"), &cube).err()),
+                    ("write_xyz_file", xyz::write_xyz_file(&mut lazy, Path::new(&format!("{ftp}/out.xyz")), &Default::default()).err()),
+                    ("DatasetIndex::write(.shp)", index.write(&format!("{ftp}/index.shp"), &Default::default(), false).err()),
+                ];
+                #[cfg(feature = "sqlite")]
+                errors.push(("DatasetIndex::write(.gpkg)", index.write(&format!("{ftp}/index.gpkg"), &Default::default(), false).err()));
+                for (writer, error) in errors {
+                    let error = error.unwrap_or_else(|| panic!("{writer} wrote in a directory that does not exist"));
+                    assert!(matches!(&error, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound), "{writer}: {error}");
+                    let message = error.to_string();
+                    assert!(
+                        message.starts_with("'ftp://example.com/dir': ")
+                            && !message.contains("FAKE-TOKEN")
+                            && !message.contains(" at path "),
+                        "{writer}: {message}"
+                    );
+                }
+            }
+        }
+        let denied = crate::dataset::staging_error(
+            Path::new("ftp://user:FAKE-TOKEN@example.com/dir"),
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13) at path \"/tmp/ftp://user:FAKE-TOKEN@example.com/dir/.terrio-nc-abc\"",
+            ),
+        );
+        assert!(matches!(&denied, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
+        assert_eq!(denied.to_string(), "'ftp://example.com/dir': Permission denied (os error 13)");
+        let plain_location = crate::dataset::staging_error(
+            Path::new("ftp://example.com/dir"),
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "No such file or directory (os error 2) at path \"/tmp/ftp://example.com/dir/.terrio-nc-abc\"",
+            ),
+        );
+        assert_eq!(plain_location.to_string(), "'ftp://example.com/dir': No such file or directory (os error 2)");
+        let fallback = crate::dataset::staging_error(
+            Path::new("ftp://user:FAKE-TOKEN@example.com/dir"),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unexpected format mentioning ftp://user:FAKE-TOKEN@example.com/dir"),
+        );
+        assert!(matches!(&fallback, crate::Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
+        assert!(!fallback.to_string().contains("FAKE-TOKEN"), "{fallback}");
+        let missing = dir.path().join("missing").join("out.nc");
+        let message = cube.write(missing.to_str().unwrap()).unwrap_err().to_string();
+        assert!(message.contains(" at path ") && message.contains(".terrio-nc-"), "{message}");
     }
 }
 
@@ -2900,6 +3116,11 @@ pub(crate) fn leading_number(s: &str) -> f64 {
 #[cfg(feature = "vector-ops")]
 #[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
 pub mod layer_algebra;
+
+/// Joining the fields of two layers by the location of their features.
+#[cfg(feature = "vector-ops")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vector-ops")))]
+pub mod spatial_join;
 
 /// In-memory raster/vector pipelines and GDALG saved definitions.
 pub mod pipeline;

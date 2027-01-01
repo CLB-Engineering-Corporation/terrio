@@ -114,9 +114,48 @@ for page in \
     fi
   done
 done
-if [ ! -e liechtenstein.osm.pbf ]; then
-  curl -sSfL -o liechtenstein.osm.pbf.part https://download.geofabrik.de/europe/liechtenstein-latest.osm.pbf
-  mv liechtenstein.osm.pbf.part liechtenstein.osm.pbf
+# Prefer the pinned Geofabrik 2026-01-01 extract mirrored on opengeos/datasets;
+# download.geofabrik.de can fail to connect from GitHub Actions runners.
+liechtenstein_sha256=38c281920dcf599754a1e58f399b88c35d18b40dff932bd4dd926aa1a79cda76
+verify_sha256() {
+  python3 -I - "$1" "$2" <<'PY'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as source:
+    while block := source.read(1 << 20):
+        digest.update(block)
+if digest.hexdigest() != sys.argv[2]:
+    sys.stderr.write(
+        f"{sys.argv[1]} SHA-256 mismatch: expected {sys.argv[2]}, got {digest.hexdigest()}\n"
+    )
+    raise SystemExit(1)
+PY
+}
+if [ ! -e liechtenstein.osm.pbf ] || ! verify_sha256 liechtenstein.osm.pbf "$liechtenstein_sha256" 2>/dev/null; then
+  if ! command -v python3 >/dev/null; then
+    printf 'python3 is required to verify liechtenstein.osm.pbf\n' >&2
+    exit 1
+  fi
+  liechtenstein_fetched=0
+  for liechtenstein_url in \
+    "$base/vector/liechtenstein-260101.osm.pbf" \
+    https://download.geofabrik.de/europe/liechtenstein-260101.osm.pbf; do
+    rm -f liechtenstein.osm.pbf.part
+    if curl -sSfL -o liechtenstein.osm.pbf.part "$liechtenstein_url" && \
+      verify_sha256 liechtenstein.osm.pbf.part "$liechtenstein_sha256"; then
+      mv liechtenstein.osm.pbf.part liechtenstein.osm.pbf
+      rm -f liechtenstein.osm
+      liechtenstein_fetched=1
+      break
+    fi
+    rm -f liechtenstein.osm.pbf.part
+  done
+  if [ "$liechtenstein_fetched" -ne 1 ]; then
+    printf 'Failed to download verified liechtenstein.osm.pbf\n' >&2
+    exit 1
+  fi
 fi
 # Vector tiles in a PMTiles archive (ZIP code tabulation areas, by Protomaps, made with Tippecanoe).
 [ -e cb_2018_us_zcta510_500k.pmtiles ] || curl -sSfL -o cb_2018_us_zcta510_500k.pmtiles \
@@ -501,7 +540,7 @@ if [ ! -e grids_legacy/egm96_15.gtx ]; then
 fi
 # GDAL's transformations for every EPSG CRS, which terrio's are checked against, without grids
 # and with those of grids/. They need pyproj, NumPy and GDAL's Python bindings on the PROJ of
-# terrio-crs's EPSG table: GDAL 3.13.3 and PROJ 9.9.0. TERRIO_EPSG_POINTS_PYTHON names the
+# terrio-crs's EPSG table: GDAL 3.13.3 and PROJ 9.9.1. TERRIO_EPSG_POINTS_PYTHON names the
 # Python to run them with, when that GDAL is in another environment (`micromamba run -n NAME
 # python`). 50 points of each kind per CRS: about 950,000 lines and 85 MB per file, and 10 CPU
 # minutes each to compute.

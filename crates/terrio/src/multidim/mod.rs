@@ -84,6 +84,20 @@ pub(crate) enum FieldType {
     Number(DataType),
     Compound(CompoundType),
 }
+/// Reserved Zarr/snapshot storage bookkeeping attribute keys written by Zarr snapshots and
+/// consumed on reopen (Reference: GDAL 3.13.3 `ZarrV2Array::Load` for `_ARRAY_DIMENSIONS`).
+/// These keys never carry user attribute meaning in `Group::attributes` or `ArrayInfo::attributes`.
+pub(crate) const ZARR_STORAGE_ATTRIBUTES: [&str; 3] = ["_ARRAY_DIMENSIONS", "_terrio_dimensions", "_terrio_attribute_types"];
+
+/// Removes [`ZARR_STORAGE_ATTRIBUTES`] from a JSON attribute map.
+pub(crate) fn strip_zarr_storage_attributes(attributes: &mut Value) {
+    if let Some(map) = attributes.as_object_mut() {
+        for name in ZARR_STORAGE_ATTRIBUTES {
+            map.remove(name);
+        }
+    }
+}
+
 #[cfg(feature = "zarr")]
 pub(crate) fn attribute_type_metadata(types: &AttributeTypes) -> Value {
     Value::Object(
@@ -676,8 +690,56 @@ impl Buffer {
         })
     }
 }
+/// Returns the local filesystem path backing `name` when `name` designates an existing local
+/// file, Zarr store directory, or `ZARR:` / `ICECHUNK:` dataset selector (quoted
+/// `ZARR:"store":/array` or unquoted `ZARR:store:/array`), or `None` for remote, virtual, or
+/// nonexistent locations.
+pub fn local_source_path(name: &str) -> Option<std::path::PathBuf> {
+    let existing_local = |candidate: &str| match crate::vfs::Location::parse(candidate) {
+        crate::vfs::Location::Local(p) if p.exists() => Some(p),
+        _ => None,
+    };
+    if let Some(p) = existing_local(name) {
+        return Some(p);
+    }
+    let t = name.trim();
+    if t.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("ICECHUNK:")) {
+        let repo = t[9..].split('?').next().unwrap_or(&t[9..]);
+        return existing_local(repo);
+    }
+    if t.len() > 5 && t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ZARR:")) {
+        let rest = &t[5..];
+        if let Some((inner, after)) = rest.strip_prefix("\"/vsiicechunk/{").and_then(|s| s.split_once("}\"")) {
+            if !after.is_empty() && !after.starts_with(':') {
+                return None;
+            }
+            let repo = crate::vfs::strip_icechunk_prefix(inner);
+            let repo = repo.split('?').next().unwrap_or(repo);
+            return existing_local(repo);
+        }
+        if let Some(q) = rest.strip_prefix('"') {
+            let (store, after) = q.split_once('"')?;
+            if !after.is_empty() && !after.starts_with(':') {
+                return None;
+            }
+            return existing_local(store);
+        }
+        if let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(rest)
+            && crate::vfs::is_existing_zarr_store(&p)
+        {
+            return Some(p);
+        }
+        let (store, _) = crate::vfs::split_unquoted_zarr(rest);
+        return existing_local(store);
+    }
+    None
+}
+
 /// Opens local or remote netCDF/HDF5 or a local/remote Zarr store without reading array payloads.
 pub fn open(name: &str) -> Result<Dataset> {
+    if let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(name) {
+        crate::vfs::check_local_not_invalid_vsi(&p)?;
+    }
     #[cfg(feature = "zarr")]
     if name.to_ascii_lowercase().ends_with(".zarr")
         || crate::drivers::zarr::parse_name(name).is_some()
@@ -835,4 +897,24 @@ pub(crate) fn resolve_coordinates(root: &mut Group) {
         }
     }
     visit(root, &names);
+}
+
+#[cfg(test)]
+mod local_source_path_tests {
+    use super::local_source_path;
+
+    #[test]
+    fn local_source_path_handles_icechunk_and_vsiicechunk_selectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo.icechunk");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        assert_eq!(local_source_path(&format!("ICECHUNK:{}", repo.display())), Some(repo.clone()));
+        assert_eq!(local_source_path(&format!("ICECHUNK:{}?branch=main", repo.display())), Some(repo.clone()));
+        assert_eq!(local_source_path(&format!("ZARR:\"/vsiicechunk/{{{}?tag=v1}}\":/temp", repo.display())), Some(repo.clone()));
+        assert_eq!(local_source_path(&format!("ZARR:\"/vsiicechunk/{{ICECHUNK:{}?tag=v1}}\":/temp", repo.display())), Some(repo.clone()));
+        assert_eq!(local_source_path(&format!("ZARR:\"/vsiicechunk/{{icechunk:{}?tag=v1}}\":/temp", repo.display())), Some(repo));
+        assert_eq!(local_source_path("ICECHUNK:https://example.com/repo.icechunk?branch=main"), None);
+        assert_eq!(local_source_path("ZARR:\"https://example.com/store.zarr\":/temp"), None);
+    }
 }

@@ -265,13 +265,18 @@ pub struct TranslateOptions {
     pub output_type: Option<DataType>,
     /// The source window `(x_off, y_off, x_size, y_size)` in pixels (`-srcwin`).
     pub src_win: Option<(f64, f64, f64, f64)>,
-    /// The source window `(ulx, uly, lrx, lry)` in georeferenced coordinates (`-projwin`).
+    /// The source window `(ulx, uly, lrx, lry)` in georeferenced coordinates (`-projwin`): the
+    /// corners of its first and last pixels, so `ulx > lrx` for an east-west mirrored source and
+    /// `uly < lry` for a south-up one, as GDAL takes them. In another CRS than the source's
+    /// ([`TranslateOptions::proj_win_srs`]), its bounds, which are placed along the source's axes.
     pub proj_win: Option<(f64, f64, f64, f64)>,
     /// The CRS of [`TranslateOptions::proj_win`] (`-projwin_srs`).
     pub proj_win_srs: Option<SpatialRef>,
     /// The output size (`-outsize`).
     pub out_size: Option<(Size, Size)>,
-    /// The output resolution `(x, y)` (`-tr`).
+    /// The output resolution `(x, y)` (`-tr`). As in GDAL, `x` has the sign of the source's pixel
+    /// width (negative for an east-west mirrored raster) and `y` is positive. Refused, as is
+    /// [`TranslateOptions::proj_win`], for a rotated raster.
     pub resolution: Option<(f64, f64)>,
     /// The resampling method when the size changes (`-r`). Nearest by default.
     pub resampling: Option<Resampling>,
@@ -306,6 +311,17 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
     let src_gt = ds.geo_transform();
     let nearest = o.resampling.is_none_or(|m| m == Resampling::Nearest);
 
+    // As GDAL, whose windows and resolutions in ground units follow the pixels' axes.
+    if src_gt[2] != 0.0 || src_gt[4] != 0.0 {
+        let refused = |option| Err(Error::Unsupported(format!("{option} is not supported for a raster with a rotated geotransform")));
+        if o.proj_win.is_some() {
+            return refused("a window in georeferenced coordinates (projwin)");
+        }
+        if o.resolution.is_some() {
+            return refused("an output resolution (tr)");
+        }
+    }
+
     // The source window.
     let mut win = o.src_win.unwrap_or((0.0, 0.0, w, h));
     if let Some((mut ulx, mut uly, mut lrx, mut lry)) = o.proj_win {
@@ -314,6 +330,15 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
             if !ds_srs.is_unknown() && !srs.same_as(&ds_srs) {
                 let b = super::transform_bounds(&Transformer::new(srs, &ds_srs)?, (ulx, lry, lrx, uly), 21)?;
                 (ulx, lry, lrx, uly) = b;
+                // Bounds have no order of their own: from the raster's first pixel to its last.
+                // GDAL keeps the north-up order, and so refuses every such window of a south-up or
+                // mirrored raster.
+                if src_gt[1] < 0.0 {
+                    (ulx, lrx) = (lrx, ulx);
+                }
+                if src_gt[5] > 0.0 {
+                    (uly, lry) = (lry, uly);
+                }
             }
         }
         let mut xoff = (ulx - src_gt[0]) / src_gt[1];
@@ -341,6 +366,12 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
 
     // The output size.
     let (ow, oh) = if let Some((xr, yr)) = o.resolution {
+        if xr * src_gt[1] < 0.0 {
+            return Err(Error::InvalidArgument(format!(
+                "the horizontal resolution {xr} must have the sign of the raster's pixel width, {}",
+                src_gt[1]
+            )));
+        }
         ((win.2 / xr * src_gt[1] + 0.5) as usize, (win.3 / yr * src_gt[5].abs() + 0.5) as usize)
     } else if let Some((sx, sy)) = o.out_size {
         let dim = |s: Size, len: f64| match s {
@@ -366,10 +397,13 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
         [ulx, (lrx - ulx) / ow as f64, 0.0, uly, 0.0, (lry - uly) / oh as f64]
     } else {
         let mut g = src_gt;
-        g[0] += win.0 * g[1];
-        g[3] += win.1 * g[5];
-        g[1] *= win.2 / ow as f64;
-        g[5] *= win.3 / oh as f64;
+        g[0] += win.0 * g[1] + win.1 * g[2];
+        g[3] += win.0 * g[4] + win.1 * g[5];
+        let (rx, ry) = (win.2 / ow as f64, win.3 / oh as f64);
+        g[1] *= rx;
+        g[2] *= ry;
+        g[4] *= rx;
+        g[5] *= ry;
         if let Some((xr, yr)) = o.resolution {
             g[1] = xr;
             g[5] = if g[5] > 0.0 { yr } else { -yr };
@@ -387,9 +421,39 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
     Ok(Geometry { win, size: (ow, oh), gt, rects })
 }
 
+/// The band and suffix (`SCALE` or `OFFSET`) of an internal packing item
+/// (`TERRIO#BAND_<n>_SCALE`, `TERRIO#BAND_<n>_OFFSET`).
+fn internal_packing_item(key: &str) -> Option<(usize, &str)> {
+    let rest = key.strip_prefix(crate::info::INTERNAL)?.strip_prefix("BAND_")?;
+    let (band, what) = rest.split_once('_')?;
+    matches!(what, "SCALE" | "OFFSET").then_some((band.parse().ok()?, what))
+}
+
+/// The dataset `items` of a source for an output that has its `bands` (from 1): the `BAND_<n>#<key>`
+/// and internal `TERRIO#BAND_<n>_SCALE`/`OFFSET` items, which describe a band, are numbered by the
+/// output's bands, and those of other bands left out.
+pub(super) fn select_band_items(items: &[(String, String)], bands: &[usize]) -> Vec<(String, String)> {
+    let mut outputs = std::collections::HashMap::<usize, Vec<usize>>::new();
+    for (i, band) in bands.iter().enumerate() {
+        outputs.entry(*band).or_default().push(i + 1);
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (k, v) in items {
+        if let Some((band, key)) = super::compare::band_item(k) {
+            out.extend(outputs.get(&band).into_iter().flatten().map(|n| (format!("BAND_{n}#{key}"), v.clone())));
+        } else if let Some((band, what)) = internal_packing_item(k) {
+            out.extend(outputs.get(&band).into_iter().flatten().map(|n| (format!("{}BAND_{n}_{what}", crate::info::INTERNAL), v.clone())));
+        } else {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out
+}
+
 /// The default-domain dataset items a translation copies from `items`, as `gdal_translate`
-/// (GDAL 3.13.3, `GDALTranslate`) copies them: all of them, but terrio's own (`TERRIO#`) and the
-/// subdatasets, which the PAM writers leave out too, and
+/// (GDAL 3.13.3, `GDALTranslate`) copies them: all of them, those of a band numbered by the output's
+/// bands ([`select_band_items`]), but terrio's own (`TERRIO#`) and the subdatasets, which the PAM
+/// writers leave out too, and
 ///
 /// - `TIFFTAG_MINSAMPLEVALUE` and `TIFFTAG_MAXSAMPLEVALUE` when the values may change (`-ot`, even
 ///   to the source's type, `-scale` or `-exponent`);
@@ -401,22 +465,32 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
 ///
 /// `win` is the source window and `size` the size of the raster it is in (the level read alone,
 /// with `-ovr`), compared exactly as `GDALTranslate` compares them; `bands` are the output's bands
-/// of the `count` the source has, and `overview` the stored resolution selected.
-fn translated_items(
-    items: &[(String, String)],
+/// of the `source`, and `overview` the stored resolution selected.
+pub(super) fn translated_items(
+    source: &RasterDataset,
     o: &TranslateOptions,
     win: (f64, f64, f64, f64),
     size: (usize, usize),
     bands: &[usize],
-    count: usize,
     overview: OverviewSelection,
 ) -> Vec<(String, String)> {
     let whole = win == (0.0, 0.0, size.0 as f64, size.1 as f64);
-    let in_order = bands.iter().copied().eq(1..=count);
+    let in_order = bands.iter().copied().eq(1..=source.raster.bands);
     let copy = copies_as_is(o, whole, in_order, overview);
     let values_change = o.output_type.is_some() || o.scale.is_some() || o.exponent.is_some();
     let georeferencing_changes = !whole || o.assign_ullr.is_some();
-    crate::drivers::common::pam_dataset_items(items)
+    let items = &source.raster.metadata;
+    // Items name a complex band by its own number, `bands` by those of its two components.
+    let complex = source.complex && crate::dataset::stays_complex(bands, o.output_type.unwrap_or(source.raster.data_type));
+    let items = if in_order && complex == source.complex {
+        items.clone()
+    } else if source.complex {
+        let numbers: Vec<usize> = bands.iter().step_by(if complex { 2 } else { 1 }).map(|b| b.div_ceil(2)).collect();
+        select_band_items(items, &numbers)
+    } else {
+        select_band_items(items, bands)
+    };
+    crate::drivers::common::pam_dataset_items(&items)
         .filter(|(k, _)| {
             let sample_range = k.eq_ignore_ascii_case("TIFFTAG_MINSAMPLEVALUE") || k.eq_ignore_ascii_case("TIFFTAG_MAXSAMPLEVALUE");
             let dropped = (values_change && sample_range)
@@ -529,7 +603,7 @@ fn translate_pixels(
     // than the margin) is caught only by `SourceRead::at`'s debug assertion, so the margin must
     // cover every kernel.
     if let Some(p) = placement {
-        let needed = window_part(s, d, (full_cols, full_rows)).unwrap_or(crate::Window::full(full_cols, full_rows));
+        let needed = window_part(s, d, (full_cols, full_rows), (ow, oh)).unwrap_or(crate::Window::full(full_cols, full_rows));
         let holds = |start: usize, len: usize, from: usize, n: usize| start >= from && start + len <= from + n;
         if !holds(needed.x, needed.width, p.col0, r.cols) || !holds(needed.y, needed.height, p.row0, r.rows) {
             return Err(Error::InvalidData(format!(
@@ -556,9 +630,13 @@ fn translate_pixels(
         }
     };
     let retained = crate::dataset::fallible::len(&[n, bands.len().saturating_sub(1), out_type.size_bytes()], "translated bands")?;
+    let exact_integer = !matches!(out_type, DataType::F32 | DataType::F64);
     for (k, &b) in bands.iter().enumerate() {
         if in_place {
-            // Converted as the copy below converts them.
+            // Converted as the copy below converts them: integers keep their native values.
+            if exact_integer {
+                continue;
+            }
             super::convert_band_in_place(super::BandViewMut::from_raster_data(&mut out, k * n..(k + 1) * n));
             continue;
         }
@@ -601,7 +679,10 @@ fn translate_pixels(
         let saturate = modern && !complex && r.data_type == DataType::F64 && out_type == DataType::F32;
         // The typed slice fast path (AVX2 where available) copies from `values` as whole rows of the
         // source: not for a part of a larger raster (`placement`), nor for packed or saturated values.
-        let plain = if maximum.is_none() && placement.is_none() && !saturate {
+        // CLB fork: nor for 64-bit integers, which it would round through Float64; upstream's path
+        // below keeps them exact.
+        let wide = |t: DataType| matches!(t, DataType::I64 | DataType::U64);
+        let plain = if maximum.is_none() && placement.is_none() && !saturate && !wide(r.data_type) && !wide(out_type) {
             SourceRead {
                 values,
                 valid: None,
@@ -717,7 +798,66 @@ fn translate_pixels(
             Some(maximum) if !src_nodata.is_some_and(|nd| value == nd || (value.is_nan() && nd.is_nan())) => value.clamp(0.0, maximum),
             _ => value,
         };
-        // Written in the output's type, converted as they are stored.
+        // Written in the output's type, converted as they are stored. Nearest same-type copies of
+        // 64-bit integers bypass `f64` so values above `2^53` (and exact nodata fills) stay exact.
+        let src_band_len = r.cols * r.rows;
+        let src_band_start = (b - 1) * src_band_len;
+        if !complex && nearest && out_type == r.data_type && matches!(out_type, DataType::I64 | DataType::U64) {
+            let exact_nd = o.assign_nodata.is_none().then(|| ds.band_integer_nodata(b)).flatten();
+            match (&r.data, &mut out) {
+                (RasterData::I64(src_vals), RasterData::I64(dst_vals)) => {
+                    let fill_i64 = exact_nd.and_then(|v| i64::try_from(v).ok()).unwrap_or(fill as i64);
+                    let band = &mut dst_vals[k * n..(k + 1) * n];
+                    band.fill(fill_i64);
+                    read.read_native_nearest(&src_vals[src_band_start..src_band_start + src_band_len], ow, oh, band)?;
+                }
+                (RasterData::U64(src_vals), RasterData::U64(dst_vals)) => {
+                    let fill_u64 = exact_nd.and_then(|v| u64::try_from(v).ok()).unwrap_or(fill as u64);
+                    let band = &mut dst_vals[k * n..(k + 1) * n];
+                    band.fill(fill_u64);
+                    read.read_native_nearest(&src_vals[src_band_start..src_band_start + src_band_len], ow, oh, band)?;
+                }
+                _ => unreachable!("output type matches source 64-bit integer type"),
+            }
+            continue;
+        }
+        // GDAL's `RasterIO` kernels, as [`translate_lazy`] reads with them. Rescaling resamples in
+        // floating point, as a `ComplexSource` does. `read` averages into the source's type as those
+        // kernels do, holding a row per thread instead of the band.
+        let kernel_type = if modern { out_type } else { r.data_type };
+        let averages_by_row = read.resampling == Resampling::Average && kernel_type == r.data_type;
+        if !complex
+            && !ds.complex
+            && !averages_by_row
+            && crate::resampled_read::has_kernel(read.resampling)
+            && read.plain_copy(ow, oh).is_err()
+        {
+            crate::pixel::with_data!(&mut out, v => v[k * n..(k + 1) * n].iter_mut().for_each(|x| *x = fill as _));
+            let request = (0.0, 0.0, ow as f64, oh as f64);
+            let window = super::vrt::src_dst_window(s, d, (full_cols, full_rows), false, request, (ow, oh));
+            if let Some(window) = window.filter(|w| w.out_size.0 > 0 && w.out_size.1 > 0) {
+                let resampled = crate::resampled_read::resample_held(
+                    &r.data,
+                    b - 1,
+                    (col0, row0, r.cols, r.rows),
+                    (full_cols, full_rows),
+                    &window,
+                    read.resampling,
+                    (src_nodata, ds.band_integer_nodata(b)),
+                    ds.band_sample_bits(b - 1),
+                    kernel_type,
+                    crate::dataset::fallible::len(&[n, bands.len(), out_type.size_bytes()], "translated bands")?,
+                )?;
+                let resampled = crate::drivers::gdal_overview::converted(resampled, out_type);
+                let ((x0, y0), (cols, rows)) = (window.out_off, window.out_size);
+                for row in 0..rows {
+                    crate::resampled_read::copy_into(&mut out, k * n + (y0 + row) * ow + x0, &resampled, row * cols, cols);
+                }
+            }
+            continue;
+        }
+        // CLB fork: the band is not filled ahead of the fast path above; the reads below write
+        // only the pixels they reach.
         fill_band(&mut out);
         crate::pixel::with_data!(&mut out, v => {
             let band = &mut v[k * n..(k + 1) * n];
@@ -729,7 +869,7 @@ fn translate_pixels(
     }
     let grid = Grid { width: ow, height: oh, geo_transform: gt };
     let srs = o.assign_srs.clone().unwrap_or_else(|| ds.crs());
-    let mut res = super::build_raster_data(grid, out, bands.len(), out_nodata.first().copied().flatten(), &srs)?;
+    let mut res = super::build_affine_raster_data(grid, out, bands.len(), out_nodata.first().copied().flatten(), &srs)?;
     let mut profile = if !ds.complex {
         let mut p = ds.profile().derive_for_band_subset(&bands);
         if p.band_metadata.len() < bands.len() {
@@ -794,12 +934,19 @@ fn translate_pixels(
         Vec::new()
     };
     profile.band_nodata = out_nodata;
+    if o.assign_nodata.is_some() || out_type != r.data_type || o.scale.is_some() || o.exponent.is_some() || !nearest {
+        profile.integer_nodata = None;
+        profile.band_integer_nodata.clear();
+    } else {
+        profile.band_integer_nodata = bands.iter().map(|&b| ds.band_integer_nodata(b)).collect();
+        profile.integer_nodata = profile.band_integer_nodata.first().copied().flatten();
+    }
     // `plan_lazy` sets the items of outputs read from a `LazyRaster` itself, with the overview
     // selected.
-    res.raster.metadata = translated_items(&ds.raster.metadata, o, win, (full_cols, full_rows), &bands, r.bands, overview);
+    res.raster.metadata = translated_items(ds, o, win, (full_cols, full_rows), &bands, overview);
     profile.apply_to(&mut res);
     res.driver = ds.driver;
-    Ok(res)
+    Ok(if o.assign_ullr.is_none() { res.unreferenced_as(ds) } else { res })
 }
 
 /// [`translate`] of a raster read on demand, as `gdal_translate` reads it: the window into the
@@ -809,8 +956,11 @@ fn translate_pixels(
 /// the dataset when they are its first ones in order, as `gdal_translate`'s virtual dataset
 /// reads them, else band by band.
 ///
-/// Rescaling, an output type other than the source's with resampling other than nearest
-/// neighbour (which GDAL resamples in the output type), a window past the raster's edges, a
+/// An output type other than the source's is read the same way, from the overview chosen: from
+/// GDAL 3.13, the kernels' results go to the output's type without being rounded to the source's,
+/// and valid ones are kept off the nodata value as the output's type stores it.
+///
+/// Rescaling, a window past the raster's edges, a
 /// destination window of a fraction of a pixel (`-tr` with resampling other than nearest
 /// neighbour) fall back to [`translate`] from the window's level read whole. In-memory
 /// palettes use the window reader for Average and RMS. Other in-memory rasters use [`translate`].
@@ -1043,7 +1193,7 @@ fn write_lazy_keeping(
     let start = read.read.window.map_or(0.0, |w| w.1);
     let block = if read.copy { src.row_alignment().filter(|h| start % *h as f64 == 0.0) } else { None };
     let block = super::strips::bounded_alignment(ow, read.read.bands.len(), 8, block);
-    let rows = rows_per_strip.unwrap_or_else(|| super::strips::strip_rows(ow, read.read.bands.len(), 8, block)).clamp(1, oh);
+    let rows = rows_per_strip.unwrap_or_else(|| rows_of_strips(src, read.copy, ow, read.read.bands.len(), block)).clamp(1, oh);
     let copy = if as_is { src.overviews_to_copy_in_rows(path, options)? } else { None };
     let copy = copy.or_else(|| {
         let sizes: Vec<_> = levels.iter().map(|l| l.0).collect();
@@ -1072,30 +1222,32 @@ fn write_lazy_keeping(
     if (as_is && copy.is_some()) || !levels.is_empty() {
         header = src.copy_header(header);
     }
-    // Under a memory limit the strips are read in turn on this thread and none waits behind the one
-    // the writer compresses (two strips in flight, not four); the file is the same. A GeoTIFF
-    // too: measured on the 2 GiB 32768-wide UInt16 file, main was killed at 256 MiB and at 512 MiB
-    // took 355 MiB in 4-9 s, against 242-260 MiB in 3.5-6 s in turn. The writer and
-    // `strips::pipelined` both apply that limit: one strip queued, none in turn.
+    // Each strip is read on this thread while the writer's thread writes the one before, and none waits
+    // between them: two strips in flight. A thread that reads ahead of both, or a queue, would only hold
+    // more of them (up to five) wherever the strips are read faster than they are written. One for a COG,
+    // whose rows of tiles are compressed on the pool while the next strip is read.
     let mut out = super::strips::StripWriter::create_copying_with_reader_extra(
         &header,
         path,
         options,
         source_mask,
         copy.as_ref(),
-        1,
+        0,
         read.reader_extra_elem(src),
     )?;
     out.write_masked(data, rows, first_mask)?;
     let rest = (oh - rows).div_ceil(rows);
-    let strip = |i: usize| {
+    let cog = driver == Some(crate::formats::RasterDriver::Cog);
+    for i in 0..rest {
+        if cog {
+            out.settle()?;
+        }
         let y = (i + 1) * rows;
         let h = rows.min(oh - y);
         let data = read.rows(src, y, h)?.raster.data;
         let mask = source_mask.then(|| read.mask_rows(src, y, h)).transpose()?;
-        Ok((data, h, mask))
-    };
-    super::strips::pipelined(rest, strip, |_, (data, h, mask)| out.write_masked(data, h, mask))?;
+        out.write_masked(data, h, mask)?;
+    }
     if as_is && let Some(copy) = &copy {
         src.write_overviews(copy, &mut out, source_mask)?;
     }
@@ -1110,6 +1262,18 @@ fn write_lazy_keeping(
         }
     }
     out.finish().map(|()| None)
+}
+
+/// The rows of the strips of `width` pixels and `bands` bands that `src` is read in, in multiples of `block`. A
+/// copy of local files takes half as many bytes, in about the same time; one of a remote file would take up to
+/// twice the requests.
+fn rows_of_strips(src: &LazyRaster, copy: bool, width: usize, bands: usize, block: Option<usize>) -> usize {
+    let local = |paths: Vec<String>| !paths.is_empty() && paths.iter().all(|path| std::path::Path::new(path).is_file());
+    if copy && src.input_paths().is_ok_and(local) {
+        super::strips::strip_rows_of_blocks(width, bands, 8, block, None)
+    } else {
+        super::strips::strip_rows(width, bands, 8, block)
+    }
 }
 
 /// [`write_lazy_keeping`] of an output that is not kept.
@@ -1167,8 +1331,9 @@ fn write_zarr_by_strips(
         })
         .map_or((rows, ow), |(w, h)| (h, super::strips::strip_rows(h, bands, 8, Some(w))));
     let across = ow.div_ceil(cols);
-    let written = super::strips::pipelined(
+    let written = super::strips::pipelined_queueing(
         oh.div_ceil(rows) * across,
+        0,
         |i| {
             let (y, x) = (i / across * rows, i % across * cols);
             let (n, w) = (rows.min(oh - y), cols.min(ow - x));
@@ -1423,11 +1588,23 @@ impl LazyRead {
     /// remapping).
     fn reader_extra_elem(&self, src: &LazyRaster) -> usize {
         let o = &self.values;
+        if self.kernel_buffer_type(src).is_some() {
+            // The kernels' `f64` results.
+            return crate::resampled_read::KERNEL_RESULT_BYTES;
+        }
         let converts = o.scale.is_some()
             || o.exponent.is_some()
             || o.output_type.is_some_and(|t| t != src.data_type())
             || (!o.bands.is_empty() && !o.bands.iter().copied().eq(1..=self.read.bands.len()));
         if converts { src.data_type().size_bytes() } else { 0 }
+    }
+
+    /// The type the source is resampled into when it is the output's and not the source's.
+    fn kernel_buffer_type(&self, src: &LazyRaster) -> Option<DataType> {
+        self.values
+            .output_type
+            .filter(|_| !self.copy && self.read.resampling != Resampling::Nearest)
+            .and_then(|t| crate::resampled_read::kernel_buffer_type(src.data_type(), t))
     }
 
     /// Rows `y..y + h` of the output, as the whole output holds them: the window of the source
@@ -1440,7 +1617,14 @@ impl LazyRead {
         } else {
             ResampledReadOptions { window: self.strip_window(y, h), size: (ow, h), ..self.read.clone() }
         };
-        let mut resized = if self.together { src.read_resampled(&read)? } else { src.read_resampled_by_band(&read)? };
+        let (mut resized, pixels) = match self.kernel_buffer_type(src) {
+            Some(buffer) => {
+                let (header, pixels) = src.read_resampled_into(&read, self.together, buffer)?;
+                (header, Some(pixels))
+            }
+            None if self.together => (src.read_resampled(&read)?, None),
+            None => (src.read_resampled_by_band(&read)?, None),
+        };
         if let Some(bits) = self.sample_bits {
             resized.set_sample_bits(bits);
         }
@@ -1457,9 +1641,20 @@ impl LazyRead {
                 g
             })
             .collect();
-        let mut out = translate_owned(resized, &self.values)?;
+        let mut out = match pixels {
+            Some(pixels) => translate_pixels(&resized, &self.values, Some(pixels), OverviewSelection::Auto, None)?,
+            None => translate_owned(resized, &self.values)?,
+        };
         out.raster.metadata.clone_from(&self.metadata);
+        self.keep_unreferenced(src, &mut out);
         Ok(out)
+    }
+
+    /// Marks `out` as having no geotransform when `src` has none and `-a_ullr` gives it none.
+    fn keep_unreferenced(&self, src: &LazyRaster, out: &mut RasterDataset) {
+        if self.values.assign_ullr.is_none() && !src.geotransform_present() {
+            out.geotransform_present = Some(false);
+        }
     }
 
     /// Rows `y..y + h` of the output's per-dataset mask, resampled by nearest neighbour as
@@ -1488,6 +1683,7 @@ impl LazyRead {
             None => self.gt,
         };
         header.set_geo_transform(gt);
+        self.keep_unreferenced(src, &mut header);
         // `-a_ullr` drops the GCPs, as `translate` does.
         if self.values.assign_ullr.is_none() {
             header.gcps = self.gcps.clone();
@@ -1653,7 +1849,7 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     // window is compared with the level's size exactly, as `GDALTranslate` compares its window
     // scaled to the level (by the same divisions) with it.
     let level_size = (level_header.raster.cols, level_header.raster.rows);
-    let metadata = translated_items(&level_header.raster.metadata, o, geom.win, level_size, &bands, count, overview);
+    let metadata = translated_items(&level_header, o, geom.win, level_size, &bands, overview);
     // The window within the raster, mapped onto the whole output (or, with `-tr` and resampling,
     // most of its last row or column): the window of the output requested from the source, as
     // `gdal_translate`'s VRT source requests it (`VRTSimpleSource::GetSrcDstWindow`), possibly
@@ -1682,7 +1878,6 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     let reads_lazily = (src.is_lazy() || !overviews.is_empty() || palette_read)
         && o.scale.is_none()
         && o.exponent.is_none()
-        && (nearest || o.output_type.is_none_or(|t| t == source_type))
         && (nearest || !src.is_complex())
         && matches!(
             resampling,
@@ -1716,7 +1911,8 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     // downsampling ratio. Cut from `translate_pixels`' own windows, every kernel tap is in the part.
     let crop = match geom.rects {
         Some(_) if reads_lazily && !lazy && !palette_read && windows_read_parts && !held_in_memory => {
-            geometry(&level_header, &level_options)?.rects.and_then(|(s, d)| window_part(s, d, level_size))
+            let g = geometry(&level_header, &level_options)?;
+            g.rects.and_then(|(s, d)| window_part(s, d, level_size, g.size))
         }
         _ => None,
     };
@@ -1727,9 +1923,7 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     let keep_mask = mask_plan == MaskPlan::Keep && level_has_mask;
     if !lazy {
         if palette_read {
-            return Err(Error::Unsupported(
-                "palette Average/RMS translation does not support partial output coverage, scaling or changing the output type".into(),
-            ));
+            return Err(Error::Unsupported("palette Average/RMS translation does not support partial output coverage or scaling".into()));
         }
         let mut out = match (crop, level) {
             (Some(c), _) => {
@@ -1874,12 +2068,13 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
 }
 
 /// The part of a raster of `size` pixels that translating its source window `s` (clamped to it)
-/// into the destination window `d` reads, with every resampling method: the window and, around
+/// into the destination window `d` of an output of `out` pixels reads, with every resampling method:
+/// what the widest of `RasterIO`'s kernels reads, and, for a rescaled output, the window and, around
 /// it, as many pixels as the widest kernel (Lanczos, 3 pixels) stretched by the downsampling
 /// ratio reaches, plus 3 for the pixels the chunked average and area methods round out to (the
 /// chunks of `GDALRasterBand::RasterIOResampled()` in GDAL 3.13.3, as `ops::vrt` cuts them).
 /// `None` when that is the whole raster (or nothing).
-fn window_part(s: [f64; 4], d: [f64; 4], (w, h): (usize, usize)) -> Option<crate::Window> {
+fn window_part(s: [f64; 4], d: [f64; 4], (w, h): (usize, usize), out: (usize, usize)) -> Option<crate::Window> {
     let span = |off: f64, len: f64, dst: f64, n: usize| {
         // A margin past the size is clamped to it anyway: capped there, and saturating, so it
         // cannot overflow (on 32-bit targets too).
@@ -1888,7 +2083,15 @@ fn window_part(s: [f64; 4], d: [f64; 4], (w, h): (usize, usize)) -> Option<crate
         let end = ((off + len).ceil().max(0.0) as usize).saturating_add(margin).min(n);
         (start, end.max(start))
     };
-    let ((x0, x1), (y0, y1)) = (span(s[0], s[2], d[2], w), span(s[1], s[3], d[3], h));
+    let ((mut x0, mut x1), (mut y0, mut y1)) = (span(s[0], s[2], d[2], w), span(s[1], s[3], d[3], h));
+    // The output's pixels are whole: the kernels' downsampling ratio is not exactly `s` over `d`.
+    if let Some(window) = super::vrt::src_dst_window(s, d, (w, h), false, (0.0, 0.0, out.0 as f64, out.1 as f64), out)
+        && window.out_size.0 > 0
+        && window.out_size.1 > 0
+    {
+        let (x, y, xs, ys) = crate::resampled_read::held_read((w, h), &window, Resampling::Lanczos, None).region();
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + xs), y1.max(y + ys));
+    }
     (x1 > x0 && y1 > y0 && (x1 - x0, y1 - y0) != (w, h)).then(|| crate::Window::new(x0, y0, x1 - x0, y1 - y0))
 }
 
@@ -2142,6 +2345,133 @@ mod tests {
         }
     }
 
+    /// A raster of one row, as [`translate`] takes it and as [`translate_lazy`] reads it from a file.
+    fn translated_row(data: RasterData, nodata: Option<f64>, o: &TranslateOptions) -> Vec<f64> {
+        let config = RasterConfig {
+            cols: data.len(),
+            rows: 1,
+            bands: 1,
+            data_type: data.data_type(),
+            nodata: nodata.unwrap_or(-9999.0),
+            ..Default::default()
+        };
+        let source = RasterDataset::new(Raster::from_data_native(config, data).unwrap(), nodata.is_some());
+        let held = translate(&source, o).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("row.tif");
+        crate::write_raster_dataset(&source, path.to_str().unwrap(), &Default::default()).unwrap();
+        let mut lazy = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        let read = translate_lazy(&mut lazy, o, OverviewSelection::Auto).unwrap();
+        assert_eq!(read.raster.data_type, o.output_type.unwrap());
+        assert_eq!(read.raster.data.to_f64_vec(), held.raster.data.to_f64_vec());
+        held.raster.data.to_f64_vec()
+    }
+
+    /// GDAL 3.13.3 resamples in a type the source sets and stores the results in the output's type,
+    /// where valid ones that would be the nodata value take the next value.
+    #[test]
+    fn retyped_results_stay_off_the_nodata_value() {
+        let options = |resampling, output_type, cols| TranslateOptions {
+            out_size: Some((Size::Pixels(cols), Size::Pixels(1))),
+            output_type: Some(output_type),
+            resampling: Some(resampling),
+            ..Default::default()
+        };
+        for (resampling, output_type, expected) in [
+            (Resampling::Bilinear, DataType::U8, [1., 1., 1., 1., 3., 4., 6., 153., 255.]),
+            (Resampling::Bilinear, DataType::I32, [-8., -6., -4., -4., 3., 4., 6., 153., 300.]),
+            (Resampling::Bilinear, DataType::F32, [-8., -6., -4., -4., 3., 3.5, 5.5, 153., 300.]),
+            (Resampling::Cubic, DataType::U8, [1., 1., 1., 1., 4., 1., 1., 162., 255.]),
+            (Resampling::Cubic, DataType::I32, [-8., -6., -4., -10., 4., 1., -11., 162., 319.]),
+            (Resampling::CubicSpline, DataType::U8, [1., 1., 1., 1., 3., 4., 34., 150., 255.]),
+            (Resampling::Lanczos, DataType::U8, [1., 1., 1., 1., 22., 1., 1., 172., 255.]),
+            (Resampling::Average, DataType::U8, [0., 0., 0., 0., 3., 3., 6., 153., 255.]),
+            (Resampling::Rms, DataType::I32, [8., 6., 4., 0., 3., 3., 6., 212., 300.]),
+            (Resampling::Mode, DataType::F32, [-8., -8., -4., 0., 3., 3., 6., 6., 300.]),
+        ] {
+            let row = translated_row(RasterData::I16(vec![-8, -4, 0, 3, 6, 300]), Some(0.0), &options(resampling, output_type, 9));
+            assert_eq!(row, expected, "{resampling:?} {output_type:?}");
+        }
+        // Overshoot past the source's largest value fits the output's type.
+        let bytes = RasterData::U8(vec![1, 255, 255, 0, 1, 255]);
+        assert_eq!(
+            translated_row(bytes.clone(), Some(0.0), &options(Resampling::Cubic, DataType::U16, 12)),
+            [1., 49., 199., 272., 261., 263., 389., 1., 1., 54., 202., 277.]
+        );
+        assert_eq!(
+            translated_row(bytes, Some(0.0), &options(Resampling::Cubic, DataType::I16, 12)),
+            [-21., 49., 199., 272., 261., 263., 389., -178., -30., 54., 202., 277.]
+        );
+        // Results without a valid pixel are the 64-bit nodata value, clamped to the output's type.
+        let long = RasterData::I64(vec![-9999, -9999, -9999, 3, 6, 300, -9999, 8]);
+        for (resampling, output_type, expected) in [
+            (Resampling::Bilinear, DataType::I32, [-9999., 4., 132., 81.]),
+            (Resampling::Average, DataType::F32, [-9999., 3., 153., 8.]),
+            (Resampling::Average, DataType::F64, [-9999., 3., 153., 8.]),
+            (Resampling::Rms, DataType::U64, [0., 3., 212., 8.]),
+            (Resampling::Rms, DataType::U8, [0., 3., 212., 8.]),
+        ] {
+            let row = translated_row(long.clone(), Some(-9999.0), &options(resampling, output_type, 4));
+            assert_eq!(row, expected, "Int64 {resampling:?} {output_type:?}");
+        }
+        // The first of the values as frequent, as for an output of the source's type.
+        let floats = RasterData::F32(vec![5.5, 1.25, 2.5, 2.5, 9.75, 4.0]);
+        assert_eq!(translated_row(floats, None, &options(Resampling::Mode, DataType::F64, 3)), [5.5, 2.5, 9.75]);
+    }
+
+    /// A nodata value an `f64` cannot hold is stored exactly in the other 64-bit type, where GDAL
+    /// 3.13.3 writes the nearest `f64`.
+    #[test]
+    fn retyped_64_bit_nodata_values_are_exact() {
+        const NODATA: i64 = (1 << 53) + 1;
+        let config = RasterConfig { cols: 4, rows: 1, bands: 1, data_type: DataType::I64, nodata: NODATA as f64, ..Default::default() };
+        let data = RasterData::I64(vec![NODATA, NODATA, 4, 6]);
+        let mut source = RasterDataset::new(Raster::from_data_native(config, data).unwrap(), true);
+        source.integer_nodata = Some(NODATA.into());
+        let options = TranslateOptions {
+            out_size: Some((Size::Pixels(2), Size::Pixels(1))),
+            output_type: Some(DataType::U64),
+            resampling: Some(Resampling::Average),
+            ..Default::default()
+        };
+        let out = translate(&source, &options).unwrap();
+        assert!(matches!(&out.raster.data, RasterData::U64(v) if v[..] == [NODATA as u64, 5]), "{:?}", out.raster.data.to_f64_vec());
+        // Mode picks a valid value, as exact.
+        source.raster.data = RasterData::I64(vec![NODATA + 2, NODATA + 2, 4, 4]);
+        let out = translate(&source, &TranslateOptions { resampling: Some(Resampling::Mode), ..options }).unwrap();
+        assert!(matches!(&out.raster.data, RasterData::U64(v) if v[..] == [NODATA as u64 + 2, 4]), "{:?}", out.raster.data.to_f64_vec());
+    }
+
+    /// GDAL 3.13.3 reads a resized output of another type from the overview `RasterIO` chooses.
+    #[test]
+    fn retyped_outputs_are_read_from_overviews() {
+        let config = RasterConfig { cols: 512, rows: 512, bands: 1, data_type: DataType::I16, ..Default::default() };
+        let values = (0..512 * 512).map(|i: i32| (i.wrapping_mul(7919) % 1000) as i16).collect();
+        let source = RasterDataset::new(Raster::from_data_native(config, RasterData::I16(values)).unwrap(), false);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cog.tif");
+        let write = crate::RasterWriteOptions {
+            creation_options: vec![("BLOCKSIZE".into(), "128".into()), ("OVERVIEW_RESAMPLING".into(), "NEAREST".into())],
+            driver: Some(crate::formats::RasterDriver::Cog),
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&source, path.to_str().unwrap(), &write).unwrap();
+        let mut lazy = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        assert!(!lazy.overviews().is_empty());
+        let retyped = TranslateOptions {
+            out_size: Some((Size::Pixels(128), Size::Pixels(128))),
+            output_type: Some(DataType::F64),
+            resampling: Some(Resampling::Average),
+            ..Default::default()
+        };
+        let native = TranslateOptions { output_type: None, ..retyped.clone() };
+        let read =
+            |lazy: &mut LazyRaster, o: &TranslateOptions, overview| translate_lazy(lazy, o, overview).unwrap().raster.data.to_f64_vec();
+        // The level of the output's size is copied, not averaged from full resolution.
+        assert_eq!(read(&mut lazy, &retyped, OverviewSelection::Auto), read(&mut lazy, &native, OverviewSelection::Auto));
+        assert_ne!(read(&mut lazy, &retyped, OverviewSelection::Auto), read(&mut lazy, &retyped, OverviewSelection::None));
+    }
+
     /// GDAL 3.12.1 reference values preserve source-type conversion before scaling/retyping.
     #[test]
     fn convolution_retyping_uses_the_configured_source_precision() {
@@ -2314,8 +2644,9 @@ mod tests {
             };
             let case = format!("{win:?} {resampling:?} {size:?}");
             let expected = translate(&whole, &o).unwrap();
-            let (s, d) = geometry(&whole, &o).unwrap().rects.unwrap();
-            let Some(w) = window_part(s, d, (90, 70)) else { continue };
+            let g = geometry(&whole, &o).unwrap();
+            let (s, d) = g.rects.unwrap();
+            let Some(w) = window_part(s, d, (90, 70), g.size) else { continue };
             parts += 1;
             let mut part = whole.clone();
             part.raster.data = crate::cog::cut(&whole.raster, w, &[1, 2]);
@@ -2533,7 +2864,7 @@ mod tests {
             ..Default::default()
         };
         let (s, d) = geometry(&whole, &o).unwrap().rects.unwrap();
-        let w = window_part(s, d, (90, 70)).unwrap();
+        let w = window_part(s, d, (90, 70), (13, 9)).unwrap();
         for short in [crate::Window::new(w.x, w.y, w.width - 1, w.height), crate::Window::new(w.x, w.y, w.width, w.height - 1)] {
             let mut part = whole.clone();
             part.raster.data = crate::cog::cut(&whole.raster, short, &[1, 2]);
@@ -2549,8 +2880,11 @@ mod tests {
     /// or whole along that axis alone.
     #[test]
     fn a_huge_downsampling_ratio_does_not_overflow_the_margin() {
-        assert_eq!(window_part([0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 1e-300, 1e-300], (100, 100)), None);
-        assert_eq!(window_part([50.0, 50.0, 10.0, 10.0], [0.0, 0.0, 1e-300, 1.0], (100, 100)), Some(crate::Window::new(0, 17, 100, 76)));
+        assert_eq!(window_part([0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 1e-300, 1e-300], (100, 100), (1, 1)), None);
+        assert_eq!(
+            window_part([50.0, 50.0, 10.0, 10.0], [0.0, 0.0, 1e-300, 1.0], (100, 100), (1, 1)),
+            Some(crate::Window::new(0, 17, 100, 76))
+        );
     }
 
     /// A window past the edges translated from the part of a file it covers keeps the profile the
@@ -3178,6 +3512,154 @@ mod tests {
         }
     }
 
+    /// A north-up grid of 30 m pixels turned: south-up, mirrored, both, and rotated.
+    const TURNED: [[f64; 6]; 4] = [
+        [500000.0, 30.0, 0.0, 4000000.0, 0.0, 30.0],
+        [500000.0, -30.0, 0.0, 4000000.0, 0.0, -30.0],
+        [500000.0, -30.0, 0.0, 4000000.0, 0.0, 30.0],
+        [500000.0, 26.0, 15.0, 4000000.0, 15.0, -26.0],
+    ];
+
+    /// The pixels of a raster that is not north-up are translated as a north-up one's, and the
+    /// output is placed as `gdal_translate` (3.13.3) places it: read whole, by window, by strips and
+    /// through a VRT.
+    #[test]
+    fn turned_rasters_are_translated_as_north_up_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: String| dir.path().join(name).to_str().unwrap().to_string();
+        let options = [
+            TranslateOptions::default(),
+            TranslateOptions { src_win: Some((3.0, 2.0, 8.0, 6.0)), ..Default::default() },
+            TranslateOptions {
+                src_win: Some((2.5, 1.25, 8.5, 6.5)),
+                out_size: Some((Size::Pixels(9), Size::Pixels(7))),
+                resampling: Some(Resampling::Bilinear),
+                ..Default::default()
+            },
+            TranslateOptions { src_win: Some((-2.0, -3.0, 10.0, 9.0)), ..Default::default() },
+            TranslateOptions { scale: Some(Scale::default()), output_type: Some(DataType::U8), ..Default::default() },
+        ];
+        let upright = ds(20, 15);
+        for (k, gt) in TURNED.into_iter().enumerate() {
+            let mut source = upright.clone();
+            source.set_geo_transform(gt);
+            let tif = at(format!("{k}.tif"));
+            crate::write_raster_dataset(&source, &tif, &Default::default()).unwrap();
+            let vrt = at(format!("{k}.vrt"));
+            let rect = "xOff=\"0\" yOff=\"0\" xSize=\"20\" ySize=\"15\"";
+            let bands: String = (1..=source.raster.bands)
+                .map(|b| {
+                    format!(
+                        "<VRTRasterBand dataType=\"{}\" band=\"{b}\"><SimpleSource><SourceFilename relativeToVRT=\"0\">{tif}\
+                         </SourceFilename><SourceBand>{b}</SourceBand><SrcRect {rect}/><DstRect {rect}/></SimpleSource></VRTRasterBand>",
+                        source.data_type_name()
+                    )
+                })
+                .collect();
+            let terms = gt.map(|v| v.to_string()).join(", ");
+            std::fs::write(
+                &vrt,
+                format!("<VRTDataset rasterXSize=\"20\" rasterYSize=\"15\"><GeoTransform>{terms}</GeoTransform>{bands}</VRTDataset>"),
+            )
+            .unwrap();
+            for (i, o) in options.iter().enumerate() {
+                let expected = translate(&upright, o).unwrap();
+                let (cols, rows) = (expected.raster.cols as f64, expected.raster.rows as f64);
+                let (x, y, w, h) = o.src_win.unwrap_or((0.0, 0.0, 20.0, 15.0));
+                let placed = [
+                    gt[0] + x * gt[1] + y * gt[2],
+                    gt[1] * w / cols,
+                    gt[2] * h / rows,
+                    gt[3] + x * gt[4] + y * gt[5],
+                    gt[4] * w / cols,
+                    gt[5] * h / rows,
+                ];
+                let check = |out: &RasterDataset, how: &str| {
+                    assert_eq!(out.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{how}, grid {k}, options {i}");
+                    let near = out.geo_transform().iter().zip(placed).all(|(a, b)| (a - b).abs() < 1e-8);
+                    assert!(near, "{how}, grid {k}, options {i}: {:?} is not {placed:?}", out.geo_transform());
+                };
+                check(&translate(&source, o).unwrap(), "in memory");
+                for path in [&tif, &vrt] {
+                    let mut src = LazyRaster::open(path).unwrap();
+                    check(&translate_lazy(&mut src, o, OverviewSelection::Auto).unwrap(), path);
+                    let out = at(format!("out-{k}-{i}.tif"));
+                    write_lazy(&mut src, o, OverviewSelection::Auto, &out, &Default::default(), Some(2)).unwrap();
+                    check(&crate::open_raster(&out).unwrap(), "by strips");
+                }
+            }
+        }
+    }
+
+    /// As `gdal_translate` (3.13.3): a mirrored raster takes a negative horizontal resolution and a
+    /// window from its own top left corner; a rotated one takes neither.
+    #[test]
+    fn windows_and_resolutions_follow_the_axes_of_turned_rasters() {
+        let turned = |gt| {
+            let mut source = ds(20, 15);
+            source.set_geo_transform(gt);
+            source
+        };
+        let [south_up, mirrored, _, rotated] = TURNED.map(turned);
+        let tr = |x| TranslateOptions { resolution: Some((x, 60.0)), ..Default::default() };
+        let half = translate(&mirrored, &tr(-60.0)).unwrap();
+        assert_eq!((half.raster.cols, half.raster.rows), (10, 8));
+        assert_eq!(half.geo_transform(), [500000.0, -60.0, 0.0, 4000000.0, 0.0, -60.0]);
+        let error = translate(&mirrored, &tr(60.0)).unwrap_err().to_string();
+        assert!(error.contains("sign"), "{error}");
+        let window = |ulx, uly, lrx, lry| TranslateOptions { proj_win: Some((ulx, uly, lrx, lry)), ..Default::default() };
+        let part = translate(&south_up, &window(500060.0, 4000090.0, 500300.0, 4000270.0)).unwrap();
+        assert_eq!((part.raster.cols, part.raster.rows), (8, 6));
+        assert_eq!(part.geo_transform(), [500060.0, 30.0, 0.0, 4000090.0, 0.0, 30.0]);
+        let whole = translate(&ds(20, 15), &TranslateOptions { src_win: Some((2.0, 3.0, 8.0, 6.0)), ..Default::default() }).unwrap();
+        assert_eq!(part.raster.data.to_f64_vec(), whole.raster.data.to_f64_vec());
+        assert!(translate(&south_up, &window(500060.0, 4000270.0, 500300.0, 4000090.0)).is_err());
+        // From east to west on a mirrored raster; in the other order GDAL's window has a negative width.
+        let part = translate(&mirrored, &window(499940.0, 3999910.0, 499700.0, 3999730.0)).unwrap();
+        assert_eq!(part.geo_transform(), [499940.0, -30.0, 0.0, 3999910.0, 0.0, -30.0]);
+        assert_eq!(part.raster.data.to_f64_vec(), whole.raster.data.to_f64_vec());
+        assert!(translate(&mirrored, &window(499700.0, 3999910.0, 499940.0, 3999730.0)).is_err());
+        for o in [tr(60.0), window(500060.0, 4000090.0, 500300.0, 4000000.0)] {
+            let error = translate(&rotated, &o).unwrap_err().to_string();
+            assert!(error.contains("rotated"), "{error}");
+        }
+    }
+
+    /// A window in another CRS is a box on the ground: the same pixels are read whichever way the
+    /// raster's axes run. GDAL 3.13.3 refuses them all but the north-up raster's.
+    #[test]
+    fn windows_in_another_crs_follow_the_axes_of_turned_rasters() {
+        let (x, y, side) = (500000.0, 4000000.0, 1000.0);
+        let (utm, geographic) = (SpatialRef::from_epsg(32610).unwrap(), SpatialRef::from_epsg(4326).unwrap());
+        let ground = (x + 4300.0, y + 3300.0, x + 9700.0, y + 8700.0);
+        let (west, south, east, north) = crate::ops::transform_bounds(&Transformer::new(&utm, &geographic).unwrap(), ground, 21).unwrap();
+        let (cols, rows) = (20.0, 15.0);
+        for resampling in [Resampling::Nearest, Resampling::Bilinear] {
+            let o = TranslateOptions {
+                proj_win: Some((west, north, east, south)),
+                proj_win_srs: Some(geographic.clone()),
+                resampling: Some(resampling),
+                ..Default::default()
+            };
+            for gt in [
+                [x, side, 0.0, y + rows * side, 0.0, -side],
+                [x, side, 0.0, y, 0.0, side],
+                [x + cols * side, -side, 0.0, y + rows * side, 0.0, -side],
+                [x + cols * side, -side, 0.0, y, 0.0, side],
+            ] {
+                let mut source = ds(20, 15);
+                source.raster.crs = crate::raster::CrsInfo::from_epsg(32610);
+                source.set_geo_transform(gt);
+                let out = translate(&source, &o).unwrap();
+                let e = crate::raster::Extent::from_geo_transform(&out.geo_transform(), out.raster.cols, out.raster.rows);
+                let covers = e.x_min <= ground.0 && e.y_min <= ground.1 && e.x_max >= ground.2 && e.y_max >= ground.3;
+                let close =
+                    e.x_min > ground.0 - side && e.y_min > ground.1 - side && e.x_max < ground.2 + side && e.y_max < ground.3 + side;
+                assert!(covers && close, "{resampling:?} {gt:?}: {:?}", (e.x_min, e.y_min, e.x_max, e.y_max));
+            }
+        }
+    }
+
     /// A translate written a few rows at a time writes the file the whole translate writes:
     /// strips resampled from a window, of a level, retyped, with new nodata or bounds, of some
     /// bands, from a GeoTIFF (with overviews and a mask, or with band statistics) and a VRT.
@@ -3494,6 +3976,47 @@ mod tests {
         assert_eq!(none, expected);
     }
 
+    /// Reference: `gdal_translate` 3.13.3, which copies each selected band's own items.
+    #[test]
+    fn numbered_band_items_follow_the_selected_bands() {
+        let own = |items: &[(&str, &str)]| items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let mut d = ds(4, 4);
+        d.raster.metadata = own(&[("DS_KEY", "x"), ("BAND_1#time", "10"), ("BAND_2#time", "20")]);
+        for (bands, expected) in [
+            (vec![2], own(&[("DS_KEY", "x"), ("BAND_1#time", "20")])),
+            (vec![2, 1], own(&[("DS_KEY", "x"), ("BAND_2#time", "10"), ("BAND_1#time", "20")])),
+            (vec![2, 2], own(&[("DS_KEY", "x"), ("BAND_1#time", "20"), ("BAND_2#time", "20")])),
+            (vec![], d.raster.metadata.clone()),
+        ] {
+            let o = TranslateOptions { bands: bands.clone(), ..Default::default() };
+            assert_eq!(translate(&d, &o).unwrap().raster.metadata, expected, "{bands:?}");
+            let mut lazy = crate::LazyRaster::from(d.clone());
+            assert_eq!(translate_lazy(&mut lazy, &o, OverviewSelection::Auto).unwrap().raster.metadata, expected, "{bands:?}");
+        }
+    }
+
+    /// Two complex bands, each read as a real and an imaginary one.
+    #[test]
+    fn numbered_items_of_complex_bands_follow_their_components() {
+        let own = |items: &[(&str, &str)]| items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let cfg = crate::RasterConfig { cols: 1, rows: 1, bands: 4, data_type: DataType::F32, ..Default::default() };
+        let mut d = RasterDataset::new(crate::Raster::from_data(cfg, vec![1.0, 2.0, 3.0, 4.0]).unwrap(), false);
+        d.complex = true;
+        d.raster.metadata = own(&[("BAND_1#time", "10"), ("BAND_2#time", "20")]);
+        for (bands, output_type, expected) in [
+            (vec![], None, own(&[("BAND_1#time", "10"), ("BAND_2#time", "20")])),
+            (vec![3, 4], None, own(&[("BAND_1#time", "20")])),
+            (vec![2], None, own(&[("BAND_1#time", "10")])),
+            (vec![1, 3], None, own(&[("BAND_1#time", "10"), ("BAND_2#time", "20")])),
+            (vec![1, 2], Some(DataType::U8), own(&[("BAND_1#time", "10"), ("BAND_2#time", "10")])),
+        ] {
+            let o = TranslateOptions { bands: bands.clone(), output_type, ..Default::default() };
+            assert_eq!(translate(&d, &o).unwrap().raster.metadata, expected, "{bands:?}");
+            let mut lazy = crate::LazyRaster::from(d.clone());
+            assert_eq!(translate_lazy(&mut lazy, &o, OverviewSelection::Auto).unwrap().raster.metadata, expected, "{bands:?}");
+        }
+    }
+
     /// A translate read by window, whole or written by strips, copies the items the translate of
     /// the raster in memory copies.
     #[test]
@@ -3648,6 +4171,50 @@ mod tests {
                 assert_eq!(in_place.band_nodata, copy.band_nodata);
                 assert_eq!(in_place.geo_transform(), copy.geo_transform());
             }
+        }
+    }
+
+    /// A copy of a local file takes strips of half the bytes; one of a remote file does not, which would ask for
+    /// its blocks in more requests, nor does an output that is resampled.
+    #[cfg(remote)]
+    #[test]
+    fn copies_of_local_files_take_smaller_strips() {
+        let _http = crate::http::cache_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.tif");
+        let path = path.to_str().unwrap();
+        crate::write_raster_dataset(&ds(16, 16), path, &crate::RasterWriteOptions::default()).unwrap();
+        let (url, _) = crate::http::tests::serve(std::fs::read(path).unwrap(), crate::http::tests::Mode::Ranges);
+        let whole = crate::ops::strips::strip_rows(1024, 1, 8, Some(16));
+        let half = crate::ops::strips::strip_rows_of_blocks(1024, 1, 8, Some(16), None);
+        let rows = |path: &str, copy: bool| rows_of_strips(&LazyRaster::open(path).unwrap(), copy, 1024, 1, Some(16));
+        assert_eq!((rows(path, true), rows(path, false)), (half, whole));
+        assert_eq!(rows(&url, true), whole);
+    }
+
+    /// The pixels of the integer types that are left as they are, not converted, are those of a copy.
+    #[test]
+    fn translate_in_place_keeps_small_integers_as_a_copy() {
+        let samples = [
+            (DataType::U8, RasterData::U8((0..=u8::MAX).collect())),
+            (DataType::I8, RasterData::I8((i8::MIN..=i8::MAX).collect())),
+            (DataType::U16, RasterData::U16((0..=u16::MAX).collect())),
+            (DataType::I16, RasterData::I16((i16::MIN..=i16::MAX).collect())),
+            (DataType::U32, RasterData::U32((0..256).map(|i| u32::MAX / 255 * i).collect())),
+            (DataType::I32, RasterData::I32((0..256).map(|i| i32::MIN.wrapping_add_unsigned(u32::MAX / 255 * i)).collect())),
+        ];
+        for (data_type, data) in samples {
+            let mut d = ds(1, 1);
+            d.raster.bands = 1;
+            d.raster.cols = 256;
+            d.raster.rows = data.len() / 256;
+            d.raster.data_type = data_type;
+            d.raster.data = data;
+            let o = TranslateOptions::default();
+            let (copy, in_place) = (translate(&d, &o).unwrap(), translate_owned(d.clone(), &o).unwrap());
+            // Exact: these types' values are all whole numbers of `f64`.
+            let values = in_place.raster.data.to_f64_vec();
+            assert!(values == copy.raster.data.to_f64_vec() && values == d.raster.data.to_f64_vec(), "{data_type:?}");
         }
     }
 
@@ -4632,7 +5199,7 @@ mod tests {
         crate::write_raster_dataset(&ds, &src, &options).unwrap();
         let (free, capped) = (dir.path().join("free.tif"), dir.path().join("capped.tif"));
         let (free_path, capped_path) = (free.to_str().unwrap().to_string(), capped.to_str().unwrap().to_string());
-        crate::par::alone(120, move || {
+        crate::par::alone_on(4, 120, move || {
             let write = |out: &str| {
                 let mut lazy = crate::open_raster_lazy(&src).unwrap();
                 translate_lazy_to_file(&mut lazy, &TranslateOptions::default(), OverviewSelection::Auto, out, &options)

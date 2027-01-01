@@ -36,7 +36,10 @@ spade = { workspace = true, optional = true }
 thiserror.workspace = true
 serde.workspace = true
 shlex.workspace = true
-# Keeps JSON object keys (properties, fields) in file order, and parses numbers exactly.
+# Parses numbers exactly, and keeps JSON object keys (properties, fields) in file order.
+# CLB fork: `preserve_order` stays on whatever the features, as in the fork before upstream made
+# it opt-in (`json-order`): consumers built with `default-features = false` (fim-commander,
+# fast-map, TauDEM-fast) rely on insertion-ordered `serde_json` maps.
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip", "raw_value"] }
 zip.workspace = true
 tiff.workspace = true
@@ -55,9 +58,8 @@ memchr.workspace = true
 encoding_rs.workspace = true
 half.workspace = true
 flate2.workspace = true
-# Adler-32 for the zlib streams of `deflate_compress`.
+# Adler-32 for the zlib streams of `deflate_compress` and `deflate_decompress`.
 zlib-rs.workspace = true
-fdeflate.workspace = true
 weezl.workspace = true
 png.workspace = true
 lz4_flex = { workspace = true, optional = true }
@@ -109,13 +111,17 @@ ndarray = { workspace = true, optional = true }
 # ["drivers"]` is every driver without remote inputs. Disabled drivers stay in the API
 # (`RasterDriver`, `VectorDriver`) and fail with "built without the `...` feature".
 [features]
-default = ["drivers", "remote"]
-## Every format driver: the default features but `remote`, so pure Rust (no C compiler needed)
-## natively as in WebAssembly.
-drivers = ["cad", "geotiff", "parquet", "avif", "netcdf-hdf5", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "crs-fallback", "vector-ops", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx", "filegdb"]
+default = ["json-order", "drivers", "remote"]
+## Every format driver: the default features but `remote` and `json-order`, so pure Rust (no C
+## compiler needed) natively as in WebAssembly.
+drivers = ["cad", "geotiff", "parquet", "avif", "netcdf-hdf5", "hdf4", "osm", "lzma", "flatgeobuf", "jp2", "lerc", "jxl", "webp", "crs-fallback", "vector-ops", "pointcloud", "tiles", "zarr", "sqlite", "grib", "hecras", "hyperspectral", "xlsx", "filegdb"]
 ## GeoTIFF and COG reading and writing. Always built (it is the core): the feature exists so that
 ## `features = ["geotiff"]` states what a build needs.
 geotiff = []
+## JSON object keys (GeoJSON properties, fields) in file order, sorted without it. Cargo turns
+## `serde_json/preserve_order` on for every crate of the build, so a program whose own JSON has
+## sorted keys leaves this out. (CLB fork: always on; see `serde_json` above.)
+json-order = ["serde_json/preserve_order"]
 ## DWG and ASCII/binary DXF reading and writing, through acadrust.
 cad = ["dep:acadrust"]
 ## GeoParquet (the `geoparquet` module of Arrow layers included), the `arrow` module and Arrow
@@ -137,6 +143,8 @@ ring-fallback = ["remote", "rustls/ring"]
 avif = ["tiles", "dep:rusty_av1d"]
 ## NetCDF, HDF5 and HDF-EOS reading, netCDF writing.
 netcdf-hdf5 = ["dep:netcdf-reader", "dep:hdf5-reader", "dep:rust-hdf5"]
+## HDF4 and HDF-EOS2 reading: MODIS and other EOS products.
+hdf4 = []
 ## HEC-RAS geometry (`.g##.hdf`) and plan (`.p##.hdf`) HDF files as vector layers (read only),
 ## through the ras-commander-fast-hdf engine and its Arrow layers. With `parquet` too, the
 ## direct HEC-RAS HDF to archive GeoParquet path (`hecras::archive`).
@@ -169,9 +177,8 @@ jxl = ["dep:jxl-oxide"]
 ## WebP: the WebP raster driver, WebP tiles of GeoPackage, MBTiles, PMTiles and tile folders, and
 ## WebP-compressed GeoTIFF chunks (read and written), with image-webp and webp-rust.
 webp = ["dep:image-webp", "dep:webp-rust", "tiff/webp"]
-## The CRS fallback, wbprojection: projection methods terrio-crs does not implement, GDAL-style
-## WKT and netCDF CF grid mappings built from a CRS's parameters, and loose EPSG identification
-## of WKT and PROJ strings. Without it, terrio-crs's EPSG registry alone: the stored WKT is
+## The CRS fallback, wbprojection: GDAL-style WKT and netCDF CF grid mappings built from a CRS's
+## parameters, and loose EPSG identification of WKT and PROJ strings. Without it, terrio-crs's EPSG registry alone: the stored WKT is
 ## written, and netCDF files carry CRSs other than rotated poles as WKT (`crs_wkt`,
 ## `spatial_ref`), without CF grid-mapping parameters.
 crs-fallback = ["dep:wbprojection", "terrio-crs/wbprojection-fallback"]
@@ -268,6 +275,8 @@ windows-sys = { workspace = true, features = [
 same-file.workspace = true
 
 [dev-dependencies]
+# Another decoder to compare `deflate_decompress` with.
+fdeflate.workspace = true
 jpeg-encoder.workspace = true
 tempfile.workspace = true
 webpki-root-certs.workspace = true
@@ -442,6 +451,10 @@ name = "gdal_backend"
 path = "tests/gdal_backend.rs"
 
 [[test]]
+name = "geojson_key_order"
+path = "tests/geojson_key_order.rs"
+
+[[test]]
 name = "geostationary"
 path = "tests/geostationary.rs"
 
@@ -523,6 +536,10 @@ path = "tests/query_allow_list.rs"
 [[test]]
 name = "remote_vector_response"
 path = "tests/remote_vector_response.rs"
+
+[[test]]
+name = "remote_budget"
+path = "tests/remote_budget.rs"
 
 [[test]]
 name = "remote_zarr"
@@ -617,3 +634,7 @@ required-features = ["netcdf-hdf5"]
 name = "raster_clip_lazy"
 path = "tests/raster_clip_lazy.rs"
 required-features = ["remote", "vector-ops"]
+
+[[test]]
+name = "exact_integer_nodata"
+path = "tests/exact_integer_nodata.rs"

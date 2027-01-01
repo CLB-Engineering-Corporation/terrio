@@ -48,7 +48,7 @@ enum Codec {
     Jxl,
     Lzma,
     /// Zstandard, with the zstd C library natively with the `libzstd` feature, with `zrip`
-    /// otherwise ([`crate::zstandard::frames_into`]).
+    /// otherwise ([`crate::zstandard::frames`]).
     Zstd,
     /// LZW of 8 to 64-bit samples, decoded whole: the `tiff` crate's reader fails on some chunks
     /// it reads row by row (edge tiles narrower than the tile).
@@ -76,7 +76,7 @@ enum Codec {
     /// sample per pixel) or refuses (the others): read as stored, as libtiff gives them to GDAL.
     WhiteIsZero(u16),
     /// Deflate of little-endian integer and floating-point samples, inflated straight into the
-    /// result with `fdeflate` (pure Rust), then its predictor undone: faster than the `tiff`
+    /// result with [`crate::deflate_decompress`], then its predictor undone: faster than the `tiff`
     /// crate's streaming reader and its predictor.
     Deflate,
 }
@@ -147,20 +147,15 @@ impl Sample {
 /// Decompresses a chunk coded with one of TIFF's lossless compressions, into at most `limit`
 /// bytes: a stream that would expand further is cut there (it cannot be a valid chunk), and one
 /// that ends short is an error rather than missing pixels.
-fn decompress(compression: u16, raw: &[u8], limit: usize, out: &mut Vec<u8>) -> TiffResult<()> {
-    out.clear();
-    if compression == 5 && lzw_into(raw, limit, out).is_some() {
-        return Ok(());
+fn decompress(compression: u16, raw: Vec<u8>, limit: usize) -> TiffResult<Vec<u8>> {
+    if compression == 5
+        && let Some(out) = lzw_bytes(&raw, limit)
+    {
+        return Ok(out);
     }
-    out.clear();
-    // Reads at most `limit` bytes of a decompressing reader.
-    let bounded = |r: &mut dyn Read, out: &mut Vec<u8>| r.take(limit as u64).read_to_end(out).map(|_| ());
+    let mut out = Vec::new();
     match compression {
-        1 => {
-            let len = limit.min(raw.len());
-            fallible::reserve(out, len, "a TIFF chunk")?;
-            out.extend_from_slice(&raw[..len]);
-        }
+        1 => out = raw,
         5 => {
             let mut dec = weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
             let (mut consumed, mut written) = (0, 0);
@@ -169,7 +164,7 @@ fn decompress(compression: u16, raw: &[u8], limit: usize, out: &mut Vec<u8>) -> 
                 // allocated before the stream backs it.
                 if written == out.len() {
                     let grown = limit.min(written.max(1 << 16) * 2);
-                    fallible::reserve(out, grown - written, "a TIFF chunk")?;
+                    fallible::reserve(&mut out, grown - written, "a TIFF chunk")?;
                     out.resize(grown, 0);
                 }
                 let r = dec.decode_bytes(&raw[consumed..], &mut out[written..]);
@@ -183,16 +178,19 @@ fn decompress(compression: u16, raw: &[u8], limit: usize, out: &mut Vec<u8>) -> 
             }
             out.truncate(written);
         }
-        8 | 32946 => bounded(&mut flate2::read::ZlibDecoder::new(raw), out)?,
+        8 | 32946 => out = zlib_bytes(&raw, limit)?,
         #[cfg(feature = "lzma")]
-        LZMA => bounded(&mut lzma_rust2::XzReader::new(raw, true), out).map_err(|e| invalid(format!("LZMA: {e}")))?,
+        LZMA => {
+            let xz = lzma_rust2::XzReader::new(&raw[..], true);
+            xz.take(limit as u64).read_to_end(&mut out).map_err(|e| invalid(format!("LZMA: {e}")))?;
+        }
         #[cfg(not(feature = "lzma"))]
         LZMA => return Err(disabled("lzma")),
-        ZSTD => crate::zstandard::frames_into(raw, limit, out)?,
+        ZSTD => out = crate::zstandard::frames(&raw, limit)?,
         32773 => {
             // PackBits: a count byte n, then n + 1 literal bytes (n >= 0) or one byte repeated
             // 1 - n times (n < 0, -128 skipped): at most 64 bytes out per byte in.
-            fallible::reserve(out, limit.min(raw.len().saturating_mul(64)), "a TIFF chunk")?;
+            fallible::reserve(&mut out, limit.min(raw.len().saturating_mul(64)), "a TIFF chunk")?;
             let mut i = 0;
             while i < raw.len() && out.len() < limit {
                 let n = raw[i] as i8;
@@ -212,10 +210,110 @@ fn decompress(compression: u16, raw: &[u8], limit: usize, out: &mut Vec<u8>) -> 
         other => return Err(invalid(format!("TIFF compression {other} with packed samples is not supported"))),
     }
     if out.len() < limit {
-        return Err(invalid(format!("TIFF chunk decompressed to {} bytes, {limit} expected", out.len())));
+        return Err(short_chunk(out.len(), limit));
     }
     out.truncate(limit);
-    Ok(())
+    Ok(out)
+}
+
+/// The first `limit` bytes of a zlib stream, or fewer when it ends short. A function of its own, as
+/// [`lzw_bytes`] is, so that neither takes registers from the other.
+#[inline(never)]
+fn zlib_bytes(raw: &[u8], limit: usize) -> TiffResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut z = crate::deflate_decompress::Inflater::zlib();
+    let (mut read, mut written) = (0, 0);
+    loop {
+        let (i, o) = z.read(&raw[read..], &mut out, written).map_err(|e| invalid(format!("Deflate: {e}")))?;
+        (read, written) = (read + i, written + o);
+        if z.is_done() || written == limit {
+            break;
+        }
+        if written < out.len() {
+            if i == 0 && o == 0 {
+                break;
+            }
+            continue;
+        }
+        // The output grows as it is inflated, from four times the stream: a chunk size from the
+        // header is not allocated before the stream backs it.
+        let grown = limit.min(raw.len().saturating_mul(4).max(1 << 16).max(written.saturating_mul(2)));
+        fallible::reserve(&mut out, grown - written, "a TIFF chunk")?;
+        out.resize(grown, 0);
+    }
+    out.truncate(written);
+    Ok(out)
+}
+
+/// The buffer of a Byte tile of `size` bytes that the read has placed, with that tile's samples, if there is one.
+fn spare_bytes(size: usize) -> Option<Vec<u8>> {
+    match crate::geotiff::spare_tile(&DecodingResult::U8(Vec::new()), size) {
+        Some(DecodingResult::U8(bytes)) => Some(bytes),
+        _ => None,
+    }
+}
+
+/// How many of a chunk's stored bytes are asked for first, when there are twice as many or more.
+const FIRST_BYTES: usize = 4 << 20;
+
+/// Reads the next `count` bytes of `r` into the empty `stored`, or those there are, and gives their number.
+/// They are asked for at once: `Read::read_to_end` starts with a few, which the file's reader takes through
+/// its buffer, with more of the file than asked for.
+///
+/// The buffer holds `room` bytes, once [`FIRST_BYTES`] of a larger chunk have arrived, and grows past them as
+/// bytes arrive: a corrupt byte count allocates no more than about that, or what the file holds. It is not
+/// doubled up to `room`: Linux does not move the huge pages of a buffer, and each step would copy it. Nor is
+/// more than about twice what the file gives written to: as many bytes again as came are asked for. Its size is
+/// a power of two, which the memory of an earlier chunk's fits: buffers of the exact sizes left the allocator
+/// 5 MB of holes.
+fn read_stored<R: Read>(r: &mut R, stored: &mut Vec<u8>, count: u64, room: usize) -> TiffResult<u64> {
+    let count = usize::try_from(count).map_err(|_| TiffError::LimitsExceeded)?;
+    let most = count.min(room.max(1));
+    let (mut got, mut size) = (0, most);
+    // Not a few bytes less than all, which would then be read through the file's buffer.
+    if size >= 2 * FIRST_BYTES {
+        size = FIRST_BYTES;
+    }
+    while got < count {
+        if got == size {
+            size = size.saturating_mul(2);
+            if count.saturating_sub(size) < crate::geotiff::LOCAL_READ_BUFFER_BYTES {
+                size = count;
+            }
+        }
+        if size > stored.capacity() {
+            let capacity = if got == 0 { size } else { size.max(most) };
+            let capacity = capacity.checked_next_power_of_two().unwrap_or(capacity);
+            fallible::reserve(stored, capacity - stored.len(), "a TIFF chunk")?;
+        }
+        stored.resize(size, 0);
+        match r.read(&mut stored[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    stored.truncate(got);
+    Ok(got as u64)
+}
+
+/// How many of the `count` stored bytes of a Deflate chunk are read at a time: all of them below four times
+/// the file reader's buffer, else equal parts of two to four times it. What a part lacks once that buffer is
+/// used up must be as large as the buffer: less is read through it, which takes more from the file than the
+/// chunk's bytes.
+fn stored_piece(count: u64) -> u64 {
+    count.div_ceil((count / (2 * crate::geotiff::LOCAL_READ_BUFFER_BYTES as u64)).max(1))
+}
+
+/// The error of chunk `idx` whose file ends before its `count` stored bytes do.
+fn cut_chunk(idx: u32, bytes: u64, count: u64) -> TiffError {
+    invalid(format!("TIFF chunk {idx}: {bytes} bytes, {count} expected"))
+}
+
+/// The error of a chunk that ends before its samples do.
+fn short_chunk(bytes: usize, expected: usize) -> TiffError {
+    invalid(format!("TIFF chunk decompressed to {bytes} bytes, {expected} expected"))
 }
 
 /// The first `limit` bytes of a TIFF LZW stream (codes of 9 to 12 bits, most significant bit
@@ -228,11 +326,15 @@ fn decompress(compression: u16, raw: &[u8], limit: usize, out: &mut Vec<u8>) -> 
 /// floating-point predictor). A code with no string (a clear, the end, one not added yet) is told
 /// by the length loaded with the entry: no test of the code against a clear, the end and the next
 /// code added.
-fn lzw_into(raw: &[u8], limit: usize, out: &mut Vec<u8>) -> Option<()> {
-    const CLEAR: usize = 256;
+///
+/// The loop's variables take every register: what it seldom does is in functions of their own ([`last_bits`],
+/// [`longer`], [`forget`]), without which some are kept in memory, the bits read among them or not by chance
+/// (6 to 9% slower). It takes 18 to 20% less time so on Float32 and UInt16 tiles.
+#[inline(never)]
+fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
+    const CLEAR: usize = LZW_CLEAR;
+    const ROOM: usize = LZW_ROOM;
     const EOI: usize = 257;
-    // Room past the string being written: the longest string (under 4096 bytes) and a 16-byte copy.
-    const ROOM: usize = 4096 + 16;
     // The single bytes, and room for a 16-byte copy of the last.
     const HEAD: usize = 256 + 16;
     // A string's length is in the upper half of its table entry, its start in the lower.
@@ -242,7 +344,7 @@ fn lzw_into(raw: &[u8], limit: usize, out: &mut Vec<u8>) -> Option<()> {
         return None;
     }
     let end = HEAD + limit;
-    out.extend((0..=255).chain([0; 16]));
+    let mut out: Vec<u8> = (0..=255).chain([0; 16]).collect();
     // Each code's string, as its length and start in `out`. Length 0 is no string: a clear, the
     // end, or a code not added yet.
     let mut table = [0u64; 4096];
@@ -259,7 +361,7 @@ fn lzw_into(raw: &[u8], limit: usize, out: &mut Vec<u8>) -> Option<()> {
     // The lesser of `end` and what `out` holds less `ROOM`: below it, the output is short of the
     // chunk's end and a string and its 16-byte copy fit in `out`.
     let mut room = 0;
-    // The code at the stream's current place; returns `None` from `lzw_into` when the stream gives
+    // The code at the stream's current place; returns `None` from `lzw_bytes` when the stream gives
     // too few bits.
     macro_rules! code {
         () => {{
@@ -271,11 +373,7 @@ fn lzw_into(raw: &[u8], limit: usize, out: &mut Vec<u8>) -> Option<()> {
                     let whole = (63 - nbits) / 8;
                     (i, nbits) = (i + whole as usize, nbits + whole * 8);
                 } else {
-                    while nbits <= 56 && i < raw.len() {
-                        bits |= u64::from(raw[i]) << (56 - nbits);
-                        nbits += 8;
-                        i += 1;
-                    }
+                    (bits, nbits, i) = last_bits(raw, bits, nbits, i);
                     if nbits < width {
                         return None;
                     }
@@ -297,11 +395,7 @@ fn lzw_into(raw: &[u8], limit: usize, out: &mut Vec<u8>) -> Option<()> {
                 if pos >= end {
                     break $chunk;
                 }
-                let len = (end + ROOM).min(out.len().saturating_mul(2).max(pos + ROOM).max(raw.len().saturating_mul(8)));
-                let extra = len - out.len();
-                crate::dataset::fallible::reserve(out, extra, "a TIFF chunk").ok()?;
-                out.resize(len, 0);
-                room = (out.len() - ROOM).min(end);
+                room = longer(&mut out, pos, end, raw.len())?;
                 assert!(room + ROOM <= out.len());
             }
         }};
@@ -309,7 +403,7 @@ fn lzw_into(raw: &[u8], limit: usize, out: &mut Vec<u8>) -> Option<()> {
     // A clear: the codes added are forgotten, and the width goes back to nine bits.
     macro_rules! clear {
         () => {{
-            table[CLEAR + 2..next].fill(0);
+            forget(&mut table, next);
             (width, shift, next, grow) = (9, 55, 258, 511);
         }};
     }
@@ -343,13 +437,13 @@ fn lzw_into(raw: &[u8], limit: usize, out: &mut Vec<u8>) -> Option<()> {
                 // output, or the previous string and the byte after it, written when it was added),
                 // and `room` left `ROOM` bytes past `pos`, more than the longest string and a 16-byte
                 // copy.
-                unsafe { copy_earlier(out, entry as u32 as usize, len, pos) };
+                unsafe { copy_earlier(&mut out, entry as u32 as usize, len, pos) };
             } else if code == next {
                 // The previous string and its own first byte.
                 let (start, prev_len) = (prev as u32 as usize, (prev >> 32) as usize);
                 debug_assert!(prev_len + 16 <= ROOM);
                 // SAFETY: the previous string ends at `pos`; the room is as above.
-                unsafe { copy_earlier(out, start, prev_len, pos) };
+                unsafe { copy_earlier(&mut out, start, prev_len, pos) };
                 out[pos + prev_len] = out[start];
                 len = prev_len + 1;
             } else if code == CLEAR {
@@ -387,7 +481,46 @@ fn lzw_into(raw: &[u8], limit: usize, out: &mut Vec<u8>) -> Option<()> {
     (pos >= end).then(|| {
         out.truncate(end);
         out.drain(..HEAD);
+        out
     })
+}
+
+/// The code of an LZW stream that empties its table.
+const LZW_CLEAR: usize = 256;
+
+/// The room [`lzw_bytes`] keeps past the string being written: the longest string (under 4096 bytes) and a
+/// 16-byte copy.
+const LZW_ROOM: usize = 4096 + 16;
+
+/// Adds the last bytes of `raw`, from the `i`th on, to the `nbits` bits that [`lzw_bytes`] has read in `bits`.
+#[cold]
+#[inline(never)]
+fn last_bits(raw: &[u8], mut bits: u64, mut nbits: u32, mut i: usize) -> (u64, u32, usize) {
+    while nbits <= 56 && i < raw.len() {
+        bits |= u64::from(raw[i]) << (56 - nbits);
+        nbits += 8;
+        i += 1;
+    }
+    (bits, nbits, i)
+}
+
+/// Lengthens the output of [`lzw_bytes`], written up to `pos`, for a stream of `packed` bytes and a chunk that
+/// ends at `end`, and gives its new `room`; `None` when there is no memory for it.
+#[cold]
+#[inline(never)]
+fn longer(out: &mut Vec<u8>, pos: usize, end: usize, packed: usize) -> Option<usize> {
+    let len = (end + LZW_ROOM).min(out.len().saturating_mul(2).max(pos + LZW_ROOM).max(packed.saturating_mul(8)));
+    let extra = len - out.len();
+    fallible::reserve(out, extra, "a TIFF chunk").ok()?;
+    out.resize(len, 0);
+    Some((out.len() - LZW_ROOM).min(end))
+}
+
+/// Removes the strings of the codes added before `next`.
+#[cold]
+#[inline(never)]
+fn forget(table: &mut [u64; 4096], next: usize) {
+    table[LZW_CLEAR + 2..next].fill(0);
 }
 
 /// Copies `len` bytes of `out` from `src` to `dst`, past the end of the copied ones. Up to 16
@@ -410,6 +543,114 @@ unsafe fn copy_earlier(out: &mut [u8], src: usize, len: usize, dst: usize) {
             std::ptr::copy_nonoverlapping(base.add(src), base.add(dst), len);
         }
     }
+}
+
+/// A type that packed samples are read as.
+trait Unpacked: Copy + Default {
+    /// The sample of value `v`, which the type holds.
+    fn of(v: u32) -> Self;
+}
+
+macro_rules! unpacked {
+    ($($t:ty),*) => {$(
+        impl Unpacked for $t {
+            #[inline(always)]
+            fn of(v: u32) -> Self {
+                v as Self
+            }
+        }
+    )*};
+}
+unpacked!(u8, u16, u32);
+
+/// The bytes looked at to unpack eight samples: those of eight samples of 31 bits, and the rest of
+/// the eight bytes read at the last of them.
+const UNPACKED_FROM: usize = 40;
+
+/// Unpacks samples of `bits` bits (1 to 31), most significant bit first, into rows of `per_row`
+/// samples, each starting on a byte of `packed`. Samples past its end are 0.
+fn unpack_rows<T: Unpacked>(packed: &[u8], out: &mut [T], per_row: usize, bits: usize) {
+    let row_bytes = (per_row * bits).div_ceil(8);
+    for (r, out) in out.chunks_mut(per_row).enumerate() {
+        let row = packed.get(r * row_bytes..).unwrap_or_default();
+        let row = &row[..row_bytes.min(row.len())];
+        // Compiled for the usual widths, whose shifts are then constants: twice as fast.
+        match bits {
+            1 => unpack_bits(row, out),
+            2 => unpack_row(row, out, 2),
+            4 => unpack_row(row, out, 4),
+            10 => unpack_row(row, out, 10),
+            12 => unpack_row(row, out, 12),
+            14 => unpack_row(row, out, 14),
+            _ => unpack_row(row, out, bits),
+        }
+    }
+}
+
+/// Unpacks a row of samples of `bits` bits, eight at a time: they take `bits` whole bytes.
+#[inline(always)]
+fn unpack_row<T: Unpacked>(row: &[u8], out: &mut [T], bits: usize) {
+    let eight = |bytes: &[u8; UNPACKED_FROM], out: &mut [T; 8]| {
+        for (k, out) in out.iter_mut().enumerate() {
+            let at = k * bits;
+            let word = bytes[at / 8..].first_chunk().map_or(0, |b| u64::from_be_bytes(*b));
+            *out = T::of((word << (at % 8) >> (64 - bits)) as u32);
+        }
+    };
+    // The last bytes of a row, with zeros past its end.
+    let padded = |at: usize| {
+        let mut bytes = [0; UNPACKED_FROM];
+        let left = row.get(at..).unwrap_or_default();
+        let n = left.len().min(UNPACKED_FROM);
+        bytes[..n].copy_from_slice(&left[..n]);
+        bytes
+    };
+    let (groups, rest) = out.as_chunks_mut::<8>();
+    let end = groups.len() * bits;
+    for (g, out) in groups.iter_mut().enumerate() {
+        let at = g * bits;
+        match row.get(at..).and_then(|r| r.first_chunk()) {
+            Some(bytes) => eight(bytes, out),
+            None => eight(&padded(at), out),
+        }
+    }
+    if !rest.is_empty() {
+        let mut last = [T::default(); 8];
+        eight(&padded(end), &mut last);
+        rest.copy_from_slice(&last[..rest.len()]);
+    }
+}
+
+/// The bits of `byte`, the most significant first: each is kept in a byte of its own of a word, then moved to
+/// that byte's lowest bit.
+#[inline(always)]
+fn eight_bits(byte: u8) -> [u8; 8] {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let kept = (u64::from(byte) * ONES) & 0x0102_0408_1020_4080;
+    (((kept + 0x7f * ONES) >> 7) & ONES).to_le_bytes()
+}
+
+/// [`unpack_row`] for samples of one bit, a byte at a time.
+fn unpack_bits<T: Unpacked>(row: &[u8], out: &mut [T]) {
+    let eight = |byte: u8| eight_bits(byte).map(|v| T::of(u32::from(v)));
+    let mut bytes = row.iter().copied().chain(std::iter::repeat(0));
+    let (groups, rest) = out.as_chunks_mut::<8>();
+    for (out, byte) in groups.iter_mut().zip(&mut bytes) {
+        *out = eight(byte);
+    }
+    let last = eight(bytes.next().unwrap_or(0));
+    rest.copy_from_slice(&last[..rest.len()]);
+}
+
+/// The samples of one bit of `n` bytes, 0 past the end of `packed`: for rows of whole bytes. The buffer is not
+/// filled with zeros first, which takes as long as this for one bit, but not for wider samples.
+fn unpacked_bits(packed: &[u8], n: usize) -> TiffResult<Vec<u8>> {
+    let mut out: Vec<[u8; 8]> = Vec::new();
+    fallible::reserve(&mut out, n, "a TIFF chunk")?;
+    crate::hugepage_alloc::populate(&mut out);
+    out.extend(packed.iter().take(n).map(|&byte| eight_bits(byte)));
+    out.resize(n, [0; 8]);
+    Ok(out.into_flattened())
 }
 
 /// Whether Deflate chunks of an image are inflated here ([`Codec::Deflate`]) rather than by the
@@ -498,28 +739,6 @@ pub(crate) struct ChunkCodec {
     limit: usize,
 }
 
-/// Per-group input, decompression and typed output buffers for positioned chunk decoding.
-#[derive(Default)]
-pub(crate) struct ChunkScratch {
-    raw: Vec<u8>,
-    bytes: Vec<u8>,
-    unpredict_tmp: Vec<u8>,
-    samples: Option<DecodingResult>,
-}
-
-impl ChunkScratch {
-    /// The output buffer of the uncompressed reader.
-    pub(crate) fn stored_samples(&mut self, dtype: crate::DataType, len: usize) -> crate::Result<&mut DecodingResult> {
-        Ok(match &mut self.samples {
-            Some(samples) => {
-                crate::tiff_strip_rows::resize_samples(samples, len)?;
-                samples
-            }
-            slot => slot.insert(crate::tiff_strip_rows::sample_buffer(dtype, len)?),
-        })
-    }
-}
-
 impl ChunkCodec {
     /// These codecs enter terrio's CPU pool from inside a chunk decode, so a thread limit is spent
     /// by the pool and no chunk decoders run beside it. A JPEG chunk does not: terrio's decoder
@@ -528,6 +747,11 @@ impl ChunkCodec {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn uses_cpu_pool(&self) -> bool {
         matches!(self.codec, Codec::Jxl)
+    }
+
+    /// Whether chunks hold samples of fewer bits than their type, unpacked into a buffer of their own.
+    pub(crate) fn unpacks(&self) -> bool {
+        matches!(self.codec, Codec::Packed(_) | Codec::CratePacked)
     }
 
     /// The codec for the image the decoder is positioned on, `None` when the `tiff` crate decodes
@@ -660,128 +884,125 @@ impl ChunkCodec {
             let bytes = dec.image_chunk_buffer_layout(idx)?.len.max(self.decoded_size(dw, dh)?);
             return if bytes > self.limit { Err(TiffError::LimitsExceeded) } else { Ok(bytes) };
         }
-        match self.positioned_bytes((dw, dh)) {
-            // The crate can stream past an edge tile's padding when its clipped pixels fit.
-            Err(TiffError::LimitsExceeded) if self.codec == Codec::Deflate && self.decoded_size(dw, dh)? <= self.limit => {
+        let (w, h) = if self.tiled { self.chunk } else { (dw, dh) };
+        let decoded = self.decoded_size(w, h)?;
+        if decoded > self.limit {
+            // Preserve the existing Deflate edge-tile fallback: the crate retains only
+            // clipped image data and streams past padding instead of holding the full tile.
+            if self.codec == Codec::Deflate && self.decoded_size(dw, dh)? <= self.limit {
                 let bytes = dec.image_chunk_buffer_layout(idx)?.len;
-                if bytes > self.limit { Err(TiffError::LimitsExceeded) } else { Ok(bytes) }
+                return if bytes > self.limit { Err(TiffError::LimitsExceeded) } else { Ok(bytes) };
             }
-            result => result,
+            return Err(TiffError::LimitsExceeded);
         }
+        let working = if matches!(self.codec, Codec::Lerc | Codec::Jxl) {
+            fallible::len(&[w, h, self.spp, size_of::<f64>()], "a TIFF chunk")?
+        } else {
+            decoded
+        };
+        Ok(decoded.max(working))
     }
 
-    /// Working size for a decode that uses only the parsed image and the stored bytes.
+    /// Decodes chunk `idx`, as `Decoder::read_chunk` does: the samples of the chunk's image data,
+    /// without padding.
+    pub(crate) fn read<R: Read + Seek>(&self, dec: &mut Decoder<R>, idx: u32) -> TiffResult<DecodingResult> {
+        if self.codec == Codec::CratePacked {
+            return self.read_crate_packed(dec, idx);
+        }
+        let (dw, dh) = dec.chunk_data_dimensions(idx);
+        let (dw, dh) = (dw as usize, dh as usize);
+        // Tiles are coded whole, strips with their own rows.
+        let (w, h) = if self.tiled { self.chunk } else { (dw, dh) };
+        // Over the limit, the chunk is refused before any of it is read. A Deflate edge tile over
+        // it only with its padding is left to the `tiff` crate, as before: the crate keeps the
+        // image data only, and skips the padding.
+        if self.decoded_size(w, h)? > self.limit {
+            if self.codec == Codec::Deflate && self.decoded_size(dw, dh)? <= self.limit {
+                return dec.read_chunk(idx);
+            }
+            return Err(TiffError::LimitsExceeded);
+        }
+        self.read_positioned(dec.inner(), idx, (dw, dh))
+    }
+
+    /// CLB fork: whether [`Self::read_positioned`] decodes this image's chunks (all but the
+    /// sub-byte samples that only the `tiff` crate decodes).
+    pub(crate) fn is_positioned(&self) -> bool {
+        self.codec != Codec::CratePacked
+    }
+
+    /// CLB fork: [`Self::allocation_bytes`] of a chunk of `dw` x `dh` pixels of image data, for
+    /// [`Self::read_positioned`].
     pub(crate) fn positioned_bytes(&self, (dw, dh): (usize, usize)) -> TiffResult<usize> {
         let (w, h) = if self.tiled { self.chunk } else { (dw, dh) };
         let decoded = self.decoded_size(w, h)?;
         if decoded > self.limit {
             return Err(TiffError::LimitsExceeded);
         }
-        if matches!(self.codec, Codec::Lerc | Codec::Jxl) {
-            Ok(decoded.max(fallible::len(&[w, h, self.spp, size_of::<f64>()], "a TIFF chunk")?))
+        let working = if matches!(self.codec, Codec::Lerc | Codec::Jxl) {
+            fallible::len(&[w, h, self.spp, size_of::<f64>()], "a TIFF chunk")?
         } else {
-            Ok(decoded)
-        }
+            decoded
+        };
+        Ok(decoded.max(working))
     }
 
-    /// Whether decoding requires the TIFF crate's image state.
-    pub(crate) fn is_positioned(&self) -> bool {
-        self.codec != Codec::CratePacked
-    }
-
-    /// Whether decoded samples are IEEE-754 half-precision floats (`DecodingResult::F16`).
-    pub(crate) fn is_f16(&self) -> bool {
-        self.sample == Sample::F16
-    }
-
-    /// The image's chunk offset and byte-count tables.
-    pub(crate) fn tables(&self) -> &ChunkTables {
-        &self.tables
-    }
-
-    /// Decodes chunk `idx`, as `Decoder::read_chunk` does: the samples of the chunk's image data,
-    /// without padding.
-    #[cfg(test)]
-    pub(crate) fn read<R: Read + Seek>(&self, dec: &mut Decoder<R>, idx: u32) -> TiffResult<DecodingResult> {
-        let mut scratch = ChunkScratch::default();
-        self.read_with_scratch(dec, idx, &mut scratch)
-    }
-
-    /// Decodes chunk `idx` while reusing the caller's scratch buffers (`raw`, `bytes`,
-    /// `unpredict_tmp`) across calls.
-    pub(crate) fn read_with_scratch<R: Read + Seek>(
-        &self,
-        dec: &mut Decoder<R>,
-        idx: u32,
-        scratch: &mut ChunkScratch,
-    ) -> TiffResult<DecodingResult> {
+    /// CLB fork: decodes chunk `idx`, of `dw` x `dh` pixels of image data, from `r` alone, as
+    /// [`Self::read`] does, for readers that hold no `tiff` decoder (concurrent reads into caller
+    /// buffers, `cog/into.rs`). A chunk over the limit is refused, even a Deflate edge tile
+    /// within it without its padding.
+    pub(crate) fn read_positioned<R: Read + Seek>(&self, r: &mut R, idx: u32, (dw, dh): (usize, usize)) -> TiffResult<DecodingResult> {
         if self.codec == Codec::CratePacked {
-            return self.read_crate_packed(dec, idx);
+            return Err(invalid("TIFF chunks of sub-byte samples need the tiff crate's decoder"));
         }
-        let (dw, dh) = dec.chunk_data_dimensions(idx);
-        let (dw, dh) = (dw as usize, dh as usize);
-        if let Err(error) = self.positioned_bytes((dw, dh)) {
-            if self.codec == Codec::Deflate && self.decoded_size(dw, dh)? <= self.limit {
-                return dec.read_chunk(idx);
-            }
-            return Err(error);
-        }
-        scratch.samples = None;
-        self.read_positioned_into(dec.inner(), idx as usize, (dw, dh), scratch, false)?;
-        Ok(scratch.samples.take().expect("successful decoding filled the sample buffer"))
-    }
-
-    /// Decodes from a cursor over the file, retaining buffers across chunks of a positioned read.
-    pub(crate) fn read_positioned_into<'a>(
-        &self,
-        r: &mut (impl Read + Seek),
-        idx: usize,
-        (dw, dh): (usize, usize),
-        scratch: &'a mut ChunkScratch,
-        serial: bool,
-    ) -> TiffResult<&'a DecodingResult> {
-        let Some((offset, count)) = self.tables.get(idx) else {
+        let Some((offset, count)) = self.tables.get(idx as usize) else {
             return Err(invalid(format!("no TIFF chunk {idx}")));
         };
         let (w, h) = if self.tiled { self.chunk } else { (dw, dh) };
-        self.positioned_bytes((dw, dh))?;
-        r.seek(SeekFrom::Start(offset))?;
-        let ChunkScratch { raw, bytes, unpredict_tmp, samples } = scratch;
-        // The buffer grows as bytes arrive: a corrupt byte count allocates no more than the file holds.
-        raw.clear();
-        r.take(count).read_to_end(raw)?;
-        if raw.len() as u64 != count {
-            return Err(invalid(format!("TIFF chunk {idx}: {} bytes, {count} expected", raw.len())));
+        if self.decoded_size(w, h)? > self.limit {
+            return Err(TiffError::LimitsExceeded);
         }
-        let decoded;
-        let data = match self.codec {
-            Codec::Lzma | Codec::Lzw | Codec::Zstd | Codec::Chunky(_) | Codec::Complex(_) | Codec::WhiteIsZero(_) => {
-                self.lossless_into(raw, w, h, bytes, unpredict_tmp)?;
-                bytes.as_slice()
+        r.seek(SeekFrom::Start(offset))?;
+        if self.codec == Codec::Deflate {
+            return self.deflate(r, idx, count, (w, h), (dw, dh));
+        }
+        let mut raw = Vec::new();
+        let got = read_stored(r, &mut raw, count, self.decoded_size(w, h)?)?;
+        if got != count {
+            return Err(cut_chunk(idx, got, count));
+        }
+        let bytes = match self.codec {
+            Codec::Zstd => {
+                // Samples of several bytes are decoded in place; those of one are the bytes decoded.
+                let samples = if self.sample.size() > 1 { Some(self.samples(w, h)?) } else { self.spare(w, h)? };
+                match samples {
+                    Some(samples) => return self.zstd(&raw, samples, (w, h), (dw, dh)),
+                    None => self.lossless(raw, w, h)?,
+                }
             }
-            Codec::Deflate => return self.deflate_into(raw, (w, h), (dw, dh), samples, unpredict_tmp),
+            Codec::Lzma | Codec::Lzw | Codec::Chunky(_) | Codec::Complex(_) | Codec::WhiteIsZero(_) => self.lossless(raw, w, h)?,
             Codec::Lerc => {
-                let mut decoded = self.lerc(raw, w, h)?;
-                self.crop_samples(&mut decoded, w, dw, dh);
-                return Ok(samples.insert(decoded));
+                let mut res = self.lerc(raw, w, h)?;
+                if (dw, dh) == (w, h) {
+                    return Ok(res);
+                }
+                return self.result(res.as_buffer(0).as_bytes(), w, dw, dh);
             }
-            codec => {
-                decoded = match codec {
-                    Codec::Jxl => self.jxl(raw, w, h, serial)?,
-                    Codec::Jpeg => self.jpeg(raw, w, h)?,
-                    Codec::WebP => self.webp(raw, w, h)?,
-                    Codec::Packed(compression) => {
-                        let row_bytes = (w * self.spp).checked_mul(usize::from(self.bits)).map(|b| b.div_ceil(8));
-                        let size = row_bytes.and_then(|r| r.checked_mul(h)).ok_or_else(|| invalid("TIFF chunk too large"))?;
-                        decompress(compression, raw, size, bytes)?;
-                        self.unpack(bytes, w, h)?
-                    }
-                    _ => unreachable!("this codec was handled above or requires a TIFF decoder"),
-                };
-                decoded.as_slice()
+            Codec::Jxl => self.jxl(&raw, w, h)?,
+            Codec::Jpeg => self.jpeg(&raw, w, h)?,
+            Codec::WebP => self.webp(&raw, w, h)?,
+            Codec::Packed(compression) => {
+                let row_bytes = (w * self.spp).checked_mul(usize::from(self.bits)).map(|b| b.div_ceil(8));
+                let size = row_bytes.and_then(|r| r.checked_mul(h)).ok_or_else(|| invalid("TIFF chunk too large"))?;
+                let mut res = self.unpack(decompress(compression, raw, size)?, w, h)?;
+                if (dw, dh) == (w, h) {
+                    return Ok(res);
+                }
+                return self.result(res.as_buffer(0).as_bytes(), w, dw, dh);
             }
+            Codec::CratePacked | Codec::Deflate => unreachable!("decoded above"),
         };
-        self.result_into(data, w, dw, dh, samples)
+        self.result_owned(bytes, w, dw, dh)
     }
 
     /// Decodes chunk `idx` of samples of 1 to 7 bits under a compression only the `tiff` crate
@@ -803,65 +1024,181 @@ impl ChunkCodec {
                 *b = !*b;
             }
         }
-        let bytes = self.unpack(&packed, dw, dh)?;
-        self.result(&bytes, dw, dw, dh)
+        self.unpack(packed, dw, dh)
     }
 
-    /// Inflates a Deflate chunk of `h` rows of `w` pixels straight into the result,
-    /// and undoes its horizontal predictor; a chunk with padding (an edge tile) is then cut to its
+    /// Inflates Deflate chunk `idx`, the next `count` bytes of `r`, of `h` rows of `w` pixels, straight into
+    /// the result, and undoes its horizontal predictor; a chunk with padding (an edge tile) is then cut to its
     /// `dw` x `dh` image data. A stream ending before the chunk's samples is an error, and so is a
     /// wrong Adler-32 right after them; one cut in its trailer after the samples is accepted, as
     /// libtiff 4.5's zlib decoder accepts it (libtiff built with libdeflate, as GDAL 3.8.4's
     /// reference build here, refuses it), and a stream going on past the samples is accepted, its
     /// Adler-32 unchecked, as libtiff's zlib decoder stops once the samples are out.
-    fn deflate_into<'a>(
+    fn deflate<R: Read>(
         &self,
-        raw: &[u8],
+        r: &mut R,
+        idx: u32,
+        count: u64,
         (w, h): (usize, usize),
         (dw, dh): (usize, usize),
-        samples: &'a mut Option<DecodingResult>,
-        unpredict_tmp: &mut Vec<u8>,
-    ) -> TiffResult<&'a DecodingResult> {
-        let len = fallible::len(&[w, h, self.spp], "a TIFF chunk")?;
-        let res = self.sample_buffer(samples, len)?;
-        // fdeflate: 15% faster than zlib-rs on Sentinel-2 tiles (1024 x 1024 uint16), pure Rust.
+    ) -> TiffResult<DecodingResult> {
+        let mut res = self.samples(w, h)?;
         // Read on after the output is full, so an Adler-32 right after the samples is checked; a
         // stream cut in its trailer then reads no more and is accepted, as libtiff's zlib decoder
         // accepts it.
         {
-            let mut z = fdeflate::Decompressor::new();
+            let mut z = crate::deflate_decompress::Inflater::zlib();
             let mut buf = res.as_buffer(0);
             let out = buf.as_bytes_mut();
-            let (mut used, mut written) = (0, 0);
-            while !z.is_done() {
-                let (i, o) = z.read(&raw[used..], out, written, true).map_err(|e| invalid(format!("Deflate: {e:?}")))?;
-                (used, written) = (used + i, written + o);
-                if i == 0 && o == 0 {
-                    break; // the output is full and the stream goes on: the extra data is left
+            let (mut left, mut written, mut full) = (count, 0, false);
+            // Inflated as it is read: the threads hold no chunk's stored bytes beside its samples.
+            let (mut stored, part) = (Vec::new(), stored_piece(count));
+            loop {
+                stored.clear();
+                let piece = left.min(part);
+                let got = read_stored(r, &mut stored, piece, part as usize)?;
+                left -= got;
+                if got < piece {
+                    return Err(cut_chunk(idx, count - left, count));
+                }
+                let mut used = 0;
+                // Past the samples the rest is read only, so that a file cut there is still an error.
+                while !full && !z.is_done() {
+                    let (i, o) = z.read(&stored[used..], out, written).map_err(|e| invalid(format!("Deflate: {e}")))?;
+                    (used, written) = (used + i, written + o);
+                    if i == 0 && o == 0 {
+                        // The output is full and the stream goes on: the extra data is left. Or these
+                        // bytes are used up.
+                        full = used < stored.len();
+                        break;
+                    }
+                }
+                if left == 0 {
+                    break;
                 }
             }
             if written < out.len() {
                 return Err(invalid(format!("Deflate: chunk of {written} bytes, {} expected", out.len())));
             }
         }
-        if matches!(self.predictor, 2 | 3) && w > 0 {
-            self.unpredict_with_tmp(res.as_buffer(0).as_bytes_mut(), w, unpredict_tmp)?;
+        self.unpredict_samples(&mut res, w)?;
+        if (dw, dh) == (w, h) {
+            return Ok(res);
         }
-        self.crop_samples(res, w, dw, dh);
-        Ok(res)
+        self.result(res.as_buffer(0).as_bytes(), w, dw, dh)
     }
 
-    /// Removes right and bottom tile padding while retaining the typed buffer.
-    fn crop_samples(&self, res: &mut DecodingResult, w: usize, dw: usize, dh: usize) {
-        if dw != w {
-            let (stride, keep) = (w * self.spp * self.sample.size(), dw * self.spp * self.sample.size());
+    /// Decodes a Zstandard chunk of `h` rows of `w` pixels straight into `res`, the buffer of its samples, as
+    /// [`Self::lossless`] does into bytes, its predictor undone; a chunk with padding (an edge tile)
+    /// is then cut to its `dw` x `dh` image data.
+    fn zstd(&self, raw: &[u8], mut res: DecodingResult, (w, h): (usize, usize), (dw, dh): (usize, usize)) -> TiffResult<DecodingResult> {
+        {
             let mut buf = res.as_buffer(0);
-            let bytes = buf.as_bytes_mut();
-            for row in 1..dh {
-                bytes.copy_within(row * stride..row * stride + keep, row * keep);
+            let out = buf.as_bytes_mut();
+            let written = crate::zstandard::frames_into(raw, out)?;
+            if written < out.len() {
+                return Err(short_chunk(written, out.len()));
+            }
+            self.native_endian(out);
+        }
+        self.unpredict_samples(&mut res, w)?;
+        if (dw, dh) == (w, h) {
+            return Ok(res);
+        }
+        self.result(res.as_buffer(0).as_bytes(), w, dw, dh)
+    }
+
+    /// Whether chunks are decoded into the buffers of tiles that the read has placed ([`Self::spare`] and
+    /// [`spare_bytes`]): the other codecs allocate their own, beside which those would only be held.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn reuses_tiles(&self) -> bool {
+        match self.codec {
+            Codec::Deflate | Codec::Zstd | Codec::Jpeg | Codec::WebP | Codec::Packed(_) | Codec::CratePacked => true,
+            Codec::Lerc | Codec::Jxl | Codec::Lzma | Codec::Lzw | Codec::Chunky(_) | Codec::Complex(_) | Codec::WhiteIsZero(_) => false,
+        }
+    }
+
+    /// The buffer of a tile that the read has placed, for `h` rows of `w` pixels of samples, with that
+    /// tile's samples, if there is one.
+    fn spare(&self, w: usize, h: usize) -> TiffResult<Option<DecodingResult>> {
+        macro_rules! like {
+            ($($s:ident),*) => {
+                match self.sample {
+                    $(Sample::$s => DecodingResult::$s(Vec::new()),)*
+                }
+            };
+        }
+        let like = like!(U8, I8, U16, I16, U32, I32, U64, I64, F16, F32, F64);
+        Ok(crate::geotiff::spare_tile(&like, self.decoded_size(w, h)?))
+    }
+
+    /// A buffer for `h` rows of `w` pixels of samples, all of which the caller is to write: a spare one,
+    /// else zeros.
+    fn samples(&self, w: usize, h: usize) -> TiffResult<DecodingResult> {
+        match self.spare(w, h)? {
+            Some(spare) => Ok(spare),
+            None => self.zeros(w, h),
+        }
+    }
+
+    /// A buffer of zeros for `h` rows of `w` pixels of samples.
+    fn zeros(&self, w: usize, h: usize) -> TiffResult<DecodingResult> {
+        let what = "a TIFF chunk";
+        let len = fallible::len(&[w, h, self.spp], what)?;
+        macro_rules! zeros {
+            ($($s:ident: $z:expr),*) => {
+                match self.sample {
+                    $(Sample::$s => DecodingResult::$s(fallible::filled_now(len, $z, what)?),)*
+                }
+            };
+        }
+        Ok(zeros!(U8: 0, I8: 0, U16: 0, I16: 0, U32: 0, I32: 0, U64: 0, I64: 0, F16: half::f16::ZERO, F32: 0.0, F64: 0.0))
+    }
+
+    /// Puts decoded bytes in native-endian order. The floating-point predictor's byte planes give
+    /// native-endian samples whatever the file's byte order, as libtiff's.
+    fn native_endian(&self, bytes: &mut [u8]) {
+        let size = self.sample.size();
+        if self.big_endian && size > 1 && self.predictor != 3 {
+            for v in bytes.chunks_exact_mut(size) {
+                v.reverse();
             }
         }
-        crate::tiff_strip_rows::truncate(res, dw * dh * self.spp);
+    }
+
+    /// Undoes a predictor on rows of `w` pixels of native-endian samples.
+    fn unpredict_samples(&self, res: &mut DecodingResult, w: usize) -> TiffResult<()> {
+        if self.predictor == 2 && w > 0 {
+            let (row, spp) = (w * self.spp, self.spp);
+            macro_rules! acc {
+                ($($s:ident),*) => {
+                    match res {
+                        $(DecodingResult::$s(v) => {
+                            for r in v.chunks_exact_mut(row) {
+                                if spp == 1 {
+                                    // a running sum: no index, so no bounds check per sample
+                                    let mut acc = r[0];
+                                    for x in &mut r[1..] {
+                                        acc = acc.wrapping_add(*x);
+                                        *x = acc;
+                                    }
+                                } else {
+                                    for i in spp..row {
+                                        r[i] = r[i].wrapping_add(r[i - spp]);
+                                    }
+                                }
+                            }
+                        })*
+                        // The bits of floating-point samples, as integers.
+                        _ => self.unpredict(res.as_buffer(0).as_bytes_mut(), w)?,
+                    }
+                };
+            }
+            acc!(U8, I8, U16, I16, U32, I32, U64, I64);
+        } else if self.predictor == 3 {
+            self.unpredict(res.as_buffer(0).as_bytes_mut(), w)?;
+        }
+        Ok(())
     }
 
     /// The bytes of `h` rows of `w` pixels of decoded samples.
@@ -874,25 +1211,33 @@ impl ChunkCodec {
 
     /// Decodes an LZMA, LZW or other lossless chunk of `h` rows of `w` pixels into native-endian
     /// samples, its predictor undone.
-    fn lossless_into(&self, raw: &[u8], w: usize, h: usize, out: &mut Vec<u8>, unpredict_tmp: &mut Vec<u8>) -> TiffResult<()> {
+    fn lossless(&self, raw: Vec<u8>, w: usize, h: usize) -> TiffResult<Vec<u8>> {
         let size = self.sample.size();
-        let n = self.decoded_size(w, h)?;
-        let compression = match self.codec {
-            Codec::Lzw => 5,
-            Codec::Zstd => ZSTD,
-            Codec::Chunky(c) | Codec::Complex(c) | Codec::WhiteIsZero(c) => c,
-            _ => LZMA,
-        };
-        decompress(compression, raw, n, out)?;
-        // The floating-point predictor's byte planes give native-endian samples whatever the
-        // file's byte order, as libtiff's.
-        if self.big_endian && size > 1 && self.predictor != 3 {
-            for v in out.chunks_exact_mut(size) {
-                v.reverse();
+        let n = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(self.spp))
+            .and_then(|n| n.checked_mul(size))
+            .ok_or_else(|| invalid("TIFF chunk too large"))?;
+        let mut out = if self.codec == Codec::Lzw {
+            let out = decompress(5, raw, n)?;
+            // A truncated stream is an error, as in libtiff, rather than missing pixels.
+            if out.len() < n {
+                return Err(invalid(format!("LZW: chunk of {} bytes, {n} expected", out.len())));
             }
-        }
-        self.unpredict_with_tmp(out, w, unpredict_tmp)?;
-        Ok(())
+            out
+        } else {
+            // At most the chunk's size, however far the stream would expand.
+            let compression = match self.codec {
+                Codec::Zstd => ZSTD,
+                Codec::Chunky(c) | Codec::Complex(c) | Codec::WhiteIsZero(c) => c,
+                _ => LZMA,
+            };
+            decompress(compression, raw, n)?
+        };
+        out.resize(n, 0);
+        self.native_endian(&mut out);
+        self.unpredict(&mut out, w)?;
+        Ok(out)
     }
 
     /// Decodes a WebP chunk of `h` rows of `w` 8-bit pixels of 3 or 4 samples, as the `tiff`
@@ -900,6 +1245,7 @@ impl ChunkCodec {
     /// the WebP image has no alpha.
     #[cfg(feature = "webp")]
     fn webp(&self, raw: &[u8], w: usize, h: usize) -> TiffResult<Vec<u8>> {
+        use crate::drivers::webp::decode;
         let mut d = image_webp::WebPDecoder::new(std::io::Cursor::new(raw)).map_err(|e| invalid(format!("WebP: {e}")))?;
         let alpha = d.has_alpha();
         if !(self.spp == 4 || (self.spp == 3 && !alpha)) || self.sample != Sample::U8 {
@@ -910,9 +1256,27 @@ impl ChunkCodec {
             return Err(invalid(format!("WebP image of {dw}x{dh}, {w}x{h} expected")));
         }
         // The sizes come from the WebP header (checked against the chunk's): allocated fallibly.
+        let mut tried_fast = false;
+        if self.spp == 4 && !alpha && decode::may_be_opaque(raw) {
+            let mut rgba = fallible::filled_now(fallible::len(&[w, h, 4], "a TIFF chunk")?, 0u8, "a TIFF chunk")?;
+            if decode::opaque::<4>(raw, &d, &mut rgba) {
+                return Ok(rgba);
+            }
+            tried_fast = true;
+        }
         let size = d.output_buffer_size().ok_or_else(|| invalid("WebP image too large"))?;
-        let mut data = fallible::filled_now(size, 0u8, "a TIFF chunk")?;
-        d.read_image(&mut data).map_err(|e| invalid(format!("WebP: {e}")))?;
+        let mut data = match spare_bytes(size) {
+            Some(mut spare) => {
+                spare.fill(0);
+                spare
+            }
+            None => fallible::filled_now(size, 0u8, "a TIFF chunk")?,
+        };
+        if tried_fast {
+            d.read_image(&mut data).map_err(|e| invalid(format!("WebP: {e}")))?;
+        } else {
+            decode::read_image(raw, &mut d, &mut data).map_err(|e| invalid(format!("WebP: {e}")))?;
+        }
         if self.spp == 4 && !alpha {
             let mut rgba = Vec::new();
             fallible::reserve(&mut rgba, fallible::len(&[data.len() / 3, 4], "a TIFF chunk")?, "a TIFF chunk")?;
@@ -929,44 +1293,36 @@ impl ChunkCodec {
 
     /// Unpacks `h` rows of `w` pixels of samples of `self.bits` bits, MSB first with each row
     /// starting on a byte (as libtiff packs them; with `FillOrder` 2 each byte's bits are
-    /// reversed first), into native-endian samples of the output type.
-    fn unpack(&self, packed: &[u8], w: usize, h: usize) -> TiffResult<Vec<u8>> {
+    /// reversed first), into samples of the output type. Those `packed` does not hold are 0.
+    fn unpack(&self, mut packed: Vec<u8>, w: usize, h: usize) -> TiffResult<DecodingResult> {
         let bits = usize::from(self.bits);
         let per_row = w * self.spp;
-        let row_bytes = (per_row * bits).div_ceil(8);
-        let size = self.sample.size();
-        let mut out = fallible::filled_now(fallible::len(&[h, per_row, size], "a TIFF chunk")?, 0u8, "a TIFF chunk")?;
-        for r in 0..h {
-            let row = packed.get(r * row_bytes..).unwrap_or(&[]);
-            for i in 0..per_row {
-                let mut v: u32 = 0;
-                let first = i * bits;
-                for b in first..first + bits {
-                    // FillOrder 2 stores each byte's bits least significant first.
-                    let byte = row.get(b / 8).map_or(0, |&x| if self.lsb_first { x.reverse_bits() } else { x });
-                    let bit = (byte >> (7 - b % 8)) & 1;
-                    v = (v << 1) | u32::from(bit);
-                }
-                let at = (r * per_row + i) * size;
-                match size {
-                    1 => out[at] = v as u8,
-                    2 => out[at..at + 2].copy_from_slice(&(v as u16).to_ne_bytes()),
-                    _ => out[at..at + 4].copy_from_slice(&v.to_ne_bytes()),
-                }
-            }
+        if self.lsb_first {
+            packed.iter_mut().for_each(|b| *b = b.reverse_bits());
         }
-        Ok(out)
+        let spare = self.spare(w, h)?;
+        if spare.is_none() && bits == 1 && self.sample == Sample::U8 && per_row > 0 && per_row.is_multiple_of(8) {
+            return Ok(DecodingResult::U8(unpacked_bits(&packed, fallible::len(&[h, per_row / 8], "a TIFF chunk")?)?));
+        }
+        let mut res = match spare {
+            Some(spare) => spare,
+            None => self.zeros(w, h)?,
+        };
+        if per_row == 0 {
+            return Ok(res);
+        }
+        match &mut res {
+            DecodingResult::U8(out) => unpack_rows(&packed, out, per_row, bits),
+            DecodingResult::U16(out) => unpack_rows(&packed, out, per_row, bits),
+            DecodingResult::U32(out) => unpack_rows(&packed, out, per_row, bits),
+            _ => return Err(invalid(format!("TIFF samples of {bits} bits are not supported"))),
+        }
+        Ok(res)
     }
 
     /// Undoes a predictor on native-endian samples, row by row.
-    #[cfg(test)]
     fn unpredict(&self, data: &mut [u8], w: usize) -> std::io::Result<()> {
         unpredict(data, w, self.spp, self.sample.size(), self.predictor)
-    }
-
-    /// Undoes a predictor on native-endian samples, reusing `tmp` across chunks.
-    fn unpredict_with_tmp(&self, data: &mut [u8], w: usize, tmp: &mut Vec<u8>) -> std::io::Result<()> {
-        unpredict_with_tmp(data, w, self.spp, self.sample.size(), self.predictor, tmp)
     }
 
     /// Bound each LERC header before allowing mask or pixel inspection, and count the blobs.
@@ -1054,7 +1410,7 @@ impl ChunkCodec {
     /// Decodes LERC blobs into the chunk's `w` x `h` samples, as libtiff's LERC codec does: masked
     /// pixels of floating-point images are NaN, a mask coding the alpha channel becomes 0 or 255.
     #[cfg(feature = "lerc")]
-    fn lerc(&self, raw: &[u8], w: usize, h: usize) -> TiffResult<DecodingResult> {
+    fn lerc(&self, raw: Vec<u8>, w: usize, h: usize) -> TiffResult<DecodingResult> {
         // A blob holds the chunk's samples, at most, with a mask and headers: one inflating past
         // twice that, past every sample as a double with a mask and headers, or past the limit,
         // is not inflated further.
@@ -1072,33 +1428,33 @@ impl ChunkCodec {
                 Ok(())
             }
         };
-        let wrapped;
+        // The stored bytes are dropped once inflated, before the tile is decoded beside them.
         let blob = match self.lerc_wrapper {
             0 => raw,
             1 => {
                 let mut out = Vec::new();
-                flate2::read::ZlibDecoder::new(raw).take(bound as u64).read_to_end(&mut out)?;
+                flate2::read::ZlibDecoder::new(&raw[..]).take(bound as u64).read_to_end(&mut out)?;
+                drop(raw);
                 check(out.len())?;
-                wrapped = out;
-                wrapped.as_slice()
+                out
             }
             // In one pass, into a buffer of the stream's size, rather than read as a stream.
-            2 => {
-                wrapped = match zrip::decompress_with_limit(raw, bound) {
-                    Ok(out) => check(out.len()).map(|_| out)?,
-                    // Past `bound`, so past the blob's size or the limit: `check` says which.
-                    Err(zrip::DecompressError::OutputTooSmall) => {
-                        check(bound)?;
-                        return Err(TiffError::LimitsExceeded);
-                    }
-                    Err(e) => return Err(invalid(format!("LERC: Zstandard: {e}"))),
-                };
-                wrapped.as_slice()
-            }
+            2 => match zrip::decompress_with_limit(&raw, bound) {
+                Ok(out) => {
+                    drop(raw);
+                    check(out.len()).map(|_| out)?
+                }
+                // Past `bound`, so past the blob's size or the limit: `check` says which.
+                Err(zrip::DecompressError::OutputTooSmall) => {
+                    check(bound)?;
+                    return Err(TiffError::LimitsExceeded);
+                }
+                Err(e) => return Err(invalid(format!("LERC: Zstandard: {e}"))),
+            },
             other => return Err(invalid(format!("unknown LERC compression wrapper {other}"))),
         };
         // Each blob's size, checked before it is decoded; its checksum is checked once, by the decoder.
-        let bands = self.lerc_headers(blob, w, h)?;
+        let bands = self.lerc_headers(&blob, w, h)?;
         let lerc_err = |e: lerc_core::Error| invalid(format!("LERC: {e}"));
         let n = w * h;
         // Samples interleaved by pixel, with a validity mask per sample.
@@ -1106,7 +1462,7 @@ impl ChunkCodec {
             // A floating-point image with one blob per sample.
             let count = n.checked_mul(bands).ok_or(TiffError::LimitsExceeded)?;
             count.checked_mul(std::mem::size_of::<f64>()).ok_or(TiffError::LimitsExceeded)?;
-            let set = lerc_reader::decode_band_set(blob).map_err(lerc_err)?;
+            let set = lerc_reader::decode_band_set(&blob).map_err(lerc_err)?;
             let (_, planes, masks) = set.into_parts();
             let planes: Vec<Vec<f64>> = planes.iter().map(pixels_f64).collect();
             let mut out = fallible::filled_now(count, 0.0, "a TIFF chunk")?;
@@ -1117,7 +1473,7 @@ impl ChunkCodec {
             }
             (out, masks)
         } else {
-            let d = lerc_reader::decode(blob).map_err(lerc_err)?;
+            let d = lerc_reader::decode(&blob).map_err(lerc_err)?;
             if matches!(d.info.version, lerc_core::Version::Lerc2(v) if v >= 6) && d.info.remaining_band_count != 0 {
                 return Err(invalid("LERC: a single Lerc2 v6 blob declaring further bands"));
             }
@@ -1198,22 +1554,18 @@ impl ChunkCodec {
     }
 
     #[cfg(not(feature = "lerc"))]
-    fn lerc(&self, _raw: &[u8], _w: usize, _h: usize) -> TiffResult<DecodingResult> {
+    fn lerc(&self, _raw: Vec<u8>, _w: usize, _h: usize) -> TiffResult<DecodingResult> {
         Err(disabled("lerc"))
     }
 
     /// Decodes a JPEG XL codestream into native-endian samples: the colour channels, then the extra
     /// channels, interleaved by pixel, as libtiff's JPEG XL codec does.
     #[cfg(feature = "jxl")]
-    fn jxl(&self, raw: &[u8], w: usize, h: usize, serial: bool) -> TiffResult<Vec<u8>> {
+    fn jxl(&self, raw: &[u8], w: usize, h: usize) -> TiffResult<Vec<u8>> {
         use jxl_oxide::image::BitDepth;
         // On terrio's thread pool: `jxl-oxide` decodes with rayon (see `par`).
-        let decode = || {
-            let mut builder = jxl_oxide::JxlImage::builder();
-            if serial {
-                builder = builder.pool(jxl_oxide::JxlThreadPool::none());
-            }
-            let image = builder.read(raw).map_err(|e| invalid(format!("JPEG XL: {e}")))?;
+        let (image, render) = crate::par::install(|| {
+            let image = jxl_oxide::JxlImage::builder().read(raw).map_err(|e| invalid(format!("JPEG XL: {e}")))?;
             // The codestream's size, checked before it is rendered: at most the tile, or the strip.
             let (iw, ih) = (image.width() as usize, image.height() as usize);
             if iw > self.chunk.0.max(w) || ih > self.chunk.1.max(h) {
@@ -1224,8 +1576,7 @@ impl ChunkCodec {
             }
             let render = image.render_frame(0).map_err(|e| invalid(format!("JPEG XL: {e}")))?;
             Ok::<_, tiff::TiffError>((image, render))
-        };
-        let (image, render) = if serial { decode() } else { crate::par::install(decode) }?;
+        })?;
         let meta = &image.image_header().metadata;
         // Each channel's bit depth: the colour channels', then each extra channel's.
         let planes = render.image_planar();
@@ -1259,7 +1610,7 @@ impl ChunkCodec {
     }
 
     #[cfg(not(feature = "jxl"))]
-    fn jxl(&self, _raw: &[u8], _w: usize, _h: usize, _serial: bool) -> TiffResult<Vec<u8>> {
+    fn jxl(&self, _raw: &[u8], _w: usize, _h: usize) -> TiffResult<Vec<u8>> {
         Err(disabled("jxl"))
     }
 
@@ -1280,7 +1631,7 @@ impl ChunkCodec {
             return Err(TiffError::LimitsExceeded);
         }
         let color = if self.ycbcr { crate::jpeg::Color::Rgb } else { crate::jpeg::Color::Raw };
-        let image = crate::jpeg::decode(&stream, color).map_err(|e| {
+        let image = crate::jpeg::decode_into(&stream, color, spare_bytes).map_err(|e| {
             if crate::jpeg::is_resource_refusal(&e) {
                 TiffError::IoError(std::io::Error::new(std::io::ErrorKind::OutOfMemory, format!("JPEG: {e}")))
             } else {
@@ -1331,70 +1682,66 @@ impl ChunkCodec {
         Ok(out)
     }
 
-    /// The `dw` x `dh` image data of a chunk decoded `w` samples wide, typed.
-    fn result(&self, bytes: &[u8], w: usize, dw: usize, dh: usize) -> TiffResult<DecodingResult> {
-        let mut out = None;
-        self.result_into(bytes, w, dw, dh, &mut out)?;
-        Ok(out.expect("successful decoding filled the sample buffer"))
-    }
-
-    fn result_into<'a>(
-        &self,
-        bytes: &[u8],
-        w: usize,
-        dw: usize,
-        dh: usize,
-        samples: &'a mut Option<DecodingResult>,
-    ) -> TiffResult<&'a DecodingResult> {
-        let len = fallible::len(&[dh, dw, self.spp], "a TIFF chunk")?;
-        let out = self.sample_buffer(samples, len)?;
-        let mut buf = out.as_buffer(0);
-        let mut dst = buf.as_bytes_mut();
-        let (row, keep) = (w * self.spp * self.sample.size(), dw * self.spp * self.sample.size());
-        for r in 0..dh {
-            let start = r * row;
-            if let Some(src) = bytes.get(start..start + keep) {
-                let (target, rest) = dst.split_at_mut(keep);
-                target.copy_from_slice(src);
-                dst = rest;
-            }
+    /// [`ChunkCodec::result`] of decoded bytes the result can take: Byte samples of rows as wide
+    /// as the chunk's image data are its first rows, without a copy.
+    fn result_owned(&self, mut bytes: Vec<u8>, w: usize, dw: usize, dh: usize) -> TiffResult<DecodingResult> {
+        if self.sample != Sample::U8 || w != dw {
+            return self.result(&bytes, w, dw, dh);
         }
-        dst.fill(0);
-        Ok(out)
+        let what = "a TIFF chunk";
+        let row = dw * self.spp;
+        let total = fallible::len(&[dh, row], what)?;
+        // The rows the bytes hold whole, then zeros, as `result` gives them.
+        let whole = bytes.len().checked_div(row).map_or(0, |n| n * row);
+        bytes.truncate(whole.min(total));
+        let missing = total - bytes.len();
+        fallible::reserve(&mut bytes, missing, what)?;
+        bytes.resize(total, 0);
+        // The block cache weighs chunks by their capacity.
+        if bytes.capacity() > total {
+            bytes.shrink_to_fit();
+        }
+        Ok(DecodingResult::U8(bytes))
     }
 
-    fn sample_buffer<'a>(&self, samples: &'a mut Option<DecodingResult>, len: usize) -> TiffResult<&'a mut DecodingResult> {
-        let out = samples.get_or_insert_with(|| match self.sample {
-            Sample::U8 => DecodingResult::U8(Vec::new()),
-            Sample::I8 => DecodingResult::I8(Vec::new()),
-            Sample::U16 => DecodingResult::U16(Vec::new()),
-            Sample::I16 => DecodingResult::I16(Vec::new()),
-            Sample::U32 => DecodingResult::U32(Vec::new()),
-            Sample::I32 => DecodingResult::I32(Vec::new()),
-            Sample::U64 => DecodingResult::U64(Vec::new()),
-            Sample::I64 => DecodingResult::I64(Vec::new()),
-            Sample::F16 => DecodingResult::F16(Vec::new()),
-            Sample::F32 => DecodingResult::F32(Vec::new()),
-            Sample::F64 => DecodingResult::F64(Vec::new()),
-        });
-        crate::tiff_strip_rows::resize_samples(out, len)?;
-        Ok(out)
-    }
-
-    #[cfg(test)]
-    fn deflate(&self, raw: &[u8], w: usize, h: usize, dw: usize, dh: usize) -> TiffResult<DecodingResult> {
-        let mut out = None;
-        let mut tmp = Vec::new();
-        self.deflate_into(raw, (w, h), (dw, dh), &mut out, &mut tmp)?;
-        Ok(out.unwrap())
-    }
-
-    #[cfg(test)]
-    fn lossless(&self, raw: Vec<u8>, w: usize, h: usize) -> TiffResult<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut tmp = Vec::new();
-        self.lossless_into(&raw, w, h, &mut out, &mut tmp)?;
-        Ok(out)
+    /// The `dw` x `dh` image data of a chunk decoded `w` samples wide, typed in one pass over
+    /// `bytes`: rows past their end are left out, and zeros fill the rest.
+    fn result(&self, bytes: &[u8], w: usize, dw: usize, dh: usize) -> TiffResult<DecodingResult> {
+        let size = self.sample.size();
+        let (row, keep) = (w * self.spp * size, dw * self.spp * size);
+        let what = "a TIFF chunk";
+        let total = fallible::len(&[dh, keep], what)? / size;
+        let rows = (0..dh).map(|r| bytes.get(r * row..r * row + keep).unwrap_or(&[]));
+        macro_rules! typed {
+            ($variant:ident, $t:ty) => {{
+                let mut typed: Vec<$t> = Vec::new();
+                fallible::reserve(&mut typed, total, what)?;
+                for r in rows {
+                    typed.extend(r.chunks_exact(size).map(|c| <$t>::from_ne_bytes(c.try_into().unwrap())));
+                }
+                typed.resize(total, <$t>::default());
+                DecodingResult::$variant(typed)
+            }};
+        }
+        Ok(match self.sample {
+            Sample::U8 => {
+                let mut data = Vec::new();
+                fallible::reserve(&mut data, total, what)?;
+                rows.for_each(|r| data.extend_from_slice(r));
+                data.resize(total, 0);
+                DecodingResult::U8(data)
+            }
+            Sample::I8 => typed!(I8, i8),
+            Sample::U16 => typed!(U16, u16),
+            Sample::I16 => typed!(I16, i16),
+            Sample::U32 => typed!(U32, u32),
+            Sample::I32 => typed!(I32, i32),
+            Sample::U64 => typed!(U64, u64),
+            Sample::I64 => typed!(I64, i64),
+            Sample::F16 => typed!(F16, half::f16),
+            Sample::F32 => typed!(F32, f32),
+            Sample::F64 => typed!(F64, f64),
+        })
     }
 }
 
@@ -1408,11 +1755,9 @@ fn float_planes<const N: usize>(planes: &[u8], out: &mut [u8], wc: usize) {
     let planes: [&[u8]; N] = std::array::from_fn(|b| &planes[b * wc..(b + 1) * wc]);
     let mut sums = [0u8; N];
     let mut before = 0u8;
-    for b in 0..N {
-        sums[b] = before;
-        if b + 1 < N {
-            before = planes[b].iter().fold(before, |a, &x| a.wrapping_add(x));
-        }
+    for (sum, plane) in sums.iter_mut().zip(planes) {
+        *sum = before;
+        before = plane.iter().fold(before, |a, &x| a.wrapping_add(x));
     }
     for (v, out) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
         for (sum, plane) in sums.iter_mut().zip(planes) {
@@ -1426,358 +1771,68 @@ fn float_planes<const N: usize>(planes: &[u8], out: &mut [u8], wc: usize) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn sum_u8_avx2(slice: &[u8]) -> u8 {
-    use std::arch::x86_64::{
-        __m256i, _mm_add_epi8, _mm_extract_epi8, _mm_srli_si128, _mm256_add_epi8, _mm256_castsi256_si128, _mm256_extracti128_si256,
-        _mm256_loadu_si256, _mm256_setzero_si256,
-    };
-    let mut acc = _mm256_setzero_si256();
-    let mut i = 0usize;
-    while i + 32 <= slice.len() {
-        // SAFETY: `i + 32 <= slice.len()`.
-        let v = unsafe { _mm256_loadu_si256(slice.as_ptr().add(i).cast::<__m256i>()) };
-        acc = _mm256_add_epi8(acc, v);
-        i += 32;
+/// [`float_planes`] of samples of 4 bytes, with SSE2 where there is: twice as fast.
+fn float32_planes(planes: &[u8], out: &mut [u8], wc: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is part of x86-64.
+        unsafe { float32_planes_sse2(planes, out, wc) }
     }
-    let lo = _mm256_castsi256_si128(acc);
-    let hi = _mm256_extracti128_si256::<1>(acc);
-    let mut s = _mm_add_epi8(lo, hi);
-    s = _mm_add_epi8(s, _mm_srli_si128::<8>(s));
-    s = _mm_add_epi8(s, _mm_srli_si128::<4>(s));
-    s = _mm_add_epi8(s, _mm_srli_si128::<2>(s));
-    s = _mm_add_epi8(s, _mm_srli_si128::<1>(s));
-    let mut total = _mm_extract_epi8::<0>(s) as u8;
-    for &b in &slice[i..] {
-        total = total.wrapping_add(b);
-    }
-    total
+    #[cfg(not(target_arch = "x86_64"))]
+    float_planes::<4>(planes, out, wc);
 }
 
+/// [`float_planes`] of samples of 4 bytes, 16 samples at a time: the sums of 16 bytes in four steps, each
+/// adding those of the 1, 2, 4 and 8 bytes before, then the planes interleaved.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn prefix_sum_u8x32(mut v: std::arch::x86_64::__m256i, carry: &mut u8) -> std::arch::x86_64::__m256i {
-    use std::arch::x86_64::{
-        _mm_extract_epi8, _mm_set1_epi8, _mm_shuffle_epi8, _mm256_add_epi8, _mm256_castsi256_si128, _mm256_extracti128_si256,
-        _mm256_inserti128_si256, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_slli_si256,
-    };
-    v = _mm256_add_epi8(v, _mm256_slli_si256::<1>(v));
-    v = _mm256_add_epi8(v, _mm256_slli_si256::<2>(v));
-    v = _mm256_add_epi8(v, _mm256_slli_si256::<4>(v));
-    v = _mm256_add_epi8(v, _mm256_slli_si256::<8>(v));
-    let lo128 = _mm256_castsi256_si128(v);
-    let lo_total = _mm_shuffle_epi8(lo128, _mm_set1_epi8(15));
-    let cross = _mm256_inserti128_si256::<1>(_mm256_setzero_si256(), lo_total);
-    v = _mm256_add_epi8(v, cross);
-    let res = _mm256_add_epi8(v, _mm256_set1_epi8(*carry as i8));
-    *carry = _mm_extract_epi8::<15>(_mm256_extracti128_si256::<1>(res)) as u8;
-    res
-}
-
-/// Transposes 4 byte planes `(b0, b1, b2, b3)` (32 bytes each, LSB `b0` to MSB `b3`) into 4
-/// contiguous 32-byte vectors of interleaved 4-byte little-endian samples (`0..8`, `8..16`,
-/// `16..24`, `24..32`).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn transpose_4x32_avx2(
-    b0: std::arch::x86_64::__m256i,
-    b1: std::arch::x86_64::__m256i,
-    b2: std::arch::x86_64::__m256i,
-    b3: std::arch::x86_64::__m256i,
-) -> [std::arch::x86_64::__m256i; 4] {
-    use std::arch::x86_64::{
-        _mm256_permute2x128_si256, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
-    };
-    let lo01 = _mm256_unpacklo_epi8(b0, b1);
-    let hi01 = _mm256_unpackhi_epi8(b0, b1);
-    let lo23 = _mm256_unpacklo_epi8(b2, b3);
-    let hi23 = _mm256_unpackhi_epi8(b2, b3);
-    let t0 = _mm256_unpacklo_epi16(lo01, lo23);
-    let t1 = _mm256_unpackhi_epi16(lo01, lo23);
-    let t2 = _mm256_unpacklo_epi16(hi01, hi23);
-    let t3 = _mm256_unpackhi_epi16(hi01, hi23);
-    [
-        _mm256_permute2x128_si256::<0x20>(t0, t1),
-        _mm256_permute2x128_si256::<0x20>(t2, t3),
-        _mm256_permute2x128_si256::<0x31>(t0, t1),
-        _mm256_permute2x128_si256::<0x31>(t2, t3),
-    ]
-}
-
-/// Runtime AVX2 Predictor-3 (`Float32`, `spp == 1`) byte-plane prefix sum + little-endian transpose.
-/// Bit-identical to [`float_planes::<4>`] for every width `wc`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn float_planes_f32_avx2(planes: &[u8], out: &mut [u8], wc: usize) {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
-    let (p0, p1, p2, p3) = (&planes[..wc], &planes[wc..2 * wc], &planes[2 * wc..3 * wc], &planes[3 * wc..4 * wc]);
-    let mut s0 = 0u8;
-    // SAFETY: AVX2 enabled by target_feature.
-    let mut s1 = unsafe { sum_u8_avx2(p0) };
-    let mut s2 = s1.wrapping_add(unsafe { sum_u8_avx2(p1) });
-    let mut s3 = s2.wrapping_add(unsafe { sum_u8_avx2(p2) });
-
-    let mut v = 0usize;
-    while v + 32 <= wc {
-        // SAFETY: `v + 32 <= wc` for each plane, and `(v + 32) * 4 <= 4 * wc == out.len()`.
-        unsafe {
-            let r0 = prefix_sum_u8x32(_mm256_loadu_si256(p0.as_ptr().add(v).cast::<__m256i>()), &mut s0);
-            let r1 = prefix_sum_u8x32(_mm256_loadu_si256(p1.as_ptr().add(v).cast::<__m256i>()), &mut s1);
-            let r2 = prefix_sum_u8x32(_mm256_loadu_si256(p2.as_ptr().add(v).cast::<__m256i>()), &mut s2);
-            let r3 = prefix_sum_u8x32(_mm256_loadu_si256(p3.as_ptr().add(v).cast::<__m256i>()), &mut s3);
-            let [o0, o1, o2, o3] = transpose_4x32_avx2(r3, r2, r1, r0);
-            let dst = out.as_mut_ptr().add(v * 4);
-            _mm256_storeu_si256(dst.cast::<__m256i>(), o0);
-            _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), o1);
-            _mm256_storeu_si256(dst.add(64).cast::<__m256i>(), o2);
-            _mm256_storeu_si256(dst.add(96).cast::<__m256i>(), o3);
+#[target_feature(enable = "sse2")]
+fn float32_planes_sse2(planes: &[u8], out: &mut [u8], wc: usize) {
+    use std::arch::x86_64::*;
+    let planes: [&[u8]; 4] = std::array::from_fn(|b| &planes[b * wc..(b + 1) * wc]);
+    let (mut sums, mut before) = ([0u8; 4], 0u8);
+    for (sum, plane) in sums.iter_mut().zip(planes) {
+        *sum = before;
+        before = plane.iter().fold(before, |a, &x| a.wrapping_add(x));
+    }
+    let whole = wc / 16 * 16;
+    let (blocks, rest) = out[..4 * wc].split_at_mut(4 * whole);
+    // The last sum of each plane, in every byte.
+    let mut carry = [_mm_setzero_si128(); 4];
+    for (carry, sum) in carry.iter_mut().zip(sums) {
+        *carry = _mm_set1_epi8(sum as i8);
+    }
+    for (block, at) in blocks.as_chunks_mut::<64>().0.iter_mut().zip((0..).step_by(16)) {
+        let mut v = [_mm_setzero_si128(); 4];
+        for ((v, carry), plane) in v.iter_mut().zip(&mut carry).zip(planes) {
+            let (lo, hi) = plane[at..at + 16].split_at(8);
+            let [lo, hi] = [lo, hi].map(|half| i64::from_le_bytes(half.try_into().unwrap()));
+            let x = _mm_set_epi64x(hi, lo);
+            let x = _mm_add_epi8(x, _mm_slli_si128::<1>(x));
+            let x = _mm_add_epi8(x, _mm_slli_si128::<2>(x));
+            let x = _mm_add_epi8(x, _mm_slli_si128::<4>(x));
+            let x = _mm_add_epi8(x, _mm_slli_si128::<8>(x));
+            *v = _mm_add_epi8(x, *carry);
+            let last = _mm_shufflehi_epi16::<0xff>(_mm_unpackhi_epi8(*v, *v));
+            *carry = _mm_unpackhi_epi64(last, last);
         }
-        v += 32;
-    }
-    for i in v..wc {
-        s0 = s0.wrapping_add(p0[i]);
-        s1 = s1.wrapping_add(p1[i]);
-        s2 = s2.wrapping_add(p2[i]);
-        s3 = s3.wrapping_add(p3[i]);
-        out[i * 4..i * 4 + 4].copy_from_slice(&[s3, s2, s1, s0]);
-    }
-}
-
-/// Runtime AVX2 Predictor-3 (`Float16`, `spp == 1`) byte-plane prefix sum + little-endian transpose.
-/// Bit-identical to [`float_planes::<2>`] for every width `wc`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn float_planes_f16_avx2(planes: &[u8], out: &mut [u8], wc: usize) {
-    use std::arch::x86_64::{
-        __m256i, _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_storeu_si256, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
-    };
-    let (p0, p1) = (&planes[..wc], &planes[wc..2 * wc]);
-    let mut s0 = 0u8;
-    // SAFETY: AVX2 enabled by target_feature.
-    let mut s1 = unsafe { sum_u8_avx2(p0) };
-
-    let mut v = 0usize;
-    while v + 32 <= wc {
-        // SAFETY: `v + 32 <= wc` for each plane, and `(v + 32) * 2 <= 2 * wc == out.len()`.
-        unsafe {
-            let r0 = prefix_sum_u8x32(_mm256_loadu_si256(p0.as_ptr().add(v).cast::<__m256i>()), &mut s0);
-            let r1 = prefix_sum_u8x32(_mm256_loadu_si256(p1.as_ptr().add(v).cast::<__m256i>()), &mut s1);
-            let lo = _mm256_unpacklo_epi8(r1, r0);
-            let hi = _mm256_unpackhi_epi8(r1, r0);
-            let o0 = _mm256_permute2x128_si256::<0x20>(lo, hi);
-            let o1 = _mm256_permute2x128_si256::<0x31>(lo, hi);
-            let dst = out.as_mut_ptr().add(v * 2);
-            _mm256_storeu_si256(dst.cast::<__m256i>(), o0);
-            _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), o1);
-        }
-        v += 32;
-    }
-    for i in v..wc {
-        s0 = s0.wrapping_add(p0[i]);
-        s1 = s1.wrapping_add(p1[i]);
-        out[i * 2..i * 2 + 2].copy_from_slice(&[s1, s0]);
-    }
-}
-
-/// Runtime AVX2 Predictor-3 (`Float64`, `spp == 1`) byte-plane prefix sum + little-endian transpose.
-/// Bit-identical to [`float_planes::<8>`] for every width `wc`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn float_planes_f64_avx2(planes: &[u8], out: &mut [u8], wc: usize) {
-    use std::arch::x86_64::{
-        __m256i, _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_storeu_si256, _mm256_unpackhi_epi32, _mm256_unpacklo_epi32,
-    };
-    let ps: [&[u8]; 8] = std::array::from_fn(|b| &planes[b * wc..(b + 1) * wc]);
-    let mut s = [0u8; 8];
-    let mut before = 0u8;
-    for b in 0..8 {
-        s[b] = before;
-        if b + 1 < 8 {
-            // SAFETY: AVX2 enabled by target_feature.
-            before = before.wrapping_add(unsafe { sum_u8_avx2(ps[b]) });
+        // Least significant byte first.
+        let [d, c, b, a] = v;
+        let (ab, ab16) = (_mm_unpacklo_epi8(a, b), _mm_unpackhi_epi8(a, b));
+        let (cd, cd16) = (_mm_unpacklo_epi8(c, d), _mm_unpackhi_epi8(c, d));
+        let samples =
+            [_mm_unpacklo_epi16(ab, cd), _mm_unpackhi_epi16(ab, cd), _mm_unpacklo_epi16(ab16, cd16), _mm_unpackhi_epi16(ab16, cd16)];
+        for (out, x) in block.as_chunks_mut::<16>().0.iter_mut().zip(samples) {
+            out[..8].copy_from_slice(&_mm_cvtsi128_si64(x).to_le_bytes());
+            out[8..].copy_from_slice(&_mm_cvtsi128_si64(_mm_unpackhi_epi64(x, x)).to_le_bytes());
         }
     }
-
-    let mut v = 0usize;
-    while v + 32 <= wc {
-        // SAFETY: `v + 32 <= wc` for every plane, and `(v + 32) * 8 <= 8 * wc == out.len()`.
-        unsafe {
-            let r0 = prefix_sum_u8x32(_mm256_loadu_si256(ps[0].as_ptr().add(v).cast::<__m256i>()), &mut s[0]);
-            let r1 = prefix_sum_u8x32(_mm256_loadu_si256(ps[1].as_ptr().add(v).cast::<__m256i>()), &mut s[1]);
-            let r2 = prefix_sum_u8x32(_mm256_loadu_si256(ps[2].as_ptr().add(v).cast::<__m256i>()), &mut s[2]);
-            let r3 = prefix_sum_u8x32(_mm256_loadu_si256(ps[3].as_ptr().add(v).cast::<__m256i>()), &mut s[3]);
-            let r4 = prefix_sum_u8x32(_mm256_loadu_si256(ps[4].as_ptr().add(v).cast::<__m256i>()), &mut s[4]);
-            let r5 = prefix_sum_u8x32(_mm256_loadu_si256(ps[5].as_ptr().add(v).cast::<__m256i>()), &mut s[5]);
-            let r6 = prefix_sum_u8x32(_mm256_loadu_si256(ps[6].as_ptr().add(v).cast::<__m256i>()), &mut s[6]);
-            let r7 = prefix_sum_u8x32(_mm256_loadu_si256(ps[7].as_ptr().add(v).cast::<__m256i>()), &mut s[7]);
-            let lo = transpose_4x32_avx2(r7, r6, r5, r4);
-            let hi = transpose_4x32_avx2(r3, r2, r1, r0);
-            let dst = out.as_mut_ptr().add(v * 8);
-            for k in 0..4 {
-                let u_lo = _mm256_unpacklo_epi32(lo[k], hi[k]);
-                let u_hi = _mm256_unpackhi_epi32(lo[k], hi[k]);
-                _mm256_storeu_si256(dst.add(k * 64).cast::<__m256i>(), _mm256_permute2x128_si256::<0x20>(u_lo, u_hi));
-                _mm256_storeu_si256(dst.add(k * 64 + 32).cast::<__m256i>(), _mm256_permute2x128_si256::<0x31>(u_lo, u_hi));
-            }
+    let mut sums = carry.map(|carry| _mm_cvtsi128_si32(carry) as u8);
+    for (v, out) in (whole..wc).zip(rest.as_chunks_mut::<4>().0) {
+        for (sum, plane) in sums.iter_mut().zip(planes) {
+            *sum = sum.wrapping_add(plane[v]);
         }
-        v += 32;
-    }
-    for i in v..wc {
-        for b in 0..8 {
-            s[b] = s[b].wrapping_add(ps[b][i]);
-        }
-        out[i * 8..i * 8 + 8].copy_from_slice(&[s[7], s[6], s[5], s[4], s[3], s[2], s[1], s[0]]);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn unpredict_p2_u8_spp1_avx2(row: &mut [u8]) {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
-    let mut carry = 0u8;
-    let mut i = 0usize;
-    while i + 32 <= row.len() {
-        // SAFETY: `i + 32 <= row.len()`.
-        unsafe {
-            let ptr = row.as_mut_ptr().add(i).cast::<__m256i>();
-            let res = prefix_sum_u8x32(_mm256_loadu_si256(ptr), &mut carry);
-            _mm256_storeu_si256(ptr, res);
-        }
-        i += 32;
-    }
-    for x in &mut row[i..] {
-        carry = carry.wrapping_add(*x);
-        *x = carry;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn unpredict_p2_u8_spp3_avx2(row: &mut [u8]) {
-    use std::arch::x86_64::{
-        __m128i, _mm_add_epi8, _mm_extract_epi32, _mm_loadu_si128, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_slli_si128,
-        _mm_storel_epi64,
-    };
-    let carry_shuf = _mm_setr_epi8(9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, -1, -1, -1, -1);
-    let mut carry = _mm_setzero_si128();
-    let mut i = 0usize;
-    // Process 4 RGB pixels (12 bytes) per step while 16 bytes remain readable; write exactly 12 bytes
-    // so bytes at `i + 12..` are never clobbered.
-    while i + 16 <= row.len() {
-        // SAFETY: `i + 16 <= row.len()` so 16-byte load and 12-byte store are in-bounds.
-        unsafe {
-            let ptr = row.as_mut_ptr().add(i);
-            let mut v = _mm_loadu_si128(ptr.cast::<__m128i>());
-            v = _mm_add_epi8(v, _mm_slli_si128::<3>(v));
-            v = _mm_add_epi8(v, _mm_slli_si128::<6>(v));
-            let res = _mm_add_epi8(v, carry);
-            carry = _mm_shuffle_epi8(res, carry_shuf);
-            _mm_storel_epi64(ptr.cast::<__m128i>(), res);
-            ptr.add(8).cast::<u32>().write_unaligned(_mm_extract_epi32::<2>(res) as u32);
-        }
-        i += 12;
-    }
-    for j in i.max(3)..row.len() {
-        row[j] = row[j].wrapping_add(row[j - 3]);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn unpredict_p2_u8_spp4_avx2(row: &mut [u8]) {
-    use std::arch::x86_64::{
-        __m256i, _mm_extract_epi32, _mm_shuffle_epi32, _mm256_add_epi8, _mm256_castsi256_si128, _mm256_extracti128_si256,
-        _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_si256, _mm256_storeu_si256,
-    };
-    let mut carry = 0i32;
-    let mut i = 0usize;
-    while i + 32 <= row.len() {
-        // SAFETY: `i + 32 <= row.len()`.
-        unsafe {
-            let ptr = row.as_mut_ptr().add(i).cast::<__m256i>();
-            let mut v = _mm256_loadu_si256(ptr);
-            v = _mm256_add_epi8(v, _mm256_slli_si256::<4>(v));
-            v = _mm256_add_epi8(v, _mm256_slli_si256::<8>(v));
-            let lo_total = _mm_shuffle_epi32::<0xFF>(_mm256_castsi256_si128(v));
-            let cross = _mm256_inserti128_si256::<1>(_mm256_setzero_si256(), lo_total);
-            v = _mm256_add_epi8(v, cross);
-            let res = _mm256_add_epi8(v, _mm256_set1_epi32(carry));
-            carry = _mm_extract_epi32::<3>(_mm256_extracti128_si256::<1>(res));
-            _mm256_storeu_si256(ptr, res);
-        }
-        i += 32;
-    }
-    for j in i.max(4)..row.len() {
-        row[j] = row[j].wrapping_add(row[j - 4]);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn unpredict_p2_u16_spp1_avx2(row: &mut [u8]) {
-    use std::arch::x86_64::{
-        __m256i, _mm_extract_epi16, _mm_setr_epi8, _mm_shuffle_epi8, _mm256_add_epi16, _mm256_castsi256_si128, _mm256_extracti128_si256,
-        _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_set1_epi16, _mm256_setzero_si256, _mm256_slli_si256, _mm256_storeu_si256,
-    };
-    let shuf_last = _mm_setr_epi8(14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15);
-    let mut carry = 0u16;
-    let mut i = 0usize;
-    while i + 32 <= row.len() {
-        // SAFETY: `i + 32 <= row.len()`.
-        unsafe {
-            let ptr = row.as_mut_ptr().add(i).cast::<__m256i>();
-            let mut v = _mm256_loadu_si256(ptr);
-            v = _mm256_add_epi16(v, _mm256_slli_si256::<2>(v));
-            v = _mm256_add_epi16(v, _mm256_slli_si256::<4>(v));
-            v = _mm256_add_epi16(v, _mm256_slli_si256::<8>(v));
-            let lo_total = _mm_shuffle_epi8(_mm256_castsi256_si128(v), shuf_last);
-            let cross = _mm256_inserti128_si256::<1>(_mm256_setzero_si256(), lo_total);
-            v = _mm256_add_epi16(v, cross);
-            let res = _mm256_add_epi16(v, _mm256_set1_epi16(carry as i16));
-            carry = _mm_extract_epi16::<7>(_mm256_extracti128_si256::<1>(res)) as u16;
-            _mm256_storeu_si256(ptr, res);
-        }
-        i += 32;
-    }
-    for chunk in row[i..].as_chunks_mut::<2>().0 {
-        let cur = u16::from_le_bytes(*chunk);
-        carry = carry.wrapping_add(cur);
-        *chunk = carry.to_le_bytes();
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn unpredict_p2_u32_spp1_avx2(row: &mut [u8]) {
-    use std::arch::x86_64::{
-        __m256i, _mm_extract_epi32, _mm_shuffle_epi32, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_extracti128_si256,
-        _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_si256, _mm256_storeu_si256,
-    };
-    let mut carry = 0u32;
-    let mut i = 0usize;
-    while i + 32 <= row.len() {
-        // SAFETY: `i + 32 <= row.len()`.
-        unsafe {
-            let ptr = row.as_mut_ptr().add(i).cast::<__m256i>();
-            let mut v = _mm256_loadu_si256(ptr);
-            v = _mm256_add_epi32(v, _mm256_slli_si256::<4>(v));
-            v = _mm256_add_epi32(v, _mm256_slli_si256::<8>(v));
-            let lo_total = _mm_shuffle_epi32::<0xFF>(_mm256_castsi256_si128(v));
-            let cross = _mm256_inserti128_si256::<1>(_mm256_setzero_si256(), lo_total);
-            v = _mm256_add_epi32(v, cross);
-            let res = _mm256_add_epi32(v, _mm256_set1_epi32(carry as i32));
-            carry = _mm_extract_epi32::<3>(_mm256_extracti128_si256::<1>(res)) as u32;
-            _mm256_storeu_si256(ptr, res);
-        }
-        i += 32;
-    }
-    for chunk in row[i..].as_chunks_mut::<4>().0 {
-        let cur = u32::from_le_bytes(*chunk);
-        carry = carry.wrapping_add(cur);
-        *chunk = carry.to_le_bytes();
+        *out = sums;
+        out.reverse();
     }
 }
 
@@ -1786,84 +1841,12 @@ unsafe fn unpredict_p2_u32_spp1_avx2(row: &mut [u8]) {
 /// native-endian samples whatever the file's byte order, through a row of its own, allocated
 /// fallibly. Other predictors leave `data` as it is.
 pub(crate) fn unpredict(data: &mut [u8], w: usize, spp: usize, size: usize, predictor: u16) -> std::io::Result<()> {
-    let mut tmp = Vec::new();
-    unpredict_with_tmp(data, w, spp, size, predictor, &mut tmp)
-}
-
-/// Like [`unpredict`], reusing `tmp` across chunks so Predictor=3 avoids per-tile heap allocation.
-pub(crate) fn unpredict_with_tmp(
-    data: &mut [u8],
-    w: usize,
-    spp: usize,
-    size: usize,
-    predictor: u16,
-    tmp: &mut Vec<u8>,
-) -> std::io::Result<()> {
-    #[cfg(target_arch = "x86_64")]
-    let use_avx2 = crate::drivers::gdal_overview::avx2_enabled();
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_avx2 = false;
-    unpredict_impl(data, w, spp, size, predictor, tmp, use_avx2)
-}
-
-fn unpredict_impl(
-    data: &mut [u8],
-    w: usize,
-    spp: usize,
-    size: usize,
-    predictor: u16,
-    tmp: &mut Vec<u8>,
-    use_avx2: bool,
-) -> std::io::Result<()> {
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = use_avx2;
     let row = w * spp * size;
     if row == 0 {
         return Ok(());
     }
     match predictor {
         2 => {
-            #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
-                match (size, spp) {
-                    (1, 1) => {
-                        for r in data.chunks_exact_mut(row) {
-                            // SAFETY: `use_avx2` verified AVX2 CPU support.
-                            unsafe { unpredict_p2_u8_spp1_avx2(r) };
-                        }
-                        return Ok(());
-                    }
-                    (1, 3) => {
-                        for r in data.chunks_exact_mut(row) {
-                            // SAFETY: `use_avx2` verified AVX2 CPU support.
-                            unsafe { unpredict_p2_u8_spp3_avx2(r) };
-                        }
-                        return Ok(());
-                    }
-                    (1, 4) => {
-                        for r in data.chunks_exact_mut(row) {
-                            // SAFETY: `use_avx2` verified AVX2 CPU support.
-                            unsafe { unpredict_p2_u8_spp4_avx2(r) };
-                        }
-                        return Ok(());
-                    }
-                    (2, 1) => {
-                        for r in data.chunks_exact_mut(row) {
-                            // SAFETY: `use_avx2` verified AVX2 CPU support.
-                            unsafe { unpredict_p2_u16_spp1_avx2(r) };
-                        }
-                        return Ok(());
-                    }
-                    (4, 1) => {
-                        for r in data.chunks_exact_mut(row) {
-                            // SAFETY: `use_avx2` verified AVX2 CPU support.
-                            unsafe { unpredict_p2_u32_spp1_avx2(r) };
-                        }
-                        return Ok(());
-                    }
-                    _ => {}
-                }
-            }
             for r in data.chunks_exact_mut(row) {
                 macro_rules! acc {
                     ($t:ty) => {{
@@ -1886,30 +1869,15 @@ fn unpredict_impl(
         3 => {
             // Byte planes, most significant first, differenced along the row.
             let wc = w * spp;
-            if tmp.len() < row {
-                let extra = row - tmp.len();
-                fallible::reserve(tmp, extra, "a TIFF row of the floating-point predictor")?;
-                tmp.resize(row, 0u8);
-            }
-            let tmp = &mut tmp[..row];
+            let mut tmp = fallible::filled_now(row, 0u8, "a TIFF row of the floating-point predictor")?;
             for r in data.chunks_exact_mut(row) {
                 // A sample a pixel: each plane's sums as a chain of its own, from a copy of the row.
                 if spp == 1 && matches!(size, 2 | 4 | 8) {
                     tmp.copy_from_slice(r);
-                    #[cfg(target_arch = "x86_64")]
-                    if use_avx2 {
-                        // SAFETY: `use_avx2` verified AVX2 CPU support.
-                        match size {
-                            2 => unsafe { float_planes_f16_avx2(tmp, r, wc) },
-                            4 => unsafe { float_planes_f32_avx2(tmp, r, wc) },
-                            _ => unsafe { float_planes_f64_avx2(tmp, r, wc) },
-                        }
-                        continue;
-                    }
                     match size {
-                        2 => float_planes::<2>(tmp, r, wc),
-                        4 => float_planes::<4>(tmp, r, wc),
-                        _ => float_planes::<8>(tmp, r, wc),
+                        2 => float_planes::<2>(&tmp, r, wc),
+                        4 => float32_planes(&tmp, r, wc),
+                        _ => float_planes::<8>(&tmp, r, wc),
                     }
                     continue;
                 }
@@ -1981,12 +1949,6 @@ fn pixels_f64(p: &lerc_core::PixelData) -> Vec<f64> {
 mod tests {
     use super::*;
 
-    fn lzw_bytes(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        lzw_into(raw, limit, &mut out)?;
-        Some(out)
-    }
-
     fn lzw(sample: Sample, spp: usize, predictor: u16, big_endian: bool) -> ChunkCodec {
         ChunkCodec { codec: Codec::Lzw, sample, spp, predictor, big_endian, ..packed(8, spp) }
     }
@@ -2012,6 +1974,26 @@ mod tests {
         assert!(crate_misreads_samples(Some(2), 6, &[0]));
         assert!(crate_misreads_samples(Some(2), 5, &[]));
         assert!(crate_misreads_samples(Some(5), 5, &[0]));
+    }
+
+    /// Byte chunks taken without a copy are the chunks `result` copies: as wide as their image
+    /// data or wider (cropped), short of their rows (whole rows kept, then zeros) or longer.
+    #[test]
+    fn byte_chunks_taken_whole_are_the_chunks_copied() {
+        for spp in [1, 3] {
+            let codec = lzw(Sample::U8, spp, 1, false);
+            for (w, dw, dh) in [(4, 4, 3), (5, 3, 2), (4, 4, 0)] {
+                for len in [0, 1, w * spp, w * spp + 1, w * spp * dh, w * spp * dh + 5] {
+                    let bytes: Vec<u8> = (0..len).map(|i| i as u8 + 1).collect();
+                    let (DecodingResult::U8(owned), DecodingResult::U8(copied)) =
+                        (codec.result_owned(bytes.clone(), w, dw, dh).unwrap(), codec.result(&bytes, w, dw, dh).unwrap())
+                    else {
+                        panic!("not Byte")
+                    };
+                    assert_eq!(owned, copied, "{spp} samples, {w} wide, {dw} x {dh}, {len} bytes");
+                }
+            }
+        }
     }
 
     /// The first `limit` bytes `weezl` decodes, as `decompress` read them before.
@@ -2120,7 +2102,7 @@ mod tests {
             coded.extend(planes);
         }
         let c = ChunkCodec { codec: Codec::Deflate, sample: Sample::F32, spp, predictor: 3, big_endian: false, ..packed(8, spp) };
-        let DecodingResult::F32(out) = c.deflate(&zlib(&coded), w, h, w, h).unwrap() else { panic!("Float32 expected") };
+        let DecodingResult::F32(out) = inflate(&c, &zlib(&coded), w, h).unwrap() else { panic!("Float32 expected") };
         assert_eq!(out, values);
     }
 
@@ -2332,6 +2314,24 @@ mod tests {
         assert!(c.lossless(lzw_encode(&[1]), usize::MAX, 2).is_err());
     }
 
+    /// Float32 rows of any width under the floating-point predictor are those of the plain loop.
+    #[test]
+    fn float32_rows_of_any_width_are_summed_alike() {
+        let mut seed = 1u32;
+        let coded: Vec<u8> = (0..4 * 200)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        for wc in (0..70).chain([127, 128, 200]) {
+            let (mut plain, mut fast) = (vec![0; 4 * wc], vec![0; 4 * wc]);
+            float_planes::<4>(&coded[..4 * wc], &mut plain, wc);
+            float32_planes(&coded[..4 * wc], &mut fast, wc);
+            assert!(plain == fast, "{wc} samples");
+        }
+    }
+
     /// Deflate is inflated here for little-endian, non-YCbCr images of integer samples (with or
     /// without the horizontal predictor) or Float32/Float64 samples (with or without the
     /// floating-point predictor); every other image is left to the `tiff` crate.
@@ -2377,20 +2377,148 @@ mod tests {
         let c = ChunkCodec { codec: Codec::Deflate, sample: Sample::U8, spp: 1, predictor: 1, big_endian: false, ..packed(8, 1) };
         let pixels: Vec<u8> = (0..16).collect();
         let good = zlib(&pixels);
-        assert_eq!(format!("{:?}", c.deflate(&good, 4, 4, 4, 4).unwrap()), format!("{:?}", DecodingResult::U8(pixels.clone())));
-        assert!(c.deflate(&good[..good.len() - 6], 4, 4, 4, 4).is_err());
+        assert_eq!(format!("{:?}", inflate(&c, &good, 4, 4).unwrap()), format!("{:?}", DecodingResult::U8(pixels.clone())));
+        assert!(inflate(&c, &good[..good.len() - 6], 4, 4).is_err());
         let mut bad_sum = good.clone();
         *bad_sum.last_mut().unwrap() ^= 1;
-        assert!(c.deflate(&bad_sum, 4, 4, 4, 4).is_err());
-        assert!(c.deflate(&zlib(&pixels[..12]), 4, 4, 4, 4).is_err());
-        assert!(c.deflate(&zlib(&[pixels.as_slice(), &[9; 8]].concat()), 4, 4, 4, 4).is_ok());
+        assert!(inflate(&c, &bad_sum, 4, 4).is_err());
+        assert!(inflate(&c, &zlib(&pixels[..12]), 4, 4).is_err());
+        assert!(inflate(&c, &zlib(&[pixels.as_slice(), &[9; 8]].concat()), 4, 4).is_ok());
         // Cut in its trailer (the Adler-32) after every sample: accepted, as libtiff's zlib path does.
         for cut in 1..=4 {
-            assert!(c.deflate(&good[..good.len() - cut], 4, 4, 4, 4).is_ok(), "trailer cut by {cut}");
+            assert!(inflate(&c, &good[..good.len() - cut], 4, 4).is_ok(), "trailer cut by {cut}");
         }
         // Predictor 2 on a chunk of no width: nothing to undo, no panic.
         let p = ChunkCodec { predictor: 2, ..c };
-        assert!(p.deflate(&zlib(&[]), 0, 4, 0, 4).is_ok());
+        assert!(inflate(&p, &zlib(&[]), 0, 4).is_ok());
+    }
+
+    /// The bytes asked for or those there are, whatever the reader gives at a time, without room for more.
+    #[test]
+    fn stored_bytes_are_read_as_the_file_holds_them() {
+        struct Slow<'a>(&'a [u8], usize);
+        impl Read for Slow<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                if self.1.is_multiple_of(3) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let n = buf.len().min(700);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let bytes: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+        for (count, room) in [(0, 0), (1, 0), (5000, 5000), (4999, 10_000), (5000, 1), (3000, 1024), (1 << 40, 4096)] {
+            let mut stored = Vec::new();
+            if usize::try_from(count).is_err() {
+                assert!(matches!(read_stored(&mut &bytes[..], &mut stored, count, room), Err(TiffError::LimitsExceeded)));
+                continue;
+            }
+            let there = (count as usize).min(5000);
+            assert_eq!(read_stored(&mut Slow(&bytes, 0), &mut stored, count, room).unwrap(), there as u64);
+            assert!(stored == bytes[..there], "{count} bytes, room for {room}");
+            assert!(stored.capacity() <= 16 << 10, "{} bytes for {there}", stored.capacity());
+            stored.clear();
+            assert_eq!(read_stored(&mut &bytes[..], &mut stored, count, room).unwrap(), there as u64);
+        }
+    }
+
+    /// A chunk said to be large in a file that ends soon takes no more memory than its first bytes; one that is
+    /// there is read whole, without a last read of a few bytes.
+    #[test]
+    fn many_stored_bytes_are_asked_for_as_they_arrive() {
+        struct Asked<'a>(&'a [u8], Vec<usize>);
+        impl Read for Asked<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1.push(buf.len());
+                self.0.read(buf)
+            }
+        }
+        let bytes: Vec<u8> = (0..3 * FIRST_BYTES + 5).map(|i| (i % 251) as u8).collect();
+        let read = |there: usize, count: usize| {
+            let (mut r, mut stored) = (Asked(&bytes[..there], Vec::new()), Vec::new());
+            assert_eq!(read_stored(&mut r, &mut stored, count as u64, count).unwrap(), there.min(count) as u64);
+            assert!(stored == bytes[..there.min(count)]);
+            (r.1, stored.capacity())
+        };
+        assert_eq!(read(10, 64 << 20), (vec![FIRST_BYTES, FIRST_BYTES - 10], FIRST_BYTES));
+        assert_eq!(read(bytes.len(), 2 * FIRST_BYTES - 1).0, [2 * FIRST_BYTES - 1]);
+        assert_eq!(read(bytes.len(), 2 * FIRST_BYTES + 5).0, [FIRST_BYTES, FIRST_BYTES + 5]);
+        assert_eq!(read(bytes.len(), bytes.len()).0, [FIRST_BYTES, FIRST_BYTES, FIRST_BYTES + 5]);
+        // Grown once: each step copies the buffer.
+        assert_eq!(read(FIRST_BYTES + 1, 64 << 20).1, 64 << 20);
+    }
+
+    /// The bytes `stored` inflated as chunk 0, whole.
+    fn inflate(c: &ChunkCodec, stored: &[u8], w: usize, h: usize) -> TiffResult<DecodingResult> {
+        c.deflate(&mut &stored[..], 0, stored.len() as u64, (w, h), (w, h))
+    }
+
+    /// A chunk read in several pieces, whose ends fall anywhere in its stream: its pixels, the errors of a
+    /// stream or a file cut in any piece, and what follows the stream or the pixels left.
+    #[test]
+    fn deflate_chunks_are_inflated_piece_by_piece() {
+        let piece = 2 * crate::geotiff::LOCAL_READ_BUFFER_BYTES;
+        for (count, part) in
+            [(0, 0), (1, 1), (piece, piece), (2 * piece - 1, 2 * piece - 1), (2 * piece, piece), (3 * piece - 1, (3 * piece).div_ceil(2))]
+        {
+            assert_eq!(stored_piece(count as u64), part as u64, "{count}");
+        }
+        let c = ChunkCodec { codec: Codec::Deflate, sample: Sample::U8, spp: 1, predictor: 1, big_endian: false, ..packed(8, 1) };
+        // Barely compressible: some 430 kB of 524 kB.
+        let mut seed = 1u32;
+        let mut pixels: Vec<u8> = Vec::new();
+        for _ in 0..512 * 1024 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            pixels.push((seed >> 24) as u8 % 90);
+        }
+        let good = zlib(&pixels);
+        assert!(good.len() > 3 * piece, "{} bytes", good.len());
+        let same = |res: TiffResult<DecodingResult>| matches!(res, Ok(DecodingResult::U8(v)) if v == pixels);
+        assert!(same(inflate(&c, &good, 512, 1024)));
+        // The end of the stream, of its trailer and of the pixels on either side of the end of a piece.
+        for extra in (0..12).chain([piece - 3, piece, piece + 5]) {
+            let mut longer = good.clone();
+            longer.resize(good.len() + extra, 7);
+            assert!(same(inflate(&c, &longer, 512, 1024)), "{extra} bytes after the stream");
+        }
+        // As the stream given whole.
+        let whole = |stored: &[u8]| {
+            let (mut z, mut out, mut used, mut written) = (fdeflate::Decompressor::new(), vec![0; pixels.len()], 0, 0);
+            while !z.is_done() {
+                let (i, o) = z.read(&stored[used..], &mut out, written, true).ok()?;
+                (used, written) = (used + i, written + o);
+                if i == 0 && o == 0 {
+                    break;
+                }
+            }
+            (written == out.len()).then_some(out)
+        };
+        let part = stored_piece(good.len() as u64) as usize;
+        for n in (2 * piece - 9..2 * piece + 9).chain(2 * part - 9..2 * part + 9).chain([piece]).chain(good.len() - 20..good.len()) {
+            let given = whole(&good[..n]);
+            assert!(given.is_none() || n > good.len() - 10, "{n} bytes give every pixel");
+            match inflate(&c, &good[..n], 512, 1024) {
+                Ok(DecodingResult::U8(v)) => assert!(given.is_some_and(|given| given == v), "a stream of {n} bytes"),
+                res => assert!(res.is_err() && given.is_none(), "a stream of {n} bytes"),
+            }
+            let cut = c.deflate(&mut &good[..n], 3, good.len() as u64, (512, 1024), (512, 1024));
+            assert!(cut.unwrap_err().to_string().contains(&format!("TIFF chunk 3: {n} bytes, {} expected", good.len())));
+        }
+        // Fewer rows than the stream holds, then the file cut after them.
+        let DecodingResult::U8(top) = inflate(&c, &good, 512, 100).unwrap() else { panic!("bytes expected") };
+        assert!(top == pixels[..512 * 100]);
+        assert!(c.deflate(&mut &good[..good.len() - 1], 0, good.len() as u64, (512, 100), (512, 100)).is_err());
+        let mut bad_sum = good.clone();
+        *bad_sum.last_mut().unwrap() ^= 1;
+        assert!(inflate(&c, &bad_sum, 512, 1024).is_err());
+        // Stored blocks and streams of an exact number of pieces.
+        for len in [piece - 11, piece - 10, 2 * piece - 16, 2 * piece - 11] {
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+            std::io::Write::write_all(&mut z, &pixels[..len]).unwrap();
+            let DecodingResult::U8(v) = inflate(&c, &z.finish().unwrap(), len, 1).unwrap() else { panic!("bytes expected") };
+            assert!(v == pixels[..len], "{len} stored bytes");
+        }
     }
 
     /// A little-endian BigTIFF of one 4 x 4 byte strip of `data`, LZW-coded, whose
@@ -2480,51 +2608,6 @@ mod tests {
         assert_eq!(format!("{edge:?}"), format!("{:?}", dec.read_chunk(1).unwrap()));
         let expected: Vec<u8> = (0..16u8).flat_map(|r| (0..4u8).map(move |c| (r * 16 + c).wrapping_mul(5))).collect();
         assert_eq!(format!("{edge:?}"), format!("{:?}", DecodingResult::U8(expected)));
-    }
-
-    #[test]
-    fn zstd_chunks_decode_into_the_reused_scratch_buffer() {
-        let chunk: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
-        let raw = crate::zstandard::compress(&chunk, 0).unwrap();
-        let mut out = Vec::with_capacity(1 << 16);
-        let buffer = out.as_ptr();
-        for _ in 0..2 {
-            decompress(ZSTD, &raw, chunk.len(), &mut out).unwrap();
-            assert_eq!(out, chunk);
-            assert_eq!(out.as_ptr(), buffer, "a ZSTD chunk replaced the scratch allocation");
-        }
-        // A limit short of the stream still reads its first bytes into the same buffer.
-        decompress(ZSTD, &raw, 1000, &mut out).unwrap();
-        assert_eq!(out, chunk[..1000]);
-        assert_eq!(out.as_ptr(), buffer);
-    }
-
-    #[test]
-    fn positioned_chunks_reuse_raw_and_decoded_storage_across_edge_tiles() {
-        let first = lzw_encode(&[10; 16 * 16]);
-        let second = lzw_encode(&[42; 16 * 16]);
-        assert_eq!(first.len(), second.len());
-        let tiff = bigtiff_tiled(20, 16, 8, 1, 1, &[first, second]);
-        // This fixture writes a Deflate tag; its tables point at the LZW streams above.
-        let mut dec = Decoder::new(std::io::Cursor::new(&tiff)).unwrap();
-        let mut codec = ChunkCodec::new(&mut dec, usize::MAX, None).unwrap().unwrap();
-        codec.codec = Codec::Lzw;
-        let mut scratch = ChunkScratch::default();
-        let mut cursor = std::io::Cursor::new(&tiff);
-        let DecodingResult::U8(first) = codec.read_positioned_into(&mut cursor, 0, (16, 16), &mut scratch, true).unwrap() else {
-            panic!("expected Byte")
-        };
-        assert_eq!(first, &[10; 16 * 16]);
-        let sample_ptr = first.as_ptr();
-        let raw_ptr = scratch.raw.as_ptr();
-        let decoded_ptr = scratch.bytes.as_ptr();
-        let DecodingResult::U8(second) = codec.read_positioned_into(&mut cursor, 1, (4, 16), &mut scratch, true).unwrap() else {
-            panic!("expected Byte")
-        };
-        assert_eq!(second, &[42; 4 * 16]);
-        assert_eq!(second.as_ptr(), sample_ptr);
-        assert_eq!(scratch.raw.as_ptr(), raw_ptr);
-        assert_eq!(scratch.bytes.as_ptr(), decoded_ptr);
     }
 
     /// Deflate tiles inflated here give what the `tiff` crate gives, the edge tiles of a 37 x 23
@@ -2670,18 +2753,18 @@ mod tests {
             let raw = wrap(&bomb);
             assert!(raw.len() < 1 << 20);
             // A 4 x 4 chunk: corrupt past 2 x 16 + 8192 bytes.
-            let e = codec(wrapper, usize::MAX).lerc(&raw, 4, 4).unwrap_err();
+            let e = codec(wrapper, usize::MAX).lerc(raw.clone(), 4, 4).unwrap_err();
             assert!(e.to_string().contains("blobs of over 8224 bytes"), "{e}");
             // A 1024 x 1024 chunk under a limit of 1 MiB: the limit stops the stream.
-            let e = codec(wrapper, 1 << 20).lerc(&raw, 1024, 1024).unwrap_err();
+            let e = codec(wrapper, 1 << 20).lerc(raw, 1024, 1024).unwrap_err();
             assert!(matches!(e, TiffError::LimitsExceeded), "{e}");
             // A valid chunk decodes with the limit at its blob's size.
             let blob = encode(4, 4);
-            let DecodingResult::U8(pixels) = codec(wrapper, blob.len()).lerc(&wrap(&blob), 4, 4).unwrap() else { panic!("not U8") };
+            let DecodingResult::U8(pixels) = codec(wrapper, blob.len()).lerc(wrap(&blob), 4, 4).unwrap() else { panic!("not U8") };
             assert_eq!(pixels, (0..16).collect::<Vec<u8>>());
         }
         // A blob larger than its chunk.
-        let e = codec(0, usize::MAX).lerc(&encode(64, 64), 4, 4).unwrap_err();
+        let e = codec(0, usize::MAX).lerc(encode(64, 64), 4, 4).unwrap_err();
         assert!(e.to_string().contains("a 64 x 64 blob for a 4 x 4 chunk"), "{e}");
     }
 
@@ -2702,9 +2785,9 @@ mod tests {
         let f32s: Vec<f32> = values.iter().map(|v| *v as f32).collect();
         let codec = |sample, bits| ChunkCodec { codec: Codec::Lerc, sample, limit: usize::MAX, ..packed(bits, 1) };
         let blob = lerc_writer::encode(view!(&f32s[..]), Some(mask), lerc_writer::EncodeOptions::new()).unwrap();
-        let Ok(DecodingResult::F32(out)) = codec(Sample::F32, 32).lerc(&blob, w, h) else { panic!("Float32 expected") };
+        let Ok(DecodingResult::F32(out)) = codec(Sample::F32, 32).lerc(blob, w, h) else { panic!("Float32 expected") };
         let blob = lerc_writer::encode(view!(&values[..]), Some(mask), lerc_writer::EncodeOptions::new()).unwrap();
-        let Ok(DecodingResult::F64(out64)) = codec(Sample::F64, 64).lerc(&blob, w, h) else { panic!("Float64 expected") };
+        let Ok(DecodingResult::F64(out64)) = codec(Sample::F64, 64).lerc(blob, w, h) else { panic!("Float64 expected") };
         for i in 0..w * h {
             if i % 4 == 1 {
                 assert!(out[i].is_nan() && out64[i].is_nan(), "pixel {i}");
@@ -2714,12 +2797,12 @@ mod tests {
         }
         let i16s: Vec<i16> = (0..w * h).map(|i| i as i16 * 300 - 2000).collect();
         let blob = lerc_writer::encode(view!(&i16s[..]), None, lerc_writer::EncodeOptions::new()).unwrap();
-        let Ok(DecodingResult::I16(out)) = codec(Sample::I16, 16).lerc(&blob, w, h) else { panic!("Int16 expected") };
+        let Ok(DecodingResult::I16(out)) = codec(Sample::I16, 16).lerc(blob, w, h) else { panic!("Int16 expected") };
         assert_eq!(out, i16s);
         // A blob whose checksum does not match its bytes is refused: the decoder checks it.
         let mut blob = lerc_writer::encode(view!(&f32s[..]), Some(mask), lerc_writer::EncodeOptions::new()).unwrap();
         *blob.last_mut().unwrap() ^= 0x55;
-        let Err(e) = codec(Sample::F32, 32).lerc(&blob, w, h) else { panic!("a corrupt blob decoded") };
+        let Err(e) = codec(Sample::F32, 32).lerc(blob, w, h) else { panic!("a corrupt blob decoded") };
         assert!(e.to_string().to_lowercase().contains("checksum"), "{e}");
     }
 
@@ -2740,7 +2823,7 @@ mod tests {
         assert_eq!((info.version, info.remaining_band_count), (lerc_core::Version::Lerc2(6), 1));
         let first = blobs[..info.blob_size].to_vec();
         let codec = ChunkCodec { codec: Codec::Lerc, sample: Sample::F32, limit: usize::MAX, ..packed(32, depth) };
-        let Err(e) = codec.lerc(&first, w, h) else { panic!("a blob declaring further bands decoded") };
+        let Err(e) = codec.lerc(first, w, h) else { panic!("a blob declaring further bands decoded") };
         assert!(e.to_string().contains("declaring further bands"), "{e}");
     }
 
@@ -2795,7 +2878,7 @@ mod tests {
         let large = header(1 << 26, true);
         for blob in [large.clone(), [header(16, false), large].concat()] {
             let codec = ChunkCodec { codec: Codec::Lerc, limit: 1024, ..packed(8, 2) };
-            let error = codec.lerc(&blob, 4, 4).unwrap_err();
+            let error = codec.lerc(blob, 4, 4).unwrap_err();
             assert!(matches!(error, TiffError::LimitsExceeded), "{error}");
         }
     }
@@ -2812,7 +2895,7 @@ mod tests {
                 let allowed = bands == 3 || (alpha && bands == 2);
                 assert_eq!(codec.lerc_headers(&raw, 2, 2).is_ok(), allowed, "alpha={alpha}, bands={bands}");
                 if allowed {
-                    let DecodingResult::U8(pixels) = codec.lerc(&raw, 2, 2).unwrap() else { panic!("not U8") };
+                    let DecodingResult::U8(pixels) = codec.lerc(raw, 2, 2).unwrap() else { panic!("not U8") };
                     let expected = if bands == 2 { [1, 1, 255] } else { [1, 1, 1] };
                     assert_eq!(pixels, expected.repeat(4));
                 }
@@ -2913,8 +2996,7 @@ mod tests {
         for (bits, max) in [(15u16, (1u32 << 15) - 1), (12, 4095), (24, (1 << 24) - 1)] {
             let rows: Vec<Vec<u32>> = (0..3).map(|r| (0..5).map(|c| (r * 7919 + c * 104_729) % (max + 1)).collect()).collect();
             let codec = packed(bits, 1);
-            let bytes = codec.unpack(&pack(&rows, bits as usize), 5, 3).unwrap();
-            let got: Vec<u32> = match codec.result(&bytes, 5, 5, 3).unwrap() {
+            let got: Vec<u32> = match codec.unpack(pack(&rows, bits as usize), 5, 3).unwrap() {
                 DecodingResult::U16(v) => v.into_iter().map(u32::from).collect(),
                 DecodingResult::U32(v) => v,
                 _ => unreachable!(),
@@ -2930,7 +3012,7 @@ mod tests {
         let mut codec = packed(15, 1);
         codec.lsb_first = true;
         let lsb: Vec<u8> = pack(&rows, 15).iter().map(|b| b.reverse_bits()).collect();
-        let DecodingResult::U16(got) = codec.result(&codec.unpack(&lsb, 4, 2).unwrap(), 4, 4, 2).unwrap() else { unreachable!() };
+        let DecodingResult::U16(got) = codec.unpack(lsb, 4, 2).unwrap() else { unreachable!() };
         assert_eq!(got.iter().map(|v| u32::from(*v)).collect::<Vec<_>>(), rows.concat());
     }
 
@@ -2945,12 +3027,67 @@ mod tests {
                 let rows: Vec<Vec<u32>> =
                     (0..h).map(|r| (0..w * spp).map(|c| (r as u32 * 7 + c as u32 * 5 + 1) % (max + 1)).collect()).collect();
                 let codec = packed(bits, spp);
-                let bytes = codec.unpack(&pack(&rows, bits as usize), w, h).unwrap();
-                let DecodingResult::U8(got) = codec.result(&bytes, w, w, h).unwrap() else { panic!("{bits} bits: not Byte") };
+                let DecodingResult::U8(got) = codec.unpack(pack(&rows, bits as usize), w, h).unwrap() else {
+                    panic!("{bits} bits: not Byte")
+                };
                 let want: Vec<u8> = rows.concat().into_iter().map(|v| v as u8).collect();
                 assert_eq!(got, want, "{bits} bits, {spp} samples");
             }
         }
+    }
+
+    /// Samples of every width, in rows of any length, are those that reading them a bit at a time
+    /// gives, and 0 where the packed bytes are cut.
+    #[test]
+    fn rows_of_every_width_unpack_as_bit_by_bit() {
+        fn check<T: Unpacked + PartialEq + std::fmt::Debug>(bits: usize) {
+            let noise = |i: usize| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as u8;
+            for per_row in (1..75).chain([512]) {
+                let row_bytes = (per_row * bits).div_ceil(8);
+                for cut in [0, 1, row_bytes, row_bytes + 3] {
+                    let packed: Vec<u8> = (0..(3 * row_bytes).saturating_sub(cut)).map(noise).collect();
+                    let bit = |at: usize| packed.get(at / 8).map_or(0, |b| u32::from(b >> (7 - at % 8) & 1));
+                    let want: Vec<T> = (0..3 * per_row)
+                        .map(|i| i / per_row * row_bytes * 8 + i % per_row * bits)
+                        .map(|at| T::of((at..at + bits).fold(0, |v, at| v << 1 | bit(at))))
+                        .collect();
+                    // Written over whatever a buffer used again holds.
+                    let mut got = vec![T::of(1); want.len()];
+                    unpack_rows(&packed, &mut got, per_row, bits);
+                    assert_eq!(got, want, "{bits} bits, rows of {per_row}, {cut} bytes cut");
+                    if bits == 1 && per_row % 8 == 0 {
+                        let got: Vec<T> = unpacked_bits(&packed, 3 * row_bytes).unwrap().iter().map(|v| T::of(u32::from(*v))).collect();
+                        assert_eq!(got, want, "rows of {per_row}, {cut} bytes cut, into a new buffer");
+                    }
+                }
+            }
+        }
+        (1..8).for_each(check::<u8>);
+        (9..16).for_each(check::<u16>);
+        (17..32).for_each(check::<u32>);
+    }
+
+    /// Deflate streams of any size decompress to their data, or its first bytes when it goes on past
+    /// the chunk's; one that ends short, is cut or has a wrong checksum is an error.
+    #[test]
+    fn deflate_streams_decompress_up_to_the_chunk() {
+        use std::io::Write;
+        for (len, period) in [(1usize, 1usize), (300, 7), (70_000, 251), (3_000_000, 3), (200_000, usize::MAX)] {
+            let data: Vec<u8> = (0..len).map(|i| ((i % period) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes()[2]).collect();
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            z.write_all(&data).unwrap();
+            let raw = z.finish().unwrap();
+            for compression in [8, 32946] {
+                assert_eq!(decompress(compression, raw.clone(), len).unwrap(), data, "{len} bytes");
+                assert_eq!(decompress(compression, raw.clone(), len.div_ceil(2)).unwrap(), data[..len.div_ceil(2)], "{len} bytes, half");
+                assert!(decompress(compression, raw.clone(), len + 1).is_err(), "{len} bytes, one short");
+                assert!(decompress(compression, raw[..raw.len() / 3].to_vec(), len).is_err(), "{len} bytes, cut");
+                let mut wrong = raw.clone();
+                *wrong.last_mut().unwrap() ^= 0x55;
+                assert!(decompress(compression, wrong, len).is_err(), "{len} bytes, a wrong Adler-32");
+            }
+        }
+        assert!(decompress(8, Vec::new(), 10).is_err());
     }
 
     /// A little-endian classic TIFF of one strip: `width` x `height` samples of `bits` bits,
@@ -2994,6 +3131,61 @@ mod tests {
         b.extend(0u32.to_le_bytes());
         b.extend(data);
         b
+    }
+
+    /// The codecs whose tiles a read keeps for their buffers are those that ask for one. The others would hold
+    /// a tile for nothing (LZW did), and one missing from the list would no longer reuse any.
+    #[cfg(all(feature = "lerc", feature = "lzma", feature = "jxl", feature = "webp"))]
+    #[test]
+    fn placed_tiles_are_kept_for_the_codecs_that_decode_into_them() {
+        let gray: Vec<u8> = (0..64).map(|i| i * 3).collect();
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 90).encode(&gray, 8, 8, jpeg_encoder::ColorType::Luma).unwrap();
+        let mut webp = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp).encode(&[7; 8 * 8 * 3], 8, 8, image_webp::ColorType::Rgb8).unwrap();
+        let view = lerc_writer::RasterView::new(8, 8, 1, &gray[..]).unwrap();
+        let lerc = lerc_writer::encode(view, None, lerc_writer::EncodeOptions::new()).unwrap();
+        // 64 zeros, as `xz -0` writes them.
+        let xz = vec![
+            0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x04, 0xe6, 0xd6, 0xb4, 0x46, 0x02, 0x00, 0x21, 0x01, 0x0c, 0x00, 0x00, 0x00, 0x8f,
+            0x98, 0x41, 0x9c, 0xe0, 0x00, 0x3f, 0x00, 0x06, 0x5d, 0x00, 0x00, 0x6e, 0x58, 0x46, 0x98, 0x00, 0x00, 0x00, 0x00, 0x02, 0x24,
+            0x30, 0x16, 0xa5, 0x7a, 0x54, 0xde, 0x00, 0x01, 0x22, 0x40, 0x9b, 0xb2, 0xe8, 0xf1, 0x1f, 0xb6, 0xf3, 0x7d, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x04, 0x59, 0x5a,
+        ];
+        let luma =
+            zune_core::options::EncoderOptions::new(8, 8, zune_core::colorspace::ColorSpace::Luma, zune_core::bit_depth::BitDepth::Eight);
+        let mut jxl = Vec::new();
+        crate::drivers::jxl_encoder::JxlSimpleEncoder::new(&gray, luma.set_num_threads(1))
+            .with_channels(1, vec![])
+            .encode(&mut jxl)
+            .unwrap();
+        // Eight white rows of CCITT T.6, each the code V0 (1), then the end of the block.
+        let fax = vec![0xff, 0x00, 0x10, 0x01];
+        let cases = [
+            (Codec::Deflate, 1, zlib(&gray)),
+            (Codec::Zstd, 1, zrip::compress(&gray, 1).unwrap()),
+            (Codec::Jpeg, 1, jpeg),
+            (Codec::WebP, 3, webp),
+            (Codec::Packed(1), 1, gray.clone()),
+            (Codec::CratePacked, 1, fax),
+            (Codec::Lerc, 1, lerc),
+            (Codec::Jxl, 1, jxl),
+            (Codec::Lzma, 1, xz),
+            (Codec::Lzw, 1, lzw_encode(&gray)),
+            (Codec::Chunky(1), 1, gray.clone()),
+            (Codec::Complex(1), 1, gray.clone()),
+            (Codec::WhiteIsZero(1), 1, gray.clone()),
+        ];
+        for (codec, spp, stored) in cases {
+            let (bits, compression) = if codec == Codec::CratePacked { (1, 4) } else { (8, 1) };
+            let file = tiff_strip(8, 8, bits, compression, 1, &stored);
+            let mut dec = Decoder::new(std::io::Cursor::new(file)).unwrap();
+            let tables = Arc::new(ChunkTables::read(&mut dec).unwrap());
+            let codec = ChunkCodec { codec, sample: Sample::U8, tables, ..packed(bits, spp) };
+            let asked = crate::geotiff::SPARE_TILES_ASKED.get();
+            codec.read(&mut dec, 0).unwrap_or_else(|e| panic!("{:?}: {e}", codec.codec));
+            assert_eq!(crate::geotiff::SPARE_TILES_ASKED.get() > asked, codec.reuses_tiles(), "{:?}", codec.codec);
+        }
     }
 
     /// Bilevel and 2- and 4-bit images are decoded by terrio, a byte per sample, their values as
@@ -3045,13 +3237,10 @@ mod tests {
     fn decompresses_packbits() {
         // A literal run of 3, a repeat of 4, the -128 no-op, a literal of 1.
         let raw = vec![2, 1, 2, 3, 0xFD, 9, 0x80, 0, 7];
-        let mut out = Vec::new();
-        decompress(32773, &raw, 8, &mut out).unwrap();
-        assert_eq!(out, vec![1, 2, 3, 9, 9, 9, 9, 7]);
+        assert_eq!(decompress(32773, raw.clone(), 8).unwrap(), vec![1, 2, 3, 9, 9, 9, 9, 7]);
         // A chunk that ends short is an error; one that would expand further is cut.
-        assert!(decompress(32773, &raw, 9, &mut out).is_err());
-        decompress(32773, &raw, 4, &mut out).unwrap();
-        assert_eq!(out, vec![1, 2, 3, 9]);
+        assert!(decompress(32773, raw.clone(), 9).is_err());
+        assert_eq!(decompress(32773, raw, 4).unwrap(), vec![1, 2, 3, 9]);
     }
 
     /// The floating-point predictor (3) is undone for Float16, Float32 and Float64 samples, one to
@@ -3112,70 +3301,5 @@ mod tests {
         codec.unpredict(&mut row, 2).unwrap();
         let values: Vec<f32> = row.as_chunks::<4>().0.iter().map(|c| f32::from_ne_bytes(*c)).collect();
         assert_eq!(values, [1.5, -2.0]);
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn predictor_unpredict_avx2_matches_scalar_byte_for_byte() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return;
-        }
-        let mut widths: Vec<usize> = (0..=139).collect();
-        widths.extend([255, 256, 257, 512, 513, 1024]);
-        let mut seed = 0x517c_c1b7_2722_0a95u64;
-        let mut next_u64 = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let mut tmp_s = Vec::new();
-        let mut tmp_a = Vec::new();
-
-        // Predictor 2 across all AVX2-dispatched and fallback (size, spp) combinations.
-        for &(size, spp) in &[(1usize, 1usize), (1, 3), (1, 4), (1, 5), (2, 1), (2, 3), (4, 1), (8, 1)] {
-            for &w in &widths {
-                let rows = if w <= 139 { 3 } else { 2 };
-                let len = rows * w * spp * size;
-                let mut input = vec![0u8; len];
-                for (idx, b) in input.iter_mut().enumerate() {
-                    *b = match idx % 17 {
-                        0 => 0x00,
-                        1 => 0xFF,
-                        2 => 0x80,
-                        3 => 0x7F,
-                        _ => (next_u64() & 0xFF) as u8,
-                    };
-                }
-                let mut scalar_buf = input.clone();
-                let mut avx2_buf = input;
-                unpredict_impl(&mut scalar_buf, w, spp, size, 2, &mut tmp_s, false).unwrap();
-                unpredict_impl(&mut avx2_buf, w, spp, size, 2, &mut tmp_a, true).unwrap();
-                assert_eq!(avx2_buf, scalar_buf, "pred2 unpredict mismatch: size={size}, spp={spp}, w={w}");
-            }
-        }
-
-        // Predictor 3 across F16 (size=2), F32 (size=4), F64 (size=8) for spp=1 and multi-sample spp=3.
-        for &(size, spp) in &[(2usize, 1usize), (4, 1), (8, 1), (4, 3)] {
-            for &w in &widths {
-                let rows = if w <= 139 { 3 } else { 2 };
-                let len = rows * w * spp * size;
-                let mut input = vec![0u8; len];
-                for (idx, b) in input.iter_mut().enumerate() {
-                    *b = match idx % 19 {
-                        0 => 0x00,
-                        1 => 0xFF,
-                        2 => 0x80,
-                        3 => 0x7F,
-                        _ => (next_u64() & 0xFF) as u8,
-                    };
-                }
-                let mut scalar_buf = input.clone();
-                let mut avx2_buf = input;
-                unpredict_impl(&mut scalar_buf, w, spp, size, 3, &mut tmp_s, false).unwrap();
-                unpredict_impl(&mut avx2_buf, w, spp, size, 3, &mut tmp_a, true).unwrap();
-                assert_eq!(avx2_buf, scalar_buf, "pred3 unpredict mismatch: size={size}, spp={spp}, w={w}");
-            }
-        }
     }
 }

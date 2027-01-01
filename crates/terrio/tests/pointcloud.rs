@@ -173,6 +173,49 @@ fn copc_round_trips_and_reads_by_level_and_bounds() {
     }
 }
 
+/// `max_points` with a box is about the points in the box, not those of the octree nodes that reach it: the
+/// levels read are those whose points in the box are within the limit, give or take the estimate. On a
+/// strip of land, whose nodes are mostly empty.
+#[test]
+fn max_points_counts_the_points_in_the_box() {
+    let n = 6000;
+    let r = noise(n * 2, 5);
+    let dims = vec![
+        Dimension::new("x", Values::F64((0..n).map(|i| (r[i] * 100_000.0).round() / 100.0).collect())),
+        Dimension::new("y", Values::F64((0..n).map(|i| (r[n + i] * 3000.0).round() / 100.0).collect())),
+        Dimension::new("z", Values::F64(vec![1.0; n])),
+    ];
+    let cloud = pointcloud::from_dimensions(dims, SpatialRef::from_epsg(32617).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    for (format, name) in [(PointFormat::Copc, "a.copc.laz"), (PointFormat::Ept, "a/ept.json")] {
+        let path = dir.path().join(name);
+        let path = path.to_str().unwrap();
+        let options = PointWriteOptions { format: Some(format), copc_leaf_points: Some(100), ..Default::default() };
+        pointcloud::write_points(&cloud, path, &options).unwrap();
+        let mut r = pointcloud::open_points(path).unwrap();
+        // Everything, the extent, a box within, and one that goes past the points, with a range of heights.
+        for (bounds, z_range) in [
+            (None, None),
+            (Some([0.0, 0.0, 1000.0, 30.0]), None),
+            (Some([330.0, 5.0, 480.0, 20.0]), None),
+            (Some([800.0, -50.0, 1200.0, 100.0]), Some((0.0, 1000.0))),
+        ] {
+            let mut read = |max_level, max_points| {
+                let filter = PointFilter { bounds, z_range, ..Default::default() };
+                r.read(&PointReadOptions { filter, max_level, max_points, ..Default::default() }).unwrap().len() as f64
+            };
+            let levels: Vec<f64> = (0..5).map(|l| read(Some(l), None)).collect();
+            assert!(levels[2] > levels[1] && levels[1] > levels[0], "{levels:?}");
+            // Between the levels, and above them all.
+            for limit in [levels[1] * 1.3, levels[2] * 1.3, 50_000.0] {
+                let n = read(None, Some(limit as u64));
+                let deepest = levels.iter().copied().rfind(|&l| l <= limit).unwrap();
+                assert_eq!(n, deepest, "{name} {bounds:?}, at most {limit} of {levels:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn filters_keep_bounds_classes_and_returns() {
     let cloud = synthetic(6, 5000);

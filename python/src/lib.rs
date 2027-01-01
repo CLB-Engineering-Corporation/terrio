@@ -20,6 +20,7 @@ mod hecras;
 mod hyperspectral;
 mod inspection;
 mod interpolate_na;
+mod layer_arrays;
 mod manage;
 mod multidim;
 mod ops;
@@ -58,6 +59,12 @@ static ALLOCATOR: terrio::HugePageAllocator = terrio::HugePageAllocator;
 #[pyfunction]
 fn _redact_diagnostic_location(location: &str) -> String {
     terrio::vsi::redact_diagnostic_location(location).into_owned()
+}
+
+/// Refuses a non-local output path for Python helpers that write a VRT file themselves.
+#[pyfunction]
+fn _ensure_local_output(path: &str) -> PyResult<()> {
+    terrio::__private::ensure_local_output(path).py()
 }
 
 /// Converts a terrio error into the matching exception of `terrio.errors`.
@@ -271,6 +278,7 @@ pub(crate) fn crs_string(crs: &terrio::crs::SpatialRef) -> Option<String> {
 fn _terrio(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", terrio::VERSION)?;
     m.add_function(wrap_pyfunction!(_redact_diagnostic_location, m)?)?;
+    m.add_function(wrap_pyfunction!(_ensure_local_output, m)?)?;
     m.add_class::<raster::PyRaster>()?;
     m.add_class::<raster::PyGeoTiffWriter>()?;
     m.add_class::<cog_writer::PyCogWriter>()?;

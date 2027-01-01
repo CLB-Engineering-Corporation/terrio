@@ -238,6 +238,12 @@ name the array, unless the store holds one named after it, as GDAL writes stores
 on a group lists its arrays of two or more dimensions as GDAL's subdatasets
 (`ZARR:"store":/path`), unless it holds a single 2D array.
 
+The dimensions of an array other than x and y are its bands. Positions after its name, from 0, fix
+the first of them, as GDAL names a slice: `ZARR:"store":/temperature_2m:3990:4` is one band, the
+run 3990 at the lead time 4, and `ZARR:"store":/temperature_2m:3990` has a band per lead time (GDAL
+3.13.3 needs a position for each of these dimensions). An array of more than 65,536 bands, such as
+a long archive of forecasts, opens only so.
+
 ```sh
 # An OME-Zarr image on EBI's S3-compatible store, without consolidated metadata
 AWS_S3_ENDPOINT=https://uk1s3.embassy.ebi.ac.uk AWS_NO_SIGN_REQUEST=YES AWS_VIRTUAL_HOSTING=FALSE \
@@ -252,6 +258,8 @@ terrio translate "https://.../S2C_MSIL2A_....zarr/measurements/reflectance/r10m/
 AWS_NO_SIGN_REQUEST=YES terrio info 'ZARR:"/vsis3/hrrrzarr/sfc/20240101/20240101_00z_anl.zarr/2m_above_ground/TMP/2m_above_ground/TMP"'
 terrio translate 'ZARR:"gs://cmip6/CMIP6/CMIP/NOAA-GFDL/GFDL-CM4/historical/r1i1p1f1/Amon/tas/gr1/v20180701":/tas' tas.tif -b 1980 --srcwin 0 0 288 180
 AZURE_STORAGE_SAS_TOKEN=... terrio info 'ZARR:"az://daymeteuwest/daymet-zarr/daily/hi.zarr":/tmax'
+# ECMWF AIFS forecasts, runs of 61 lead times: one run at one of them.
+terrio info 'ZARR:"https://data.dynamical.org/ecmwf/aifs-single/forecast/latest.zarr":/temperature_2m:3990:4'
 ```
 
 From Python, `terrio.open_raster(url, lazy=True).read(1, window=(x, y, w, h), overview=0)`; Zarr

@@ -255,10 +255,16 @@ impl PansharpenVrt {
             PansharpenExtent::Intersection => "Intersection",
             PansharpenExtent::None => "None",
         };
-        let gt = layout.pan.grid.geo_transform.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+        // A panchromatic band without a geotransform gives an output without one.
+        let gt = if pan.geotransform_present == Some(false) && !layout.pan.adjusted {
+            String::new()
+        } else {
+            let gt = layout.pan.grid.geo_transform.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+            format!("<GeoTransform>{gt}</GeoTransform>")
+        };
         let srs = pan.crs().to_file_wkt().map(|v| format!("<SRS>{}</SRS>", xml::escape(&v))).unwrap_or_default();
         let text = format!(
-            "<VRTDataset subClass=\"VRTPansharpenedDataset\" rasterXSize=\"{}\" rasterYSize=\"{}\">{srs}<GeoTransform>{gt}</GeoTransform>{bands}<BlockXSize>512</BlockXSize><BlockYSize>512</BlockYSize><PansharpeningOptions><Algorithm>WeightedBrovey</Algorithm><AlgorithmOptions><Weights>{}</Weights></AlgorithmOptions><Resampling>{}</Resampling>{bits}{nd}<SpatialExtentAdjustment>{extent}</SpatialExtentAdjustment><PanchroBand><SourceFilename relativeToVRT=\"0\">{}</SourceFilename><SourceBand>{}</SourceBand></PanchroBand>{sources}</PansharpeningOptions></VRTDataset>",
+            "<VRTDataset subClass=\"VRTPansharpenedDataset\" rasterXSize=\"{}\" rasterYSize=\"{}\">{srs}{gt}{bands}<BlockXSize>512</BlockXSize><BlockYSize>512</BlockYSize><PansharpeningOptions><Algorithm>WeightedBrovey</Algorithm><AlgorithmOptions><Weights>{}</Weights></AlgorithmOptions><Resampling>{}</Resampling>{bits}{nd}<SpatialExtentAdjustment>{extent}</SpatialExtentAdjustment><PanchroBand><SourceFilename relativeToVRT=\"0\">{}</SourceFilename><SourceBand>{}</SourceBand></PanchroBand>{sources}</PansharpeningOptions></VRTDataset>",
             layout.pan.grid.width,
             layout.pan.grid.height,
             weights.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","),
@@ -273,7 +279,7 @@ impl PansharpenVrt {
     /// GeoTIFF/COG sources open by header; formats without window readers may load at open.
     pub fn from_paths(pan: &str, spectral: &[(String, usize)], options: &PansharpenOptions) -> Result<Self> {
         let persistent = |name: &str| -> Result<String> {
-            if ["NETCDF:", "HDF5:", "ZARR:", "GPKG:"]
+            if ["NETCDF:", "HDF5:", "HDF4_EOS:", "HDF4_SDS:", "HDF4_GR:", "ZARR:", "GPKG:"]
                 .iter()
                 .any(|prefix| name.get(..prefix.len()).is_some_and(|v| v.eq_ignore_ascii_case(prefix)))
             {
@@ -304,8 +310,10 @@ impl PansharpenVrt {
     pub fn to_xml(&self) -> String {
         self.root.to_xml()
     }
-    /// Write the description; no source pixels or expanded output are materialized.
+    /// Write the description; no source pixels or expanded output are materialized. An output that
+    /// is not a local file is refused first.
     pub fn write(&self, path: &str) -> Result<()> {
+        crate::dataset::ensure_local_output(path)?;
         let inputs = std::iter::once(&self.pan)
             .chain(&self.spectral)
             .map(|s| crate::ops::vrt::resolve_reference(path, &s.name, s.relative))

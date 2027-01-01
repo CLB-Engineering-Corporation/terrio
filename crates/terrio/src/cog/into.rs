@@ -9,7 +9,7 @@ use super::{
     TiffReadLimits, Window, WindowDecoder, nodata_filled, place,
 };
 use crate::dataset::fallible;
-use crate::tiff_codecs::{ChunkCodec, ChunkScratch};
+use crate::tiff_codecs::ChunkCodec;
 use crate::tiff_strip_rows::Rows;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
@@ -131,7 +131,7 @@ impl LazyRaster {
     /// `max_threads` (minimum 1).
     ///
     /// With `max_threads == 1`, all intersecting blocks decode serially on the calling thread with
-    /// one cursor and one reusable scratch buffer, without entering Terrio's Rayon pool. Larger
+    /// one cursor and one reusable buffer for uncompressed blocks, without entering Terrio's Rayon pool. Larger
     /// values bound both concurrent threads and scratch allocations to at most `max_threads`.
     ///
     /// # Errors
@@ -184,6 +184,22 @@ impl LazyRaster {
         }
         let super::Inner::Tiff(tiff) = &self.inner else { return Err(unsupported()) };
         tiff.read_into_with_threads(window, band, overview.map_or(0, |i| i + 1), max_threads, dst)
+    }
+}
+
+/// Decodes one chunk, turning a panic in a decoder (a bug that a corrupt file reaches) into an
+/// error, as the owned reader's `decode_chunk` does.
+fn guard_chunk_decode<T>(idx: usize, decode: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown error".to_string());
+            Err(Error::InvalidData(format!("TIFF chunk {idx} could not be decoded: {message}")))
+        }
     }
 }
 
@@ -255,7 +271,8 @@ impl TiffRaster {
             .and_then(|n| n.checked_mul(across))
             .ok_or_else(|| Error::InvalidData("TIFF chunk index overflow".into()))?;
         let err = self.limits.error();
-        let read = |(cursor, scratch): &mut (Source, ChunkScratch), job: usize, dst: &mut [T]| -> Result<()> {
+        // Each worker's cursor, and its buffer of uncompressed samples.
+        let read = |(cursor, spare): &mut (Source, Option<DecodingResult>), job: usize, dst: &mut [T]| -> Result<()> {
             let ty = first_y + job;
             let y0 = ty * ch;
             let dh = ch.min(image.height - y0);
@@ -278,17 +295,24 @@ impl TiffRaster {
                     continue;
                 }
                 crate::geotiff::check_stored_chunks(direct.storage.compression, [stored], self.file_len)?;
-                let samples = crate::geotiff::guard_chunk_decode(idx, || match &direct.codec {
+                let owned = guard_chunk_decode(idx, || match &direct.codec {
                     DirectCodec::Chunk(codec) => {
                         let bytes = codec.positioned_bytes((dw, dh)).map_err(err)?;
                         fallible::check_usable(Some(bytes), || format!("decoded TIFF chunk {idx} is too large to allocate"))
                             .map_err(Error::ResourceLimit)?;
-                        codec.read_positioned_into(cursor, idx, (dw, dh), scratch, true).map_err(err)
+                        let chunk = u32::try_from(idx).map_err(|_| Error::InvalidData("TIFF chunk index overflow".into()))?;
+                        codec.read_positioned(cursor, chunk, (dw, dh)).map_err(err).map(Some)
                     }
                     DirectCodec::Stored(rows) => {
                         let len = fallible::len(&[dw, dh, spp], "a TIFF chunk")?;
                         fallible::check_raster_buffer("a TIFF chunk", dw, dh, spp, self.data_type)?;
-                        let samples = scratch.stored_samples(self.data_type, len)?;
+                        let samples = match &mut *spare {
+                            Some(samples) => {
+                                crate::tiff_strip_rows::resize_samples(samples, len)?;
+                                samples
+                            }
+                            slot => slot.insert(crate::tiff_strip_rows::sample_buffer(self.data_type, len)?),
+                        };
                         let mut strip = rows.strip(stored, dw, spp, dh);
                         strip.read(
                             &mut |offset, bytes| {
@@ -313,9 +337,13 @@ impl TiffRaster {
                             0,
                             samples,
                         )?;
-                        Ok(samples)
+                        Ok(None)
                     }
                 })?;
+                let samples = match &owned {
+                    Some(samples) => samples,
+                    None => spare.as_ref().ok_or_else(|| Error::InvalidData("no decoded TIFF strip".into()))?,
+                };
                 let values = decoded::<T>(samples).ok_or_else(|| Error::InvalidData("TIFF chunks differ in sample type".into()))?;
                 place(dst, values, &ChunkGeom { x0, y0, dw, dh, spp }, w, &[(sample, 0)]);
             }
@@ -323,7 +351,7 @@ impl TiffRaster {
         };
         match max_threads {
             Some(1) => {
-                let mut state = (source.cursor(), ChunkScratch::default());
+                let mut state = (source.cursor(), None);
                 jobs.into_iter().enumerate().try_for_each(|(job, slice)| read(&mut state, job, slice))
             }
             Some(limit) if jobs.len() > limit => {
@@ -339,11 +367,11 @@ impl TiffRaster {
                 }
                 crate::par::try_for_each_owned_init(
                     buckets,
-                    || (source.cursor(), ChunkScratch::default()),
+                    || (source.cursor(), None),
                     |state, _, bucket| bucket.into_iter().try_for_each(|(job, slice)| read(state, job, slice)),
                 )
             }
-            _ => crate::par::try_for_each_owned_init(jobs, || (source.cursor(), ChunkScratch::default()), read),
+            _ => crate::par::try_for_each_owned_init(jobs, || (source.cursor(), None), read),
         }
     }
 }

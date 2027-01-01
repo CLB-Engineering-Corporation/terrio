@@ -81,7 +81,7 @@ pub(crate) fn decode_image(b: &[u8]) -> Result<Image> {
         }
         crate::drivers::webp::validate_frames(b, w, h)?;
         let mut data = crate::dataset::fallible::filled_now(out_size, 0u8, "a WebP tile")?;
-        d.read_image(&mut data).map_err(|e| err(&e))?;
+        crate::drivers::webp::decode::read_image(b, &mut d, &mut data).map_err(|e| err(&e))?;
         return Ok(Image { w: w as usize, h: h as usize, channels, data, palette: false });
     }
     if crate::tiles::is_avif(b) {
@@ -200,35 +200,18 @@ impl TileRaster {
         if zoom < min_z || zoom > max_z {
             return Err(Error::InvalidArgument(format!("invalid zoom level {zoom}: the archive has zoom levels {min_z} to {max_z}")));
         }
-        let present = archive.tiles_at_zoom(zoom)?;
-        if present.is_empty() {
+        let kind = archive.kind();
+        let pmtiles = kind == super::ArchiveKind::PMTiles;
+        let bounds = archive.bounds().filter(|b| !pmtiles || (b[0] < b[2] && b[1] < b[3]));
+        // The tiles of PMTiles are listed only for their extent, when the header has no bounds: a large
+        // archive has hundreds of millions, in directories that would all be read.
+        let present = if pmtiles && bounds.is_some() { Vec::new() } else { archive.tiles_at_zoom(zoom)? };
+        let Some(first) = archive.first_tile(zoom, &present)? else {
             return Err(Error::InvalidData(format!("the archive has no tiles at zoom level {zoom}")));
-        }
-        // The first listed tile that has bytes: an MBTiles row may hold none (a NULL tile_data),
-        // and a damaged tile is passed over; if no tile has bytes, the first error is reported.
-        let mut first = None;
-        let mut error = None;
-        for &(x, y) in &present {
-            match archive.tile(zoom, x, y) {
-                Ok(Some(t)) => {
-                    first = Some(t);
-                    break;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    error.get_or_insert(e);
-                }
-            }
-        }
-        let first = match (first, error) {
-            (Some(t), _) => t,
-            (None, Some(e)) => return Err(e),
-            (None, None) => return Err(Error::InvalidData("missing tile".into())),
         };
         let img = decode_image(&first)?;
         let tile_size = img.w.max(1);
         let res = resolution(zoom, tile_size);
-        let kind = archive.kind();
         let tile_extent = || {
             let (x0, x1) = (present.iter().map(|t| t.0).min().unwrap_or(0), present.iter().map(|t| t.0).max().unwrap_or(0));
             let (y0, y1) = (present.iter().map(|t| t.1).min().unwrap_or(0), present.iter().map(|t| t.1).max().unwrap_or(0));
@@ -242,14 +225,13 @@ impl TileRaster {
         };
         let (extent, width, height, bands) = match kind {
             super::ArchiveKind::MBTiles => {
-                let e = archive.bounds().map(to_merc).unwrap_or_else(tile_extent);
+                let e = bounds.map(to_merc).unwrap_or_else(tile_extent);
                 let w = (0.5 + (e[2] - e[0]) / res) as usize;
                 let h = (0.5 + (e[3] - e[1]) / res) as usize;
                 (e, w, h, 4)
             }
             super::ArchiveKind::PMTiles => {
-                let b = archive.bounds().filter(|b| b[0] < b[2] && b[1] < b[3]);
-                let e = b.map(to_merc).unwrap_or_else(tile_extent);
+                let e = bounds.map(to_merc).unwrap_or_else(tile_extent);
                 const EPS: f64 = 1e-2;
                 let e = [
                     (e[0] / res + EPS).floor() * res,
@@ -405,7 +387,8 @@ impl TileRaster {
     /// Reads the whole full resolution level.
     pub(crate) fn read_all(&mut self) -> Result<RasterDataset> {
         let (w, h) = (self.width(), self.height());
-        if (w as u64) * (h as u64) * (self.bands as u64) > 1 << 32 {
+        let total = (w as u64).checked_mul(h as u64).and_then(|n| n.checked_mul(self.bands as u64));
+        if total.is_none_or(|n| n > 1 << 32) {
             return Err(Error::Unsupported(format!(
                 "the zoom level {} raster is {w} x {h} pixels: read it by window (LazyRaster) or open a lower zoom level",
                 self.levels[0].zoom
@@ -1674,6 +1657,115 @@ mod tests {
         assert_eq!(archive.tiles_at_zoom(1).unwrap(), vec![(0, 0), (1, 0)]);
         let raster = TileRaster::new(archive, Some(1)).unwrap();
         assert_eq!(raster.tile_size, 256);
+    }
+
+    /// A PMTiles archive opens from its first tile that can be read and the directories on the way to it,
+    /// whether the header has bounds or the tiles are listed for their extent; read whole, or by a caller
+    /// that fetches its bytes.
+    #[test]
+    fn pmtiles_open_from_the_directories_of_one_tile() {
+        use crate::tiles::pmtiles::{ArchiveParams, COMPRESSION_NONE, Header, OutTile, TILE_PNG, write_archive, zxy_to_tile_id};
+        let png = encode_png(256, 256, 1, &[200u8; 256 * 256]).unwrap();
+        let archive = |bounds: [f64; 4]| {
+            let mut places: Vec<(u32, u32)> = (0..160).flat_map(|x| (0..160).map(move |y| (100 + x, 50 + y))).collect();
+            places.sort_by_key(|&(x, y)| zxy_to_tile_id(9, x, y));
+            let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+            let tiles = places.iter().map(|&(x, y)| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                // Bytes after the image, of distinct lengths, keep the directories incompressible.
+                let mut data = png.clone();
+                data.extend((x * 1000 + y).to_le_bytes());
+                data.resize(data.len() + (rng % 600) as usize, 0);
+                OutTile { z: 9, x, y, data }
+            });
+            let params = ArchiveParams {
+                tile_type: TILE_PNG,
+                tile_compression: COMPRESSION_NONE,
+                min_zoom: 9,
+                max_zoom: 9,
+                bounds,
+                center: (0.0, 0.0, 9),
+            };
+            write_archive(tiles.collect(), b"{}", &params).unwrap()
+        };
+        let (west, north) = mercator_to_lonlat(-MAX_GM + 100.0 * 256.0 * resolution(9, 256), MAX_GM - 50.0 * 256.0 * resolution(9, 256));
+        let (east, south) = mercator_to_lonlat(-MAX_GM + 260.0 * 256.0 * resolution(9, 256), MAX_GM - 210.0 * 256.0 * resolution(9, 256));
+        for (bounds, listed) in [([west, south, east, north], false), ([0.0; 4], true)] {
+            let bytes = archive(bounds);
+            let directories = Header::parse(&bytes).unwrap().leaf_dirs_length;
+            assert!(directories > 30_000, "{directories}");
+            let mut whole = TileRaster::new(TileArchive::from_bytes(bytes.clone()).unwrap(), None).unwrap();
+            assert_eq!((whole.width(), whole.height(), whole.bands, whole.tile_size), (160 * 256, 160 * 256, 1, 256));
+            let file = crate::sparse::SparseFile::with_block_size(bytes.len() as u64, 512);
+            let fetch = |offset: u64, n: u64| Ok(bytes[offset as usize..(offset + n) as usize].to_vec());
+            let mut sparse =
+                crate::sparse::read_with(&file, 32, fetch, || TileRaster::new(TileArchive::from_sparse(file.clone())?, None)).unwrap();
+            // The first 16 KiB (header and root), one leaf, or all of them, and one tile: not the 17 MB of tiles.
+            let most = 16 * 1024 + directories / 2 + if listed { directories } else { 0 };
+            assert!(file.fetched().0 < most, "listed {listed}: {} bytes, {directories} of directories", file.fetched().0);
+            assert_eq!(sparse.geo_transform(), whole.geo_transform());
+            let window = crate::Window::new(20_000, 30_000, 300, 2);
+            let read = crate::sparse::read_with(&file, 32, fetch, || sparse.read(0, window, &[1])).unwrap();
+            assert_eq!(read.to_f64_vec(), whole.read(0, window, &[1]).unwrap().to_f64_vec());
+            assert_eq!(read.to_f64_vec(), [200.0; 600]);
+        }
+    }
+
+    /// The tiles whose bytes cannot be decompressed are passed over; without any other, the error is the
+    /// first one's.
+    #[test]
+    fn pmtiles_open_past_damaged_tiles() {
+        use crate::tiles::pmtiles::{ArchiveParams, COMPRESSION_GZIP, OutTile, TILE_PNG, compress, write_archive};
+        let png = encode_png(256, 256, 3, &[7u8; 256 * 256 * 3]).unwrap();
+        let open = |sound: Option<usize>, sparse: bool| {
+            let tile = |i: usize| if sound == Some(i) { compress(&png, COMPRESSION_GZIP).unwrap() } else { vec![i as u8; 40_000] };
+            let tiles = (0..4).map(|i| OutTile { z: 1, x: i as u32 % 2, y: i as u32 / 2, data: tile(i) }).collect();
+            let params = ArchiveParams {
+                tile_type: TILE_PNG,
+                tile_compression: COMPRESSION_GZIP,
+                min_zoom: 1,
+                max_zoom: 1,
+                bounds: [-180.0, -85.0, 180.0, 85.0],
+                center: (0.0, 0.0, 1),
+            };
+            let bytes = write_archive(tiles, b"{}", &params).unwrap();
+            if !sparse {
+                return TileRaster::new(TileArchive::from_bytes(bytes).unwrap(), None).map(|r| r.bands);
+            }
+            let file = crate::sparse::SparseFile::with_block_size(bytes.len() as u64, 512);
+            let fetch = |offset: u64, n: u64| Ok(bytes[offset as usize..(offset + n) as usize].to_vec());
+            crate::sparse::read_with(&file, 32, fetch, || TileRaster::new(TileArchive::from_sparse(file.clone())?, None)).map(|r| r.bands)
+        };
+        for sparse in [false, true] {
+            for sound in 0..4 {
+                assert_eq!(open(Some(sound), sparse).unwrap(), 3, "tile {sound}, sparse {sparse}");
+            }
+            let error = open(None, sparse).unwrap_err();
+            assert!(matches!(&error, Error::InvalidData(e) if e.contains("decode")), "{error:?}");
+        }
+    }
+
+    /// A world-covering archive at zoom 24 has 2^32 x 2^32 pixels: reading a window succeeds, and
+    /// `read_all` refuses the full level without overflowing its pixel-count check.
+    #[test]
+    fn pmtiles_high_zoom_refuses_full_read_without_overflow() {
+        use crate::tiles::pmtiles::{ArchiveParams, COMPRESSION_NONE, OutTile, TILE_PNG, write_archive};
+        let png = encode_png(256, 256, 3, &[42u8; 256 * 256 * 3]).unwrap();
+        let params = ArchiveParams {
+            tile_type: TILE_PNG,
+            tile_compression: COMPRESSION_NONE,
+            min_zoom: 24,
+            max_zoom: 24,
+            bounds: [-180.0, -85.051_128_78, 180.0, 85.051_128_78],
+            center: (0.0, 0.0, 24),
+        };
+        let bytes = write_archive(vec![OutTile { z: 24, x: 0, y: 0, data: png }], b"{}", &params).unwrap();
+        let mut raster = TileRaster::new(TileArchive::from_bytes(bytes).unwrap(), None).unwrap();
+        let win = raster.read(0, crate::Window::new(0, 0, 4, 4), &[1]).unwrap();
+        assert_eq!(win.to_f64_vec(), [42.0; 16]);
+        assert!(matches!(raster.read_all(), Err(Error::Unsupported(_))));
     }
 
     #[test]

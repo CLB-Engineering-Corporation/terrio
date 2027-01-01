@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
 //! Zone spans built from scanlines against the dense windows they replaced: rasterized masks
 //! (binary, bit for bit) and Sutherland–Hodgman weights (fractional, within 1e-10).
 use super::super::super::rasterize::{Grid, RasterizeOptions, rasterize};
@@ -129,14 +132,40 @@ fn zone_index_is_the_same_on_one_thread_and_many() {
     }
     let grid = GridKey { cols: 48, rows: 48, geo_transform: [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], crs: SpatialRef::default() };
     for (all_touched, fractional) in [(false, false), (true, false), (false, true)] {
-        let one = crate::par::with_max_threads(Some(1), || build(&layer, &grid, all_touched, fractional)).unwrap();
+        let one = crate::par::with_thread_limit(1, || build(&layer, &grid, all_touched, fractional)).unwrap();
         let many = build(&layer, &grid, all_touched, fractional).unwrap();
         assert_eq!(one.zones.len(), many.zones.len());
         for (a, b) in one.zones.iter().zip(&many.zones) {
             assert_eq!((a.feature, a.row_start, a.row_end), (b.feature, b.row_start, b.row_end));
+            assert_eq!(a.on_grid, b.on_grid);
             assert_eq!(a.spans, b.spans);
             assert!(a.spans.iter().all(|s| s.coverage.to_bits() != (-0.0f64).to_bits() && s.coverage > 0.0 && s.coverage <= 1.0));
         }
+    }
+}
+
+#[test]
+fn zone_index_computes_on_grid_for_edge_crossing_zones() {
+    let mut layer = Layer::new("zones");
+    // Half on the 10x10 grid (x in [-4, 4], y in [-4, 0]), and wholly inside (x in [1, 5], y in [-5, -1]).
+    layer.features.push(Feature {
+        fid: 1,
+        geometry: Some(polygon(&[(-4., 0.), (4., 0.), (4., -4.), (-4., -4.), (-4., 0.)], &[])),
+        attributes: Vec::new(),
+    });
+    layer.features.push(Feature {
+        fid: 2,
+        geometry: Some(polygon(&[(1., -1.), (5., -1.), (5., -5.), (1., -5.), (1., -1.)], &[])),
+        attributes: Vec::new(),
+    });
+    let grid = GridKey { cols: 10, rows: 10, geo_transform: [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], crs: SpatialRef::default() };
+    for (all_touched, fractional) in [(false, false), (true, false), (false, true)] {
+        let idx = build(&layer, &grid, all_touched, fractional).unwrap();
+        assert_eq!(idx.zones.len(), 2);
+        let z0 = idx.zones.iter().find(|z| z.feature == 0).unwrap();
+        let z1 = idx.zones.iter().find(|z| z.feature == 1).unwrap();
+        assert!((z0.on_grid - 0.5).abs() < 1e-12, "all_touched={all_touched} fractional={fractional}: {}", z0.on_grid);
+        assert_eq!(z1.on_grid, 1.0, "all_touched={all_touched} fractional={fractional}");
     }
 }
 

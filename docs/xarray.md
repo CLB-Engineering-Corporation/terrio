@@ -2,11 +2,13 @@
 
 `terrio.xarray` brings [rioxarray](https://corteva.github.io/rioxarray/)'s API to terrio, without
 GDAL: rasters open lazily as xarray DataArrays, with rioxarray's dimensions, coordinates,
-attributes and encoding, and the `.terrio` accessor has rioxarray's `.rio` methods.
+attributes and encoding, and the `.terrio` accessor has rioxarray's `.rio` methods. The API and
+parts of the code are adapted from rioxarray, by Alan Snow and the rioxarray contributors
+(Apache-2.0, see [Acknowledgements](acknowledgements.md#python-apis)).
 
 ```sh
 pip install "terrio[xarray]"         # terrio, xarray and dask
-pip install "terrio[xarray,zonal]"   # and shapely, for zonal statistics of cubes
+pip install "terrio[xarray,zonal]"   # and shapely, for the geometries of zonal cubes
 ```
 
 ```python
@@ -215,6 +217,12 @@ cube.red.mean("time").compute()
   all in one, `chunks={"time": -1, "y": 1024, "x": 1024}`: a chunk reads up to 8 files at once (or
   `terrio.set_max_threads`, if lower), and the chunks computed at the same time share 16 such reads,
   and up to 48 more while the extra ones hold under 512 MiB.
+- When chunks of one time step each, of remote `.tif` or `.tiff` files, are computed, the bytes of
+  the next ones are fetched meanwhile: up to 128 chunks, whose pixels take 256 MiB at most, in the
+  order dask is expected to read them. When dask computes in other processes or on a cluster, or terrio's
+  threads are limited, the next ones are guessed from those read, up to 32 of them. Of a day
+  merged by `merge_days`, those are the items that no earlier one overlaps in the chunk, each
+  counted as a chunk. Nothing is fetched ahead with `terrio.set_max_threads(1)`.
 - `masked=True` masks nodata values (each item's `raster:bands` nodata, else that of the first
   item's file; not alpha bands or internal masks) and pixels no item covers with NaN: integers
   of up to 16 bits become float32, as with `open_rasterio(masked=True)`. `mask_and_scale=True`
@@ -315,11 +323,14 @@ whose width and height differ by less than a billionth as square, so that roundi
 Coordinates may be in any order. When all the valid pixels are on one line, `linear` and `cubic`
 interpolate along it (`cubic` as a natural cubic spline), where SciPy raises an error.
 
+When the nodata value is a number, NaN pixels count as valid, as in rioxarray: they stay, and spread
+to the pixels filled from them. `nan_missing=True` fills them too, with either engine.
+
 ### Zonal statistics of cubes
 
 On an array with other dimensions than its spatial ones (`time`, `band`...), `zonal_stats`
 reduces every 2-D slice and returns a cube indexed by the zones' geometries. They are Shapely
-geometries, so this needs Shapely (`pip install "terrio[xarray,zonal]"`):
+geometries by default, which need Shapely (`pip install "terrio[xarray,zonal]"`):
 
 ```python
 ndvi = cube.terrio.zonal_stats("zones.gpkg", stats=["mean", "median"])  # (geometry, time, statistic)
@@ -331,10 +342,11 @@ An array with one extra dimension of length 1 (such as the `band` of `open_raste
 too, so it no longer gives a `Layer` with `bands=`. Squeeze the dimension first
 (`da.squeeze("band", drop=True)`) to keep the `Layer`.
 
-- `geometry`: the zones' Shapely geometries, in their own CRS (written as the grid mapping), with
+- `geometry`: the zones' geometries, in their own CRS (written as the grid mapping), with
   the zones' attributes as coordinates along it. An attribute named like one of the result's
   coordinates or Dataset variables gets `_2`, `_3`... Duplicate zone geometries remain
   separate rows with a non-unique geometry index; select by position to distinguish them.
+  `geometry_format="wkb"` gives them as WKB bytes, without Shapely.
 - Then the array's other dimensions, and `statistic`, one entry per statistic.
   Input dimensions or coordinates named `geometry` or `statistic` must be renamed first.
 - float32 for float32 data unless `count` or `variety` is requested, then float64
@@ -428,9 +440,10 @@ date) are not supported; reduce each slice with its own weights.
 
 #### Save and open a cube
 
-xarray cannot write Shapely geometries. `encode_geometry` replaces them by the arrays of a CF-1.8
-polygon container, in a Dataset that `to_zarr`, `to_netcdf` or an Icechunk store takes;
-`decode_geometry` gives the cube back, its values still lazy:
+xarray cannot store these geometries, Shapely or WKB ones. `encode_geometry` replaces them by the
+arrays of a CF-1.8 polygon container, in a Dataset that `to_zarr`, `to_netcdf` or an Icechunk store
+takes; `decode_geometry` gives the cube back, its values still lazy (with WKB bytes for
+`decode_geometry("wkb")`, which does not need Shapely):
 
 ```python
 ndvi.rename("ndvi").terrio.encode_geometry().to_zarr("ndvi.zarr")

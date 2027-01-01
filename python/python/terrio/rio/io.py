@@ -14,9 +14,9 @@
 """Datasets: `DatasetReader`, `DatasetWriter` and `MemoryFile`, as rasterio defines them.
 
 Readers read GeoTIFFs and JPEG 2000 files (local or remote) lazily, by window, through terrio;
-other formats are read into memory when opened. Writers hold the pixels in memory (or, above
-`TERRIO_RIO_IN_MEMORY_LIMIT` bytes, in a temporary file mapped in memory, written to GeoTIFF in rows
-of blocks) and write the file when closed.
+other formats are read into memory when opened. Writers hold the pixels in memory and write the
+file when closed. Above `TERRIO_RIO_IN_MEMORY_LIMIT` bytes, a GeoTIFF's rows of blocks are written
+as soon as they are complete, or its pixels held in a temporary file mapped in memory.
 """
 
 from __future__ import annotations
@@ -30,10 +30,11 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import uuid
 import warnings
 import weakref
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack
 from functools import partial
 from typing import Any
@@ -109,12 +110,45 @@ _EXTENSIONS = {
 # rows of blocks, without holding the raster in RAM.
 _IN_MEMORY_LIMIT = 512 * 1024 * 1024
 
+# Held while a dataset's structure is filled in, at its first use.
+_DESCRIBING = threading.Lock()
+
+
+def _renew_describing() -> None:
+    """Replaces the lock in a forked child, where no thread may be left to release it."""
+    global _DESCRIBING
+    _DESCRIBING = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_renew_describing)
+
 # The drivers of files that can hold subdatasets (several variables or arrays).
 _SUBDATASET_DRIVERS = frozenset({"netCDF", "HDF5", "HDF4", "Zarr", "STACIT", "STACTA", "GPKG"})
 
 # The drivers that read a `.hdr` beside the data: their header, read under
 # `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` too.
 _HEADER_DRIVERS = frozenset({"ENVI", "EHdr"})
+
+
+# The size of the rows of blocks a writer compresses together, one row of blocks at least.
+_SLAB_BYTES = 16 << 20
+
+# The creation options that shape the blocks of a GeoTIFF (with its compression).
+_BLOCK_OPTIONS = frozenset(
+    {
+        "TILED",
+        "BLOCKXSIZE",
+        "BLOCKYSIZE",
+        "INTERLEAVE",
+        "PREDICTOR",
+        "ZLEVEL",
+        "ZSTD_LEVEL",
+        # Read, and compared with the header's, whatever the compression.
+        "MAX_Z_ERROR",
+        "BIGTIFF",
+    }
+)
 
 
 def _in_memory_limit() -> int:
@@ -546,6 +580,71 @@ def _sum_scale(ds: Any, width: int, height: int) -> float:
     return (full.width / width) * (full.height / height)
 
 
+def _file_crs(crs: str | None, crs_wkt: str | None, driver: str) -> CRS | None:
+    """The CRS of a file.
+
+    Args:
+        crs: The CRS terrio reads, such as `EPSG:32631`.
+        crs_wkt: Its WKT.
+        driver: The file's driver.
+
+    Returns:
+        CRS | None: The CRS, or None without one that can be read.
+    """
+    if not (crs_wkt or crs):
+        return None
+    out = None
+    if crs:
+        with contextlib.suppress(CRSError):
+            out = CRS._from_dataset(crs)
+    if out is None and crs_wkt:
+        with contextlib.suppress(CRSError):
+            out = CRS.from_wkt(crs_wkt)
+    if out is None or driver != "GTiff" or not str(crs).upper().startswith("ESRI:"):
+        return out
+    authority = f',AUTHORITY["ESRI","{str(crs)[5:]}"]]'
+    if not str(crs_wkt or "").endswith(authority):
+        # GeoKeys hold no ESRI code: GDAL 3.12.1 reads an ESRI CRS (from an ESRI PE citation)
+        # without the authority node it writes for the code itself. A citation naming the ESRI CRS
+        # is read as that code, with the node (the file's WKT has it).
+        wkt = out.to_wkt()
+        read = wkt.removesuffix(authority)
+        if read != wkt:
+            with contextlib.suppress(CRSError):
+                out = CRS._from_dataset(read + "]")
+    return out
+
+
+class _FileCrs:
+    """A file's CRS, looked up when it is first asked for."""
+
+    __slots__ = ("_source", "_value")
+
+    def __init__(self, crs: str | None, crs_wkt: str | None, driver: str) -> None:
+        """Keeps what the lookup needs.
+
+        Args:
+            crs: The CRS the file was read with.
+            crs_wkt: Its WKT.
+            driver: The file's driver.
+        """
+        self._source: tuple[str | None, str | None, str] | None = (crs, crs_wkt, driver)
+        self._value: CRS | None = None
+
+    def get(self) -> CRS | None:
+        """The CRS.
+
+        Returns:
+            CRS | None: The CRS, or None for a file without one.
+        """
+        source = self._source
+        if source is not None:
+            # The value first: another thread may be reading it.
+            self._value = _file_crs(*source)
+            self._source = None
+        return self._value
+
+
 class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
     """What every dataset has: its shape, georeferencing and metadata."""
 
@@ -561,9 +660,12 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         # GDAL's CInt16 bands, which rasterio names `complex_int16` (read as complex64).
         self._complex_int = False
         self._nodata: float | None = None
-        self._crs: CRS | None = None
+        # Many reads never ask for a file's CRS, so it is looked up at the first use.
+        self._crs_or_lookup: CRS | _FileCrs | None = None
         self._transform: Affine = Affine.identity()
         self._structure: _tiff.Structure | None = None
+        # What fills in the rest of the structure at its first use (see `_tiff.open_structure`).
+        self._describe: Callable[[], None] | None = None
         self._subdatasets: list[str] | None = None
         self._overview_sizes: list[tuple[int, int]] = []
         self._closed = False
@@ -571,7 +673,7 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         self._georeferenced = True
         self._nodatavals: list[float | None] | None = None
         self._gcps: list[Any] = []
-        self._gcp_crs: CRS | None = None
+        self._gcp_crs_or_lookup: CRS | _FileCrs | None = None
         self._rpcs: Any = None
 
     # Context manager and state.
@@ -675,6 +777,12 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         Returns:
             Structure: The structure.
         """
+        if self._describe is not None:
+            with _DESCRIBING:
+                # Another thread may have been filling it in.
+                if self._describe is not None:
+                    self._describe()
+                    self._describe = None
         if self._structure is None:
             self._structure = _tiff.Structure(
                 count=self._count,
@@ -689,6 +797,14 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
                 units=[None] * self._count,
             )
         return self._structure
+
+    @property
+    def _read_structure(self) -> _tiff.Structure:
+        """The structure, as far as reads of pixels need it: its color table and its mask.
+
+        The rest may not be there yet: it is left to those who ask for `structure`.
+        """
+        return self.structure if self._structure is None else self._structure
 
     @property
     def block_shapes(self) -> list[tuple[int, int]]:
@@ -760,6 +876,46 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         return h * w * (4 if dtype == "complex_int16" else np.dtype(dtype).itemsize)
 
     # Georeferencing.
+
+    @property
+    def _crs(self) -> CRS | None:
+        """The coordinate reference system, read from the file at the first use.
+
+        Returns:
+            CRS | None: The CRS.
+        """
+        # Nothing is stored here: another thread may be setting a CRS.
+        crs = self._crs_or_lookup
+        return crs.get() if isinstance(crs, _FileCrs) else crs
+
+    @_crs.setter
+    def _crs(self, value: CRS | None) -> None:
+        """Sets the coordinate reference system in place of the file's.
+
+        Args:
+            value: The CRS.
+        """
+        self._crs_or_lookup = value
+
+    @property
+    def _gcp_crs(self) -> CRS | None:
+        """The GCPs' coordinate reference system, read from the file at the first use.
+
+        Returns:
+            CRS | None: The CRS.
+        """
+        # Nothing is stored here: another thread may be setting a CRS.
+        crs = self._gcp_crs_or_lookup
+        return crs.get() if isinstance(crs, _FileCrs) else crs
+
+    @_gcp_crs.setter
+    def _gcp_crs(self, value: CRS | None) -> None:
+        """Sets the GCPs' coordinate reference system in place of the file's.
+
+        Args:
+            value: The CRS.
+        """
+        self._gcp_crs_or_lookup = value
 
     @property
     def crs(self) -> CRS | None:
@@ -1425,6 +1581,40 @@ class DatasetBase(WindowMethodsMixin, TransformMethodsMixin):
         return total % 65536
 
 
+def _absolute_name(name: str) -> str:
+    """A dataset's name with the relative path of a local file made absolute.
+
+    Args:
+        name: The name: a path, with or without `file://`, or a `zip://` archive member;
+            other names are returned as they are.
+
+    Returns:
+        str: The name.
+    """
+    if name.startswith("zip://"):
+        archive, bang, member = name[len("zip://") :].partition("!")
+        return "zip://" + _absolute_name(archive) + bang + member
+    scheme = "file://" if name.startswith("file://") else ""
+    path = name.removeprefix(scheme)
+    if "://" in path or not os.path.exists(path):
+        return name
+    return scheme + os.path.abspath(path)
+
+
+def _reopen(path: str, driver: Any, overview_level: Any) -> DatasetReader:
+    """Opens a dataset that was pickled (see `DatasetReader.__reduce__`).
+
+    Args:
+        path: The path.
+        driver: The driver, or the drivers, it was opened with.
+        overview_level: The `overview_level` it was opened with.
+
+    Returns:
+        DatasetReader: The dataset.
+    """
+    return DatasetReader(path, driver, overview_level=overview_level)
+
+
 class DatasetReader(DatasetBase):
     """A dataset opened for reading."""
 
@@ -1449,9 +1639,13 @@ class DatasetReader(DatasetBase):
         self.name = os.fspath(path) if not isinstance(path, str) else path
         with contextlib.suppress(OSError):
             self._open_cwd = os.getcwd()
+        absolute = _absolute_name(self.name)
         self.mode = "r"
         self._path = _terrio_path(self.name)
-        _check_driver(self._path, self.name, driver)
+        saved_driver: str | tuple[str, ...] | None = (
+            driver if driver is None or isinstance(driver, str) else tuple(str(d) for d in driver)
+        )
+        _check_driver(self._path, self.name, saved_driver)
         raster: _terrio.Raster | _OverviewRaster
         try:
             raster = _terrio.open_raster(self._path, lazy=True)
@@ -1463,6 +1657,31 @@ class DatasetReader(DatasetBase):
         if level is not None:
             raster = _OverviewRaster.open(raster, level, self.name)
         self._load(raster)
+        saved_level = raster._level if isinstance(raster, _OverviewRaster) else None
+        self._reopen_args = (absolute, saved_driver, saved_level)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Pickles the dataset as its path and open options: unpickling opens it again.
+
+        A process that gets the dataset, such as a worker of a PyTorch `DataLoader`, opens the file
+        itself, with its own `Env`: the options and credentials of an `Env` are not pickled. The
+        relative path of a local file (plain, `file://`, or a `zip://` archive) is pickled as its
+        absolute path; relative paths inside other compound names (such as GDAL subdataset
+        selectors or `/vsizip/` paths) stay as given.
+
+        Returns:
+            tuple[Any, ...]: The function that opens the dataset, and its arguments.
+
+        Raises:
+            TypeError: If the dataset is not a file opened for reading: a `WarpedVRT`, a dataset
+                being written, or one opened from a `MemoryFile` or a file object.
+            RasterioIOError: If the dataset is closed.
+        """
+        if type(self) is not DatasetReader or self._from_memory_file:
+            kind = "a dataset in memory" if self._from_memory_file else f"a {type(self).__name__}"
+            raise TypeError(f"{kind} cannot be pickled: open it in the process that uses it")
+        self._check_open()
+        return _reopen, self._reopen_args
 
     def _repr_png_(self) -> bytes | None:
         """The dataset as a PNG of up to 512 pixels a side, which notebooks display.
@@ -1500,41 +1719,23 @@ class DatasetReader(DatasetBase):
         )
         self._complex_int = sample_type == "CInt16"
         self._nodata = raster.nodata
-        crs = raster.crs_wkt or raster.crs
-        if crs:
-            try:
-                self._crs = CRS._from_dataset(raster.crs) if raster.crs else None
-            except CRSError:
-                self._crs = None
-            if self._crs is None and raster.crs_wkt:
-                try:
-                    self._crs = CRS.from_wkt(raster.crs_wkt)
-                except CRSError:
-                    self._crs = None
-            if (
-                self._crs is not None
-                and self.driver == "GTiff"
-                and str(raster.crs).upper().startswith("ESRI:")
-                and not str(raster.crs_wkt or "").endswith(
-                    f',AUTHORITY["ESRI","{str(raster.crs)[5:]}"]]'
-                )
-            ):
-                # GeoKeys hold no ESRI code: GDAL 3.12.1 reads an ESRI CRS (from an ESRI PE
-                # citation) without the authority node it writes for the code itself. A citation
-                # naming the ESRI CRS is read as that code, with the node (the file's WKT has it).
-                wkt = self._crs.to_wkt()
-                read = wkt.removesuffix(f',AUTHORITY["ESRI","{str(raster.crs)[5:]}"]]')
-                if read != wkt:
-                    with contextlib.suppress(CRSError):
-                        self._crs = CRS._from_dataset(read + "]")
+        crs_wkt = raster.crs_wkt
+        self._crs_or_lookup = _FileCrs(raster.crs, crs_wkt, self.driver)
         self._transform = Affine.from_gdal(*raster.transform)
         self._overview_sizes = list(raster.overviews)
-        structure = None
+        self._describe = None
+        tiff = None
         if self.driver == "GTiff":
-            structure = _tiff.tiff_structure(self._path, raster)
-        if structure is None:
+            tiff = _tiff.open_structure(self._path, raster, crs_wkt)
+        if tiff is None:
             structure = _tiff.default_structure(raster)
-        if _sidecars_allowed(self._path):
+        else:
+            structure, self._describe = tiff
+        if _sidecars_allowed(self._path) and os.path.isfile(self._path + ".aux.xml"):
+            # Over what the file says.
+            if self._describe is not None:
+                self._describe()
+                self._describe = None
             _tiff.apply_pam(structure, self._path)
         # A per-dataset mask, internal or in a `.msk` sidecar (read by the raster, when the file
         # has no internal one).
@@ -1565,27 +1766,28 @@ class DatasetReader(DatasetBase):
         Args:
             structure: The dataset's structure.
         """
-        from terrio.rio.control import GroundControlPoint
-        from terrio.rio.rpc import RPC, read_rpc_file
-
         if structure.gcps:
+            from terrio.rio.control import GroundControlPoint
+
             self._gcps = [
                 GroundControlPoint(row=line, col=pixel, x=x, y=y, z=z, id=str(i + 1), info="")
                 for i, (pixel, line, x, y, z) in enumerate(structure.gcps)
             ]
             # GDAL reports the CRS as the GCPs' and the dataset as not georeferenced.
-            self._gcp_crs = self._crs
-            self._crs = None
+            self._gcp_crs_or_lookup = self._crs_or_lookup
+            self._crs_or_lookup = None
         if structure.rpc_tag is not None:
+            from terrio.rio.rpc import RPC
+
             self._rpcs = RPC.from_tiff_tag(structure.rpc_tag)
-        elif not _is_remote(self._path) and os.path.isfile(self._path):
+        elif _sidecars_allowed(self._path) and os.path.isfile(self._path):
             stem = os.path.splitext(self._path)[0]
             for side in (stem + "_rpc.txt", stem + "_RPC.TXT", stem + ".RPB", stem + ".rpb"):
-                items = (
-                    read_rpc_file(side)
-                    if _sidecars_allowed(self._path) and os.path.isfile(side)
-                    else None
-                )
+                if not os.path.isfile(side):
+                    continue
+                from terrio.rio.rpc import RPC, read_rpc_file
+
+                items = read_rpc_file(side)
                 if items:
                     self._rpcs = RPC.from_gdal(items)
                     break
@@ -1743,7 +1945,7 @@ class DatasetReader(DatasetBase):
             Resampling.cubic_spline,
             Resampling.lanczos,
         )
-        if resampling in kernels and self.structure.colormap is not None:
+        if resampling in kernels and self._read_structure.colormap is not None:
             # GDAL falls back to nearest neighbour on paletted bands.
             resampling = Resampling.nearest
         if window is None:
@@ -1789,7 +1991,7 @@ class DatasetReader(DatasetBase):
         shared = 0
         for i, b in enumerate(indexes):
             f = flags[b - 1]
-            if f == MaskFlags.nodata.value or self.structure.colormap is not None:
+            if f == MaskFlags.nodata.value or self._read_structure.colormap is not None:
                 break
             first = flags[indexes[0] - 1]
             if i and not (
@@ -1854,7 +2056,7 @@ class DatasetReader(DatasetBase):
             or type(self)._mask_reader is not DatasetReader._mask_reader
             or type(self)._mask_flags is not DatasetReader._mask_flags
             or (
-                self.structure.colormap is not None
+                self._read_structure.colormap is not None
                 and resampling not in (Resampling.average, Resampling.rms)
             )
             or np.dtype(self._dtype).kind == "c"
@@ -1934,7 +2136,7 @@ class DatasetReader(DatasetBase):
                 _mask_nodata(out[k], vals, nd)
             elif f & MaskFlags.alpha.value and alpha is not None:
                 out[k] = _alpha_mask(self._io([alpha], window, buf, resampling)[0])
-            elif f & MaskFlags.per_dataset.value and self.structure.has_mask:
+            elif f & MaskFlags.per_dataset.value and self._read_structure.has_mask:
                 out[k] = self._internal_mask(window, buf, resampling)
         return out
 
@@ -2760,11 +2962,135 @@ class _Spill:
         self._file.close()
 
 
+class _RowStream:
+    """The rows of blocks of a GeoTIFF written window by window, sent to its file once complete.
+
+    Windows mostly come from the top of the raster down. The rows they cover are held here in
+    slabs of whole rows of blocks, and a slab is sent once each of its pixels is written and a
+    window starts below it (windows may overlap). Windows that come in another order are refused:
+    those that change rows already sent, or that leave too many slabs incomplete.
+    """
+
+    def __init__(
+        self, shape: tuple[int, int, int], dtype: Any, fill: Any, rows: int, limit: int, send: Any
+    ) -> None:
+        """Holds nothing yet.
+
+        Args:
+            shape: The raster's shape, `(bands, rows, columns)`.
+            dtype: Its data type.
+            fill: The value of the pixels never written.
+            rows: The rows of a slab.
+            limit: The most bytes to hold.
+            send: Called with the pixels of each slab, from the top.
+        """
+        self.shape, self.dtype, self.fill, self.rows = shape, np.dtype(dtype), fill, rows
+        # A slab's pixels, and which of them are written.
+        self.most = limit // (shape[0] * rows * shape[2] * (self.dtype.itemsize + 1))
+        self.sent = 0
+        # By number: the pixels, whether each is written, and how many are not.
+        self.slabs: dict[int, tuple[np.ndarray, np.ndarray, int]] = {}
+        self._send = send
+        self._spare: tuple[np.ndarray, np.ndarray] | None = None
+
+    def span(self, slab: int) -> tuple[int, int]:
+        """A slab's first row and the row after its last."""
+        return min(slab * self.rows, self.shape[1]), min((slab + 1) * self.rows, self.shape[1])
+
+    def store(self, bands: list[int], y: int, x: int, h: int, w: int, values: np.ndarray) -> bool:
+        """Takes a window of pixels, and sends the slabs above it that are complete.
+
+        Args:
+            bands: The bands, from 0.
+            y: The window's first row.
+            x: Its first column.
+            h: Its height.
+            w: Its width.
+            values: The pixels, `(bands, h, w)`.
+
+        Returns:
+            bool: False when the window is refused: part of it may be held or sent all the same.
+        """
+        if not (h and w and bands):
+            return True
+        first, last = y // self.rows, (y + h - 1) // self.rows
+        whole = w == self.shape[2] and bands == list(range(self.shape[0]))
+        if first < self.sent or (not whole and last - first >= self.most):
+            return False
+        # Far below the first rows that are not complete, for windows of this height, the windows
+        # are not in order: no more is held for them.
+        if y - self.sent * self.rows > 4 * max(h, self.rows):
+            return False
+        self._send_above(y)
+        for n in range(first, last + 1):
+            top, bottom = self.span(n)
+            y0, y1 = max(y, top), min(y + h, bottom)
+            part = values[:, y0 - y : y1 - y]
+            if whole:
+                # The window covers these rows down to this slab.
+                self._send_above(top)
+                if n == self.sent and (y0, y1) == (top, bottom):
+                    # Sent from the array given, whatever was held of it.
+                    self.slabs.pop(n, None)
+                    self._send(part)
+                    self.sent += 1
+                    continue
+            if n not in self.slabs:
+                if len(self.slabs) >= self.most:
+                    return False
+                self.slabs[n] = self._new(bottom - top)
+            pixels, written, left = self.slabs[n]
+            rows, cols = slice(y0 - top, y1 - top), slice(x, x + w)
+            for i, band in enumerate(bands):
+                pixels[band, rows, cols] = part[i]
+                seen = written[band, rows, cols]
+                left -= seen.size - int(np.count_nonzero(seen))
+                seen[...] = True
+            self.slabs[n] = pixels, written, left
+        return True
+
+    def _new(self, rows: int) -> tuple[np.ndarray, np.ndarray, int]:
+        """A slab of that many rows, none of its pixels written."""
+        shape = (self.shape[0], rows, self.shape[2])
+        spare, self._spare = self._spare, None
+        if spare is not None and spare[0].shape == shape:
+            spare[1][...] = False
+            return *spare, spare[1].size
+        return np.empty(shape, self.dtype), np.zeros(shape, bool), math.prod(shape)
+
+    def _send_above(self, row: int) -> None:
+        """Sends the next slabs that are complete and end at `row` or above."""
+        while (
+            (slab := self.slabs.get(self.sent)) and not slab[2] and self.span(self.sent)[1] <= row
+        ):
+            self._send(slab[0])
+            del self.slabs[self.sent]
+            self.sent += 1
+            self._spare = slab[:2]
+
+    def take(self, slab: int) -> np.ndarray | None:
+        """A slab held, `fill` where it was not written; None for one no window touched."""
+        if slab not in self.slabs:
+            return None
+        pixels, written, left = self.slabs.pop(slab)
+        if left:
+            pixels[~written] = self.fill
+        return pixels
+
+
+def _remove_partial(path: str, pid: int) -> None:
+    """Removes the unfinished file of a writer never closed, not from a fork of its process."""
+    if pid == os.getpid():
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
 class DatasetWriter(DatasetReader):
     """A dataset opened for writing (`w`, `w+`) or updating (`r+`).
 
     Pixels are held in memory or a mapped staging file; streamed copies read their source
-    directly instead. The file is written when the dataset is closed.
+    directly instead. The file is written when the dataset is closed, but the rows of a large
+    GeoTIFF are written as they are completed (`_RowStream`), beside its path until then.
     """
 
     # Whether the mask written is another dataset's mask band, as a copy's is (GDAL's CreateCopy
@@ -2781,6 +3107,14 @@ class DatasetWriter(DatasetReader):
     _overview_data: list[Any] = []
     # The temporary file that holds the pixels, above the in-memory limit.
     _data_spill: _Spill | None = None
+    # The rows sent to the file as they are completed, before any goes to `_data_spill`: the
+    # writer that takes them, and its path beside the dataset's.
+    _stream: _RowStream | None = None
+    _stream_lock: threading.Lock | None = None
+    # What stopped a write of rows: some are lost, so closing the dataset raises it again.
+    _write_error: BaseException | None = None
+    _row_writer: Any = None
+    _row_path: str | None = None
     # Whether a Zarr store is written block by block (`_start_zarr_blocks`) rather than from pixels
     # the dataset holds, which it then does not.
     _zarr_blocks = False
@@ -2914,6 +3248,7 @@ class DatasetWriter(DatasetReader):
                 fill = self._nodata if self._nodata is not None else 0
                 with np.errstate(invalid="ignore"):
                     self._data, self._data_spill = self._allocate(shape, storage_dtype, fill)
+                self._start_stream()
             if transform is not None:
                 self._transform = guard_transform(transform)
             if crs is not None:
@@ -3058,8 +3393,140 @@ class DatasetWriter(DatasetReader):
             return self._data[:, y : y + n, :]
         return self._data_spill.window(slice(None), y, 0, n, self.width)
 
+    def _start_stream(self) -> None:
+        """Sends the rows of blocks to the file as they are completed, where that can be done.
+
+        It is for a new local GeoTIFF above the in-memory limit, of real samples as wide as their
+        type, none of its blocks left out.
+        """
+        spill = self._data_spill
+        if (
+            spill is None
+            or self.mode != "w"
+            or self._sparse_only_spill
+            or self._out_driver != "GTiff"
+            or _is_remote(self._path)
+            or np.dtype(self._buffer_dtype).kind == "c"
+            or not {"NBITS", "SPARSE_OK"}.isdisjoint(self._options)
+            or not self._streams_on_flush(True)
+        ):
+            return
+        if (
+            self._options.get("COMPRESS", "NONE").upper() == "NONE"
+            and self._options.get("BIGTIFF", "IF_NEEDED").upper() == "IF_NEEDED"
+        ):
+            # Near 4 GiB, with its blocks whole, a mask or the metadata, known at the end only,
+            # decide whether the file is a BigTIFF.
+            bh, bw = spill.block
+            pixels = -(-self.height // bh) * bh * -(-self.width // bw) * bw
+            if 3 << 30 < self._count * pixels * spill.array.itemsize <= 4 << 30:
+                return
+        block = spill.block[0]
+        row = self._count * self.width * spill.array.itemsize
+        limit = _in_memory_limit()
+        rows = max(1, min(_SLAB_BYTES, limit // 8) // (row * block)) * block
+        stream = _RowStream(
+            spill.array.shape,
+            spill.array.dtype,
+            spill.fill,
+            rows,
+            limit,
+            self._send_rows,
+        )
+        if stream.most >= 2:
+            self._stream = stream
+            self._stream_lock = threading.Lock()
+
+    def _send_rows(self, rows: np.ndarray) -> None:
+        """Appends complete rows to the file, created for the first ones.
+
+        Its header is replaced once the dataset is closed (`_write_streaming`): only what shapes
+        the blocks is given now.
+        """
+        try:
+            if self._row_writer is None:
+                self._row_path = self._path + f".tmp-{uuid.uuid4().hex}"
+                weakref.finalize(self, _remove_partial, self._row_path, os.getpid())
+                self._row_writer = _terrio.GeoTiffWriter(
+                    self._row_path,
+                    self.width,
+                    self.height,
+                    self._count,
+                    self._dtype,
+                    (0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+                    compress=self._options.get("COMPRESS"),
+                    options={k: v for k, v in self._options.items() if k in _BLOCK_OPTIONS},
+                )
+            self._row_writer.write(np.ascontiguousarray(rows))
+        except (ResourceLimitError, CancelledError):
+            raise
+        except Exception as err:
+            raise RasterioIOError(f"Write failed: {err}") from err
+
+    def _send_rest(self, w: Any, masked: bool, fast: bool) -> None:
+        """Appends the rows not sent yet to the writer of the file.
+
+        Args:
+            w: The writer.
+            masked: Whether it takes the rows of the dataset's mask too.
+            fast: Whether its own fill value is that of the rows never written.
+        """
+        stream = self._stream
+        assert stream is not None
+        while (n := stream.sent) * stream.rows < self.height:
+            top, bottom = stream.span(n)
+            mask = None
+            if masked:
+                assert self._mask is not None
+                mask = np.ascontiguousarray(self._mask[top:bottom])
+            rows = stream.take(n)
+            if rows is None and fast:
+                w.write_fill(bottom - top, mask)
+            else:
+                if rows is None:
+                    shape = (self._count, bottom - top, self.width)
+                    rows = np.full(shape, stream.fill, stream.dtype)
+                w.write(rows, mask)
+            stream.sent += 1
+
+    def _stop_stream(self) -> None:
+        """Moves the pixels written so far, sent or held, to the temporary file (`_data_spill`)."""
+        stream, spill = self._stream, self._data_spill
+        assert stream is not None and spill is not None
+        self._stream = None
+        if self._row_writer is not None and self._row_path is not None:
+            try:
+                self._row_writer._finish_incomplete()
+                raster = _terrio.open_raster(self._row_path, lazy=True)
+                for n in range(stream.sent):
+                    top, bottom = stream.span(n)
+                    window = (0, top, self.width, bottom - top)
+                    rows = np.asarray(raster.read(window=window))
+                    spill.store(slice(None), top, 0, bottom - top, self.width, rows)
+                del raster
+            except (ResourceLimitError, CancelledError):
+                raise
+            except Exception as err:
+                raise RasterioIOError(f"Write failed: {err}") from err
+            finally:
+                self._discard_rows()
+        for n in sorted(stream.slabs):
+            top, bottom = stream.span(n)
+            spill.store(slice(None), top, 0, bottom - top, self.width, stream.take(n))
+
+    def _discard_rows(self) -> None:
+        """Closes and removes the file of the rows sent, if it is still there."""
+        writer, path = self._row_writer, self._row_path
+        self._row_writer = self._row_path = None
+        if writer is not None:
+            writer._discard()
+        if path is not None:
+            _remove_partial(path, os.getpid())
+
     def _release_spill(self) -> None:
         """Closes the temporary files of file-backed arrays, which go with them."""
+        self._stream = None
+        self._discard_rows()
         self._data = np.empty((0, 0, 0), self._dtype)
         self._mask = None
         self._data_spill = None
@@ -3222,10 +3689,11 @@ class DatasetWriter(DatasetReader):
         self.mode = "r+"
         # GDAL infers a COG's layout for read-only datasets only.
         if self._structure is not None:
-            self._structure.layout_path = None
-            if self._structure.layout_inferred:
-                self._structure.namespaces.get("IMAGE_STRUCTURE", {}).pop("LAYOUT", None)
-                self._structure.layout_inferred = False
+            structure = self.structure
+            structure.layout_path = None
+            if structure.layout_inferred:
+                structure.namespaces.get("IMAGE_STRUCTURE", {}).pop("LAYOUT", None)
+                structure.layout_inferred = False
         raster = self._raster
         assert raster is not None
         try:
@@ -3626,6 +4094,18 @@ class DatasetWriter(DatasetReader):
             if arr.shape[1] < h or arr.shape[2] < w:
                 raise ValueError(f"Source shape {arr.shape} does not match the window {h}x{w}")
             arr = arr[:, :h, :w]
+        if self._stream_lock is not None:
+            # Taken to look at the stream too: a thread that stops it copies its rows meanwhile.
+            with self._stream_lock:
+                if self._stream is not None:
+                    try:
+                        if self._stream.store([b - 1 for b in idx], y, x, h, w, arr):
+                            self._dirty = True
+                            return
+                        self._stop_stream()
+                    except BaseException as err:
+                        self._write_error = err
+                        raise
         if self._data_spill is not None:
             self._data_spill.store([b - 1 for b in idx], y, x, h, w, arr)
         else:
@@ -3782,6 +4262,8 @@ class DatasetWriter(DatasetReader):
             ResourceLimitError: If a resource policy refuses the write.
             RasterioIOError: If the file cannot otherwise be written.
         """
+        if self._write_error is not None:
+            raise self._write_error
         if self._zarr_blocks:
             # The store's pixels were written block by block: overviews, resampled from the
             # whole array, would be lost without notice.
@@ -3825,18 +4307,29 @@ class DatasetWriter(DatasetReader):
                 self._mask = _copy_dataset_mask(self._copy_of)
             self._copy_of = None
         raster: Any = None
+        encoded: str | None = None
         if not streaming:
+            if self._row_writer is not None:
+                encoded = self._complete_rows_sent()
+            elif self._stream is not None:
+                self._stop_stream()
             if self._data_spill is not None:
                 self._data_spill.complete()
             try:
-                raster = _terrio.Raster.from_array(
-                    np.asarray(self._data),
-                    gt,
-                    crs or None,
-                    self._nodata,
-                    tags,
-                    complex_dtype=getattr(self, "_complex_sample", None),
-                )
+                if encoded is not None:
+                    raster = _terrio.Raster._from_pixels_of(
+                        encoded, gt, crs or None, self._nodata, tags
+                    )
+                else:
+                    raster = _terrio.Raster.from_array(
+                        np.asarray(self._data),
+                        gt,
+                        crs or None,
+                        self._nodata,
+                        tags,
+                        complex_dtype=getattr(self, "_complex_sample", None),
+                        _keep_nodata=True,
+                    )
             except (ResourceLimitError, CancelledError):
                 raise
             except Exception as err:
@@ -3852,6 +4345,8 @@ class DatasetWriter(DatasetReader):
             # the writer keeps those then, where it ignores them under a PHOTOMETRIC=RGB given.
             self._options.pop("PHOTOMETRIC", None)
         opts = dict(self._options)
+        if encoded is not None:
+            opts["@ENCODED_BLOCKS"] = encoded
         compress = opts.pop("COMPRESS", None)
         band_md = self._band_metadata()
         colormap: list[tuple[int, int, int, int]] | None = None
@@ -3882,6 +4377,8 @@ class DatasetWriter(DatasetReader):
                 # then regenerated otherwise than a file's (`mask_levels` in gtiff_write.rs).
                 opts["@MASK_WITHOUT_DATASET"] = "YES"
         tmp = self._path + f".tmp-{uuid.uuid4().hex}"
+        if streaming and self._row_path is not None:
+            tmp = self._row_path
         # An object is replaced by a complete file only, as the writers send it.
         remote = _is_remote(self._path)
         if sidecar_mask and remote:
@@ -3934,6 +4431,27 @@ class DatasetWriter(DatasetReader):
                 raise
             raise RasterioIOError(f"Write failed: {err}") from err
         self._dirty = False
+
+    def _complete_rows_sent(self) -> str:
+        """Completes the file of the rows sent, whose pixels are read back to write overviews.
+
+        Returns:
+            str: The file, whose blocks are those the dataset's file is written with.
+        """
+        path = self._row_path
+        assert path is not None
+        try:
+            # The writer was created without the nodata value.
+            self._send_rest(self._row_writer, False, fast=False)
+            self._stream = None
+            self._row_writer.close()
+            self._data_spill = None
+            self._data = np.empty((0, 0, 0), self._dtype)
+        except (ResourceLimitError, CancelledError):
+            raise
+        except Exception as err:
+            raise RasterioIOError(f"Write failed: {err}") from err
+        return path
 
     def _georeferencing(self) -> tuple[bool, Sequence[float], str | None]:
         """The geotransform and CRS the file is written with.
@@ -4171,29 +4689,46 @@ class DatasetWriter(DatasetReader):
         # sidecar, with no mask given to the writer.
         copy_mask = self._copy_of is not None and self._copy_mask and self._mask is None
         kw: dict[str, Any] = {"overview_resampling": self._overview_resampling} if cog else {}
-        w = writer(
-            target,
-            self.width,
-            self.height,
-            self._count,
-            getattr(self, "_complex_sample", None) or self._dtype,
-            tuple(gt),
-            crs or None,
-            self._nodata,
-            tags,
-            compress=compress,
+        masked = (self._mask is not None or copy_mask) and not sidecar_mask
+        header: dict[str, Any] = {
+            "compress": compress,
             # The `.aux.xml` the file is read with is beside its path, not beside `target`.
-            options={**opts, "@FINAL_PATH": self._path},
-            band_metadata=band_md if any(band_md) else None,
-            colormap=colormap,
-            gcps=extra.get("gcps"),
-            rpc=extra.get("rpc"),
-            mask=(self._mask is not None or copy_mask) and not sidecar_mask,
-            **kw,
-        )
+            "options": {**opts, "@FINAL_PATH": self._path},
+            "band_metadata": band_md if any(band_md) else None,
+            "colormap": colormap,
+            "gcps": extra.get("gcps"),
+            "rpc": extra.get("rpc"),
+            "mask": masked,
+        }
+        w = self._row_writer
+        if w is None:
+            w = writer(
+                target,
+                self.width,
+                self.height,
+                self._count,
+                getattr(self, "_complex_sample", None) or self._dtype,
+                tuple(gt),
+                crs or None,
+                self._nodata,
+                tags,
+                **header,
+                **kw,
+            )
         try:
             source = self._copy_of
-            if (
+            if w is self._row_writer:
+                # The rows sent are in the file, without their mask.
+                assert self._stream is not None
+                w._replace_header(tuple(gt), crs or None, self._nodata, tags, **header)
+                if masked:
+                    assert self._mask is not None
+                    for n in range(self._stream.sent):
+                        top, bottom = self._stream.span(n)
+                        w._write_late_mask(np.ascontiguousarray(self._mask[top:bottom]))
+            if self._stream is not None:
+                self._send_rest(w, masked, self._can_use_fill_fast_path(w))
+            elif (
                 source is None
                 and not cog
                 and self._data_spill is not None

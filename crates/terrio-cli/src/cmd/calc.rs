@@ -5,10 +5,10 @@
 
 //! `terrio calc`.
 
-use super::rasterout::OutputArgs;
+use super::rasterout::{OutputArgs, open_lazy};
 use std::ffi::OsString;
 use terrio::Error;
-use terrio::ops::calc::{CalcExtent, CalcNodata, CalcOptions, CalcPathInput, calc_to_path};
+use terrio::ops::calc::{CalcBand, CalcExtent, CalcNodata, CalcOptions, calc_to_path};
 use terrio::ops::parse_data_type;
 
 #[derive(clap::Args)]
@@ -52,10 +52,6 @@ pub struct Args {
     /// Fail when the inputs' CRSs differ.
     #[arg(long = "projectionCheck", alias = "projection-check")]
     projection_check: bool,
-    /// About how much memory (MiB) the strips of rows in flight may take, which sets their height
-    /// and the evaluation threads (default 256). The output does not depend on it.
-    #[arg(long = "max-memory", value_name = "MIB")]
-    max_memory: Option<f64>,
     /// Accepted for compatibility with gdal_calc.py: outputs are always overwritten.
     #[arg(long, hide = true)]
     overwrite: bool,
@@ -146,7 +142,6 @@ pub fn rewrite_args(args: Vec<OsString>) -> Vec<OsString> {
                 | "--tile-size"
                 | "--overview-resampling"
                 | "--co"
-                | "--max-memory"
         ) {
             out.push(arg);
             if let Some(val) = it.next() {
@@ -178,7 +173,7 @@ pub fn rewrite_args(args: Vec<OsString>) -> Vec<OsString> {
             continue;
         }
         if let Some(rest) = s.strip_prefix("--")
-            && let Some((name, value)) = rest.split_once('=').map_or_else(|| Some((rest, None)), |(n, v)| Some((n, Some(v))))
+            && let Some((name, value)) = rest.split_once('=').map_or(Some((rest, None)), |(n, v)| Some((n, Some(v))))
             && let Some(letter) = name.strip_suffix("_band").or_else(|| name.strip_suffix("-band"))
             && letter.len() == 1
             && letter.as_bytes()[0].is_ascii_alphabetic()
@@ -225,14 +220,21 @@ pub fn run(a: Args) -> terrio::Result<()> {
         }
         bands.push((n, b));
     }
-    let inputs: Vec<CalcPathInput> = named
-        .iter()
-        .map(|(n, p)| CalcPathInput {
-            name: n.clone(),
-            path: p.clone(),
-            band: bands.iter().rev().find(|(m, _)| m == n).map_or(1, |(_, b)| *b),
-        })
-        .collect();
+    // Each file is opened once, whichever inputs name it.
+    let mut paths: Vec<&str> = Vec::new();
+    let mut sources = Vec::new();
+    let mut inputs = Vec::new();
+    for (n, p) in &named {
+        let source = match paths.iter().position(|q| q == p) {
+            Some(i) => i,
+            None => {
+                sources.push(open_lazy(p)?);
+                paths.push(p);
+                paths.len() - 1
+            }
+        };
+        inputs.push(CalcBand { name: n.clone(), source, band: bands.iter().rev().find(|(m, _)| m == n).map_or(1, |(_, b)| *b) });
+    }
     let nodata = match a.nodata.as_deref() {
         None => CalcNodata::Default,
         Some(s) if s.eq_ignore_ascii_case("none") => CalcNodata::None,
@@ -247,15 +249,9 @@ pub fn run(a: Args) -> terrio::Result<()> {
         projwin: a.projwin.map(|v| (v[0], v[1], v[2], v[3])),
         all_bands: a.all_bands,
         projection_check: a.projection_check,
-        max_memory_mib: a.max_memory,
     };
     let _ = (a.overwrite, a.quiet);
-    // Read by window and written a strip of rows at a time (an output that is an input is
-    // computed whole first). A `.msk` sidecar of the output that is one of the inputs is kept.
-    let sources: Vec<&str> = named.iter().map(|(_, p)| p.as_str()).collect();
-    let mut options = a.out.options()?;
-    options.keep_source_mask(&output, &sources);
-    super::quiet(|| calc_to_path(&inputs, &o, &output, &options))
+    super::quiet_write(&output, || calc_to_path(&mut sources, &inputs, &o, &output, &a.out.options()?))
 }
 
 #[cfg(test)]

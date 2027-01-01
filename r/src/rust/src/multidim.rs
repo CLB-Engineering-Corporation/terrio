@@ -17,6 +17,29 @@ use crate::adapter::to_err;
 const MAX_EXACT_F64_INT: u64 = 1u64 << 53;
 
 #[savvy]
+pub fn tr_mdim_local_source_path_impl(path: &str) -> savvy::Result<Sexp> {
+    let mut out = OwnedStringSexp::new(1)?;
+    if let Some(p) = multidim::local_source_path(path) {
+        out.set_elt(0, &p.to_string_lossy())?;
+    } else {
+        out.set_na(0)?;
+    }
+    Ok(out.into())
+}
+
+#[savvy]
+pub fn tr_mdim_reopen_path_impl(path: &str) -> savvy::Result<Sexp> {
+    let mut out = OwnedStringSexp::new(1)?;
+    let (resolved, can_reopen) = terrio::vfs::absolutize_reader_path(path);
+    if can_reopen {
+        out.set_elt(0, &resolved)?;
+    } else {
+        out.set_na(0)?;
+    }
+    Ok(out.into())
+}
+
+#[savvy]
 pub struct TrMdim {
     inner: multidim::Dataset,
 }
@@ -137,6 +160,42 @@ impl TrMdim {
             out.set_name_and_value(i, &name, raw)?;
         }
         Ok(out.into())
+    }
+}
+
+// Preflight local-path and `.nc`/`.zarr` suffix check for `tr_mosaic_multidim(dst = ...)`.
+#[savvy]
+pub fn tr_mdim_preflight_dst_impl(dst: &str) -> savvy::Result<()> {
+    terrio::__private::ensure_local_output(dst).map_err(to_err)?;
+    let lower = dst.to_ascii_lowercase();
+    if !lower.ends_with(".nc") && !lower.ends_with(".zarr") {
+        return Err(savvy::Error::new("snapshot `dst` must end in `.nc` or `.zarr`"));
+    }
+    Ok(())
+}
+
+// Builder for coordinate-aligned multidimensional mosaics (`terrio::multidim::mosaic`,
+// matching GDAL 3.13.3 `gdal mdim mosaic`).
+#[savvy]
+pub struct TrMdimMosaicPlan {
+    datasets: Vec<multidim::Dataset>,
+}
+
+#[savvy]
+impl TrMdimMosaicPlan {
+    pub fn new() -> savvy::Result<Self> {
+        Ok(Self { datasets: Vec::new() })
+    }
+
+    pub fn add(&mut self, ds: &TrMdim) -> savvy::Result<()> {
+        self.datasets.push(ds.inner.clone());
+        Ok(())
+    }
+
+    pub fn run(&self, arrays: StringSexp) -> savvy::Result<TrMdim> {
+        let arrays: Vec<String> = arrays.iter().map(str::to_string).collect();
+        let inner = multidim::mosaic(&self.datasets, &multidim::MosaicOptions { arrays }).map_err(to_err)?;
+        Ok(TrMdim { inner })
     }
 }
 
