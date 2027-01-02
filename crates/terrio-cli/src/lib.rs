@@ -176,7 +176,7 @@ enum Command {
     ///
     /// Samples one or more bands, transforming coordinates for each raster.
     #[command(visible_alias = "point-sample")]
-    Sample(cmd::processing::PointSampleArgs),
+    Sample(cmd::processing::SampleArgs),
     /// Trace contour lines or polygons from a raster band.
     ///
     /// Uses interval, exponential or fixed elevation levels; `--polygons` writes the areas

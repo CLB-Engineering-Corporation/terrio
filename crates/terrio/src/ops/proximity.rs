@@ -24,35 +24,6 @@ use super::{Grid, build_raster};
 use crate::raster::DataType;
 use crate::{Error, RasterDataset, Result};
 
-/// Distance-transform algorithm used by [`proximity`] (fork API, `--method gdal|exact`).
-///
-/// - `Gdal` reproduces GDAL's two-pass heuristic (`GDALComputeProximity`) in pixel units and on
-///   square-pixel north-up grids, which may differ from the true Euclidean distance on a small
-///   share of pixels. On non-square or rotated grids in georeferenced units the exact transform is
-///   used for both methods (see [`proximity`]).
-/// - `Exact` computes true Euclidean distances with the exact separable distance transform in
-///   every case where the axes are orthogonal; it refuses sheared geotransforms in georeferenced
-///   units, where distances do not separate across the axes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ProximityMethod {
-    /// GDAL's two-pass heuristic (default, GDAL parity).
-    #[default]
-    Gdal,
-    /// Exact Euclidean distance transform.
-    Exact,
-}
-
-impl ProximityMethod {
-    /// Parses `"gdal"` or `"exact"` (case-insensitive).
-    pub fn parse(s: &str) -> Result<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "gdal" => Ok(Self::Gdal),
-            "exact" => Ok(Self::Exact),
-            other => Err(Error::InvalidArgument(format!("unrecognized proximity method '{other}' (gdal, exact)"))),
-        }
-    }
-}
-
 /// Options for [`proximity`], named after `gdal_proximity.py`'s.
 #[derive(Debug, Clone)]
 pub struct ProximityOptions {
@@ -76,8 +47,6 @@ pub struct ProximityOptions {
     pub fixed_value: Option<f64>,
     /// The output type (`-ot`), Float32 by default.
     pub output_type: DataType,
-    /// Distance-transform algorithm to run ([`ProximityMethod::Gdal`] by default).
-    pub method: ProximityMethod,
 }
 
 impl Default for ProximityOptions {
@@ -91,7 +60,6 @@ impl Default for ProximityOptions {
             use_input_nodata: false,
             fixed_value: None,
             output_type: DataType::F32,
-            method: ProximityMethod::Gdal,
         }
     }
 }
@@ -602,12 +570,7 @@ pub fn proximity(ds: &RasterDataset, o: &ProximityOptions) -> Result<RasterDatas
     let src: Vec<i32> = read_ints(ds, o.band, DataType::I32).into_iter().map(|v| v as i32).collect();
 
     let is_square_axis_aligned = gt[2] == 0.0 && gt[4] == 0.0 && gt[1].abs() == gt[5].abs() && gt[1] != 0.0 && gt[1].is_finite();
-    let out = if o.method == ProximityMethod::Exact && (!o.geo_units || is_square_axis_aligned) {
-        // Exact Euclidean distances where the GDAL heuristic would otherwise run: unit spacing
-        // in pixel units, the pixel size on square axis-aligned georeferenced grids.
-        let step = if o.geo_units { gt[1].abs() } else { 1.0 };
-        proximity_orthogonal_geo(w, h, &src, step, step, o, src_nodata)
-    } else if !o.geo_units || is_square_axis_aligned {
+    let out = if !o.geo_units || is_square_axis_aligned {
         // Exact GDAL 3.13.3 two-pass path for pixel units and square axis-aligned georeferenced grids.
         let dist_mult = if o.geo_units { gt[1].abs() } else { 1.0 };
         let max_dist = match o.max_distance {
@@ -666,10 +629,6 @@ pub fn proximity(ds: &RasterDataset, o: &ProximityOptions) -> Result<RasterDatas
         let dot = g1 * g2 + g4 * g5;
         if dot.abs() <= 1e-12 * sx * sy {
             proximity_orthogonal_geo(w, h, &src, sx, sy, o, src_nodata)
-        } else if o.method == ProximityMethod::Exact {
-            return Err(Error::Unsupported(
-                "exact proximity in georeferenced units needs orthogonal geotransform axes (the grid is sheared)".into(),
-            ));
         } else {
             proximity_affine_geo(w, h, &src, gt, o, src_nodata)
         }
@@ -746,33 +705,6 @@ mod tests {
         assert_eq!(fixed.raster.get(0, 2, 2), 0.0);
         let none = proximity(&src, &ProximityOptions { values: parse_values("7,8"), ..Default::default() }).unwrap();
         assert_eq!(none.raster.get(0, 2, 2), 65535.0);
-    }
-
-    #[test]
-    fn exact_method_matches_brute_force_euclidean() {
-        assert_eq!(ProximityMethod::parse("gdal").unwrap(), ProximityMethod::Gdal);
-        assert_eq!(ProximityMethod::parse("EXACT").unwrap(), ProximityMethod::Exact);
-        assert!(ProximityMethod::parse("meijster").is_err());
-        let (w, h) = (23, 19);
-        let mut v = vec![0.0; w * h];
-        for (r, c) in [(0, 3), (4, 20), (9, 9), (10, 1), (17, 14), (18, 22)] {
-            v[r * w + c] = 1.0;
-        }
-        let src = ds(v.clone(), w, h);
-        let exact = ProximityOptions { method: ProximityMethod::Exact, output_type: DataType::F64, ..Default::default() };
-        let px = proximity(&src, &exact).unwrap();
-        let geo = proximity(&src, &ProximityOptions { geo_units: true, ..exact.clone() }).unwrap();
-        let want_px = brute_force_geo(&v, w, h, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0]);
-        let want_geo = brute_force_geo(&v, w, h, [0.0, 10.0, 0.0, h as f64 * 10.0, 0.0, -10.0]);
-        for r in 0..h {
-            for c in 0..w {
-                assert!((px.raster.get(0, r as isize, c as isize) - want_px[r * w + c]).abs() <= 1e-12, "pixel ({r},{c})");
-                assert!((geo.raster.get(0, r as isize, c as isize) - want_geo[r * w + c]).abs() <= 1e-9, "geo ({r},{c})");
-            }
-        }
-        let sheared = ds_with_gt(v, w, h, [0.0, 10.0, 3.0, 100.0, 2.0, -10.0], None);
-        assert!(proximity(&sheared, &ProximityOptions { geo_units: true, ..exact.clone() }).is_err());
-        assert!(proximity(&sheared, &exact).is_ok());
     }
 
     #[test]
@@ -978,338 +910,5 @@ mod tests {
         assert_eq!(out_extreme.raster.get(0, 2, 1), 0.0);
         assert_eq!(out_extreme.raster.get(0, 0, 1), 1e-100);
         assert_eq!(out_extreme.raster.get(0, 1, 0), 1e100);
-    }
-
-    fn ds_typed(values: Vec<f64>, w: usize, h: usize, dt: DataType, nodata: Option<f64>) -> RasterDataset {
-        let grid = Grid { width: w, height: h, geo_transform: [0.0, 10.0, 0.0, h as f64 * 10.0, 0.0, -10.0] };
-        build_raster(grid, vec![values], dt, nodata, &crate::crs::SpatialRef::default(), super::super::convert_value).unwrap()
-    }
-
-    /// Deterministic SplitMix64 PRNG for reproducible test grids.
-    fn splitmix64(state: &mut u64) -> u64 {
-        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = *state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    /// Reference O(W * H * |targets|) brute-force exact Euclidean oracle.
-    fn brute_force_exact(ds: &RasterDataset, o: &ProximityOptions) -> Vec<f64> {
-        let (w, h) = (ds.raster.cols, ds.raster.rows);
-        let src: Vec<i32> = read_ints(ds, o.band, DataType::I32).into_iter().map(|v| v as i32).collect();
-        let dist_mult = if o.geo_units { ds.geo_transform()[1].abs() } else { 1.0 };
-        let max_dist = match o.max_distance {
-            Some(d) => d / dist_mult,
-            None => f64::INFINITY,
-        };
-        let src_nodata = if o.use_input_nodata { ds.band_nodata(o.band) } else { None };
-        let fill = o.nodata.unwrap_or(65535.0);
-        let mut targets: Vec<(usize, usize)> = Vec::new();
-        for y in 0..h {
-            for x in 0..w {
-                if is_target_pixel(src[y * w + x], &o.values) {
-                    targets.push((x, y));
-                }
-            }
-        }
-        // Independent output cast (does not call internal `store_exact_f64` helper).
-        let cast_out = |v: f64| -> f64 {
-            match o.output_type {
-                DataType::F32 => (v as f32) as f64,
-                DataType::F64 => v,
-                dt => {
-                    let r = float_to_int(v, dt);
-                    if r == 0.0 { 0.0 } else { r }
-                }
-            }
-        };
-        let mut out = vec![0.0; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                let idx = y * w + x;
-                if is_target_pixel(src[idx], &o.values) {
-                    out[idx] = cast_out(0.0);
-                    continue;
-                }
-                if src_nodata.is_some_and(|nd| src[idx] as f64 == nd) || targets.is_empty() {
-                    out[idx] = cast_out(fill);
-                    continue;
-                }
-                let mut best_sq = u128::MAX;
-                for &(tx, ty) in &targets {
-                    let dx = x.abs_diff(tx) as u128;
-                    let dy = y.abs_diff(ty) as u128;
-                    let sq = dx * dx + dy * dy;
-                    if sq < best_sq {
-                        best_sq = sq;
-                    }
-                }
-                let dist = (best_sq as f64).sqrt();
-                let val = if dist <= max_dist {
-                    match o.fixed_value {
-                        Some(f) => f,
-                        None => dist * dist_mult,
-                    }
-                } else {
-                    fill
-                };
-                out[idx] = cast_out(val);
-            }
-        }
-        out
-    }
-
-    fn assert_exact_matches_oracle(src: &RasterDataset, o: &ProximityOptions, label: &str) {
-        let mut exact_opts = o.clone();
-        exact_opts.method = ProximityMethod::Exact;
-        let out = proximity(src, &exact_opts).unwrap();
-        assert_eq!(out.nodata(), None, "{label}: output must declare no nodata");
-        assert_eq!(out.raster.data_type, o.output_type, "{label}: output data type mismatch");
-        let expected = brute_force_exact(src, &exact_opts);
-        let (w, h) = (src.raster.cols, src.raster.rows);
-        for y in 0..h {
-            for x in 0..w {
-                let got = out.raster.get(0, y as isize, x as isize);
-                let exp = expected[y * w + x];
-                // In georeferenced units upstream's exact transform squares georeferenced offsets
-                // before the root, where this oracle scales the pixel distance after it: the two
-                // roundings may differ by one unit in the last place (upstream's is the nearer).
-                if o.geo_units && got.to_bits().abs_diff(exp.to_bits()) <= 1 {
-                    continue;
-                }
-                assert_eq!(
-                    got.to_bits(),
-                    exp.to_bits(),
-                    "{label}: 0-ULP mismatch at ({x}, {y}): got {got} (0x{:016x}) vs expected {exp} (0x{:016x})",
-                    got.to_bits(),
-                    exp.to_bits()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn exact_handles_empty_raster() {
-        for (w, h) in [(0, 0), (0, 5), (5, 0)] {
-            let grid = Grid { width: w, height: h, geo_transform: [0.0, 1.0, 0.0, 10.0, 0.0, -1.0] };
-            let src = super::super::build_raster_data(
-                grid,
-                crate::raster::RasterData::new_filled(DataType::U8, 0, 0.0),
-                1,
-                None,
-                &crate::crs::SpatialRef::default(),
-            )
-            .unwrap();
-            let out = proximity(&src, &ProximityOptions { method: ProximityMethod::Exact, ..Default::default() }).unwrap();
-            assert_eq!((out.raster.cols, out.raster.rows), (w, h));
-            assert_eq!(out.raster.data.len(), 0);
-        }
-    }
-
-    #[test]
-    fn exact_improves_on_gdal_voronoi_heuristic() {
-        // Classic 3-seed disconnected discrete Voronoi cell counterexample on 15x15:
-        //   S1 = (5, 12): d^2(0,0) = 169  (true minimum, exact distance = 13.0)
-        //   S2 = (11, 7): d^2(0,0) = 170, beats S1 at (1,0) [149 < 160] and (1,1) [136 < 137]
-        //   S3 = (1, 13): d^2(0,0) = 170, beats S1 at (0,1) [145 < 146]
-        // Because all three 8-neighbors of (0,0) belong to S2 or S3, GDAL's 2-pass local
-        // propagation cannot reach (0,0) from S1 and reports sqrt(170) ~= 13.0384, whereas
-        // Meijster's exact EDT reports 13.0.
-        let (w, h) = (15, 15);
-        let mut vals = vec![0.0; w * h];
-        vals[12 * w + 5] = 1.0;
-        vals[7 * w + 11] = 1.0;
-        vals[13 * w + 1] = 1.0;
-        let src = ds(vals, w, h);
-        let gdal_out = proximity(&src, &ProximityOptions { output_type: DataType::F32, ..Default::default() }).unwrap();
-        let exact_out =
-            proximity(&src, &ProximityOptions { output_type: DataType::F32, method: ProximityMethod::Exact, ..Default::default() })
-                .unwrap();
-        let oracle =
-            brute_force_exact(&src, &ProximityOptions { output_type: DataType::F32, method: ProximityMethod::Exact, ..Default::default() });
-        for y in 0..h {
-            for x in 0..w {
-                let e = exact_out.raster.get(0, y as isize, x as isize);
-                let g = gdal_out.raster.get(0, y as isize, x as isize);
-                assert_eq!(e.to_bits(), oracle[y * w + x].to_bits());
-                assert!(e <= g + 1e-5, "exact distance {e} should never exceed GDAL heuristic {g} at ({x}, {y})");
-            }
-        }
-        let exact_00 = exact_out.raster.get(0, 0, 0);
-        let gdal_00 = gdal_out.raster.get(0, 0, 0);
-        assert_eq!(exact_00, 13.0, "exact EDT at (0,0) must be sqrt(169) = 13.0");
-        assert!(gdal_00 > 13.03, "expected GDAL 2-pass heuristic at (0,0) to report sqrt(170) ~= 13.0384, got {gdal_00}");
-    }
-
-    #[test]
-    fn exact_matches_brute_force_oracle_randomized_and_adversarial() {
-        // 1. Randomized grids across densities, shapes, and output types (U8, I16, F32, F64).
-        let mut rng = 0x5EED_CAFE_1234_5678u64;
-        let shapes = [(1, 1), (1, 47), (47, 1), (13, 61), (37, 19), (64, 64), (73, 41)];
-        let output_types = [DataType::U8, DataType::I16, DataType::F32, DataType::F64];
-        for &(w, h) in &shapes {
-            for &pct in &[1u64, 7, 40] {
-                let mut vals = vec![0.0; w * h];
-                for p in &mut vals {
-                    if splitmix64(&mut rng) % 100 < pct {
-                        *p = 1.0;
-                    }
-                }
-                let src = ds(vals, w, h);
-                for &ot in &output_types {
-                    assert_exact_matches_oracle(
-                        &src,
-                        &ProximityOptions { output_type: ot, ..Default::default() },
-                        &format!("rand {w}x{h} {pct}% {ot:?}"),
-                    );
-                }
-            }
-        }
-
-        // 2. Adversarial diagonal corridors and sparse extreme corners.
-        let (w, h) = (53, 53);
-        let mut diag = vec![0.0; w * h];
-        for i in 0..w {
-            if i.is_multiple_of(7) {
-                diag[i * w + i] = 1.0;
-                diag[i * w + (w - 1 - i)] = 1.0;
-            }
-        }
-        diag[w - 1] = 1.0;
-        diag[(h - 1) * w] = 1.0;
-        let diag_ds = ds(diag, w, h);
-        for &ot in &output_types {
-            assert_exact_matches_oracle(&diag_ds, &ProximityOptions { output_type: ot, ..Default::default() }, &format!("diagonal {ot:?}"));
-        }
-
-        // 3. No targets and all targets (including with fixed_value, max_distance=0, use_input_nodata).
-        let empty_targets = ds(vec![0.0; 19 * 23], 19, 23);
-        assert_exact_matches_oracle(
-            &empty_targets,
-            &ProximityOptions { nodata: Some(-42.5), output_type: DataType::F64, ..Default::default() },
-            "no-targets F64",
-        );
-        assert_exact_matches_oracle(
-            &empty_targets,
-            &ProximityOptions { output_type: DataType::U8, ..Default::default() },
-            "no-targets U8 clamped",
-        );
-
-        let all_targets = ds_typed(vec![5.0; 17 * 13], 17, 13, DataType::I16, Some(5.0));
-        assert_exact_matches_oracle(
-            &all_targets,
-            &ProximityOptions {
-                fixed_value: Some(9.0),
-                max_distance: Some(0.0),
-                use_input_nodata: true,
-                nodata: Some(-1.0),
-                output_type: DataType::F64,
-                ..Default::default()
-            },
-            "all-targets overrides fixed/maxdist/nodata",
-        );
-
-        // 4. Options: geo_units, max_distance (including 0.0), fixed_value, use_input_nodata, values.
-        let mut rich = vec![0.0; 29 * 31];
-        rich[2 * 29 + 3] = 2.0; // target
-        rich[25 * 29 + 21] = 7.0; // target
-        rich[10 * 29 + 14] = -99.0; // nodata barrier (non-target)
-        rich[11 * 29 + 14] = -99.0;
-        rich[12 * 29 + 14] = -99.0;
-        rich[5 * 29 + 5] = 4.0; // non-target when values=[2,7]
-        let rich_ds = ds_typed(rich, 29, 31, DataType::I16, Some(-99.0));
-
-        for &ot in &output_types {
-            assert_exact_matches_oracle(
-                &rich_ds,
-                &ProximityOptions {
-                    values: vec![2, 7],
-                    geo_units: true,
-                    max_distance: Some(85.0),
-                    nodata: Some(-10.0),
-                    use_input_nodata: true,
-                    output_type: ot,
-                    ..Default::default()
-                },
-                &format!("rich geo+maxdist+nodata {ot:?}"),
-            );
-            assert_exact_matches_oracle(
-                &rich_ds,
-                &ProximityOptions {
-                    values: vec![2, 7],
-                    max_distance: Some(0.0),
-                    nodata: Some(-5.0),
-                    fixed_value: Some(99.0),
-                    use_input_nodata: true,
-                    output_type: ot,
-                    ..Default::default()
-                },
-                &format!("rich maxdist=0+fixed {ot:?}"),
-            );
-            assert_exact_matches_oracle(
-                &rich_ds,
-                &ProximityOptions {
-                    values: vec![2, 7],
-                    max_distance: Some(12.0),
-                    nodata: Some(250.0),
-                    fixed_value: Some(17.0),
-                    output_type: ot,
-                    ..Default::default()
-                },
-                &format!("rich fixed_value {ot:?}"),
-            );
-        }
-
-        // 5. Float input with NaN and fractional values (read_i32_at parity with read_ints).
-        let f32_vals = vec![0.0, 0.4, 0.6, f64::NAN, -0.6, 0.0, 0.0, 1.4, 0.0];
-        let f32_ds = ds_typed(f32_vals, 3, 3, DataType::F32, None);
-        assert_exact_matches_oracle(
-            &f32_ds,
-            &ProximityOptions { output_type: DataType::F64, ..Default::default() },
-            "f32 fractional+nan input",
-        );
-    }
-
-    #[test]
-    fn exact_thread_count_determinism() {
-        let (w, h) = (257, 193);
-        let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
-        let mut vals = vec![0.0; w * h];
-        for v in &mut vals {
-            let r = splitmix64(&mut rng) % 200;
-            *v = if r == 0 {
-                1.0
-            } else if r == 1 {
-                -99.0
-            } else {
-                0.0
-            };
-        }
-        let src = ds_typed(vals, w, h, DataType::I16, Some(-99.0));
-        for &ot in &[DataType::F32, DataType::F64] {
-            let opts = ProximityOptions {
-                values: vec![1],
-                use_input_nodata: true,
-                max_distance: Some(95.0),
-                nodata: Some(-1.0),
-                output_type: ot,
-                method: ProximityMethod::Exact,
-                ..Default::default()
-            };
-            let t1 = crate::par::with_max_threads(Some(1), || proximity(&src, &opts).unwrap());
-            for cap in [Some(2), Some(4), None] {
-                let tn = crate::par::with_max_threads(cap, || proximity(&src, &opts).unwrap());
-                for y in 0..h {
-                    for x in 0..w {
-                        assert_eq!(
-                            t1.raster.get(0, y as isize, x as isize).to_bits(),
-                            tn.raster.get(0, y as isize, x as isize).to_bits(),
-                            "bit divergence between 1T and {cap:?}T for {ot:?} at ({x}, {y})"
-                        );
-                    }
-                }
-            }
-        }
     }
 }

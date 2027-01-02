@@ -2,8 +2,7 @@
 //! zstd C library. A chunk's pages are read as if they were not compressed, and then decompressed
 //! here with `crate::zstandard`; written chunks are encoded uncompressed by the crate, and then
 //! their pages compressed here (`compress_chunks`, or [`append_zstd`] for `crate::geoparquet`'s
-//! writer) with `crate::zstandard::geoparquet`: `zrip`, or the zstd C library with the
-//! `libzstd-geoparquet` feature in native builds. Other compressions stay with the crate.
+//! writer) with `zrip`. Other compressions stay with the crate.
 
 use std::sync::Arc;
 
@@ -169,7 +168,7 @@ impl<R: ChunkReader> ZstdPages<R> {
         if data.is_empty() {
             return Ok(Vec::new());
         }
-        crate::zstandard::geoparquet::decompress(data, self.limit).map_err(|e| ParquetError::External(Box::new(e)))
+        crate::zstandard::decompress(data, self.limit).map_err(|e| ParquetError::External(Box::new(e)))
     }
 
     fn page(&self, page: Page) -> Result<Page> {
@@ -244,7 +243,7 @@ impl<R: ChunkReader> PageReader for ZstdPages<R> {
     }
 }
 
-/// Compresses with Zstandard (`zrip`, pure Rust, or the zstd C library with `libzstd-geoparquet`),
+/// Compresses with Zstandard (`zrip`, pure Rust),
 /// at `level`, the column chunks of one row group that the `parquet` crate encoded uncompressed,
 /// for builds without the crate's Zstandard (`parquet-zstd`): each chunk as its bytes and the result to append it with
 /// (`SerializedRowGroupWriter::append_column`). The crate keeps a chunk's bytes to itself, so the
@@ -351,11 +350,10 @@ fn compress_chunk(
     Ok((out, close))
 }
 
-/// A page of an uncompressed chunk, compressed at `level` (`crate::zstandard::geoparquet`: `zrip`,
-/// or the zstd C library with `libzstd-geoparquet`): the whole buffer, but for
+/// A page of an uncompressed chunk, compressed at `level` (`zrip`): the whole buffer, but for
 /// a v2 data page, whose definition and repetition levels stay as they are.
 fn compress_page(page: Page, level: i32) -> Result<parquet::column::page::CompressedPage> {
-    let z = |b: &[u8]| crate::zstandard::geoparquet::compress(b, level).map_err(|e| ParquetError::External(Box::new(e)));
+    let z = |b: &[u8]| crate::zstandard::pure::compress(b, level).map_err(|e| ParquetError::External(Box::new(e)));
     let size = page.buffer().len();
     let page = match page {
         Page::DataPage { buf, num_values, encoding, def_level_encoding, rep_level_encoding, statistics } => {

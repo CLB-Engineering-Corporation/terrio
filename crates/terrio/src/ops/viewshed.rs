@@ -492,7 +492,7 @@ mod tests {
                     ..one
                 };
                 for threads in [1, 2, 4, 8] {
-                    let out = crate::par::with_max_threads(Some(threads), || viewshed(&src, &o)).unwrap();
+                    let out = crate::par::with_thread_limit(threads, || viewshed(&src, &o)).unwrap();
                     assert_eq!(super::super::band_f64(&out.raster, 0), expected, "{w}x{h} spacing {spacing}, {threads} threads");
                 }
             }

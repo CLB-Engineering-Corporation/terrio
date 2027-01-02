@@ -123,13 +123,12 @@ WebAssembly builds always, and natively with `default-features = false, features
 GeoTIFF/COG Zstandard used the zstd C library by default in the CLB fork from 2026-11-08 to
 2026-11-10, while the pure-Rust path was slower; it now reads ZSTD GeoTIFFs as fast and takes 0.86 to 1.38
 times as long to write them on one thread, 0.61 to 1.16 times on eight (docs/testing.md,
-"Zstandard: pure Rust against the C library"), and the C library is opt-in (`libzstd-geotiff`).
+"Zstandard: pure Rust against the C library"), and the C library is opt-in (`libzstd`).
 Three choices keep the drivers pure Rust:
 
-- Zstandard is decoded and written with `zrip`, GeoParquet's pages included. The opt-in
-  `libzstd-geotiff`, `libzstd-ept` and `libzstd-geoparquet` features (or `libzstd`, all three; CLB
-  fork) use the zstd C library natively instead, which writes levels above 4: `zrip` writes levels
-  up to 4, and level 3 for higher ones.
+- Zstandard is decoded and written with `zrip`, GeoParquet's pages included. The optional
+  `libzstd` feature uses the zstd C library natively instead, which writes levels above 4: `zrip`
+  writes levels up to 4, and level 3 for higher ones (CLB fork; upstream: level 4).
 - HTTPS uses `rustls` with `rustls-graviola`, whose cryptography is Rust and assembly and needs no
   C compiler. It requires `aes`, `pclmulqdq`, `ssse3`, `avx`, `avx2`, `adx`, `bmi1` and `bmi2` on
   x86-64 (most CPUs since about 2014), and `aes`, `sha2`, `pmull` and `neon` on AArch64. terrio

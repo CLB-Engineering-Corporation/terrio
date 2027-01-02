@@ -3747,7 +3747,7 @@ mod geodesic_tests {
                 let o = DemOptions { compute_edges, ..geodesic() };
                 let bits = |d: &RasterDataset| d.raster.data.to_f64_vec().iter().map(|x| x.to_bits()).collect::<Vec<_>>();
                 let many = dem(&ds, product, &o).unwrap();
-                let one = crate::par::with_max_threads(Some(1), || dem(&ds, product, &o).unwrap());
+                let one = crate::par::with_thread_limit(1, || dem(&ds, product, &o).unwrap());
                 assert_eq!(bits(&one), bits(&many), "{product:?} {compute_edges}");
                 for rows in [1, 3, 64] {
                     let out = dir.path().join("out.tif");
