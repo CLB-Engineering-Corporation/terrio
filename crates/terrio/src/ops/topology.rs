@@ -32,6 +32,45 @@ impl Default for BufferOptions {
     }
 }
 
+pub(crate) fn validate_buffer_options(distance: f64, quadrant_segments: usize) -> Result<()> {
+    if !distance.is_finite() || !(1..=4096).contains(&quadrant_segments) {
+        return Err(Error::InvalidArgument("buffer needs a finite distance and 1..=4096 quadrant segments".into()));
+    }
+    Ok(())
+}
+
+fn buffer_with_style(g: &Geometry, fid: Option<u64>, style: &BufferStyle<f64>) -> Result<Geometry> {
+    match fid {
+        Some(fid) => require_valid(g, fid)?,
+        None => {
+            if let Some(reason) = invalid_reason(g) {
+                return Err(Error::InvalidArgument(format!("geometry is invalid: {reason}; run make-valid first")));
+            }
+        }
+    }
+    if g.all_coords().is_empty() {
+        return Ok(Geometry::MultiPolygon(vec![]));
+    }
+    let result = to_geo(g).buffer_with_style(style.clone());
+    checked_output(from_polygons(result))
+}
+
+pub(crate) fn buffer_single_geometry(g: &Geometry, fid: Option<u64>, distance: f64, quadrant_segments: usize) -> Result<Geometry> {
+    validate_buffer_options(distance, quadrant_segments)?;
+    let angle = std::f64::consts::FRAC_PI_2 / quadrant_segments as f64;
+    let style = BufferStyle::new(distance).line_cap(LineCap::Round(angle)).line_join(LineJoin::Round(angle));
+    buffer_with_style(g, fid, &style)
+}
+
+pub(crate) fn buffer_geometries_chunk(features: &[Feature], distance: f64, quadrant_segments: usize) -> Result<Vec<Option<Geometry>>> {
+    validate_buffer_options(distance, quadrant_segments)?;
+    let angle = std::f64::consts::FRAC_PI_2 / quadrant_segments as f64;
+    let new_style = || BufferStyle::new(distance).line_cap(LineCap::Round(angle)).line_join(LineJoin::Round(angle));
+    crate::par::map_init(features, new_style, |style, f| f.geometry.as_ref().map(|g| buffer_with_style(g, Some(f.fid), style)).transpose())
+        .into_iter()
+        .collect()
+}
+
 /// Buffers each valid geometry with round caps and joins. Attributes, feature IDs and CRS
 /// remain unchanged; non-null output geometries are XY MultiPolygons. Invalid geometries are
 /// rejected with their feature ID; repair them with [`make_valid`] first.
@@ -44,30 +83,11 @@ impl Default for BufferOptions {
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn buffer(layer: &Layer, options: &BufferOptions) -> Result<Layer> {
-    if !options.distance.is_finite() || !(1..=4096).contains(&options.quadrant_segments) {
-        return Err(Error::InvalidArgument("buffer needs a finite distance and 1..=4096 quadrant segments".into()));
-    }
+    validate_buffer_options(options.distance, options.quadrant_segments)?;
     let mut out = header(layer, Some(GeometryType::MultiPolygon));
-    let angle = std::f64::consts::FRAC_PI_2 / options.quadrant_segments as f64;
-    // A style holds an `Rc`, so threads cannot share one: each piece of work makes its own.
-    let new_style = || BufferStyle::new(options.distance).line_cap(LineCap::Round(angle)).line_join(LineJoin::Round(angle));
-    let buffer_feature = |f: &Feature, style: &BufferStyle<f64>| -> Result<Feature> {
-        let geometry = f
-            .geometry
-            .as_ref()
-            .map(|g| {
-                require_valid(g, f.fid)?;
-                if g.all_coords().is_empty() {
-                    return Ok(Geometry::MultiPolygon(vec![]));
-                }
-                let result = to_geo(g).buffer_with_style(style.clone());
-                checked_output(from_polygons(result))
-            })
-            .transpose()?;
-        Ok(Feature { fid: f.fid, geometry, attributes: attributes(layer, f) })
-    };
+    let geoms = buffer_geometries_chunk(&layer.features, options.distance, options.quadrant_segments)?;
     out.features =
-        crate::par::map_init(&layer.features, new_style, |style, f| buffer_feature(f, style)).into_iter().collect::<Result<_>>()?;
+        layer.features.iter().zip(geoms).map(|(f, geometry)| Feature { fid: f.fid, geometry, attributes: attributes(layer, f) }).collect();
     Ok(out)
 }
 
@@ -83,6 +103,24 @@ pub enum OverlayOperation {
     Difference,
     /// Portions belonging to only one input layer.
     SymmetricDifference,
+}
+
+impl std::str::FromStr for OverlayOperation {
+    type Err = Error;
+
+    /// Parses `"intersection"`, `"union"`, `"difference"`, `"symmetric-difference"`,
+    /// `"symmetric_difference"` or `"xor"` (case-insensitive).
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "intersection" => Ok(Self::Intersection),
+            "union" => Ok(Self::Union),
+            "difference" => Ok(Self::Difference),
+            "symmetric-difference" | "symmetric_difference" | "xor" => Ok(Self::SymmetricDifference),
+            other => Err(Error::InvalidArgument(format!(
+                "unknown overlay operation '{other}': expected intersection, union, difference or symmetric-difference"
+            ))),
+        }
+    }
 }
 
 /// Overlays valid polygon layers in the same CRS (or both with no CRS). Output fields are
@@ -219,6 +257,30 @@ pub fn dissolve(layer: &Layer, fields: &[String]) -> Result<Layer> {
     Ok(out)
 }
 
+pub(crate) fn extend_validity_schema(out: &mut Layer) {
+    for (name, ty) in [("is_valid", FieldType::Boolean), ("valid_reason", FieldType::Text)] {
+        let name = unique_field(out, name);
+        out.schema.add_field(FieldDef::new(name, ty));
+    }
+}
+
+pub(crate) fn validity_fields(geometry: Option<&Geometry>) -> [FieldValue; 2] {
+    match geometry {
+        None => [FieldValue::Null, FieldValue::Null],
+        Some(g) => {
+            let reason = invalid_reason(g);
+            [FieldValue::Boolean(reason.is_none()), FieldValue::Text(reason.unwrap_or_else(|| "Valid Geometry".into()))]
+        }
+    }
+}
+
+pub(crate) fn validity_fields_chunk(features: &[Feature]) -> Vec<[FieldValue; 2]> {
+    if features.len() <= 1 {
+        return features.iter().map(|f| validity_fields(f.geometry.as_ref())).collect();
+    }
+    crate::par::map_range(features.len(), |i| validity_fields(features[i].geometry.as_ref()))
+}
+
 /// Appends collision-safe `is_valid` (Boolean) and `valid_reason` (Text) fields. Geometry,
 /// attributes, feature IDs, Z/M and CRS are preserved. Null geometry has null status/reason;
 /// empty geometry is valid. Rings are logically closed even if a driver omits the repeated
@@ -231,21 +293,18 @@ pub fn dissolve(layer: &Layer, fields: &[String]) -> Result<Layer> {
 /// ```
 pub fn validity(layer: &Layer) -> Layer {
     let mut out = header(layer, layer.geom_type);
-    for (name, ty) in [("is_valid", FieldType::Boolean), ("valid_reason", FieldType::Text)] {
-        let name = unique_field(&out, name);
-        out.schema.add_field(FieldDef::new(name, ty));
-    }
-    for f in &layer.features {
-        let mut values = attributes(layer, f);
-        match &f.geometry {
-            None => values.extend([FieldValue::Null, FieldValue::Null]),
-            Some(g) => {
-                let reason = invalid_reason(g);
-                values.extend([FieldValue::Boolean(reason.is_none()), FieldValue::Text(reason.unwrap_or_else(|| "Valid Geometry".into()))]);
-            }
-        }
-        out.features.push(Feature { fid: f.fid, geometry: f.geometry.clone(), attributes: values });
-    }
+    extend_validity_schema(&mut out);
+    let pairs = validity_fields_chunk(&layer.features);
+    out.features = layer
+        .features
+        .iter()
+        .zip(pairs)
+        .map(|(f, pair)| {
+            let mut values = attributes(layer, f);
+            values.extend(pair);
+            Feature { fid: f.fid, geometry: f.geometry.clone(), attributes: values }
+        })
+        .collect();
     out
 }
 
@@ -263,7 +322,7 @@ pub fn validity(layer: &Layer) -> Layer {
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn make_valid(layer: &Layer) -> Result<Layer> {
-    map_layer(layer, repair)
+    map_layer(layer, |g| repair(g).map(Some))
 }
 
 /// Coordinate cleanup options. Defaults remove consecutive XY duplicates, close polygon
@@ -285,22 +344,23 @@ pub struct CleanOptions {
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn clean(layer: &Layer, options: &CleanOptions) -> Result<Layer> {
-    if !options.snap_grid.is_finite() || options.snap_grid < 0.0 {
+    validate_snap_grid(options.snap_grid)?;
+    map_layer(layer, |g| clean_and_repair(g, options.snap_grid))
+}
+
+pub(crate) fn validate_snap_grid(snap_grid: f64) -> Result<()> {
+    if !snap_grid.is_finite() || snap_grid < 0.0 {
         return Err(Error::InvalidArgument("snap grid spacing must be finite and nonnegative".into()));
     }
-    map_layer(layer, |g| {
-        finite(g)?;
-        let g = clean_geometry(g, options.snap_grid)?;
-        repair(&g)
-    })
-    .map(|mut out| {
-        for f in &mut out.features {
-            if f.geometry.as_ref().is_some_and(|g| g.all_coords().is_empty()) {
-                f.geometry = None;
-            }
-        }
-        out
-    })
+    Ok(())
+}
+
+/// The geometry [`clean`] gives a feature: `None` when nothing is left of it.
+pub(crate) fn clean_and_repair(g: &Geometry, snap_grid: f64) -> Result<Option<Geometry>> {
+    validate_snap_grid(snap_grid)?;
+    finite(g)?;
+    let g = repair(&clean_geometry(g, snap_grid)?)?;
+    Ok((!g.all_coords().is_empty()).then_some(g))
 }
 
 fn attributes(layer: &Layer, f: &Feature) -> Vec<FieldValue> {
@@ -309,7 +369,7 @@ fn attributes(layer: &Layer, f: &Feature) -> Vec<FieldValue> {
     values
 }
 
-fn map_layer(layer: &Layer, transform: impl Fn(&Geometry) -> Result<Geometry>) -> Result<Layer> {
+fn map_layer(layer: &Layer, transform: impl Fn(&Geometry) -> Result<Option<Geometry>>) -> Result<Layer> {
     let mut out = header(layer, None);
     for f in &layer.features {
         let geometry = f
@@ -322,7 +382,8 @@ fn map_layer(layer: &Layer, transform: impl Fn(&Geometry) -> Result<Geometry>) -
                     other => other,
                 })
             })
-            .transpose()?;
+            .transpose()?
+            .flatten();
         out.features.push(Feature { fid: f.fid, geometry, attributes: attributes(layer, f) });
     }
     Ok(out)
@@ -433,7 +494,7 @@ pub(super) fn union<'a>(shapes: impl Iterator<Item = &'a geo::MultiPolygon<f64>>
     geo::unary_union(&oriented)
 }
 
-fn repair(g: &Geometry) -> Result<Geometry> {
+pub(crate) fn repair(g: &Geometry) -> Result<Geometry> {
     finite(g)?;
     if invalid_reason(g).is_none() {
         return Ok(g.clone());
@@ -659,5 +720,16 @@ mod tests {
         let bowtie = [(-0.0, 0.0), (2.0, -2.0), (2.0, 0.0), (0.0, -2.0), (-0.0, 0.0)];
         let g = Geometry::polygon(ring(&bowtie), vec![]);
         assert!(require_valid(&g, 0).is_err());
+    }
+
+    #[test]
+    fn overlay_operation_parses_names_and_aliases() {
+        assert_eq!("intersection".parse::<OverlayOperation>().unwrap(), OverlayOperation::Intersection);
+        assert_eq!("UNION".parse::<OverlayOperation>().unwrap(), OverlayOperation::Union);
+        assert_eq!("difference".parse::<OverlayOperation>().unwrap(), OverlayOperation::Difference);
+        assert_eq!("symmetric-difference".parse::<OverlayOperation>().unwrap(), OverlayOperation::SymmetricDifference);
+        assert_eq!("symmetric_difference".parse::<OverlayOperation>().unwrap(), OverlayOperation::SymmetricDifference);
+        assert_eq!("xor".parse::<OverlayOperation>().unwrap(), OverlayOperation::SymmetricDifference);
+        assert!("bogus".parse::<OverlayOperation>().is_err());
     }
 }

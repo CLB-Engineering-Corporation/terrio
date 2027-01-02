@@ -43,7 +43,7 @@ In WebAssembly, these formats are read from and written to memory:
 
 | | Read | Write |
 |---|---|---|
-| Raster | GeoTIFF/COG (LZW, Deflate, PackBits, ZSTD, LZMA, JPEG, WebP, LERC, JPEG XL), JPEG 2000 (JP2 and J2K), GRIB 1 and 2 (read band by band), netCDF, HDF5, Zarr and GeoZarr (zipped, with `openZarr`, or remote by window with `openUrl`), Esri ASCII grid, GeoPackage, PMTiles and MBTiles (read by window, zoom levels as overviews) | GeoTIFF, COG (lossless compressions, ZSTD included), JPEG 2000, Esri ASCII grid, GeoPackage, PMTiles, MBTiles |
+| Raster | GeoTIFF/COG (LZW, Deflate, PackBits, ZSTD, LZMA, JPEG, WebP, LERC, JPEG XL), JPEG 2000 (JP2 and J2K), GRIB 1 and 2 (read band by band), netCDF, HDF5, Zarr and GeoZarr (zipped, with `openZarr`, or remote by window with `openUrl`), Icechunk (with `openUrl`), Esri ASCII grid, GeoPackage, PMTiles and MBTiles (read by window, zoom levels as overviews) | GeoTIFF, COG (lossless compressions, ZSTD included), JPEG 2000, Esri ASCII grid, GeoPackage, PMTiles, MBTiles |
 | Vector | GeoJSON, TopoJSON, ESRIJSON, ESRIPBF, FlatGeobuf\*, GeoPackage, CSV, XLSX, GeoParquet, CityJSON, CityGML, KML, KMZ, GML, GPX, OSM (PBF and XML), PMTiles, MBTiles, MVT tiles, zip archives of these, and Shapefile and MapInfo (MIF and TAB) in zip archives, DWG and DXF (full module), HEC-RAS (full module) | GeoJSON, TopoJSON, FlatGeobuf, GeoPackage, CSV, XLSX, GeoParquet, CityJSON (`cityjsonVersion`: `"1.1"` or `"2.0"`), CityGML (`citygmlVersion`: `"2.0"` or `"3.0"`, `citygmlLod0Surface`: `"footprint"` or `"roof-edge"`), DWG and DXF (full module), Shapefile (`.shp.zip`), KML, KMZ (`kmzResources` packs icon images), GML, GPX, PMTiles, MBTiles (`minzoom`, `maxzoom` options) |
 
 \* FlatGeobuf files are read by terrio's own driver, with 64-bit offsets. `open` decodes a layer
@@ -95,18 +95,18 @@ The package holds two WebAssembly modules with the same API. `terrio-js` has eve
 clouds, JPEG 2000, GRIB, Zarr, AVIF tiles, OpenStreetMap, CAD and HEC-RAS) and keeps GeoTIFF/COG with all its
 compressions, GeoJSON and the other text formats, FlatGeobuf, GeoPackage, Shapefile, PMTiles and
 MBTiles, the CRS transformations and the operations, at about half the size (measured from the
-[CI package at `b371d79`](https://github.com/opengeos/terrio/actions/runs/40144408237), decimal MB):
+[npm package 0.15.0](https://www.npmjs.com/package/terrio-js/v/0.15.0), decimal MB; gzip 9, Brotli 11):
 
 | Module | `.wasm` | gzip | Brotli |
 |---|---|---|---|
-| `terrio-js` | 22.10 MB | 7.71 MB | 5.67 MB |
-| `terrio-js/core` | 9.67 MB | 3.36 MB | 2.56 MB |
+| `terrio-js` | 38.96 MB | 13.55 MB | 9.83 MB |
+| `terrio-js/core` | 21.76 MB | 7.94 MB | 5.87 MB |
 
 The modules that carry the CRS engine (`terrio-js`, `terrio-js/core`, the `terrio-crs` package) hold the EPSG table in
 chunks of 128 KiB that compress on their own, with an index of the CRSs, so that reading one CRS (opening a GeoTIFF, `describeCrs`)
 decompresses a few of them, not the whole table: the first lookup of a process takes about 7 ms and 6 MB instead of 22 ms and 40 MB.
 The chunks are 0.45 MB larger than the table compressed whole (a local `wasm-release` build: `terrio-js` 34.33 to 34.78 MB, gzip
-12.13 to 12.51 MB), which the table above, from CI at that commit, does not include.
+12.13 to 12.51 MB).
 
 ```js
 import init, { open, features } from "terrio-js/core";
@@ -131,6 +131,10 @@ else: terrio's Zarr driver (v2 and v3, sharded or not, every codec terrio reads)
 `openUrl` (12 in flight, chunks kept between reads), and no CRS engine. It suits pages that only
 show Zarr data, such as embeddings or satellite image cubes.
 
+The link may be that of an [Icechunk](https://icechunk.io) repository, in `openZarr` and `openUrl`: it is
+read at the last commit of its `main` branch when it was opened. Chunks that are parts of files outside
+the repository (virtual chunks) are not read here, and give an error.
+
 ```js
 import init, { openZarr } from "terrio-js/zarr";
 
@@ -138,7 +142,9 @@ await init();
 const a = await openZarr("https://example.com/cube.zarr", { array: "b04" });
 a.width, a.height, a.count, a.dtype, a.nodata, a.transform, a.epsg;
 a.attributes();                                   // the array's attributes
+a.overviews;                                      // [[width, height], ...], largest first
 const [red, nir] = await a.read({ window: [0, 0, 512, 512], bands: [3, 4] }); // typed arrays
+const [preview] = await a.read({ overview: 2, bands: [1] }); // an overview, whole
 a.stats();                                        // { requests, bytes }
 ```
 
@@ -146,15 +152,31 @@ Its options are those of `openUrl` for Zarr: `array`, `cacheSize`, `fetch`, `hea
 `allowMissingMetadata403`. Without the CRS engine, `epsg` is the EPSG code the store names
 (`proj:code`, `proj:epsg`, a PROJJSON identifier, GDAL's `_CRS`); CF grid-mapping CRS parameters
 and GDAL's `pam.aux.xml` are not read. A grid mapping's `GeoTransform` can still supply the
-geotransform, and `attributes()` has the rest. It reads the full-resolution array:
-multiscale levels are other arrays of the store, opened by their `array` path.
+geotransform, and `attributes()` has the rest. The overviews are the other levels of the
+`multiscales` layout the array is in.
+
+Positions after the name of the array, from 0, fix the first of its dimensions other than x and y,
+in `openZarr` and `openUrl`: with `array: "temperature_2m:3990"`, a forecast by run and lead time
+has a band per lead time of the run 3990, and with `"temperature_2m:3990:4"` one band. An array of
+more than 65,536 bands opens only so.
+
+In `openZarr`, `dimensions` has the name and size of each dimension, and `coordinates(name)` reads the
+values of one, such as the dates of the bands, with their attributes (`undefined` when the store has
+no array of that name and size for it). They are as stored: dates are numbers, to read with their `units`.
+
+```js
+a.dimensions;                                     // [{ name: "time", size: 365 }, { name: "y", ...
+const { values, attributes } = await a.coordinates("time"); // a Float64Array, and
+attributes.units;                                 // "seconds since 1970-01-01", say
+new Date(values[0] * 1000);                       // the first band's date, when units are seconds since 1970-01-01
+```
 
 Measured from a local `wasm-release` build (wasm-opt `-Oz`; gzip 9, Brotli 11), not a recorded CI
 snapshot:
 
 | Module | `.wasm` | gzip | Brotli |
 |---|---|---|---|
-| `terrio-js/zarr` | 0.53 MB | 0.23 MB | 0.19 MB |
+| `terrio-js/zarr` | 0.83 MB | 0.35 MB | 0.28 MB |
 
 ## GeoTIFF alone: `terrio-js/cog`
 
@@ -183,12 +205,12 @@ a user-defined or vertical CRS is not read (`epsg` is then `undefined`, or the h
 code). Reads return the samples `openUrl` reads (CMYK as RGBA) without applying masks; `nodata` is
 the first band's.
 
-Measured from a local `wasm-release` build (wasm-opt `-Oz`; gzip 9, Brotli 11), not a recorded CI
-snapshot:
+Measured from the [npm package 0.15.0](https://www.npmjs.com/package/terrio-js/v/0.15.0)
+(gzip 9, Brotli 11):
 
 | Module | `.wasm` | gzip | Brotli |
 |---|---|---|---|
-| `terrio-js/cog` | 1.00 MB | 0.38 MB | 0.30 MB |
+| `terrio-js/cog` | 1.13 MB | 0.43 MB | 0.34 MB |
 
 ## GeoParquet alone: `terrio-js/geoparquet`
 
@@ -225,12 +247,12 @@ when the file has no `crs`. It is `undefined` for `null` and for definitions it 
 code (WKT, PROJ strings, compound references such as `EPSG:4326+5773`), and codes are not checked
 against the EPSG registry. Coordinates are in the file's CRS, not reprojected, and `bbox` is in that CRS too.
 
-Measured from a local `wasm-release` build (wasm-opt `-Oz`; gzip 9, Brotli 11), not a recorded CI
-snapshot:
+Measured from the [npm package 0.15.0](https://www.npmjs.com/package/terrio-js/v/0.15.0)
+(gzip 9, Brotli 11):
 
 | Module | `.wasm` | gzip | Brotli |
 |---|---|---|---|
-| `terrio-js/geoparquet` | 3.27 MB | 1.17 MB | 0.91 MB |
+| `terrio-js/geoparquet` | 3.78 MB | 1.31 MB | 0.99 MB |
 
 ## Coordinate reference systems alone: `terrio-crs`
 
@@ -340,7 +362,7 @@ terrio.features().memory;                        // 8 GB of memory: beyond a 32-
 
 That FlatGeobuf, 290 thousand US county polygons, opens in 4 seconds in Node.js with 7.5 GB of
 module memory, where the 32-bit modules run out of memory. It is 7 to 17% slower than the 32-bit
-module (64-bit addresses and bounds checks), and larger: 25.4 MB, 6.4 MB gzipped (4.4 MB Brotli).
+module (64-bit addresses and bounds checks), and larger: 65.0 MB, 15.7 MB gzipped (10.3 MB Brotli).
 Use it for the datasets that need it. It is single-threaded, and `readBand` windows are numbers of
 pixels below 2^32, as in the other modules.
 
@@ -360,12 +382,15 @@ and is given one (`crypto.getRandomValues`).
 `translate(src, options)`, `warp(src, options)`, `mosaic(srcs, options)`, `rasterize(src, options)`,
 `polygonize(src, options)`, `dem(src, processing, options)`, `calc(expression, inputs, options)`,
 `proximity(src, options)`, `sieve(src, options)`, `fillNodata(src, options)`,
-`interpolateNa(src, options)`, `contour(src, options)`, `footprint(src, options)`, `buffer(src, distance, options)`,
-`dissolve(src, options)` and `singlepart(src)` follow the matching [commands](cli.md), with
-camelCase options. So do `zonalStats`, `makeValid`, `checkGeometry`, `clipVector`, `layerAlgebra`,
-`checkCoverage`, `simplifyCoverage`, `cleanCoverage`, `blend`, `identify`, `checkDataset`,
+`interpolateNa(src, options)`, `contour(src, options)`, `footprint(src, options)`, `sample(points, rasters, options)`,
+`buffer(src, distance, options)`, `centroid(src)`, `vertices(src)`, `clean(src, options)`,
+`dissolve(src, options)`, `overlay(a, b, options)` and `singlepart(src)` follow the matching [commands](cli.md), with
+camelCase options. So do `zonalStats`, `makeValid`, `checkGeometry`, `clipRaster`, `clipVector`, `layerAlgebra`,
+`spatialJoin`, `checkCoverage`, `simplifyCoverage`, `cleanCoverage`, `blend`, `identify`, `checkDataset`,
 `pipeline`, `retile`, `planRetile`, `rasterIndex`, `vectorIndex`, `rpftocCreate` and `vsiStat`.
-`takeWarnings` returns the warnings collected so far.
+`takeWarnings` returns the warnings collected so far. `dem` refuses a non-default value for an option that the product does not use, such as `percent: true` with `aspect`.
+
+`rasterFromArray` declares a nodata value only when you pass `nodata`; without it, or with `null`, the raster has none. NaN in float data is a pixel value; it is nodata only when `nodata` is `NaN`. A value the data type cannot hold (-9999 for a `Uint8Array`) is left out with a warning, which `takeWarnings()` returns: integers are not clamped or rounded. For a `Float32Array` the nearest Float32 is declared, as that is what the pixels hold: 0.1 becomes 0.10000000149011612.
 
 `Geometry` parses, formats, converts, and reprojects single geometries without a layer wrapper
 (`fromGml`, `fromGeojson`, `fromWkb`, `ewkbSrid`, `fromWkt`, `toGml`, `toGeojson`, `toJsonfg`,
@@ -381,6 +406,10 @@ a `Dataset` opened from bytes or the bytes) by window, for the output alone, fro
 resolution its `overview` option selects where the reader exposes overviews, as `warp`'s does and
 `gdal_translate -ovr`: `"AUTO"` (the default), `"AUTO-n"`, `"NONE"` or a level from 0. Rasters in
 memory, and formats read whole (ASCII grids, for instance), are translated at full resolution.
+
+`warp` with a `cutline` keeps the pixels whose centre the polygons cover. With `cutlineAllTouched: true`
+it keeps every pixel they touch, as `gdalwarp -wo CUTLINE_ALL_TOUCHED=YES` (with `cropToCutline: true`
+and no explicit resolution, crop tolerance can still omit neighboring pixels barely touched across an edge).
 
 ### Warp progress and cancellation
 
@@ -506,7 +535,7 @@ const again = terrio.enhance(image, { config: lut });
 
 These are `terrio neighbors`, `clean-collar`, `nearblack` and `enhance` (see
 [neighbors](cli.md#neighbors), [clean-collar](cli.md#clean-collar-and-nearblack) and
-[enhance](cli.md#enhance)), on rasters in memory. Datasets hold no mask: `addMask` is refused,
+[enhance](cli.md#enhance)), on rasters in memory. Their results hold no mask: `addMask` is refused,
 and an input's mask is not kept (use `addAlpha`). There is no in-place update; LUT files are
 passed and returned as text.
 
@@ -631,7 +660,7 @@ names, as `terrio convert --lco` takes them (CSV `GEOMETRY` and `SEPARATOR`, Geo
 XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` and `COMPOUND_CURVE`, GeoParquet `COMPRESSION`
 (`ZSTD` is compressed with `zrip`, which writes levels outside -7 to 4, the default 9 included,
 at the nearest), `COMPRESSION_LEVEL`, `ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`,
-`GEOMETRY_NAME`, `WRITE_COVERING_BBOX`, `COVERING_BBOX_NAME` and `USE_PARQUET_GEO_TYPES`, FlatGeobuf `SPATIAL_INDEX`,
+`GEOMETRY_NAME`, `WRITE_COVERING_BBOX`, `COVERING_BBOX_NAME`, `USE_PARQUET_GEO_TYPES` and `GEOPARQUET_VERSION`, FlatGeobuf `SPATIAL_INDEX`,
 `TITLE` and `DESCRIPTION`, vector tile `MAXZOOM`...). A name no writer of the output takes,
 or a name given twice (names are case-insensitive), is an error; as with `--lco`, outputs other than XLSX and vector
 tiles accept both the CSV and the GeoJSON names, and each applies to its own format
@@ -737,8 +766,8 @@ const simple = simplify(counties, 0.01);
 const sorted = sort(simple, { method: "hilbert" });
 ```
 
-`zonalStats` also takes labelled objects `{raster, time, label, band}` among its rasters (fields
-`TIME_LABEL_STATISTIC`, or `TIME_LABEL_bN_STATISTIC` for a label over several `bands`; a `time`
+`zonalStats` summarizes every band of each raster unless `bands` selects some. It also takes labelled objects `{raster, time, label, band}` among its rasters (fields
+`TIME_LABEL_STATISTIC`, or `TIME_LABEL_bN_STATISTIC` for a label over several bands; a `time`
 or `label` is a string, a number or a `Date`, written in ISO 8601), and the statistics of the [command](cli.md#zonal-stats), quantiles and
 mode included. It accepts `fractional: true`, `weights` as a dataset/upload, and optional
 `weightBand` (default 1). Select `weighted_mean`, `weighted_sum` or `weighted_stddev`
@@ -838,6 +867,16 @@ implementations must return a standard `Response`. Object-store XML pagination i
 
 VSI listing bindings return structured flat entries. Nested tree presentation (`--tree`)
 is currently available through the CLI; JSON serialization flags apply to CLI output.
+
+`dataset.stacItem("https://example.com/scene.tif", {datetime: "2024-06-01T10:30:00Z"})` returns the
+STAC 1.1 Item of an open raster at that location. Options: `id`, `datetime`,
+`startDatetime`, `endDatetime`, `collection`, `collectionUrl`, `properties`, `aSrs`, `withProj`, `withRaster`,
+`withEo`, `extensions`, `assetName`, `assetHref`, `assetMediaType`, `assetRoles`, `stats`, `densifyGeom` and
+`geomPrecision`, as for [`terrio stac raster`](cli.md#stac-raster). A COG's media type is given only as
+that of a GeoTIFF: set `assetMediaType` for the `cloud-optimized` profile.
+`openPoints(bytes, name).stacItem(location, options)` returns the item of a point cloud, as
+[`terrio stac pointcloud`](cli.md#stac-pointcloud) does, with `withPointcloud` and `withClassification`
+in place of `withRaster` and `withEo`.
 
 `validateCog(bytes, {profile: "gdal", fullCheck: true})` checks uploaded TIFF
 structure without decoding pixels and returns `is_valid`, `errors`, `warnings`,

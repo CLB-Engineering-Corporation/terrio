@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
 //! The Sutherland–Hodgman coverage this module replaced, kept as a differential oracle.
 use super::*;
 use crate::vector::Coord;
@@ -181,7 +184,8 @@ pub(crate) fn dense(geometry: &Geometry, col: usize, row: usize, cols: usize, ro
         assert!(last.is_none_or(|l| l <= at), "cells out of order");
         last = Some(at + len);
         out[at..at + len].fill(v);
-    });
+    })
+    .unwrap();
     out
 }
 
@@ -246,6 +250,73 @@ fn is_valid(g: &Geometry) -> bool {
     super::super::super::topology::require_valid(g, 0).is_ok()
 }
 
+/// Whether a polygon of these closed rings is valid: each ring has area, no two of its edges
+/// meet but neighbours at their shared vertex, no edge of one ring meets another ring, and the
+/// holes lie inside the exterior. Exact orientation tests on the segments alone: the random
+/// test filters with this rather than with [`is_valid`], because geo 0.34's validation of some
+/// invalid random rings trips a `debug_assert` of its sweep in debug builds.
+fn simple_polygon(exterior: &[(f64, f64)], holes: &[Vec<(f64, f64)>]) -> bool {
+    use geo::algorithm::kernels::{Kernel, Orientation, RobustKernel};
+    type Pt = (f64, f64);
+    type Segment = (Pt, Pt);
+    let orient = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+        RobustKernel::orient2d(geo::coord! {x: a.0, y: a.1}, geo::coord! {x: b.0, y: b.1}, geo::coord! {x: c.0, y: c.1})
+    };
+    // `c` on the closed segment `a`-`b`, given that the three are collinear.
+    let within = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+        a.0.min(b.0) <= c.0 && c.0 <= a.0.max(b.0) && a.1.min(b.1) <= c.1 && c.1 <= a.1.max(b.1)
+    };
+    let meet = |(a, b): Segment, (c, d): Segment| {
+        let (o1, o2, o3, o4) = (orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b));
+        let col = Orientation::Collinear;
+        (o1 != o2 && o3 != o4 && o1 != col && o2 != col && o3 != col && o4 != col)
+            || (o1 == col && within(a, b, c))
+            || (o2 == col && within(a, b, d))
+            || (o3 == col && within(c, d, a))
+            || (o4 == col && within(c, d, b))
+    };
+    let rings: Vec<&[(f64, f64)]> = std::iter::once(exterior).chain(holes.iter().map(|h| &h[..])).collect();
+    let edges: Vec<(usize, usize, Segment)> =
+        rings.iter().enumerate().flat_map(|(k, r)| r.windows(2).enumerate().map(move |(i, w)| (k, i, (w[0], w[1])))).collect();
+    for r in &rings {
+        let n = r.len() - 1;
+        if n < 3 || r[0] != r[n] || r.windows(2).any(|w| w[0] == w[1]) || (1..n).all(|i| orient(r[0], r[1], r[i]) == Orientation::Collinear)
+        {
+            return false;
+        }
+    }
+    for (x, &(k, i, e)) in edges.iter().enumerate() {
+        for &(l, j, f) in &edges[x + 1..] {
+            let n = rings[k].len() - 1;
+            let neighbours = k == l && (j == i + 1 || (i == 0 && j == n - 1));
+            if neighbours {
+                // They share one vertex: the other end of either must not lie on the other.
+                let (shared, e_far, f_far) = if j == i + 1 { (e.1, e.0, f.1) } else { (e.0, e.1, f.0) };
+                debug_assert!(shared == f.0 || shared == f.1);
+                if (orient(e.0, e.1, f_far) == Orientation::Collinear && within(e.0, e.1, f_far))
+                    || (orient(f.0, f.1, e_far) == Orientation::Collinear && within(f.0, f.1, e_far))
+                {
+                    return false;
+                }
+            } else if meet(e, f) {
+                return false;
+            }
+        }
+    }
+    // No ring meets another, so one vertex tells whether a hole is inside the exterior.
+    let inside = |p: (f64, f64)| {
+        let mut odd = false;
+        for w in exterior.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if (a.1 > p.1) != (b.1 > p.1) && p.0 < a.0 + (p.1 - a.1) / (b.1 - a.1) * (b.0 - a.0) {
+                odd = !odd;
+            }
+        }
+        odd
+    };
+    holes.iter().all(|h| inside(h[0]))
+}
+
 #[test]
 fn matches_oracle_and_overlay_on_hand_made_shapes() {
     use geo::{Area, BooleanOps};
@@ -292,6 +363,21 @@ fn ring_orientation_does_not_matter() {
             assert!((a - b).abs() <= 1e-15, "{a} != {b}");
         }
     }
+}
+
+#[test]
+fn a_ring_whose_area_cancels_to_zero_still_covers() {
+    // Measured from its first point, far away, this triangle's area rounds to 0, which made the
+    // ring look empty; its orientation comes from a robust predicate instead.
+    let far = [(-1e8, 1e8), (0.0, -1.0), (1.0, -2.0), (-1e8, 1e8)];
+    let near = [(0.0, -1.0), (1.0, -2.0), (-1e8, 1e8), (0.0, -1.0)];
+    let to_geo = |p: &[(f64, f64)]| p.iter().map(|&(x, y)| geo::Coord { x, y }).collect::<Vec<_>>();
+    assert_eq!(super::signed_area(&to_geo(&far)), 0.0);
+    assert!(super::signed_area(&to_geo(&near)) != 0.0);
+    let a = dense(&Geometry::polygon(ring(&far), vec![]), 0, 0, 2, 3);
+    let b = dense(&Geometry::polygon(ring(&near), vec![]), 0, 0, 2, 3);
+    assert!(a.iter().sum::<f64>() > 0.0);
+    assert_eq!(a, b);
 }
 
 #[test]
@@ -385,8 +471,8 @@ fn slivers_corridors_and_degenerate_rings() {
     }
     // Empty windows emit nothing.
     let g = Geometry::polygon(ring(&shapes[2]), vec![]);
-    coverage(&g, 0, 0, 0, 5, |_, _, _, _| panic!("no cells"));
-    coverage(&g, 0, 0, 5, 0, |_, _, _, _| panic!("no cells"));
+    coverage(&g, 0, 0, 0, 5, |_, _, _, _| panic!("no cells")).unwrap();
+    coverage(&g, 0, 0, 5, 0, |_, _, _, _| panic!("no cells")).unwrap();
 }
 
 #[test]
@@ -398,12 +484,17 @@ fn negative_zero_coordinates_cover_as_zero() {
 }
 
 #[test]
-fn self_intersecting_rings_are_refused_before_coverage() {
-    // A bowtie: its lobes wind opposite ways. Sutherland–Hodgman summed |area| per cell; the
-    // winding integral here cancels one lobe. Fractional zones are validated first, so neither
-    // ever sees it.
+fn self_intersecting_rings_and_overlapping_parts_are_refused_before_coverage() {
+    // A bowtie (its lobes wind opposite ways) and overlapping MultiPolygon parts (whose winding
+    // integral would exceed 1) are invalid: fractional zones are validated first, so coverage
+    // never sees them.
     let bowtie = Geometry::polygon(ring(&[(1., -1.), (5., -5.), (5., -1.), (1., -5.), (1., -1.)]), vec![]);
     assert!(!is_valid(&bowtie));
+    let overlapping = Geometry::multi_polygon(vec![
+        (ring(&[(0., 0.), (3., 0.), (3., -3.), (0., -3.), (0., 0.)]), vec![]),
+        (ring(&[(1., -1.), (4., -1.), (4., -4.), (1., -4.), (1., -1.)]), vec![]),
+    ]);
+    assert!(!is_valid(&overlapping));
 }
 
 #[test]
@@ -426,12 +517,16 @@ fn random_valid_polygons_match_the_oracle() {
             if case % 5 == 0 {
                 h.reverse();
             }
-            holes.push(ring(&h));
+            holes.push(h);
         }
-        let g = Geometry::polygon(ring(&ext), holes);
-        if !is_valid(&g) {
+        if !simple_polygon(&ext, &holes) {
             continue;
         }
+        let g = Geometry::polygon(ring(&ext), holes.iter().map(|h| ring(h)).collect());
+        // In release builds, where geo's sweep has no debug assertions, the validation zonal
+        // applies agrees.
+        #[cfg(not(debug_assertions))]
+        assert!(is_valid(&g), "case {case}");
         // Whole windows and ones cropping the polygon.
         let window = if case % 3 == 1 { (10, 8, 25, 20) } else { (0, 0, 70, 70) };
         let (w, t) = check(&g, window);
@@ -446,7 +541,7 @@ fn random_valid_polygons_match_the_oracle() {
 /// The cells `coverage` emits, as given.
 fn emitted(g: &Geometry, (col, row, cols, rows): (usize, usize, usize, usize)) -> Vec<(usize, usize, usize, f64)> {
     let mut out = Vec::new();
-    coverage(g, col, row, cols, rows, |r, c, len, v| out.push((r, c, len, v)));
+    coverage(g, col, row, cols, rows, |r, c, len, v| out.push((r, c, len, v))).unwrap();
     out
 }
 
@@ -510,4 +605,53 @@ fn rows_far_from_the_origin_keep_their_precision() {
     let total: f64 = b.iter().sum();
     let area = window_area(&near, 0, 0, 16, 20);
     assert!((total - area).abs() <= 1e-12, "{total} != {area}");
+}
+
+#[test]
+fn stamps_of_tall_windows_and_rows_too_wide_to_hold() {
+    // A 32-bit usize would wrap `2 * (y + 1) + 1` from row 2^31 - 1 on: in 64 bits each row's
+    // stamps stay above every earlier row's, up to the grid's u32::MAX rows.
+    let last = u32::MAX as usize - 1;
+    for y in [0, (1usize << 31) - 2, (1 << 31) - 1, 1 << 31, last - 1, last] {
+        let (step, partial) = stamps(y);
+        assert_eq!((step, partial), (2 * (y as u64 + 1), 2 * (y as u64 + 1) + 1));
+        if y > 0 {
+            assert!(step > stamps(y - 1).1, "row {y}");
+        }
+    }
+    // A row whose working cells cannot be held is an error, not an aborted process.
+    let g = Geometry::polygon(ring(&[(0.5, -0.5), (3.5, -0.5), (3.5, -2.5), (0.5, -0.5)]), vec![]);
+    for cols in [usize::MAX, usize::MAX / 8 + 1] {
+        let e = coverage(&g, 0, 0, cols, 3, |_, _, _, _| panic!("no cells")).unwrap_err();
+        assert!(matches!(e, Error::ResourceLimit(_)), "{e}");
+    }
+}
+
+#[test]
+fn dense_ring_corner_touch_leaves_no_dust() {
+    // A dense jagged boundary across 2,000 consecutive touched cells on row 1000 accumulates more
+    // than 4 * EPSILON of rounding error in the running sum before reaching a diagonal edge
+    // through the lattice corner (2000, -1001). Clipping that diagonal overshoots x = 2000 by
+    // 2 ulps into cell 2000 (marking it partial with true coverage 0): the row-scaled snap
+    // threshold must drop the residue so cell 2000 is not emitted.
+    let row = 1000usize;
+    let bottom = -((row + 1) as f64);
+    let a = (1999.7318031181533, -1000.9691578243445);
+    let b = (2001.5715636262494, -1001.1807270878048);
+    // Confirm the diagonal's strip clip genuinely steps into column 2000.
+    let (ay, by) = (a.1 - bottom, b.1 - bottom);
+    assert!(b.0 + (0.0 - by) * (a.0 - b.0) / (ay - by) > 2000.0);
+    let mut rng = Rng(14);
+    let mut pts = vec![(0.05, bottom - 1.5), b, a];
+    for i in (1..=1995).rev() {
+        for sub in [0.85, 0.55, 0.25] {
+            pts.push((i as f64 + sub, bottom + rng.range(0.001, 0.999)));
+        }
+    }
+    pts.push((0.05, bottom + 0.5));
+    pts.push(pts[0]);
+    let g = Geometry::polygon(ring(&pts), vec![]);
+    assert!(is_valid(&g));
+    let cells = emitted(&g, (0, row, 2006, 1));
+    assert!(cells.iter().all(|&(_, c, len, _)| c + len <= 2000), "outside cell emitted: {:?}", cells.last());
 }

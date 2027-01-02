@@ -10,7 +10,7 @@ details of every case that is not identical.
 Suites:
 
     summaries         ``terrio info`` and the pixels of every file vs GDAL (compare_with_gdal.py)
-    subdatasets       netCDF groups and HDF5 datasets, one subdataset at a time (compare_with_gdal.py)
+    subdatasets       netCDF groups, HDF5 and HDF4 datasets, one subdataset at a time (compare_with_gdal.py)
     histograms        ``terrio info --hist`` vs ``gdalinfo -hist`` (compare_hist_with_gdal.py)
     vector-cursor     byte-bounded feature scans and named-layer rereads against OGR
     vector-roundtrip  vector files converted by terrio, read back by GDAL (compare_with_gdal.py)
@@ -20,6 +20,8 @@ Suites:
     ops               translate, warp, mosaic vs GDAL's tools (compare_ops_with_gdal.py)
     raster-masks      per-dataset masks in convert/warp, including COG overviews
     integer-nodata-masks  exact signed and unsigned 64-bit TIFF nodata masks
+    exact-integer-nodata  exact signed and unsigned 64-bit integer nodata round trips across
+                      GeoTIFF, COG, and Zarr v2/v3 (compare_exact_integer_nodata_with_gdal.py)
     parquet-zstd      Zstandard GeoParquet pages read without the zstd C library vs GDAL
     catalogs          indexed real DEM mosaics and HTTP window I/O vs GDAL GTI
                       (compare_catalogs_with_gdal.py)
@@ -37,6 +39,8 @@ Suites:
     cog-copy-overviews  COG written from a GeoTIFF with overviews vs gdal_translate -of COG, which
                       copies them (compare_cog_copy_overviews_with_gdal.py)
     warp-grid         aligned warp tiles and windows on real terrain
+    warp-matrix       every resampler over synthetic geotransforms, nodata, masks, overviews and grids
+                      vs gdalwarp and gdal_translate (compare_warp_matrix_with_gdal.py)
     sum-overviews     extensive sum estimates and exact NONE controls vs GDAL
     cog-area-matched  area-matched COG overviews read and validated by GDAL, beside GDAL's
                       average and nearest (compare_cog_area_matched_with_gdal.py)
@@ -333,20 +337,21 @@ def suite_summaries(ctx):
 
 
 def suite_subdatasets(ctx):
-    """netCDF groups and HDF5 datasets, subdataset by subdataset, against GDAL."""
+    """netCDF groups, HDF5 and HDF4 datasets, subdataset by subdataset, against GDAL."""
     s = Suite(
         "subdatasets",
-        "NetCDF and HDF5 subdatasets",
-        "GDAL's netCDF and HDF5 drivers",
+        "NetCDF, HDF5 and HDF4 subdatasets",
+        "GDAL's netCDF, HDF5 and HDF4 drivers",
         "Every netCDF and HDF5 file of the test data (netCDF-4 groups, HDF5 products, GDAL's "
         "HDF-EOS5, complex, COSMO-SkyMed and netCDF geolocation test files, NASA HDF-EOS5 grids and "
-        "swaths when fetched, the repository's `_Unsigned`, user-defined attribute and variable order fixtures): the subdataset list (names "
-        "and descriptions) and, for HDF5, the metadata as GDAL reports them, then each "
-        "subdataset's summary (geolocation arrays included) and every pixel.",
+        "swaths when fetched, HDF4 files such as MODIS granules placed in `hdf4`, the repository's `_Unsigned`, user-defined attribute and variable order fixtures): the subdataset list (names "
+        "and descriptions) and, for HDF5 and HDF4, the metadata as GDAL reports them, then each "
+        "subdataset's summary (geolocation arrays included) and every pixel. A documented difference "
+        "from GDAL counts as not compared, with its reason.",
     )
     out, err = "", ""
     # The test data's directories, then the repository's fixtures.
-    dirs = [(sub, os.path.join(ctx.data, sub)) for sub in ("", "gdal_hdf5", "gdal_netcdf", "hdfeos5")]
+    dirs = [(sub, os.path.join(ctx.data, sub)) for sub in ("", "gdal_hdf5", "gdal_netcdf", "hdfeos5", "hdf4")]
     dirs += [(sub, str(ROOT / "crates/terrio/tests/data" / sub)) for sub in ("netcdf_unsigned", "netcdf_int64_unsigned", "netcdf_user_defined", "netcdf_order")]
     for sub, d in dirs:
         if not os.path.isdir(d):
@@ -358,12 +363,13 @@ def suite_subdatasets(ctx):
         if code and not re.search(r"^DIFF", o, re.M):
             s.error = tail(e or o)
         for line in o.splitlines():
-            m = re.match(r"^(OK|DIFF)\s+(\S+) (.+?)(?::\s+(.*))?$", line)
+            m = re.match(r"^(OK|DIFF|KNOWN)\s+(\S+) (.+?)(?::\s+(.*))?$", line)
             if m:
                 name = m[2].lower()
-                group = "HDF-EOS5" if sub == "hdfeos5" else "HDF5" if name.endswith((".h5", ".he5")) else "netCDF"
+                status = {"OK": IDENTICAL, "DIFF": DIFFERS, "KNOWN": NOT_COMPARED}[m[1]]
+                group = "HDF-EOS5" if sub == "hdfeos5" else "HDF4" if sub == "hdf4" else "HDF5" if name.endswith((".h5", ".he5")) else "netCDF"
                 label = f"{sub}/{m[2]}" if sub else m[2]
-                s.cases.append(Case(group, f"{label} {m[3]}", IDENTICAL if m[1] == "OK" else DIFFERS, m[4] or ""))
+                s.cases.append(Case(group, f"{label} {m[3]}", status, m[4] or ""))
     if not s.cases:
         s.error = tail(err or out)
     return s
@@ -1446,6 +1452,41 @@ def suite_integer_nodata_masks(ctx):
     return suite
 
 
+def suite_exact_integer_nodata(ctx):
+    """Compare exact 64-bit integer nodata round trips and raw typed metadata against GDAL 3.13.3."""
+    suite = Suite(
+        "exact-integer-nodata",
+        "Exact 64-bit integer nodata round trips",
+        "GDAL 3.13.3 + raw TIFF/Zarr metadata",
+        "Signed and unsigned 64-bit integer nodata values whose float64 projections collide with "
+        "adjacent valid pixels (-9223372036854775806, 18446744073709551614, ±(2^53+1)) across "
+        "GeoTIFF, COG, and Zarr v2/v3: raw persisted metadata (TIFF tag 42113 ASCII; Zarr JSON "
+        "integer fill_value), GDAL GetNoDataValueAsInt64/GetNoDataValueAsUInt64, pixel values, "
+        "and GetMaskBand() match exactly. Unsupported GDAL paths (Zarr UInt64 > i64::MAX and "
+        "unavailable GDAL netCDF driver) are reported as not compared and verified natively.",
+    )
+    code, version, err = run([sys.executable, "-c",
+                             "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
+    if code:
+        suite.error = tail(err)
+        return suite
+    suite.reference = f"GDAL {version.strip()} + raw TIFF/Zarr metadata"
+    rc, out, err = run(
+        [sys.executable, str(SCRIPTS / "compare_exact_integer_nodata_with_gdal.py"), ctx.data, "--terrio", ctx.terrio, "--json"]
+    )
+    try:
+        results = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out) or f"comparison exited {rc} without JSON"
+        return suite
+    status_map = {"identical": IDENTICAL, "not compared": NOT_COMPARED}
+    for r in results:
+        suite.cases.append(Case(r["group"], r["name"], status_map.get(r["status"], DIFFERS), r.get("detail", "")))
+    if rc and not any(c.status == DIFFERS for c in suite.cases):
+        suite.error = tail(err or out) or f"comparison exited {rc}"
+    return suite
+
+
 def suite_benchmark_metadata(ctx):
     """Full real-data regressions for the metadata/schema defects from #253."""
     return suite_json_ops(
@@ -1468,8 +1509,8 @@ def suite_benchmark_compat(ctx):
     return suite_json_ops(
         ctx, "benchmark-compat", "compare_benchmark_compat_with_gdal.py",
         "Benchmark compatibility and codec roundtrips", "Installed GDAL independent decoder",
-        "GDAL 3.13 recursive COG pyramids, versioned slope/hillshade, the bilinear NAD83 to UTM warp "
-        "and counties to Conus Albers match exactly on glibc Linux. "
+        "On glibc Linux the suite checks for exact agreement with GDAL 3.13 on recursive COG pyramids, "
+        "versioned slope and hillshade, the bilinear NAD83 to UTM warp and counties to Conus Albers. "
         "WebP lossless pixels/masks, JPEG XL Byte/UInt16 layouts and JPEG XL tiles of noise over a "
         "uniform run roundtrip exactly; "
         "lossy WebP quality must change valid decoded output, with no cross-encoder pixel equality claim.", 1,
@@ -1526,6 +1567,41 @@ def suite_warp_policy(ctx):
         "Real USGS DEM clips marked PixelIsPoint: GTiff/COG translations and projected/rotated "
         "warps preserve raster type, CRS, transform, nodata and masks. Nearest is exact; "
         "interpolated Float32 values allow 0.002 m.", 2,
+    )
+
+
+def classify_warp_matrix(r):
+    """Classifies a case of the warp matrix, which may hold pixels that only GDAL has wrong.
+
+    Args:
+        r: One result.
+
+    Returns:
+        A ``(status, detail)`` tuple.
+    """
+    status, detail = classify_raster(r)
+    notes = [detail] if detail else []
+    if r.get("gdal_only"):
+        notes.append(f"{r['gdal_only']} pixels differ where terrio has the source's exact overlap "
+                     "and GDAL does not (#703)")
+    if r.get("rounding_ties"):
+        notes.append(f"{r['rounding_ties']} halves rounded the other way")
+    if len(notes) > bool(detail) and status == IDENTICAL:
+        status = TOLERANCE
+    return status, "; ".join(notes)
+
+
+def suite_warp_matrix(ctx):
+    """Every resampler over synthetic sources of each geotransform, pixel kind and output grid."""
+    return suite_json_ops(
+        ctx, "warp-matrix", "compare_warp_matrix_with_gdal.py", "Warp and resampled-read matrix",
+        "`gdalwarp`, `gdal_translate`",
+        "Synthetic sources: north-up, south-up, mirrored, rotated, quarter-turn and non-square grids; "
+        "nodata, NaN, dataset masks and alpha; external `.ovr`; VRT nodata; 0.1 m pixels. Size, type, CRS, "
+        "geotransform, nodata and valid pixels must match. Values are exact for integers and for "
+        "resamplers that pick a source value; other floating-point values allow 1e-3. Where an area "
+        "resampler differs from GDAL, terrio must have the exact overlap of the source (#703).",
+        2, classify=classify_warp_matrix,
     )
 
 
@@ -1616,8 +1692,11 @@ def suite_pam_metadata(ctx):
         "other items are compared exactly. The dataset items terrio translate copies from VRT, ERDAS Imagine "
         "and JPEG 2000 files to GeoTIFF and ERMapper (sidecar) outputs, for each option that changes which "
         "items gdal_translate copies (-ot, -scale, -a_nodata, -srcwin, -projwin, -outsize, -tr, -a_ullr, -a_srs, -ovr NONE, -b), "
-        "both outputs read by GDAL: exactly equal, AREA_OR_POINT of a JPEG 2000 source aside.", 3,
-        # No warp output is compared; the script's records, not its exit code, judge each case.
+        "both outputs read by GDAL: exactly equal, AREA_OR_POINT of a JPEG 2000 source aside. The items, "
+        "descriptions and units terrio warp (one and two sources, --nomd, --dstalpha) and raster-clip (bbox and "
+        "polygon) keep of usgs_dem.tif with items added: exactly those of gdalwarp and gdal raster clip, but "
+        "for the band unit of a bbox clip, which GDAL loses and terrio keeps.", 3,
+        # No warp pixels are compared; the script's records, not its exit code, judge each case.
         warp_grid=None, classify=classify_metadata,
     )
 
@@ -1694,7 +1773,7 @@ def suite_translate_overviews(ctx):
         "types, nodata and geotransforms must match; differences of one value are reported within "
         "tolerance (arm64 GDAL builds round fused multiply-adds). OPERA palette Average and RMS "
         "compare exact indices, color entries, masks, nodata, type, CRS and geotransform at integer "
-        "and fractional windows. A real COG served over HTTP must "
+        "and fractional windows. Outputs of another data type (`-ot`) are compared exactly. A real COG served over HTTP must "
         "transfer less than half as many raster bytes with AUTO as NONE.",
         2,
     )
@@ -3153,7 +3232,7 @@ def suite_crs(ctx):
     s = Suite(
         "crs",
         "Coordinate transformations",
-        "GDAL 3.13.3 and PROJ 9.9.0 (EPSG reference points), PROJ (`gdaltransform`)",
+        "GDAL 3.13.3 and PROJ 9.9.1 (EPSG reference points), PROJ (`gdaltransform`)",
         "50 reference points per EPSG geographic and projected CRS (the centre of its area of use "
         "and random points of it), transformed from WGS 84 (forward), 50 more back (inverse), and "
         "50 between the CRS and another whose area holds them, compared with GDAL's results, "
@@ -3296,6 +3375,10 @@ PROJ_CASES = {
         "bonne_matches_proj": "Bonne: `+proj=bonne +lat_1=45` and `+lat_1=-30`, WGS 84 and sphere",
         "mill_matches_proj": "Miller Cylindrical: `+proj=mill +lon_0=-90`, WGS 84 and sphere",
         "vandg_matches_proj": "Van der Grinten: `+proj=vandg`, WGS 84 and sphere",
+        "vandg_keeps_its_digits_near_the_centre": (
+            "Van der Grinten near the centre, where PROJ 9.9.1 loses digits", NOT_COMPARED,
+            "Snyder's formulas (29-1) to (29-6) in 80 digits, not PROJ 9.9.1: forward within 1 micrometre, inverse within 1e-11 degrees",
+        ),
         "gnom_matches_proj": "Gnomonic: `+proj=gnom` oblique, polar and equatorial, WGS 84 and sphere",
         "gnom_refuses_points_beyond_the_horizon": "Gnomonic near and beyond the horizon: `+proj=gnom +lat_0=40 +lon_0=-100`",
         "cass_matches_proj": "Cassini-Soldner: `+proj=cass +lat_0=48 +lon_0=10` (WGS 84 and sphere) and `+hyperbolic`",
@@ -3366,6 +3449,18 @@ PROJ_CASES = {
         ),
         "the_ellipsoidal_cea_inverse_fails_past_the_pole_line": (
             "Ellipsoidal cea inverse past the pole line", TOLERANCE, "PROJ 9.9.0: refused (NaN); within 1e-9 degrees",
+        ),
+        "the_krovak_inverse_keeps_a_false_easting_other_than_the_northing": (
+            "Krovak inverse with a false easting other than the false northing", TOLERANCE,
+            "PROJ 9.9.1: within 1e-9 degrees (PROJ up to 9.9.0 swaps them, OSGeo/PROJ#4915)",
+        ),
+        "the_ellipsoidal_orthographic_inverse_follows_alpha_and_k": (
+            "Ellipsoidal orthographic inverse with +alpha and +k", TOLERANCE,
+            "PROJ 9.9.1: within 1e-9 degrees (PROJ up to 9.9.0 fails or finds another point, OSGeo/PROJ#4916)",
+        ),
+        "spherical_transverse_mercator_keeps_precision_near_the_equator": (
+            "Spherical Transverse Mercator within 1e-7 degrees of the equator", TOLERANCE,
+            "PROJ 9.9.1: easting within 1e-6 m, northing within 1e-12 m (PROJ up to 9.9.0 gives a northing of 0, OSGeo/PROJ#4945)",
         ),
         "polar_laea_has_polar_axes_and_a_vertical_crs_no_body": (
             "Polar LAEA axis order, vertical CRS body", IDENTICAL, "PROJ 9.9.0 (pyproj 3.8.0)",
@@ -3598,8 +3693,8 @@ PROJ_CASES = {
     },
     "compound_heights": {
         "compound_crss_are_placed_as_proj_places_them": (
-            "EPSG compound CRSs to and from WGS 84 (3D, geocentric, 2D) and between compound CRSs of one horizontal CRS, without grids (1,766 cases)",
-            TOLERANCE, "PROJ 9.9.0 (pyproj, no grids): within 1 mm, heights too, Belfast height to Malin Head height (1) outside its area, which PROJ runs as the only operation",
+            "EPSG compound CRSs to and from WGS 84 (3D, geocentric, 2D) and between compound CRSs of one horizontal CRS, without grids (1,768 cases)",
+            TOLERANCE, "PROJ 9.9.1 (pyproj, no grids): within 1 mm, heights too, Belfast height to Malin Head height (1) outside its area, which PROJ runs as the only operation",
         ),
         "heights_through_the_ballpark_make_every_transformation_of_unknown_accuracy": (
             "EPSG:7405 from WGS 84 (3D) and (2D): the point, in 2D too, and the operation's accuracy and ballpark flag", IDENTICAL,
@@ -3630,19 +3725,19 @@ PROJ_CASES = {
     "null_transformations": {
         "geographic_null_operations_preserve_coordinate_bits": (
             "SIRGAS 2000 and WGS 84: exact longitude and latitude in both directions",
-            IDENTICAL, "GDAL 3.13.3 / PROJ 9.9.0 (offline): bit for bit, including negative zero and strict operation selection",
+            IDENTICAL, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): bit for bit, including negative zero and strict operation selection",
         ),
         "geographic_datum_shifts_still_change_coordinates": (
             "ED50 to WGS 84: datum shift at 10° E, 45° N",
-            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): within 1e-10 degrees",
+            TOLERANCE, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): within 1e-10 degrees",
         ),
         "geographic_null_operations_preserve_horizontal_bits_in_3d": (
             "SIRGAS 2000 3D to WGS 84 2D and 3D, and NAVD88 metres to US survey feet",
-            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): horizontal bits and unchanged height exact, converted height within 1e-10 US survey feet",
+            TOLERANCE, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): horizontal bits and unchanged height exact, converted height within 1e-10 US survey feet",
         ),
         "geographic_null_operations_still_convert_units_meridians_and_axes": (
             "WGS 84 with grads, the Paris prime meridian, or a west-positive axis to EPSG:4326",
-            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): within 1e-10 degrees",
+            TOLERANCE, "Frozen GDAL 3.13.3 / PROJ 9.9.0 reference (offline): within 1e-10 degrees",
         ),
         "null_transformations_are_named_not_ballparks": (
             "EPSG null transformations (SWEREF99, ETRS89, NZGD2000, REGVEN, SIRGAS 2000 to WGS 84) and their concatenations: name, accuracy, ballpark flag",
@@ -3715,8 +3810,8 @@ PROJ_CASES = {
             "PROJ 9.7.1 (offline): ellipsoidal height preserved within 1 mm",
         ),
         "geodetic_3d_crss_are_placed_as_proj_places_them": (
-            "EPSG geocentric and geographic 3D CRSs from and into WGS 84 (2D) and (3D) (2,068 cases)", TOLERANCE,
-            "PROJ 9.9.0 (no grids): within 1 mm; heights kept through the datum shift beside WGS 84 (2D); PROJ's "
+            "EPSG geocentric and geographic 3D CRSs from and into WGS 84 (2D) and (3D) (2,140 cases)", TOLERANCE,
+            "PROJ 9.9.1 (no grids): within 1 mm; heights kept through the datum shift beside WGS 84 (2D); PROJ's "
             "transformations for each direction (GDA94 (geocentric), ONGD14, LUREF)",
         ),
         "heights_beside_wgs_84_2d_are_kept_through_the_shift": (
@@ -3732,12 +3827,12 @@ PROJ_CASES = {
     "epsg_deprecated": {
         "deprecated_codes_are_placed_by_their_own_definition_as_proj_does": (
             "Deprecated EPSG CRSs by their own definition (501 cases)", TOLERANCE,
-            "PROJ 9.9.0 (pyproj 3.8.0, no grids): within 1 mm (1e-8 degrees geographic)",
+            "PROJ 9.9.1 (pyproj 3.8.0, no grids): within 1 mm (1e-8 degrees geographic)",
         ),
-        "replacements_are_those_proj_lists": "Deprecated EPSG CRSs: their replacements are PROJ 9.9.0's, GDAL's substitution of a single one",
+        "replacements_are_those_proj_lists": "Deprecated EPSG CRSs: their replacements are PROJ 9.9.1's, GDAL's substitution of a single one",
         "codes_proj_cannot_transform": (
             "Deprecated EPSG CRSs PROJ cannot transform (8 cases)", NOT_COMPARED,
-            "PROJ 9.9.0 refuses them; terrio refuses the 6 it cannot write as PROJ strings and transforms the RRAF 1991 "
+            "PROJ 9.9.1 refuses them; terrio refuses the 6 it cannot write as PROJ strings and transforms the RRAF 1991 "
             "geocentric CRSs (EPSG:4384, 4972) by their datum's ballpark",
         ),
         "geokeys_of_deprecated_codes_read_as_their_own_definition": (
@@ -3786,7 +3881,7 @@ def suite_crs_grids(ctx):
     s = Suite(
         "crs-grids",
         "Datum shift grids, geoid models and coordinate epochs",
-        "GDAL 3.13.3 and PROJ 9.9.0 (EPSG reference points), GDAL 3.12 and PROJ, with the same grids",
+        "GDAL 3.13.3 and PROJ 9.9.1 (EPSG reference points), GDAL 3.12 and PROJ, with the same grids",
         "The EPSG reference points again, GDAL and terrio both using the grids of "
         "`scripts/proj_grids.txt` (crates/terrio-crs/tests/epsg_accuracy_grids.rs); then random "
         "points through every horizontal shift grid (NTv2 and GeoTIFF, forward and inverse), "
@@ -3831,6 +3926,154 @@ def suite_crs_grids(ctx):
     return s
 
 
+def _arrow_scalar_inf_cases():
+    """Verify scalar ±Inf parity across Arrow streams and GeoParquet against GDAL."""
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        import shapely
+        from osgeo import gdal, ogr
+        import terrio
+
+        ogr.UseExceptions()
+        vals = [1.5, float("inf"), float("-inf"), None]
+        wkb = shapely.to_wkb(shapely.Point(1.0, 2.0), byte_order=1, flavor="iso")
+        geom_field = pa.field(
+            "geometry",
+            pa.binary(),
+            metadata={"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{}"},
+        )
+        tbl = pa.table(
+            {"val": pa.array(vals, type=pa.float64()), "geometry": pa.array([wkb] * 4, type=pa.binary())},
+            schema=pa.schema([pa.field("val", pa.float64()), geom_field]),
+        )
+        mem_ds = ogr.GetDriverByName("Memory").CreateDataSource("")
+        mem_lyr = mem_ds.CreateLayer("inf_test", None, ogr.wkbPoint)
+        mem_lyr.WriteArrow(tbl)
+        gdal_vals = [None if f.IsFieldNull("val") else f.GetFieldAsDouble("val") for f in mem_lyr]
+        imported = terrio.from_arrow(tbl)
+        got_vals = imported.columns()["val"]
+        exported_vals = pa.table(imported.to_arrow()).column("val").to_pylist()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pq_path = Path(tmp) / "scalar_inf.parquet"
+            geo_meta = json.dumps(
+                {
+                    "version": "1.1.0",
+                    "primary_column": "geometry",
+                    "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["Point"]}},
+                }
+            )
+            pq.write_table(tbl.replace_schema_metadata({"geo": geo_meta}), pq_path)
+            pq_vals = terrio.open_vector(str(pq_path))[0].columns()["val"]
+            if ogr.GetDriverByName("Parquet") is None:
+                pq_case = Case("scalar ±Inf", "GeoParquet float64 ±Inf vs GDAL", NOT_COMPARED, "GDAL Parquet driver is not available")
+            else:
+                pq_ds = ogr.Open(str(pq_path))
+                try:
+                    pq_gdal_vals = [None if f.IsFieldNull("val") else f.GetFieldAsDouble("val") for f in pq_ds.GetLayer(0)]
+                finally:
+                    pq_ds = None
+                pq_ok = pq_vals == pq_gdal_vals
+                pq_detail = "" if pq_ok else f"GDAL {gdal.__version__}: parquet={pq_vals}, gdal_pq={pq_gdal_vals}"
+                pq_case = Case("scalar ±Inf", "GeoParquet float64 ±Inf vs GDAL", IDENTICAL if pq_ok else DIFFERS, pq_detail)
+
+        ok = got_vals == gdal_vals == exported_vals == pq_vals
+        detail = "" if ok else f"GDAL {gdal.__version__}: arrow={got_vals}, gdal={gdal_vals}, exported={exported_vals}, parquet={pq_vals}"
+        return [Case("scalar ±Inf", "Arrow stream float64 ±Inf vs GDAL", IDENTICAL if ok else DIFFERS, detail), pq_case]
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
+        return [Case("scalar ±Inf", "Arrow stream float64 ±Inf vs GDAL", DIFFERS, f"{type(exc).__name__}: {exc}")]
+
+
+def _arrow_empty_polygon_case():
+    """Verify non-null 0-ring native GeoArrow polygon decoding vs NULL."""
+    try:
+        import pyarrow as pa
+        import pyarrow.ipc as pa_ipc
+        import pyarrow.parquet as pq
+        import shapely
+        from osgeo import ogr
+        import terrio
+
+        ogr.UseExceptions()
+        poly_wkb = shapely.to_wkb(shapely.from_wkt("POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))"), byte_order=1, flavor="iso")
+        empty_wkb = shapely.to_wkb(shapely.from_wkt("POLYGON EMPTY"), byte_order=1, flavor="iso")
+        geom_field = pa.field(
+            "geometry",
+            pa.binary(),
+            metadata={"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{}"},
+        )
+        wkb_tbl = pa.table({"geometry": pa.array([poly_wkb, empty_wkb, None], type=pa.binary())}, schema=pa.schema([geom_field]))
+        base = terrio.from_arrow(wkb_tbl)
+        expected = [(True, "Polygon", False), (True, "Polygon", True), (False, None, False)]
+
+        def shapes_of(wkbs):
+            out = []
+            for w in wkbs:
+                if w is None:
+                    out.append((False, None, False))
+                else:
+                    g = shapely.from_wkb(w)
+                    out.append((True, g.geom_type, bool(g.is_empty)))
+            return out
+
+        def gdal_shapes(path):
+            ds = ogr.Open(str(path))
+            if ds is None:
+                raise RuntimeError(f"GDAL could not open {path}")
+            try:
+                lyr = ds.GetLayer(0)
+                return [
+                    (True, "Polygon" if g.GetGeometryName().upper() == "POLYGON" else g.GetGeometryName(), bool(g.IsEmpty()))
+                    if g is not None
+                    else (False, None, False)
+                    for f in lyr
+                    for g in (f.GetGeometryRef(),)
+                ]
+            finally:
+                ds = None
+
+        mismatches = []
+        with tempfile.TemporaryDirectory() as tmp:
+            separated_tbl = None
+            for coords in ("separated", "interleaved"):
+                got = shapes_of(terrio.from_arrow(base.to_arrow(geometry_encoding="geoarrow", coordinates=coords)).to_wkb())
+                if got != expected:
+                    mismatches.append(f"terrio({coords})={got}")
+                tbl = pa.table(base.to_arrow(geometry_encoding="geoarrow", coordinates=coords))
+                if coords == "separated":
+                    separated_tbl = tbl
+                # GDAL 3.13.3 OGRLayer.WriteArrow only accepts WKB Arrow columns; its Arrow IPC
+                # reader decodes native geoarrow.polygon directly in both coordinate layouts.
+                arrow_path = Path(tmp) / f"empty_poly_{coords}.arrow"
+                with pa_ipc.new_file(arrow_path, tbl.schema) as writer:
+                    writer.write_table(tbl)
+                gdal_got = gdal_shapes(arrow_path)
+                if gdal_got != expected:
+                    mismatches.append(f"gdal({coords})={gdal_got}")
+
+            pq_path = Path(tmp) / "empty_poly.parquet"
+            geo_meta = json.dumps(
+                {
+                    "version": "1.1.0",
+                    "primary_column": "geometry",
+                    "columns": {"geometry": {"encoding": "polygon", "geometry_types": ["Polygon"]}},
+                }
+            )
+            pq.write_table(separated_tbl.replace_schema_metadata({"geo": geo_meta}), pq_path)
+            pq_got = shapes_of(terrio.open_vector(str(pq_path))[0].to_wkb())
+            if pq_got != expected:
+                mismatches.append(f"parquet={pq_got}")
+            gdal_pq_got = gdal_shapes(pq_path)
+            if gdal_pq_got != expected:
+                mismatches.append(f"gdal_parquet={gdal_pq_got}")
+
+        ok = not mismatches
+        return Case("empty native GeoArrow polygon", "geoarrow.polygon 0-ring empty vs null", IDENTICAL if ok else DIFFERS, "; ".join(mismatches))
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
+        return Case("empty native GeoArrow polygon", "geoarrow.polygon 0-ring empty vs null", DIFFERS, f"{type(exc).__name__}: {exc}")
+
+
 def suite_arrow(ctx):
     """Arrow and GeoArrow export and import of vector layers, against GDAL, pyarrow and GeoPandas."""
     s = Suite(
@@ -3840,7 +4083,8 @@ def suite_arrow(ctx):
         "Every layer of the test data exported with `Layer.to_arrow()` (WKB and native GeoArrow) "
         "against GDAL's Arrow stream of the same layer, through pyarrow and GeoPandas, and imported "
         "back with `terrio.from_arrow()` (and by GDAL's `WriteArrow`): rows, geometries, attribute "
-        "values and CRS. Within tolerance: geometries equal up to vertex order.",
+        "values and CRS; plus scalar ±Inf parity and non-null empty native GeoArrow polygon "
+        "decoding. Within tolerance: geometries equal up to vertex order.",
     )
     missing = missing_modules("terrio", "pyarrow", "geopandas", "shapely")
     if missing:
@@ -3855,6 +4099,9 @@ def suite_arrow(ctx):
         s.cases.append(Case(m[3].strip(), m[2], status, "" if status == IDENTICAL else m[4]))
     if not s.cases:
         s.error = tail(err or out)
+    else:
+        s.cases.extend(_arrow_scalar_inf_cases())
+        s.cases.append(_arrow_empty_polygon_case())
     return s
 
 
@@ -4237,7 +4484,7 @@ def suite_analysis_output(ctx):
         "analysis-output", "Zonal and point-sampling output", "GDAL, NumPy and OGR",
         "Real Tennessee zones, DEM, Landsat and NLCD rasters. Baseline values are checked "
         "against GDAL/NumPy; output-only reprojection agrees within 1e-5 m in EPSG:3857. "
-        "Rounded statistics/samples, nulls, counts and source attributes must agree exactly.",
+        "Without --band, every Landsat band is summarized. Rounded statistics/samples, nulls, counts and source attributes must agree exactly.",
     )
     if missing_modules("osgeo", "numpy", "shapely"):
         suite.skipped = "needs osgeo, numpy and shapely"
@@ -4250,7 +4497,7 @@ def suite_analysis_output(ctx):
         if line.startswith("PASS "):
             name, _, detail = line[5:].partition(": ")
             suite.cases.append(Case("analysis-output", name, TOLERANCE, detail))
-    if code != 0 or len(suite.cases) != 6:
+    if code != 0 or len(suite.cases) != 7:
         suite.error = tail(err or out)
     return suite
 
@@ -4779,7 +5026,7 @@ def suite_vector_dataset(ctx):
         "Natural Earth countries and places, US and Tennessee counties, Las Vegas roads and "
         "a GPS trace: OGR_SCHEMA members, created schemas, field type conversions, "
         "GeoJSON and TopoJSON list properties (types, and values converted and read back by GDAL), "
-        "Parquet list column types, "
+        "Parquet list columns (types, and values converted to GeoParquet and read back by GDAL), "
         "concatenated, partitioned and point layers read back by GDAL. Values exact; "
         "coordinates of layers reprojected to a common CRS within 1e-9 (degrees) or 1e-6 "
         "(metres). Int16, Float32 and JSON subtypes stored without the subtype are within "
@@ -5118,11 +5365,17 @@ def suite_raster_clip(ctx):
                   "(same and other CRS), --add-alpha, outside extents refused and allowed, point/line/mixed "
                   "templates. Size, geotransform, CRS, band count, data type, nodata, mask flags and masks, and "
                   "every pixel are exact. Both refusing is an expected rejection. Not compared, with the "
-                  "differing pixels counted: an all-touched edge through pixel corners, a cutline in another CRS "
-                  "(terrio's warp does not densify it as GDALWARP_DENSIFY_CUTLINE does), and the dataset mask "
-                  "of a source clipped by a polygon, which terrio applies and GDAL's cutline warp ignores.")
-    if missing_modules("osgeo", "numpy") or not shutil.which("gdal") or run(["gdal", "raster", "clip", "--help"])[0] != 0:
-        suite.skipped = "needs GDAL 3.13 with the raster clip command and numpy"
+                  "differing pixels counted: an all-touched edge through pixel corners, the dataset mask "
+                  "of a source clipped by a polygon (which terrio applies and GDAL's cutline warp ignores), and a "
+                  "1-row extent difference on a sparse cross-CRS `warp` cutline from the curved Albers "
+                  "`EPSG:5070 -> EPSG:4269` densified edge in `cutline_extent` (overlap pixels and metadata match).")
+    if (
+        missing_modules("osgeo", "numpy")
+        or not shutil.which("gdal")
+        or not shutil.which("gdalwarp")
+        or run(["gdal", "raster", "clip", "--help"])[0] != 0
+    ):
+        suite.skipped = "needs GDAL 3.13 with the raster clip command, gdalwarp, and numpy"
         return suite
     needed = ("TN_Counties.geojson", "usgs_dem.tif")
     if any(not os.path.isfile(os.path.join(ctx.data, name)) for name in needed):
@@ -5135,8 +5388,8 @@ def suite_raster_clip(ctx):
     except (ValueError, TypeError) as error:
         suite.error = str(error) + ": " + tail(err or out)
         return suite
-    if len(rows) != 39:
-        suite.error = f"expected 39 raster clip comparisons, got {len(rows)}"
+    if len(rows) != 40:
+        suite.error = f"expected 40 raster clip comparisons, got {len(rows)}"
         return suite
     statuses = {"identical": IDENTICAL, "expected rejection": EXPECTED_REJECTION, "not compared": NOT_COMPARED}
     for row in rows:
@@ -5573,7 +5826,9 @@ SUITES = OrderedDict(
         ("ops", suite_ops),
         ("raster-masks", suite_raster_masks),
         ("integer-nodata-masks", suite_integer_nodata_masks),
+        ("exact-integer-nodata", suite_exact_integer_nodata),
         ("warp-policy", suite_warp_policy),
+        ("warp-matrix", suite_warp_matrix),
         ("benchmark-metadata", suite_benchmark_metadata),
         ("benchmark-compat", suite_benchmark_compat),
         ("catalogs", suite_catalogs),
@@ -5788,7 +6043,7 @@ def markdown(suites, ctx, vers):
         "Warp reference comparisons select `TERRIO_WARP_GRID=GDAL`; the separate warp-grid suite checks the default stable policy.",
         "",
         "See https://terrio.dev/testing/#the-conformance-suite for reference environment and build setup.",
-        "Write fresh reports under the build directory; docs/conformance.md retains a historical snapshot.",
+        "Write fresh reports under the build directory; docs/conformance.md contains a dated CI snapshot.",
         "",
         f"Generated on {datetime.date.today().isoformat()} with " + ", ".join(f"{name} {v}" for name, v in vers) + ".",
         "",
@@ -5799,7 +6054,7 @@ def markdown(suites, ctx, vers):
     ]
     totals = [0, 0, 0, 0, 0, 0]
     for s in suites:
-        link = f"[{s.title}](#{re.sub(r'[^a-z0-9 -]', '', s.title.lower()).replace(' ', '-')})"
+        link = f"[{s.title}](#{re.sub(r'[^a-z0-9_ -]', '', s.title.lower()).replace(' ', '-')})"
         if s.skipped or s.error:
             note = f"skipped: {s.skipped}" if s.skipped else "could not run"
             lines.append(f"| {link} | {s.reference} | {note} | | | | | |")

@@ -80,7 +80,7 @@ mod native {
         }
         THREAD_LIMIT.compare_exchange(0, threads, Ordering::Relaxed, Ordering::Relaxed).map_err(|state| {
             crate::Error::InvalidArgument(if state == DEFAULT_THREADS {
-                "terrio's native thread pool has already started".into()
+                "terrio's default number of threads is already in use: set the limit before the first parallel operation".into()
             } else {
                 "terrio's native thread limit has already been set".into()
             })
@@ -188,6 +188,73 @@ mod native {
         }
     }
 
+    /// The number of threads of this process's pool, without starting it. Asked for, it settles
+    /// whether a limit was set, as starting the pool does.
+    pub(super) fn pool_threads() -> usize {
+        match started() {
+            Some(pool) => pool.current_num_threads(),
+            None => {
+                #[cfg(unix)]
+                register();
+                settled_threads(FORKS.load(Ordering::Acquire))
+            }
+        }
+    }
+
+    /// The number of threads of this process's pool without starting it or settling the default
+    /// thread policy against [`set_max_threads`].
+    pub(super) fn pool_threads_hint() -> usize {
+        match started() {
+            Some(pool) => pool.current_num_threads(),
+            None => {
+                #[cfg(unix)]
+                register();
+                configured_or_default_threads(FORKS.load(Ordering::Acquire))
+            }
+        }
+    }
+
+    /// The number of threads the pool of a process of `forks` forks starts with: the limit set, else
+    /// rayon's default, computed once a process (it reads files on Linux) and kept.
+    fn settled_threads(forks: u64) -> usize {
+        let _ = THREAD_LIMIT.compare_exchange(0, DEFAULT_THREADS, Ordering::Relaxed, Ordering::Relaxed);
+        configured_or_default_threads(forks)
+    }
+
+    /// The explicit limit if set, else rayon's default cached per process generation, without
+    /// modifying [`THREAD_LIMIT`].
+    fn configured_or_default_threads(forks: u64) -> usize {
+        // The forks, and the threads in the low 32 bits: 0 before the first process asks. No lock,
+        // which a fork could leave held in the child.
+        static DEFAULT: AtomicU64 = AtomicU64::new(0);
+        if let Some(limit) = explicit_thread_limit() {
+            return limit;
+        }
+        let kept = DEFAULT.load(Ordering::Acquire);
+        let threads = kept & u64::from(u32::MAX);
+        if threads > 0 && kept >> 32 == forks & u64::from(u32::MAX) {
+            return threads as usize;
+        }
+        let cores = || std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let threads = default_threads(|name| std::env::var(name).ok(), cores).clamp(1, rayon::max_num_threads().min(u32::MAX as usize));
+        // Threads asking at once keep the first one's answer.
+        match DEFAULT.compare_exchange(kept, forks << 32 | threads as u64, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => threads,
+            Err(other) => (other & u64::from(u32::MAX)) as usize,
+        }
+    }
+
+    /// The threads rayon starts a pool with when it is given no number (rayon-core 1.13,
+    /// `ThreadPoolBuilder::get_num_threads`), from the environment and the number of cores.
+    pub(super) fn default_threads(var: impl Fn(&str) -> Option<String>, cores: impl FnOnce() -> usize) -> usize {
+        let number = |name| var(name).and_then(|v| v.parse::<usize>().ok());
+        match (number("RAYON_NUM_THREADS"), number("RAYON_RS_NUM_CPUS")) {
+            (Some(threads @ 1..), _) => threads,
+            (None, Some(threads @ 1..)) => threads,
+            _ => cores(),
+        }
+    }
+
     /// Starts this process's pool, `seen` being the one published, if any, which another process
     /// started (this process's parent), unless another thread starts this process's first.
     #[cold]
@@ -205,9 +272,8 @@ mod native {
         // an uninitialized value (computed again on its own thread). Under memory pressure, a
         // decoder that panics on a failed allocation (`ruzstd`'s ring buffer did, in the EPSG table
         // `crs::prefetch` loads) thus no longer aborts a process that would answer.
-        let _ = THREAD_LIMIT.compare_exchange(0, DEFAULT_THREADS, Ordering::Relaxed, Ordering::Relaxed);
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(explicit_thread_limit().unwrap_or(0))
+            .num_threads(settled_threads(forks))
             .thread_name(|i| format!("terrio-par-{i}"))
             .panic_handler(|_| {})
             .build()
@@ -491,7 +557,8 @@ pub(crate) fn fork_safe() {
 /// # Errors
 ///
 /// Returns [`crate::Error::InvalidArgument`] if the count is zero or exceeds the pool's
-/// supported limit, if the limit has already been set, or if pool startup has begun.
+/// supported limit, if the limit has already been set, or if pool startup has begun or an
+/// operation has already shared its work out by the default number of threads.
 ///
 /// ```no_run
 /// fn main() -> terrio::Result<()> {
@@ -612,11 +679,28 @@ impl CallerSettings {
     /// policy no longer allows reads.
     pub(crate) fn run<R>(&self, f: impl FnOnce() -> crate::Result<R>) -> crate::Result<R> {
         let _context = self.context.enter()?;
-        match self.limit {
-            Some(limit) => with_thread_limit(limit, f),
-            None => f(),
-        }
+        with_optional_limit(self.limit, f)
     }
+}
+
+/// Runs `f` with the thread limit `limit` captured on the thread that started this one, if it had one.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn with_optional_limit<R>(limit: Option<usize>, f: impl FnOnce() -> R) -> R {
+    match limit {
+        Some(limit) => with_thread_limit(limit, f),
+        None => f(),
+    }
+}
+
+/// What helper threads under test saw: the value of the option `tag` and the thread limit, noted by
+/// [`note_helper`].
+#[cfg(test)]
+pub(crate) static HELPERS: std::sync::Mutex<Vec<(Option<String>, Option<usize>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes, in a helper thread under test, the option `tag` and the thread limit it runs with.
+#[cfg(test)]
+pub(crate) fn note_helper(tag: &str) {
+    HELPERS.lock().unwrap().push((crate::config::get(tag), scoped_thread_limit()));
 }
 
 /// Enters a scoped thread limit on the calling thread and returns an opaque token to pass to
@@ -757,13 +841,6 @@ impl Drop for OutsideCallerGuard {
     }
 }
 
-/// GeoTIFF decode workers reserved by reads other than this thread's own (a read that reserves
-/// workers and runs them on this pool does not count them against itself).
-#[cfg(all(threads, not(target_family = "wasm")))]
-fn decode_workers_elsewhere() -> usize {
-    crate::geotiff::active_decode_workers().saturating_sub(crate::geotiff::own_decode_workers())
-}
-
 /// Number of *other* outside caller threads currently inside [`Pool::run`], excluding the calling
 /// thread whether it is entering an outermost call or a nested `par` call from serial work.
 #[cfg(all(threads, not(target_family = "wasm")))]
@@ -813,7 +890,7 @@ impl Pool {
     fn contended(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
         {
-            let busy = other_outside_callers().saturating_add(decode_workers_elsewhere());
+            let busy = other_outside_callers().saturating_add(crate::geotiff::active_decode_workers());
             busy.saturating_add(1) >= self.0.current_num_threads() || OUTSIDE_ON_POOL.load(std::sync::atomic::Ordering::Relaxed)
         }
         #[cfg(target_family = "wasm")]
@@ -850,7 +927,7 @@ impl Pool {
                 // When other outside callers and active GeoTIFF decode workers already occupy
                 // every slot of the pool, keep this call on the calling thread instead of waking
                 // Rayon workers into an oversubscribed machine.
-                let busy = other_outside_callers().saturating_add(decode_workers_elsewhere());
+                let busy = other_outside_callers().saturating_add(crate::geotiff::active_decode_workers());
                 if busy >= self.0.current_num_threads() {
                     return Enter::Serial;
                 }
@@ -917,7 +994,7 @@ fn pool_for(coarse: bool, pieces: usize, split: usize) -> Option<(Pool, Option<T
         }
         let mut cap = scoped.filter(|&limit| limit < pool_n).map(|limit| TaskCap { limit, propagate_scoped: true });
         if pool.current_thread_index().is_none() {
-            let busy = other_outside_callers().saturating_add(decode_workers_elsewhere());
+            let busy = other_outside_callers().saturating_add(crate::geotiff::active_decode_workers());
             if busy > 0 {
                 let avail = pool_n.saturating_sub(busy);
                 if avail <= 1 {
@@ -956,11 +1033,13 @@ pub(crate) fn may_wait_for_others() -> bool {
     }
 }
 
-/// The number of threads in terrio's pool, ignoring any per-thread scoped limit.
+/// The number of threads in terrio's pool, ignoring any per-thread scoped limit. It does not start
+/// the pool: a read that decodes on threads of its own would have the pool's, looking for work,
+/// compete with them.
 pub(crate) fn pool_threads() -> usize {
     #[cfg(not(target_family = "wasm"))]
     {
-        native::pool().current_num_threads()
+        native::pool_threads()
     }
     #[cfg(target_family = "wasm")]
     {
@@ -978,6 +1057,21 @@ pub(crate) fn threads() -> usize {
         None => pool_threads(),
         Some(1) => 1,
         Some(limit) => pool_threads().min(limit),
+    }
+}
+
+/// The number of threads parallel work would currently run on, respecting any active
+/// [`with_thread_limit`], without settling the default thread policy against `set_max_threads`.
+/// Use only for non-binding hints such as memory allocation advice.
+pub(crate) fn threads_hint() -> usize {
+    #[cfg(not(target_family = "wasm"))]
+    let pool = native::pool_threads_hint;
+    #[cfg(target_family = "wasm")]
+    let pool = pool_threads;
+    match scoped_thread_limit() {
+        None => pool(),
+        Some(1) => 1,
+        Some(limit) => pool().min(limit),
     }
 }
 
@@ -1660,6 +1754,21 @@ pub(crate) fn in_child(secs: u64, child: impl FnOnce() -> bool) -> Option<i32> {
 /// forever. In a process of its own, a scenario's forks copy only the scenario's threads.
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) fn alone(secs: u64, scenario: impl FnOnce() -> bool) {
+    alone_with(None, secs, scenario);
+}
+
+/// [`alone`], with a pool of `threads` threads in the test's own process, whatever the machine has:
+/// for a scenario whose memory checks count what each thread of the pool may keep.
+#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+pub(crate) fn alone_on(threads: usize, secs: u64, scenario: impl FnOnce() -> bool) {
+    alone_with(Some(threads), secs, || {
+        assert_eq!(pool_threads(), threads);
+        scenario()
+    });
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+fn alone_with(threads: Option<usize>, secs: u64, scenario: impl FnOnce() -> bool) {
     const ALONE: &str = "TERRIO_TEST_ALONE";
     let name = std::thread::current().name().expect("a test thread is named after its test").to_string();
     if std::env::var_os(ALONE).is_some_and(|v| v == name.as_str()) {
@@ -1671,6 +1780,7 @@ pub(crate) fn alone(secs: u64, scenario: impl FnOnce() -> bool) {
     let mut process = std::process::Command::new(std::env::current_exe().expect("the test binary"))
         .args([name.as_str(), "--exact", "--test-threads=1", "--nocapture"])
         .env(ALONE, &name)
+        .envs(threads.map(|n| ("RAYON_NUM_THREADS", n.to_string())))
         .stdout(out.try_clone().expect("the log file"))
         .stderr(out)
         .spawn()
@@ -1698,6 +1808,33 @@ pub(crate) fn alone(secs: u64, scenario: impl FnOnce() -> bool) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pool_threads_registers_fork_handler_before_caching_default() {
+        alone(30, || {
+            assert!(native::started().is_none());
+            assert!(pool_threads() >= 1);
+            let before = fork_generation();
+            let exit = in_child(15, || fork_generation() > before);
+            assert_eq!(exit, Some(0));
+            true
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn the_default_thread_count_follows_rayons_rules() {
+        let threads = |vars: &[(&str, &str)]| {
+            native::default_threads(|name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_string()), || 7)
+        };
+        assert_eq!(threads(&[]), 7);
+        assert_eq!(threads(&[("RAYON_NUM_THREADS", "3")]), 3);
+        assert_eq!(threads(&[("RAYON_NUM_THREADS", "0"), ("RAYON_RS_NUM_CPUS", "5")]), 7);
+        assert_eq!(threads(&[("RAYON_NUM_THREADS", "many"), ("RAYON_RS_NUM_CPUS", "5")]), 5);
+        assert_eq!(threads(&[("RAYON_RS_NUM_CPUS", "0")]), 7);
+        assert_eq!(pool_threads(), native::pool().current_num_threads());
+    }
+
     #[test]
     fn initialized_range_keeps_order_and_serial_scratch() {
         let init_count = std::sync::atomic::AtomicUsize::new(0);

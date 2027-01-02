@@ -209,7 +209,9 @@ impl NearestWarpPlan {
             poles: std::sync::OnceLock::new(),
             sum_scale: 1.0,
             seq_accum: false,
+            shared_window: None,
             whole_window_valid: std::sync::OnceLock::new(),
+            area_tolerance: std::sync::OnceLock::new(),
         };
 
         let use_u32 = (src_len as u64) < u64::from(UNMAPPED_U32);
@@ -678,7 +680,9 @@ impl SampleWarpPlan {
             poles: std::sync::OnceLock::new(),
             sum_scale: 1.0,
             seq_accum: false,
+            shared_window: None,
             whole_window_valid: std::sync::OnceLock::new(),
+            area_tolerance: std::sync::OnceLock::new(),
         };
 
         let periodic_x = ctx.global_longitude_turn().is_some();

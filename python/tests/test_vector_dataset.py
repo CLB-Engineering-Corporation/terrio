@@ -4,6 +4,8 @@ export_schema and create_vector."""
 import base64
 import json
 import os
+import subprocess
+import sys
 import warnings
 import zipfile
 
@@ -440,6 +442,152 @@ def test_geoparquet_sort_by_bbox_orders_rows_by_position(tmp_path):
         layer.write(str(tmp_path / "bad.csv"), options={"SORT_BY_BBOX": "YES"})
 
 
+def test_concat_of_geoparquet_files_keeps_the_column_types(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    parquet = pytest.importorskip("pyarrow.parquet")
+    sources, tables = [], []
+    for part in range(3):
+        ids = range(part * 10, part * 10 + 10)
+        features = [
+            {
+                "type": "Feature",
+                "properties": {"n": i},
+                "geometry": {"type": "Point", "coordinates": [float(i), 1.0]},
+            }
+            for i in ids
+        ]
+        collection = {"type": "FeatureCollection", "features": features}
+        path = str(tmp_path / f"part{part}.parquet")
+        terrio.Layer.from_geojson(collection, name="part", crs="EPSG:4326").write(path)
+        table = parquet.read_table(path)
+        columns = {
+            "small": pa.array(ids, pa.int8()),
+            "score": pa.array([i / 2 for i in ids], pa.float32()),
+            "embedding": pa.array([[i, i / 4] for i in ids], pa.list_(pa.float32(), 2)),
+            "seen": pa.array(ids, pa.timestamp("us", tz="UTC")),
+            "kind": pa.array([f"kind {part} {i % 3}" for i in ids]).dictionary_encode(),
+        }
+        for name, column in columns.items():
+            table = table.append_column(name, column)
+        geo = parquet.read_metadata(path).metadata[b"geo"]
+        parquet.write_table(table.replace_schema_metadata({"geo": geo}), path)
+        sources.append(path)
+        tables.append(parquet.read_table(path))
+    expected = {name: sum((t[name].to_pylist() for t in tables), []) for name in columns}
+
+    def check(path):
+        written = parquet.read_table(path)
+        assert written["n"].to_pylist() == list(range(30))
+        for name in columns:
+            assert written[name].type == tables[0][name].type, name
+            assert written[name].to_pylist() == expected[name], name
+
+    out = str(tmp_path / "out.parquet")
+    merged = terrio.concat(sources, out, mode="single")
+    assert list(merged[0].columns()["n"]) == list(range(30))
+    check(out)
+    # The command, over the file that is there.
+    command = [sys.executable, "-m", "terrio", "concat", *sources, out, "--mode", "single"]
+    subprocess.run([*command, "--overwrite"], check=True)
+    check(out)
+
+
+@pytest.mark.parametrize("extension", ["parquet", "gpkg", "fgb", "geojson"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"mode": "single"},
+        {"mode": "single", "output_layer": "all", "source_layer_field_name": "source"},
+        {"mode": "single", "field_strategy": "intersection", "dst_crs": "EPSG:3857"},
+        {"mode": "single", "layers": ["b"]},
+        {"mode": "stack"},
+        {},
+    ],
+)
+def test_concat_without_loading_writes_the_same_file(tmp_path, extension, options):
+    a = points("a", [("x", 1), ("y", 2)])
+    b = points("b", [("z", 3)])
+    paths = [tmp_path / "a.gpkg", tmp_path / "b.gpkg"]
+    files = [str(path) for path in paths]
+    for layer, path in zip((a, b), files, strict=True):
+        terrio.write_vector(layer, path)
+    sources = {"files": files, "paths": paths, "layers": [a, b]}
+    for name, srcs in sources.items():
+        loaded, written = (str(tmp_path / f"{name}{k}.{extension}") for k in range(2))
+        try:
+            terrio.concat(srcs, loaded, **options)
+        except terrio.TerrioError as e:  # Several layers in a format that holds one.
+            with pytest.raises(type(e)) as err:
+                terrio.concat(srcs, written, load=False, **options)
+            assert str(err.value) == str(e).replace(loaded, written)
+            continue
+        assert terrio.concat(srcs, written, load=False, **options) is None
+        for one, two in zip(
+            terrio.open_vector(loaded).layers, terrio.open_vector(written).layers, strict=True
+        ):
+            assert one.fields == two.fields
+            assert one.columns() == two.columns()
+            assert one.to_wkb() == two.to_wkb()
+            assert one.crs == two.crs
+
+
+def test_concat_without_loading_checks_the_output_and_its_format(tmp_path):
+    a = str(tmp_path / "a.gpkg")
+    terrio.write_vector(points("a", [("x", 1)]), a)
+    with pytest.raises(terrio.InvalidArgumentError, match="load=False needs dst"):
+        terrio.concat([a], load=False)
+    out = tmp_path / "out.gpkg"
+    out.write_text("mine")
+    with pytest.raises(terrio.InvalidArgumentError, match="already exists"):
+        terrio.concat([a], str(out), load=False)
+    assert out.read_text() == "mine"
+    other = tmp_path / "other"
+    terrio.concat([a], str(other), format="GPKG", load=False)
+    assert other.read_bytes().startswith(b"SQLite format 3")
+
+
+def test_converting_geoparquet_with_sort_by_bbox_keeps_the_column_types(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    parquet = pytest.importorskip("pyarrow.parquet")
+    points, source, out = (
+        str(tmp_path / f"{name}.parquet") for name in ("points", "source", "out")
+    )
+    order = [(k * 37) % 64 for k in range(64)]
+    features = [
+        {
+            "type": "Feature",
+            "properties": {"n": i},
+            "geometry": {"type": "Point", "coordinates": [float(i % 8), float(i // 8)]},
+        }
+        for i in order
+    ]
+    collection = {"type": "FeatureCollection", "features": features}
+    terrio.Layer.from_geojson(collection, name="grid", crs="EPSG:4326").write(points)
+    columns = {
+        "small": pa.array(order, pa.int8()),
+        "score": pa.array([i / 2 for i in order], pa.float32()),
+        "embedding": pa.array([[i, i / 4] for i in order], pa.list_(pa.float32(), 2)),
+        "tags": pa.array([[("k", i)] for i in order], pa.map_(pa.string(), pa.int32())),
+        "kind": pa.array([f"kind {i % 5}" for i in order]).dictionary_encode(),
+    }
+    table = parquet.read_table(points)
+    for name, column in columns.items():
+        table = table.append_column(name, column)
+    geo = parquet.read_metadata(points).metadata[b"geo"]
+    parquet.write_table(table.replace_schema_metadata({"geo": geo}), source, row_group_size=10)
+
+    terrio.convert(source, out, options={"SORT_BY_BBOX": "YES"})
+    written = parquet.read_table(out)
+    ids = written["n"].to_pylist()
+    assert sorted(ids) == sorted(order) and ids != order
+    rows = [order.index(i) for i in ids]
+    stored = parquet.read_table(source)
+    for name in columns:
+        assert written[name].type == stored[name].type, name
+        values = stored[name].to_pylist()
+        assert written[name].to_pylist() == [values[row] for row in rows], name
+
+
 @pytest.mark.parametrize("level", [None, "1", "9", "-10"])
 def test_geoparquet_zstd_is_written_and_read_back(tmp_path, level):
     # ZSTD is written in every build: with the zstd C library under `libzstd`, else with zrip,
@@ -595,6 +743,36 @@ def test_geoparquet_use_parquet_geo_types(tmp_path):
     ):
         with pytest.raises(terrio.InvalidArgumentError):
             layer.write(str(tmp_path / "bad.parquet"), options=bad)
+
+
+def test_geoparquet_2_is_read_by_pyarrow_and_geopandas(tmp_path):
+    pytest.importorskip("pyarrow", minversion="21.0.0")
+    pq = pytest.importorskip("pyarrow.parquet")
+    import json
+
+    point = {"type": "Point", "coordinates": [2600000.0, 1200000.0]}
+    feature = {"type": "Feature", "properties": {"id": 1}, "geometry": point}
+    layer = terrio.Layer.from_geojson(
+        {"type": "FeatureCollection", "features": [feature]}, crs="EPSG:2056"
+    )
+    path = str(tmp_path / "v2.parquet")
+    layer.write(path, options={"GEOPARQUET_VERSION": "2.0"})
+    file = pq.ParquetFile(path)
+    geo = json.loads(file.metadata.metadata[b"geo"])
+    assert geo["version"] == "2.0.0"
+    assert geo["columns"]["geometry"]["crs"]["id"] == {"authority": "EPSG", "code": 2056}
+    assert file.schema_arrow.names == ["id", "geometry"]
+    assert "Geometry(" in str(file.metadata.schema.column(1).logical_type)
+    assert file.metadata.row_group(0).column(1).geo_statistics.xmin == 2600000.0
+    back = terrio.open_vector(path)[0]
+    assert (back.crs, back.to_wkb()) == ("EPSG:2056", layer.to_wkb())
+    for bad in ({"USE_PARQUET_GEO_TYPES": "NO"}, {"GEOMETRY_ENCODING": "GEOARROW"}):
+        with pytest.raises(terrio.InvalidArgumentError):
+            layer.write(str(tmp_path / "bad.parquet"), options={"GEOPARQUET_VERSION": "2.0", **bad})
+    geopandas = pytest.importorskip("geopandas", minversion="1.2")
+    frame = geopandas.read_parquet(path)
+    assert frame.crs.to_epsg() == 2056
+    assert (frame.geometry[0].x, frame.geometry[0].y) == (2600000.0, 1200000.0)
 
 
 def _fgb_header(path):

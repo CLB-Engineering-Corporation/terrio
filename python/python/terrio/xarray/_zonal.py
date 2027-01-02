@@ -1,12 +1,13 @@
 """Zonal statistics of every 2-D slice of a cube, streamed with `terrio.ZonalReducer`.
 
 The result is a vector data cube: a `geometry` dimension indexed by the zones' geometries
-(Shapely, in their own CRS, recorded as the grid mapping), the array's other dimensions, and
+(Shapely or WKB, in their own CRS, recorded as the grid mapping), the array's other dimensions, and
 `statistic`. The zones' attributes are coordinates along `geometry`.
 """
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import math
 import os
@@ -159,6 +160,7 @@ def zonal_cube(
     fractional: bool = False,
     batch_bytes: int | None = None,
     weights: xarray.DataArray | None = None,
+    geometry_format: str = "shapely",
 ) -> list[xarray.DataArray]:
     """The zonal statistics of every 2-D slice of each of `arrays`.
 
@@ -169,10 +171,11 @@ def zonal_cube(
     non-spatial dim, about `batch_bytes` held). A lazy array reads only those strips; a dask
     array computes each chunk near a zone once, and no other. Arrays on the same grid, dims and
     chunks are read in one dask computation, so what they share (a mask...) is computed once.
+    `geometry_format` is that of `_geometries`.
     """
     if batch_bytes is not None and batch_bytes < 1:
         raise ValueError(f"batch_bytes must be at least 1 byte, not {batch_bytes}")
-    shapely = _shapely()
+    _geometries([], geometry_format)  # an unknown format or no Shapely, before a long computation
     prepared = [_prepared(da) for da in arrays]
     weight: tuple | None = None  # read only for weighted statistics, as a 2-D array's are
     groups: dict = {}
@@ -221,7 +224,7 @@ def zonal_cube(
         for i, out in zip(members, outs, strict=True):
             values[i] = out
     names = next(iter(reducers.values())).stats if reducers else []
-    geometry = shapely.from_wkb(zones.to_wkb())
+    geometry = _geometries(zones.to_wkb(), geometry_format)
     columns = zones.columns()
     # One naming of the attributes for every array, so the variables of a Dataset agree on it.
     reserved = {"geometry", "statistic", "spatial_ref"}  # the grid mapping coordinate
@@ -264,11 +267,21 @@ def _shapely() -> Any:
         import shapely  # type: ignore[import-untyped, unused-ignore]
     except ImportError as e:
         raise ImportError(
-            "zonal statistics of an array with more than its two spatial dimensions return the "
-            "zones' geometries as Shapely geometries: pip install 'terrio[zonal]' (or pip "
-            "install shapely)"
+            "the geometries of zonal cubes are Shapely geometries by default: pip install "
+            "'terrio[zonal]' (or pip install shapely), or use WKB ones, as zonal_stats and "
+            "decode_geometry give with geometry_format='wkb'"
         ) from e
     return shapely
+
+
+def _geometries(wkb: Sequence[bytes | None], geometry_format: str) -> np.ndarray:
+    """An object array of the geometries, `shapely` ones or `wkb` bytes."""
+    if geometry_format not in ("shapely", "wkb"):
+        raise ValueError(f"geometry_format is 'shapely' or 'wkb', not {geometry_format!r}")
+    if geometry_format == "shapely":
+        return np.asarray(_shapely().from_wkb(wkb), dtype=object)
+    # Never a bytes dtype, which drops trailing zeros.
+    return np.array(wkb, dtype=object)
 
 
 # The variables and dimensions of the zones' CF encoding, as the Zarr writer of zonal cubes
@@ -293,13 +306,27 @@ def encode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
     clash &= {*ds.variables, *ds.dims}
     if clash:
         raise ValueError(f"the encoded geometries need the names {sorted(clash)}: rename them")
-    shapely = _shapely()
-    geometries = ds["geometry"].values
-    missing = np.flatnonzero(~shapely.is_geometry(geometries))
+    geometries = ds["geometry"].values.astype(object)
+    buffers = (bytes, bytearray, memoryview)  # WKB, as databases return it
+    kinds = set(map(type, geometries))
+    # xarray fills gaps with NaN (Python float or NumPy floating scalar).
+    if all(issubclass(kind, (*buffers, type(None), float, np.floating)) for kind in kinds):
+        missing = np.flatnonzero([not isinstance(g, buffers) for g in geometries])
+        wkb = [] if missing.size else [bytes(g) for g in geometries]
+    else:
+        shapely = _shapely()
+        if any(issubclass(kind, buffers) for kind in kinds):
+            at = np.array([isinstance(g, buffers) for g in geometries])
+            geometries[at] = shapely.from_wkb([bytes(g) for g in geometries[at]])
+        missing = np.flatnonzero(~shapely.is_geometry(geometries))
+        wkb = (
+            []
+            if missing.size
+            else shapely.to_wkb(geometries, output_dimension=2, include_srid=False).tolist()
+        )
     if missing.size:
         raise ValueError(f"geometry {missing[0]} is missing: CF geometries cannot store it")
-    wkb = shapely.to_wkb(geometries, output_dimension=2, include_srid=False)
-    arrays = _terrio._polygons_to_cf(wkb.tolist())
+    arrays = _terrio._polygons_to_cf(wkb)
 
     out = ds.drop_vars("geometry").copy()
     along = [v for v in out.data_vars if "geometry" in out[v].dims]
@@ -337,8 +364,9 @@ def encode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
     return out
 
 
-def decode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
-    """`ds` with the CF polygons `encode_geometry` or the Zarr writer stored as Shapely ones."""
+def decode_geometry(ds: xarray.Dataset, geometry_format: str = "shapely") -> xarray.Dataset:
+    """`ds` with the CF polygons `encode_geometry` or the Zarr writer stored, as `_geometries`."""
+    _geometries([], geometry_format)  # an unknown format or no Shapely, before the arrays are read
     containers = [v for v in ds.variables if _field(ds[v], "geometry_type") == "polygon"]
     if len(containers) != 1:
         raise ValueError(f"expected one CF polygon geometry container, found {len(containers)}")
@@ -372,7 +400,7 @@ def decode_geometry(ds: xarray.Dataset) -> xarray.Dataset:
                 del holder["geometry"]
     if mapping in out.variables:
         out = out.set_coords(mapping)
-    return out.assign_coords({dim: np.asarray(_shapely().from_wkb(wkb), dtype=object)})
+    return out.assign_coords({dim: _geometries(wkb, geometry_format)})
 
 
 def _cf_int32(values: np.ndarray, name: str) -> np.ndarray:
@@ -586,15 +614,16 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
         )
     ]
 
-    def read(vs: list, batch: tuple[int, int] | None, block: tuple) -> list:
-        """The block of each of `vs` in `batch`, then (with `weight`) the block's weights."""
-        rows, cols, _ = block
+    def lazy(k: int) -> list:
+        """A job's block of each of its variables, then (with `weight`) the block's weights."""
+        vs, batch, b = jobs[k]
+        rows, cols, _ = blocks[b]
         subs = [arrays[v] for v in vs]
         subs = [a if batch is None else a.isel({other[0]: slice(*batch)}) for a in subs]
         if weight is not None:
             subs.append(weight[0])
         if boxes is None:
-            return [np.asarray(s[..., rows, cols].data) for s in subs]
+            return [s[..., rows, cols].data for s in subs]
         import dask.array
 
         parts = _parts(boxes, rows, arrays[0].chunks[-2:])
@@ -618,8 +647,46 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
                 )
                 for s in subs
             ]
+        return arrays_read
+
+    planned: dict[int, list] = {}  # what `_plan_reads` gave for the active jobs
+    plan_owner = object()
+    lazies: dict[int, list] = {}
+    # Many files are fetched at once: not when the caller limits the threads.
+    limit = _terrio._scoped_thread_limit()
+    limited = limit is not None or _terrio.max_threads() is not None
+
+    def plan(k: int, lazy_arrays: list) -> None:
+        """Has the remote files that these arrays read fetched ahead, if any."""
+        from terrio.xarray._ahead import _plan_reads
+
+        # It rests on how dask orders a graph. Failing that, the reads are only slower.
+        with contextlib.suppress(Exception):
+            keys = _plan_reads(lazy_arrays, owner=(plan_owner, k))
+            if keys:
+                planned[k] = keys
+
+    def read(k: int) -> list:
+        """The pixels of a job; the remote files of the next one are fetched meanwhile."""
+        now = lazies.pop(k) if k in lazies else lazy(k)
+        if boxes is None:
+            return [np.asarray(a) for a in now]
+        import dask
+
+        if "terrio.xarray._stac" in sys.modules and not limited:  # else no cube is remote
+            if k == 0:
+                plan(0, now)
+            if k + 1 < len(jobs):
+                lazies[k + 1] = lazy(k + 1)
+                plan(k + 1, lazies[k + 1])
         # One computation: shared inputs computed once.
-        return [np.asarray(a) for a in dask.compute(*arrays_read)]
+        result = [np.asarray(a) for a in dask.compute(*now)]
+        done = planned.pop(k, None)
+        if done:
+            from terrio.xarray._ahead import _AHEAD
+
+            _AHEAD.forget(done, owner=(plan_owner, k))
+        return result
 
     def put(start: int, streams: list) -> None:
         for v, idx, stream in streams:
@@ -640,15 +707,34 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
     weight_nodata = None if weight is None else weight[1]
     if not jobs:  # an empty first dim
         return outs
-    with ThreadPoolExecutor() as pool, ThreadPoolExecutor(1) as reader:
-        future = reader.submit(read, *jobs[0][:2], blocks[0])
+
+    def follow_limit() -> None:
+        """Has the reader's thread read under the limit of the calling one."""
+        if limit is not None:
+            _terrio._enter_thread_limit(limit)
+
+    def forget() -> None:
+        if planned:
+            from terrio.xarray._ahead import _AHEAD
+
+            for k, keys in list(planned.items()):
+                _AHEAD.forget(keys, owner=(plan_owner, k))
+            planned.clear()
+
+    with (
+        contextlib.ExitStack() as after,
+        ThreadPoolExecutor() as pool,
+        ThreadPoolExecutor(1, initializer=follow_limit) as reader,
+    ):
+        after.callback(forget)  # what a computation that failed left
+        future = reader.submit(read, 0)
         for k, (vs, batch, b) in enumerate(jobs):
             values = future.result()
             weights = values.pop() if weight is not None else None
             data = dict(zip(vs, values, strict=True))
             following = jobs[k + 1] if k + 1 < len(jobs) else None
             if following and ahead:
-                future = reader.submit(read, *following[:2], blocks[following[2]])
+                future = reader.submit(read, k + 1)
             if b == 0:
                 streams = [
                     (v, idx, reducer.stream(fills[v]))
@@ -676,5 +762,5 @@ def _reduce(arrays, other, shape, fills, reducer, boxes, budget, weight=None) ->
             del values
             if following and not ahead:
                 del future  # its result is the block just reduced
-                future = reader.submit(read, *following[:2], blocks[following[2]])
+                future = reader.submit(read, k + 1)
     return outs

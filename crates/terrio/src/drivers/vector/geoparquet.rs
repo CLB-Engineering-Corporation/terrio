@@ -20,22 +20,28 @@
 //! (GDAL 3.13.3's `GEOARROW`) instead of WKB, with the same covering column and `geo` metadata;
 //! `GEOARROW_INTERLEAVED` keeps the coordinates of a vertex together in a fixed-size list.
 
-use super::datetime::{format_date, format_datetime, parse_date, parse_datetime};
+use super::datetime::{format_date, format_datetime, format_duration, format_time, parse_date, parse_datetime};
 use super::geoparquet_arrow::{DecodeGroup, GroupWindows, Prefetcher, SelectRows};
 use super::geoparquet_column_order::ColumnOrderWriter;
+use super::geoparquet_stored::StoredColumns;
 use super::geoparquet_zstd::{self, SharedInput};
-use super::parquet_options::{ParquetCompression, ParquetGeoTypes, ParquetGeometryEncoding, ParquetOptions};
+use super::parquet_options::{GeoParquetVersion, ParquetCompression, ParquetGeoTypes, ParquetGeometryEncoding, ParquetOptions};
 use super::profile::LayerProfile;
 use crate::arrow::{CoordinateLayout, Native, native_column_of, native_data_type, native_type_of};
 use crate::crs::SpatialRef;
+use crate::ops::vector_schema::{OgrFieldSubType, OgrFieldType, OgrType};
 use crate::vector::{Coord, Curve, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring, Surface};
 use crate::{Error, Result};
-use arrow_array::builder::{BinaryBuilder, Float32Builder, StringBuilder};
+use arrow_array::builder::{
+    ArrayBuilder, BinaryBuilder, BooleanBuilder, Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder, ListBuilder,
+    StringBuilder,
+};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Date32Type, Date64Type, Decimal128Type, Decimal256Type, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
+    Date32Type, Date64Type, Decimal128Type, Decimal256Type, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
+    DurationSecondType, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array, RecordBatch, StructArray, TimestampMillisecondArray,
@@ -45,10 +51,12 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReader
 use parquet::arrow::arrow_writer::{ArrowLeafColumn, ArrowRowGroupWriterFactory, ArrowWriterOptions, compute_leaves};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{BrotliLevel, Compression, EdgeInterpolationAlgorithm, GzipLevel, LogicalType};
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::geospatial::{bounding_box::BoundingBox, statistics::GeospatialStatistics};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 #[path = "geoparquet_predicate.rs"]
@@ -476,7 +484,7 @@ pub(crate) fn open_sparse_epsg_only(
     columns: Option<&[String]>,
 ) -> Result<ParquetStream> {
     let prefetch = |ranges: &[(u64, u64)]| -> Result<()> { Ok(file.prefetch(ranges)?) };
-    ParquetStream::open_with::<false, _>(|| Ok(file.clone()), name, row_groups, bbox, batch_size, Some(&prefetch), columns)
+    ParquetStream::open_with::<false, _>(|| Ok(file.clone()), name, row_groups, bbox, batch_size, Some(&prefetch), columns, false)
 }
 
 /// Announces the byte ranges about to be read, to readers whose bytes the caller fetches.
@@ -572,7 +580,7 @@ pub(crate) fn open_remote(path: &str, bbox: Option<(f64, f64, f64, f64)>, batch_
         }
         Ok(())
     };
-    let stream = ParquetStream::open(|| Ok(file.clone()), &name, None, bbox, batch_size, Some(&prefetch), None)?;
+    let stream = ParquetStream::open_with::<true, _>(|| Ok(file.clone()), &name, None, bbox, batch_size, Some(&prefetch), None, true)?;
     Ok(Some(stream.with_prefetcher(remote_prefetch)))
 }
 
@@ -599,6 +607,10 @@ pub(crate) struct ParquetStream {
     roots: Option<Vec<usize>>,
     file_schema: Arc<Schema>,
     read_columns: ReadColumns,
+    /// The columns kept for the writer (see [`Self::store_columns`]), whether each field's values
+    /// are read too, and the bytes kept for each feature of the last batch.
+    stored: Option<(StoredColumns, Vec<bool>)>,
+    stored_bytes: usize,
 }
 
 impl ParquetStream {
@@ -615,12 +627,16 @@ impl ParquetStream {
         prefetch: Prefetch<'_>,
         columns: Option<&[String]>,
     ) -> Result<Self> {
-        Self::open_with::<true, R>(open, name, row_groups, bbox, batch_size, prefetch, columns)
+        // Bytes the caller fetches are announced by whole column chunks: the page index would only
+        // be one more read.
+        Self::open_with::<true, R>(open, name, row_groups, bbox, batch_size, prefetch, columns, prefetch.is_none())
     }
 
     /// As [`Self::open`], with the layer's CRS resolved by the CRS engine (`ENGINE`), or reduced
     /// to the EPSG code the file's `crs` names (see [`epsg_only_crs`]). The choice is made at
-    /// compile time, so a build that only opens files without the engine leaves it out.
+    /// compile time, so a build that only opens files without the engine leaves it out. With
+    /// `page_index`, a read with a filter loads the file's offset index, when it has a sound one, to
+    /// skip the pages without a row in the rectangle.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_with<const ENGINE: bool, R: parquet::file::reader::ChunkReader + 'static>(
         open: impl Fn() -> Result<R>,
@@ -630,6 +646,7 @@ impl ParquetStream {
         batch_size: usize,
         prefetch: Prefetch<'_>,
         columns: Option<&[String]>,
+        page_index: bool,
     ) -> Result<Self> {
         let bbox = bbox.map(super::corners_extent);
         let err = |e: &dyn std::fmt::Display| Error::InvalidData(format!("Parquet: {e}"));
@@ -681,7 +698,7 @@ impl ParquetStream {
         // With a filter: the row groups whose statistics overlap it, then the rows that do.
         let mut row_selection = None;
         let mut fids: Option<Vec<u64>> = None;
-        let meta = builder.metadata().clone();
+        let mut meta = builder.metadata().clone();
         let mut groups: Vec<usize> = match row_groups {
             Some(g) => {
                 let mut g = g.to_vec();
@@ -698,6 +715,9 @@ impl ParquetStream {
             let (kept_groups, selected, kept) =
                 select_rows(&builder, SharedInput(Arc::new(open()?)), covering, geom_index, &encoding, rect, &groups, prefetch)?;
             groups = kept_groups;
+            if page_index && !groups.is_empty() {
+                meta = with_offset_index(meta, &input, &groups);
+            }
             row_selection = Some(selected);
             fids = Some(kept);
         } else if row_groups.is_some() {
@@ -771,6 +791,8 @@ impl ParquetStream {
             roots: None,
             file_schema: schema,
             read_columns,
+            stored: None,
+            stored_bytes: 0,
         };
         if let Some(names) = columns {
             stream.select_columns(&crate::stream::field_indices(&stream.layer.schema, names)?)?;
@@ -871,6 +893,173 @@ impl ParquetStream {
         Ok(true)
     }
 
+    /// The column of the file, or member of a struct, that holds the layer's field `field`.
+    pub(crate) fn column(&self, field: usize) -> Option<&Field> {
+        let (root, members) = self.columns.get(field)?.path.split_first()?;
+        members.iter().try_fold(self.file_schema.fields().get(*root)?.as_ref(), |field, &member| match field.data_type() {
+            DataType::Struct(members) => members.get(member).map(AsRef::as_ref),
+            _ => None,
+        })
+    }
+
+    /// Keeps the columns of the fields `written` (indices into the layer's fields, with the names
+    /// they are written under) as the file stores them, for a GeoParquet writer with `options` to
+    /// write them so. With `whole_structs`, for a layer whose fields are all written, a struct is one
+    /// column, as GDAL 3.13.3 writes it, unless one of the fields given, written beside those of the
+    /// layer, has its name; otherwise each member is a column. The features read from
+    /// now on have the values of the fields `used` only, the others null. `None`, changing nothing,
+    /// when Parquet cannot store one of the columns or a feature was read.
+    pub(crate) fn store_columns(
+        &mut self,
+        used: &[usize],
+        written: &[(usize, String)],
+        whole_structs: Option<&[FieldDef]>,
+        options: &ParquetOptions,
+    ) -> Option<StoredColumns> {
+        if self.fid != 0 {
+            return None;
+        }
+        let covering = options.covering_name();
+        // Two columns of one name make a file that readers cannot use: avoid reserved geometry and
+        // covering names, empty names, duplicate roots in the source schema, and any root name that
+        // collides with another output column (such as a flattened member of a split struct).
+        let taken = |name: &str| {
+            name.is_empty()
+                || name == options.geometry_name
+                || Some(name) == covering.as_deref()
+                || self.file_schema.fields().iter().filter(|f| f.name() == name).count() > 1
+        };
+        fn struct_leaves(dt: &DataType) -> usize {
+            match dt {
+                DataType::Struct(fields) => fields.iter().map(|f| struct_leaves(f.data_type())).sum(),
+                _ => 1,
+            }
+        }
+        let path = |field: &(usize, String)| &self.columns[field.0].path;
+        let chunks: Vec<&[(usize, String)]> = written.chunk_by(|a, b| whole_structs.is_some() && path(a)[0] == path(b)[0]).collect();
+        let roots: Vec<&Field> =
+            chunks.iter().map(|c| self.file_schema.fields().get(path(&c[0])[0]).map(AsRef::as_ref)).collect::<Option<_>>()?;
+        let mut whole: Vec<bool> = chunks
+            .iter()
+            .zip(&roots)
+            .map(|(c, r)| {
+                whole_structs.is_some_and(|beside| !beside.iter().any(|f| f.name.eq_ignore_ascii_case(r.name())))
+                    && path(&c[0]).len() > 1
+                    && c.len() == struct_leaves(r.data_type())
+                    && !taken(r.name())
+            })
+            .collect();
+        // If a struct falls back to flattened members (or another column emits its root name), any
+        // struct whose root name collides with those emitted names also stays split into members.
+        loop {
+            let mut changed = false;
+            for i in 0..chunks.len() {
+                if !whole[i] {
+                    continue;
+                }
+                let name = roots[i].name();
+                let collides = (0..chunks.len())
+                    .any(|j| j != i && if whole[j] { roots[j].name() == name } else { chunks[j].iter().any(|(_, n)| n == name) });
+                if collides {
+                    whole[i] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut stored = Vec::new();
+        for ((fields, root), keep_whole) in chunks.into_iter().zip(roots).zip(whole) {
+            if keep_whole {
+                stored.push((path(&fields[0])[..1].to_vec(), root.clone().with_nullable(true)));
+                continue;
+            }
+            for spec in fields {
+                let field = self.column(spec.0)?;
+                stored.push((path(spec).clone(), field.clone().with_name(&spec.1).with_nullable(true)));
+            }
+        }
+        let stored = StoredColumns::new(stored)?;
+        self.stored = Some((stored.clone(), (0..self.columns.len()).map(|i| used.contains(&i)).collect()));
+        Some(stored)
+    }
+
+    /// The bytes [`Self::store_columns`] keeps for each feature of the last batch.
+    pub(crate) fn stored_bytes(&self) -> usize {
+        self.stored_bytes
+    }
+
+    /// Planar bounds from `geo` metadata or Parquet geospatial statistics across all non-empty row
+    /// groups, when available and unfiltered.
+    pub(crate) fn stored_extent(&self) -> crate::stream::StoredExtent {
+        use crate::stream::StoredExtent;
+        // `self.fids` is set both by spatial selection and by `filter_attributes`.
+        if self.geometry_rect.is_some() || self.fids.is_some() || self.fid != 0 || self.drop_geometry {
+            return StoredExtent::Unknown;
+        }
+        if self.geom_index.is_none() || self.meta.file_metadata().num_rows() == 0 {
+            return StoredExtent::Empty;
+        }
+        let geo = effective_geo(&self.meta);
+        let primary = geo["primary_column"].as_str().unwrap_or("geometry");
+        let col = &geo["columns"][primary];
+        if col["edges"].as_str().is_some_and(|e| !e.eq_ignore_ascii_case("planar")) {
+            return StoredExtent::Unknown;
+        }
+        if let Some(arr) = col["bbox"].as_array() {
+            let bounds = match arr.as_slice() {
+                [x0, y0, x1, y1] => Some((x0.as_f64(), y0.as_f64(), x1.as_f64(), y1.as_f64())),
+                [x0, y0, _, x1, y1, _] | [x0, y0, _, _, x1, y1, _, _] => Some((x0.as_f64(), y0.as_f64(), x1.as_f64(), y1.as_f64())),
+                _ => None,
+            };
+            if let Some((Some(x0), Some(y0), Some(x1), Some(y1))) = bounds
+                && [x0, y0, x1, y1].iter().all(|v| v.is_finite())
+                && x0 <= x1
+                && y0 <= y1
+            {
+                return StoredExtent::Bounds((x0, y0, x1, y1));
+            }
+        }
+        let encoding = col["encoding"].as_str().unwrap_or("WKB");
+        if !encoding.eq_ignore_ascii_case("WKB") {
+            return StoredExtent::Unknown;
+        }
+        let descr = self.meta.file_metadata().schema_descr();
+        let mut geom_leaves = (0..descr.num_columns()).filter(|&i| descr.column(i).path().parts() == [primary]);
+        let (Some(geom_leaf), None) = (geom_leaves.next(), geom_leaves.next()) else {
+            return StoredExtent::Unknown;
+        };
+        let mut combined: Option<(f64, f64, f64, f64)> = None;
+        let mut saw_non_empty = false;
+        for rg in self.meta.row_groups() {
+            let num_rows = rg.num_rows();
+            if num_rows == 0 {
+                continue;
+            }
+            let col_meta = rg.column(geom_leaf);
+            if col_meta.statistics().and_then(|s| s.null_count_opt()) == Some(num_rows as u64) {
+                continue;
+            }
+            saw_non_empty = true;
+            let Some(bbox) = col_meta.geo_statistics().and_then(|g| g.bounding_box()) else {
+                return StoredExtent::Unknown;
+            };
+            let b = [bbox.get_xmin(), bbox.get_ymin(), bbox.get_xmax(), bbox.get_ymax()];
+            if !b.iter().all(|v| v.is_finite()) || b[0] > b[2] || b[1] > b[3] {
+                return StoredExtent::Unknown;
+            }
+            combined = Some(match combined {
+                None => (b[0], b[1], b[2], b[3]),
+                Some((ax0, ay0, ax1, ay1)) => (ax0.min(b[0]), ay0.min(b[1]), ax1.max(b[2]), ay1.max(b[3])),
+            });
+        }
+        if !saw_non_empty {
+            return StoredExtent::Empty;
+        }
+        combined.map_or(StoredExtent::Unknown, StoredExtent::Bounds)
+    }
+
     /// The layer with all its features.
     pub(crate) fn read_all(mut self) -> Result<Layer> {
         let mut layer = std::mem::replace(&mut self.layer, Layer::new(""));
@@ -905,19 +1094,17 @@ impl ParquetStream {
         // the position in the batch of a top-level column of the file
         let at = |root: usize| self.roots.as_ref().map_or(root, |r| r.binary_search(&root).unwrap_or_default());
         let geoms = self.geom_index.map(|i| batch.column(at(i)).clone());
-        let arrays: Vec<NestedArray> = self
-            .columns
-            .iter()
-            .map(|c| {
-                let mut path = c.path.clone();
-                path[0] = at(path[0]);
-                nested(&batch, &path)
-            })
-            .collect();
+        let array = |path: &[usize]| {
+            let mut path = path.to_vec();
+            path[0] = at(path[0]);
+            nested(&batch, &path)
+        };
+        let arrays: Vec<NestedArray> = self.columns.iter().map(|c| array(&c.path)).collect();
         let (columns, encoding, fids, first) = (&self.columns, self.encoding.as_str(), &self.fids, self.fid);
         let rect = self.geometry_rect.filter(|_| self.geom_index.is_some());
         let drop_geometry = self.drop_geometry;
-        let features: Vec<Feature> = crate::par::map_range(batch.num_rows(), |row| {
+        let read = self.stored.as_ref().map(|(_, read)| read.as_slice());
+        let features: Vec<Option<Feature>> = crate::par::map_range(batch.num_rows(), |row| {
             // As GDAL 3.13.3's filter: a Float32 covering can touch a rectangle that its geometry
             // does not, and a bounding box one that the geometry does not intersect. For WKB, test
             // the raw bytes iteratively so collections deeper than the recursive decoder's limit
@@ -945,16 +1132,24 @@ impl ParquetStream {
             let attributes = columns
                 .iter()
                 .zip(&arrays)
-                .map(|(c, a)| if a.is_parent_null(row) { FieldValue::Null } else { column_value(c, a.array.as_ref(), row) })
+                .enumerate()
+                .map(|(i, (c, a))| {
+                    let unread = read.is_some_and(|read| !read[i]);
+                    if unread || a.is_parent_null(row) { FieldValue::Null } else { column_value(c, a.array.as_ref(), row) }
+                })
                 .collect();
             let n = first + row as u64;
             let id = fids.as_ref().and_then(|f| f.get(n as usize).copied()).unwrap_or(n);
             Some(Feature { fid: id, geometry, attributes })
-        })
-        .into_iter()
-        .flatten()
-        .collect();
+        });
+        if let Some((stored, _)) = &self.stored {
+            let kept: Vec<NestedArray> = stored.paths().map(array).collect();
+            self.stored_bytes = stored.push(&features, &kept)?;
+        }
         self.fid += batch.num_rows() as u64;
+        // Where they are: `flatten` would copy them to a second list.
+        #[allow(clippy::filter_map_identity)]
+        let features = features.into_iter().filter_map(|f| f).collect();
         Ok(Some(features))
     }
 }
@@ -1001,6 +1196,35 @@ pub(super) fn geometry_meets(g: &Geometry, (x0, y0, x1, y1): (f64, f64, f64, f64
     let finite = |v: f64, at: f64| if v.is_finite() { v } else { at };
     crate::ops::vector_filter::SpatialFilter::rect((finite(x0, b.min_x), finite(y0, b.min_y), finite(x1, b.max_x), finite(y1, b.max_y)))
         .intersects(g)
+}
+
+/// `meta` with the file's offset index, which tells where each page of a column chunk is: `meta` as
+/// it is when the file has none, or one that cannot be read or does not describe the chunks of
+/// `groups`. The chunks are read whole then, as the index is only there to read less.
+pub(super) fn with_offset_index<T: parquet::file::reader::ChunkReader>(
+    meta: Arc<ParquetMetaData>,
+    input: &T,
+    groups: &[usize],
+) -> Arc<ParquetMetaData> {
+    if groups.iter().all(|&g| meta.row_group(g).columns().iter().all(|c| c.offset_index_offset().is_none())) {
+        return meta;
+    }
+    let mut reader = ParquetMetaDataReader::new_with_metadata(meta.as_ref().clone()).with_offset_index_policy(PageIndexPolicy::Optional);
+    let Ok(indexed) = reader.read_page_indexes(input).and_then(|()| reader.finish()) else { return meta };
+    let sound = groups.iter().all(|&g| {
+        let index = indexed.page_index_for_row_group(g);
+        let rows = indexed.row_group(g).num_rows();
+        indexed.row_group(g).columns().iter().enumerate().all(|(leaf, chunk)| {
+            let (start, len) = chunk.byte_range();
+            index.offset_index(leaf).map(|o| o.page_locations()).is_none_or(|pages| {
+                super::geoparquet_arrow::pages_fill_chunk(pages, start, len)
+                    && pages.first().is_some_and(|p| p.first_row_index == 0)
+                    && pages.last().is_some_and(|p| p.first_row_index < rows)
+                    && pages.is_sorted_by_key(|p| p.first_row_index)
+            })
+        })
+    });
+    if sound { Arc::new(indexed) } else { meta }
 }
 
 /// The row groups and rows a bounding-box filter keeps, with the file row numbers of the kept
@@ -1343,7 +1567,7 @@ pub(crate) fn value(a: &dyn Array, row: usize, t: FieldType) -> FieldValue {
     }
 }
 
-/// A value as JSON: numbers, strings (dates and times in ISO 8601), lists, structs and maps.
+/// A value as JSON: numbers, strings (dates, times and durations in ISO 8601), lists, structs and maps.
 fn json_value(a: &dyn Array, row: usize) -> Value {
     use DataType as D;
     if a.is_null(row) {
@@ -1381,6 +1605,24 @@ fn json_value(a: &dyn Array, row: usize) -> Value {
             };
             json!(format_datetime(ms, tz.is_some()))
         }
+        D::Time32(unit) | D::Time64(unit) => {
+            let (time, per_second) = match unit {
+                TimeUnit::Second => (a.as_primitive::<Time32SecondType>().value(row).into(), 1),
+                TimeUnit::Millisecond => (a.as_primitive::<Time32MillisecondType>().value(row).into(), 1000),
+                TimeUnit::Microsecond => (a.as_primitive::<Time64MicrosecondType>().value(row), 1_000_000),
+                TimeUnit::Nanosecond => (a.as_primitive::<Time64NanosecondType>().value(row), 1_000_000_000),
+            };
+            json!(format_time(time, per_second))
+        }
+        D::Duration(unit) => {
+            let (duration, per_second) = match unit {
+                TimeUnit::Second => (a.as_primitive::<DurationSecondType>().value(row), 1),
+                TimeUnit::Millisecond => (a.as_primitive::<DurationMillisecondType>().value(row), 1000),
+                TimeUnit::Microsecond => (a.as_primitive::<DurationMicrosecondType>().value(row), 1_000_000),
+                TimeUnit::Nanosecond => (a.as_primitive::<DurationNanosecondType>().value(row), 1_000_000_000),
+            };
+            json!(format_duration(duration, per_second))
+        }
         D::Binary | D::LargeBinary | D::BinaryView | D::FixedSizeBinary(_) => {
             let FieldValue::Blob(b) = value(a, row, FieldType::Blob) else { return Value::Null };
             json!(b.iter().map(|x| format!("{x:02X}")).collect::<String>())
@@ -1408,13 +1650,7 @@ fn json_value(a: &dyn Array, row: usize) -> Value {
                     .collect(),
             )
         }
-        D::Dictionary(..) => match a.as_any_dictionary_opt() {
-            Some(d) => {
-                let key = d.normalized_keys()[row];
-                json_value(d.values().as_ref(), key)
-            }
-            None => Value::Null,
-        },
+        D::Dictionary(k, _) => dict_entry(a, k, row).map_or(Value::Null, |(values, key)| json_value(values, key)),
         _ => Value::Null,
     }
 }
@@ -1433,8 +1669,11 @@ pub(super) fn geometry(a: &dyn Array, row: usize, encoding: &str) -> Option<Geom
         "linestring" => Some(Geometry::LineString(coords(list_item(a, row)?.as_ref()))),
         "multipoint" => Some(Geometry::MultiPoint(coords(list_item(a, row)?.as_ref()))),
         "polygon" => {
-            let (exterior, interiors) = polygon(list_item(a, row)?.as_ref())?;
-            Some(Geometry::Polygon { exterior, interiors })
+            let rings = list_item(a, row)?;
+            match polygon(rings.as_ref())? {
+                Some((exterior, interiors)) => Some(Geometry::Polygon { exterior, interiors }),
+                None => Some(Geometry::Polygon { exterior: Ring::default(), interiors: Vec::new() }),
+            }
         }
         "multilinestring" => {
             let parts = list_item(a, row)?;
@@ -1442,7 +1681,9 @@ pub(super) fn geometry(a: &dyn Array, row: usize, encoding: &str) -> Option<Geom
         }
         "multipolygon" => {
             let parts = list_item(a, row)?;
-            Some(Geometry::MultiPolygon((0..parts.len()).filter_map(|i| polygon(list_item(parts.as_ref(), i)?.as_ref())).collect()))
+            Some(Geometry::MultiPolygon(
+                (0..parts.len()).filter_map(|i| polygon(list_item(parts.as_ref(), i)?.as_ref()).flatten()).collect(),
+            ))
         }
         _ => None,
     }
@@ -1457,10 +1698,36 @@ fn list_item(a: &dyn Array, row: usize) -> Option<ArrayRef> {
     }
 }
 
-fn polygon(rings: &dyn Array) -> Option<(Ring, Vec<Ring>)> {
-    let mut rs = (0..rings.len()).filter_map(|i| list_item(rings, i)).map(|r| crate::vector::open_ring(coords(r.as_ref())));
-    let exterior = rs.next()?;
-    Some((exterior, rs.collect()))
+/// Whether `rings` is a list of GeoArrow coordinate arrays (separated `Struct` with `x` and `y`
+/// or interleaved `FixedSizeList` of at least 2 coordinates), distinguishing valid 0-ring or
+/// all-empty-ring polygons from malformed storage.
+fn is_polygon_rings_array(rings: &dyn Array) -> bool {
+    let (DataType::List(item) | DataType::LargeList(item)) = rings.data_type() else { return false };
+    match item.data_type() {
+        DataType::Struct(fields) => fields.iter().any(|f| f.name() == "x") && fields.iter().any(|f| f.name() == "y"),
+        DataType::FixedSizeList(_, n) => *n >= 2,
+        _ => false,
+    }
+}
+
+/// Decodes polygon rings (`List<ring>`): returns `None` when storage is malformed (non-list
+/// ring items or non-coordinate ring elements), `Some(None)` for a valid 0-ring or all-empty-ring
+/// `POLYGON EMPTY`, and `Some(Some((exterior, interiors)))` otherwise.
+fn polygon(rings: &dyn Array) -> Option<Option<(Ring, Vec<Ring>)>> {
+    if !is_polygon_rings_array(rings) {
+        return None;
+    }
+    if rings.is_empty() {
+        return Some(None);
+    }
+    let ring = |i| Some(crate::vector::open_ring(coords(list_item(rings, i)?.as_ref())));
+    let exterior = ring(0)?;
+    // Of their number, which `collect` would not know: a layer may have many polygons of one hole.
+    let mut interiors = Vec::with_capacity(rings.len() - 1);
+    for i in 1..rings.len() {
+        interiors.push(ring(i)?);
+    }
+    if crate::arrow::is_empty_polygon(&exterior, &interiors) { Some(None) } else { Some(Some((exterior, interiors))) }
 }
 
 /// The values of a number array as `f64`, nulls as NaN. GeoArrow coordinates are Float64 and
@@ -1477,7 +1744,13 @@ pub(super) fn f64_values(a: &dyn Array) -> Vec<f64> {
 
 /// GeoArrow coordinates: a struct of `x`, `y` (and `z`) arrays, or interleaved fixed-size lists.
 fn coords(a: &dyn Array) -> Vec<Coord> {
-    let f64s = |a: &ArrayRef| f64_values(a.as_ref());
+    // Those of a Float64 array without nulls are read in place: a layer has many short rings.
+    fn f64s(a: &ArrayRef) -> Cow<'_, [f64]> {
+        match a.as_primitive_opt::<Float64Type>() {
+            Some(p) if p.null_count() == 0 => Cow::Borrowed(p.values()),
+            _ => Cow::Owned(f64_values(a.as_ref())),
+        }
+    }
     match a.data_type() {
         DataType::Struct(fields) => {
             let s = a.as_struct();
@@ -1616,8 +1889,7 @@ pub fn to_bytes_with(layer: &Layer, options: &ParquetOptions) -> Result<Vec<u8>>
         if enc.native.is_none() {
             let mut names = Vec::new();
             for g in layer.features.iter().filter_map(|f| f.geometry.as_ref()) {
-                let (z, m) = crate::vector::geometry_dims(g);
-                super::profile::add_type_name(&mut names, g.geom_type(), z, m);
+                options.add_listed_type(&mut names, g);
             }
             writer.geo.type_names = names;
         }
@@ -1639,6 +1911,12 @@ pub(super) fn perr(e: &dyn std::fmt::Display) -> Error {
 /// from the batches and written in the footer.
 pub(crate) struct ParquetEncoder {
     kinds: Vec<Kind>,
+    /// The attribute columns, when the source's are written as they are rather than from the features.
+    stored: Option<StoredColumns>,
+    /// The columns of the last fields, when they are joined from another file's.
+    joined: Option<StoredColumns>,
+    /// The fields written from the features: those before are stored, those after joined.
+    built: std::ops::Range<usize>,
     bbox_fields: Fields,
     schema: Arc<Schema>,
     crs: Option<Value>,
@@ -1832,6 +2110,27 @@ fn parquet_schema_with_geometry(
     Ok(parquet::schema::types::SchemaDescriptor::new(Arc::new(new_root)))
 }
 
+impl ParquetOptions {
+    /// The geometry written for `g`: `g`, or its linear form in GeoParquet 2.0, which takes no curves.
+    fn written<'g>(&self, g: &'g Geometry) -> Cow<'g, Geometry> {
+        match self.geoparquet_version {
+            GeoParquetVersion::V1_1 => Cow::Borrowed(g),
+            GeoParquetVersion::V2_0 => g.as_linear(),
+        }
+    }
+
+    /// Adds the type of a geometry of the input to those that the `geo` metadata lists. GeoParquet
+    /// 2.0 lists the types of the statistics, which leave out an empty geometry, written as null.
+    pub(crate) fn add_listed_type(&self, names: &mut Vec<String>, g: &Geometry) {
+        let (z, m) = crate::vector::geometry_dims(g);
+        match self.geoparquet_version {
+            GeoParquetVersion::V1_1 => super::profile::add_type_name(names, g.geom_type(), z, m),
+            GeoParquetVersion::V2_0 if g.bbox().is_none() => {}
+            GeoParquetVersion::V2_0 => super::profile::add_type_name(names, g.geom_type().to_linear(), z, m),
+        }
+    }
+}
+
 /// The geometry types and extent of the features written, for the `geo` metadata.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GeoStats {
@@ -1839,6 +2138,10 @@ pub(crate) struct GeoStats {
     type_names: Vec<String>,
     /// The extent `[min_x, min_y, max_x, max_y]`.
     bbox: Option<[f64; 4]>,
+    /// The ranges of the Z and M values, for GeoParquet 2.0.
+    zm: [Option<[f64; 2]>; 2],
+    /// Some geometry has Z or M values without a range (not finite).
+    unbounded_zm: bool,
 }
 
 impl GeoStats {
@@ -1852,6 +2155,24 @@ impl GeoStats {
         if let Some(b) = o.bbox {
             self.add_bbox(b);
         }
+        for (range, more) in self.zm.iter_mut().zip(o.zm) {
+            if let Some(r) = more {
+                GroupGeoStats::extend_range(range, r);
+            }
+        }
+        self.unbounded_zm |= o.unbounded_zm;
+    }
+
+    /// The `bbox` of the `geo` metadata: GeoParquet 2.0 asks for the range of each dimension (M only
+    /// beside Z), and 1.1 files keep those of X and Y.
+    fn listed_bbox(&self, version: GeoParquetVersion) -> Option<Vec<f64>> {
+        let [min_x, min_y, max_x, max_y] = self.bbox?;
+        let ([Some(z), m], GeoParquetVersion::V2_0) = (self.zm, version) else {
+            return (version == GeoParquetVersion::V1_1 || !self.unbounded_zm).then(|| vec![min_x, min_y, max_x, max_y]);
+        };
+        let ends = |i: usize| [Some(z), m].into_iter().flatten().map(move |r| r[i]);
+        let bounds = [min_x, min_y].into_iter().chain(ends(0)).chain([max_x, max_y]).chain(ends(1));
+        (!self.unbounded_zm).then(|| bounds.collect())
     }
 
     /// Extends the extent to a geometry's bounds.
@@ -1877,11 +2198,22 @@ impl ParquetEncoder {
         let fields = layer.schema.fields();
         let kinds: Vec<Kind> = fields.iter().enumerate().map(|(i, f)| column_kind(profile, i, f)).collect();
         let bbox_fields: Fields = ["xmin", "ymin", "xmax", "ymax"].iter().map(|n| Field::new(*n, DataType::Float32, false)).collect();
-        let mut schema_fields: Vec<Field> = fields.iter().zip(&kinds).map(|(f, k)| Field::new(&f.name, k.data_type(), true)).collect();
+        let stored = profile.stored.clone();
+        let joined = profile.joined.clone();
+        let first = stored.as_ref().map_or(0, |s| fields.len() - s.joined);
+        let built = first..fields.len() - joined.as_ref().map_or(0, |j| j.fields().count());
+        let mut schema_fields: Vec<Field> = stored.iter().flat_map(|s| s.fields().cloned()).collect();
+        schema_fields.extend(built.clone().map(|i| Field::new(&fields[i].name, kinds[i].data_type(), true)));
+        // The names of the fields joined may have changed.
+        let names = fields[built.end..].iter().map(|f| &f.name);
+        schema_fields.extend(joined.iter().flat_map(|j| j.fields()).zip(names).map(|(f, n)| f.clone().with_name(n)));
         schema_fields.push(Field::new("geometry", DataType::Binary, true));
         schema_fields.push(Field::new("geometry_bbox", DataType::Struct(bbox_fields.clone()), true));
         Self {
             kinds,
+            stored,
+            joined,
+            built,
             bbox_fields,
             schema: Arc::new(Schema::new(schema_fields)),
             crs: geo_crs(layer),
@@ -1898,9 +2230,17 @@ impl ParquetEncoder {
     pub(crate) fn with_options(mut self, options: &ParquetOptions, layer: &Layer, profile: &LayerProfile) -> Result<Self> {
         options.check()?;
         self.options = options.clone();
+        // GeoParquet 2.0 takes a CRS as PROJJSON only, where 1.1 readers also take WKT.
+        if options.geoparquet_version == GeoParquetVersion::V2_0 && matches!(self.crs, Some(Value::String(_))) {
+            return Err(Error::Unsupported(format!(
+                "the CRS of layer '{}' has no PROJJSON form, which GeoParquet 2.0 requires: write GEOPARQUET_VERSION=1.1",
+                layer.name
+            )));
+        }
         let covering = options.covering_name();
         // A repeated column name would write a file that readers cannot use (GDAL writes it).
-        let mut names: Vec<&str> = layer.schema.fields().iter().map(|f| f.name.as_str()).collect();
+        let attributes = self.schema.fields().len() - 2;
+        let mut names: Vec<&str> = self.schema.fields().iter().take(attributes).map(|f| f.name().as_str()).collect();
         for (option, name) in [("GEOMETRY_NAME", Some(options.geometry_name.as_str())), ("COVERING_BBOX_NAME", covering.as_deref())] {
             let Some(name) = name else { continue };
             if names.contains(&name) {
@@ -1913,6 +2253,14 @@ impl ParquetEncoder {
         }
         let mut fields: Vec<Field> = self.schema.fields().iter().map(|f| f.as_ref().clone()).collect();
         let geometry = fields.len() - 2;
+        // The fields written from the features, and those joined, are the last columns before the geometry.
+        let written = self.built.clone().map(|i| (i, &layer.schema.fields()[i]));
+        for (i, f) in written.filter(|(_, f)| f.field_type == FieldType::Json) {
+            if let Some(element) = options.list_types.get(&f.name).and_then(|t| list_element(*t)) {
+                self.kinds[i] = Kind::List(element);
+                fields[geometry + i - layer.schema.len()] = Field::new(&f.name, self.kinds[i].data_type(), true);
+            }
+        }
         fields[geometry] = Field::new(&options.geometry_name, DataType::Binary, true);
         match &covering {
             Some(name) => fields[geometry + 1] = Field::new(name, DataType::Struct(self.bbox_fields.clone()), true),
@@ -1976,17 +2324,15 @@ impl ParquetEncoder {
             // readers skip the row groups outside a bounding-box filter.
             .set_max_row_group_row_count(Some(self.options.row_group_size))
             .build();
-        // ArrowWriter sets up the file (its `ARROW:schema` metadata included); its row groups
-        // are encoded here, their columns in parallel.
+        // ArrowWriter sets up the file, without the `ARROW:schema` metadata, which
+        // `ParquetFileWriter::close` writes; its row groups are encoded here, their columns in parallel.
         // The columns' order is declared as the Arrow C++ readers (GDAL, pyarrow) know it,
         // or they drop the min/max statistics of the covering columns.
-        let arrow = if self.options.use_parquet_geo_types != ParquetGeoTypes::No {
-            let parquet_schema = parquet_schema_with_geometry(&self.schema, &self.options.geometry_name, self.crs.as_ref())?;
-            let opts = ArrowWriterOptions::new().with_properties(props).with_parquet_schema(parquet_schema);
-            ArrowWriter::try_new_with_options(ColumnOrderWriter::new(out), self.schema.clone(), opts).map_err(|e| perr(&e))?
-        } else {
-            ArrowWriter::try_new(ColumnOrderWriter::new(out), self.schema.clone(), Some(props)).map_err(|e| perr(&e))?
-        };
+        let mut opts = ArrowWriterOptions::new().with_properties(props).with_skip_arrow_metadata(true);
+        if self.options.geo_types() != ParquetGeoTypes::No {
+            opts = opts.with_parquet_schema(parquet_schema_with_geometry(&self.schema, &self.options.geometry_name, self.crs.as_ref())?);
+        }
+        let arrow = ArrowWriter::try_new_with_options(ColumnOrderWriter::new(out), self.schema.clone(), opts).map_err(|e| perr(&e))?;
         let (mut writer, factory) = arrow.into_serialized_writer().map_err(|e| perr(&e))?;
         let descr = writer.schema_descr();
         let columns = descr.num_columns();
@@ -2009,8 +2355,9 @@ impl ParquetEncoder {
             geometry_name: self.options.geometry_name.clone(),
             covering_name: self.options.covering_name(),
             crs: self.crs.clone(),
-            geo: GeoStats::default(),
-            geo_types: self.options.use_parquet_geo_types,
+            geo: GeoStats { type_names: self.stored.as_ref().map(|s| s.type_names.clone()).unwrap_or_default(), ..GeoStats::default() },
+            geo_types: self.options.geo_types(),
+            version: self.options.geoparquet_version,
             geometry_leaf,
             group_geo: GroupGeoStats::default(),
             zrip_level: (cfg!(not(feature = "libzstd")) && self.options.compression == ParquetCompression::Zstd)
@@ -2028,21 +2375,34 @@ impl ParquetEncoder {
 
     /// The record batches of features, of at most the row group size.
     pub(crate) fn batches(&self, features: &[Feature]) -> Result<Vec<EncodedBatch>> {
-        features.chunks(self.options.row_group_size).map(|chunk| self.batch(chunk)).collect()
+        let chunks = features.chunks(self.options.row_group_size);
+        match &self.stored {
+            Some(stored) => chunks.flat_map(|chunk| stored.split(chunk)).map(|part| self.batch(part)).collect(),
+            None => chunks.map(|chunk| self.batch(chunk)).collect(),
+        }
     }
 
     fn batch(&self, chunk: &[Feature]) -> Result<EncodedBatch> {
         // The columns, built in parallel.
-        let mut columns: Vec<ArrayRef> = crate::par::map_range(self.kinds.len(), |i| self.kinds[i].build(chunk, i));
+        let mut columns = self.stored.as_ref().map(|s| s.columns(chunk)).transpose()?.unwrap_or_default();
+        let first = self.built.start;
+        for column in crate::par::map_range(self.built.len(), |i| self.kinds[first + i].build(chunk, first + i)) {
+            columns.push(column?);
+        }
+        if let Some(joined) = &self.joined {
+            let row = |f: &Feature| f.attributes.get(self.built.end).and_then(FieldValue::as_i64).map(|row| row as u64);
+            columns.extend(joined.gather(chunk.iter().map(row))?);
+        }
         let mut wkb = BinaryBuilder::new();
         let mut bounds = [Float32Builder::new(), Float32Builder::new(), Float32Builder::new(), Float32Builder::new()];
         let mut valid = Vec::with_capacity(chunk.len());
         let mut geo = GeoStats::default();
-        let collect_geo_stats = self.options.use_parquet_geo_types != ParquetGeoTypes::No;
+        let collect_geo_stats = self.options.geo_types() != ParquetGeoTypes::No;
         let mut row_stats = if collect_geo_stats { Vec::with_capacity(chunk.len()) } else { Vec::new() };
         // Each geometry's bounds, ISO WKB, type and Z/M dimensions, computed in parallel.
         let encoded = crate::par::map_range(chunk.len(), |j| {
-            let g = chunk[j].geometry.as_ref();
+            let g = chunk[j].geometry.as_ref().map(|g| self.options.written(g));
+            let g = g.as_deref();
             let bb = g.and_then(|g| g.bbox());
             let t = g.map(|g| {
                 let (z, m) = crate::vector::geometry_dims(g);
@@ -2064,12 +2424,21 @@ impl ParquetEncoder {
             };
             (wkb_bytes, bb, t, row_stat)
         });
+        let v2 = self.options.geoparquet_version == GeoParquetVersion::V2_0;
         for (geometry, bb, t, row_stat) in encoded {
+            if let (true, Some(s), Some((_, z, m))) = (v2, &row_stat, t) {
+                for (range, (has, r)) in geo.zm.iter_mut().zip([(z, s.z), (m, s.m)]) {
+                    geo.unbounded_zm |= has && !r.is_some_and(|r| GroupGeoStats::extend_range(range, r));
+                }
+            }
             if collect_geo_stats {
                 row_stats.push(row_stat);
             }
-            // A native column stores one type, which is the one listed (see below).
-            if let (Some((t, z, m)), None) = (t, self.native) {
+            // A native column stores one type, which is the one listed (see below). GeoParquet 2.0
+            // lists the types of the statistics: not that of an empty geometry, written as null.
+            if let (Some((t, z, m)), None) = (t, self.native)
+                && (bb.is_some() || !v2)
+            {
                 super::profile::add_type_name(&mut geo.type_names, t, z, m);
             }
             if let Some(b) = &bb {
@@ -2147,6 +2516,7 @@ pub(crate) struct ParquetFileWriter<W: std::io::Write + Send> {
     geo: GeoStats,
     /// Native Parquet `Geometry` logical type and statistics mode (`USE_PARQUET_GEO_TYPES`).
     geo_types: ParquetGeoTypes,
+    version: GeoParquetVersion,
     /// Parquet leaf column index of the geometry column, for attaching per-row-group geospatial
     /// statistics.
     geometry_leaf: Option<usize>,
@@ -2240,21 +2610,37 @@ impl<W: std::io::Write + Send> ParquetFileWriter<W> {
     }
 
     /// Writes the last row group and the footer, with the `geo` metadata (unless
-    /// `USE_PARQUET_GEO_TYPES=ONLY`), and returns the output.
+    /// `USE_PARQUET_GEO_TYPES=ONLY`), and returns the output. As GDAL 3.13.3 does, the Arrow schema of
+    /// the footer holds `geo` too: pyarrow takes the metadata of a table from that schema alone.
     pub(crate) fn close(mut self) -> Result<W> {
         self.flush_group()?;
+        let mut schema = self.schema.as_ref().clone();
         if self.geo_types != ParquetGeoTypes::Only {
-            let geo = geo_metadata(&self.encoding, &self.geometry_name, self.covering_name.as_deref(), self.crs.take(), &self.geo);
-            self.writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string()));
+            let covering = self.covering_name.as_deref();
+            let geo = geo_metadata(self.version, &self.encoding, &self.geometry_name, covering, self.crs.take(), &self.geo);
+            let geo = geo.to_string();
+            self.writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new("geo".into(), geo.clone()));
+            schema.metadata.insert("geo", geo);
+        }
+        let mut props = WriterProperties::default();
+        parquet::arrow::add_encoded_arrow_schema_to_metadata(&schema, &mut props);
+        for entry in props.key_value_metadata().into_iter().flatten() {
+            self.writer.append_key_value_metadata(entry.clone());
         }
         self.writer.into_inner().map_err(|e| perr(&e))?.finish().map_err(|e| perr(&e))
     }
 }
 
 /// The `geo` metadata of a file whose geometries `geo` describes, with `crs` (from `geo_crs`).
-fn geo_metadata(encoding: &str, geometry: &str, covering: Option<&str>, crs: Option<Value>, geo: &GeoStats) -> Value {
+fn geo_metadata(
+    version: GeoParquetVersion,
+    encoding: &str,
+    geometry: &str,
+    covering: Option<&str>,
+    crs: Option<Value>,
+    geo: &GeoStats,
+) -> Value {
     let types = &geo.type_names;
-    let bounds = geo.bbox;
     let mut col = json!({"encoding": encoding, "geometry_types": types});
     if let Some(c) = covering {
         col["covering"] = json!({"bbox": {
@@ -2262,13 +2648,17 @@ fn geo_metadata(encoding: &str, geometry: &str, covering: Option<&str>, crs: Opt
             "xmax": [c, "xmax"], "ymax": [c, "ymax"],
         }});
     }
-    if let Some(b) = bounds {
+    if let Some(b) = geo.listed_bbox(version) {
         col["bbox"] = json!(b);
     }
     if let Some(crs) = crs {
         col["crs"] = crs;
     }
-    json!({"version": "1.1.0", "primary_column": geometry, "columns": {geometry: col}})
+    let version = match version {
+        GeoParquetVersion::V1_1 => "1.1.0",
+        GeoParquetVersion::V2_0 => "2.0.0",
+    };
+    json!({"version": version, "primary_column": geometry, "columns": {geometry: col}})
 }
 
 /// The `crs` of the `geo` metadata for a layer: `None` to leave it out.
@@ -2301,6 +2691,78 @@ enum Kind {
     Binary,
     Date32,
     Timestamp,
+    List(ListElement),
+}
+
+/// The type of the elements of a list column.
+#[derive(Clone, Copy)]
+enum ListElement {
+    Bool,
+    Int16,
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    Utf8,
+}
+
+/// The element type GDAL 3.13.3 gives the column of a list field; `None` when `t` is no list.
+fn list_element(t: OgrType) -> Option<ListElement> {
+    Some(match (t.field_type, t.subtype) {
+        (OgrFieldType::IntegerList, OgrFieldSubType::Boolean) => ListElement::Bool,
+        (OgrFieldType::IntegerList, OgrFieldSubType::Int16) => ListElement::Int16,
+        (OgrFieldType::IntegerList, _) => ListElement::Int32,
+        (OgrFieldType::Integer64List, _) => ListElement::Int64,
+        (OgrFieldType::RealList, OgrFieldSubType::Float32) => ListElement::Float32,
+        (OgrFieldType::RealList, _) => ListElement::Float64,
+        (OgrFieldType::StringList, _) => ListElement::Utf8,
+        _ => return None,
+    })
+}
+
+impl ListElement {
+    /// The field of the elements, named as the Parquet format asks and GDAL does.
+    fn field(self) -> Arc<Field> {
+        let data_type = match self {
+            Self::Bool => DataType::Boolean,
+            Self::Int16 => DataType::Int16,
+            Self::Int32 => DataType::Int32,
+            Self::Int64 => DataType::Int64,
+            Self::Float32 => DataType::Float32,
+            Self::Float64 => DataType::Float64,
+            Self::Utf8 => DataType::Utf8,
+        };
+        Arc::new(Field::new("element", data_type, true))
+    }
+
+    fn build<'a>(self, values: impl Iterator<Item = Option<&'a FieldValue>>) -> Result<ArrayRef> {
+        match self {
+            Self::Bool => self.build_as::<bool, BooleanBuilder>(values),
+            Self::Int16 => self.build_as::<i16, Int16Builder>(values),
+            Self::Int32 => self.build_as::<i32, Int32Builder>(values),
+            Self::Int64 => self.build_as::<i64, Int64Builder>(values),
+            Self::Float32 => self.build_as::<f32, Float32Builder>(values),
+            Self::Float64 => self.build_as::<f64, Float64Builder>(values),
+            Self::Utf8 => self.build_as::<String, StringBuilder>(values),
+        }
+    }
+
+    fn build_as<'a, T, B>(self, values: impl Iterator<Item = Option<&'a FieldValue>>) -> Result<ArrayRef>
+    where
+        T: serde::de::DeserializeOwned,
+        B: ArrayBuilder + Default + Extend<Option<T>>,
+    {
+        let mut lists = ListBuilder::new(B::default()).with_field(self.field());
+        for v in values {
+            let list = match v {
+                None => None,
+                Some(FieldValue::Text(s)) => Some(serde_json::from_str::<Vec<Option<T>>>(s).map_err(|e| perr(&e))?),
+                Some(v) => return Err(perr(&format!("a list column cannot hold {v:?}"))),
+            };
+            lists.append_option(list);
+        }
+        Ok(Arc::new(lists.finish()))
+    }
 }
 
 fn column_kind(profile: &LayerProfile, i: usize, f: &FieldDef) -> Kind {
@@ -2329,12 +2791,14 @@ impl Kind {
             Kind::Binary => DataType::Binary,
             Kind::Date32 => DataType::Date32,
             Kind::Timestamp => DataType::Timestamp(TimeUnit::Millisecond, None),
+            Kind::List(element) => DataType::List(element.field()),
         }
     }
 
-    fn build(self, features: &[crate::vector::Feature], i: usize) -> ArrayRef {
+    fn build(self, features: &[crate::vector::Feature], i: usize) -> Result<ArrayRef> {
         let values = features.iter().map(|f| f.attributes.get(i).filter(|v| !v.is_null()));
-        match self {
+        Ok(match self {
+            Kind::List(element) => return element.build(values),
             Kind::Int32 => Arc::new(values.map(|v| v.and_then(FieldValue::as_i64).map(|x| x as i32)).collect::<Int32Array>()),
             Kind::Int64 => Arc::new(values.map(|v| v.and_then(FieldValue::as_i64)).collect::<Int64Array>()),
             Kind::Float64 => Arc::new(values.map(|v| v.and_then(FieldValue::as_f64)).collect::<Float64Array>()),
@@ -2364,13 +2828,129 @@ impl Kind {
                 }
                 Arc::new(b.finish())
             }
-        }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each value of a dictionary column (a pandas `category`) is read from its own key, whatever the
+    /// type of the keys: 60,000 rows take milliseconds, not the minute it took when each
+    /// row read the keys of the whole column.
+    #[test]
+    fn dictionary_values_are_read_from_their_own_key() {
+        use arrow_array::types::ArrowDictionaryKeyType;
+        use arrow_array::{DictionaryArray, ListArray, PrimitiveArray, StringArray};
+        use arrow_buffer::ArrowNativeType;
+        fn check<K: ArrowDictionaryKeyType>(rows: usize) {
+            let key = |row: usize| (row % 11 != 3).then(|| row * 7 % 90);
+            let keys = PrimitiveArray::<K>::from_iter((0..rows).map(|row| key(row).and_then(K::Native::from_usize)));
+            let names: ArrayRef = Arc::new(StringArray::from_iter((0..90).map(|k| (k != 5).then(|| format!("kind {k}")))));
+            let dates: ArrayRef = Arc::new(Date32Array::from_iter_values(0..90));
+            let kinds = DictionaryArray::new(keys.clone(), names);
+            let days = DictionaryArray::new(keys, dates);
+            let lists = ListArray::new(
+                Arc::new(Field::new("item", kinds.data_type().clone(), true)),
+                arrow_buffer::OffsetBuffer::from_lengths((0..rows).map(|_| 1)),
+                Arc::new(kinds.clone()),
+                None,
+            );
+            for row in 0..rows {
+                let name = key(row).filter(|k| *k != 5).map(|k| format!("kind {k}"));
+                assert_eq!(value(&kinds, row, FieldType::Text), name.clone().map_or(FieldValue::Null, FieldValue::Text), "row {row}");
+                let day = key(row).map(|k| format_date(k as i64));
+                assert_eq!(value(&days, row, FieldType::Date), day.map_or(FieldValue::Null, FieldValue::Date), "row {row}");
+                assert_eq!(json_value(&lists, row), json!([name]), "row {row}");
+            }
+        }
+        let start = std::time::Instant::now();
+        check::<Int32Type>(60_000);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        check::<Int8Type>(300);
+        check::<Int16Type>(300);
+        check::<Int64Type>(300);
+        check::<UInt8Type>(300);
+        check::<UInt16Type>(300);
+        check::<UInt32Type>(300);
+        check::<UInt64Type>(300);
+    }
+
+    /// Times of day and durations of each unit are read as ISO 8601 text, on their own and in a
+    /// dictionary, a list or a struct, as they are and by a WHERE clause.
+    #[test]
+    fn times_and_durations_are_read_as_text() {
+        use arrow_array::{DictionaryArray, ListArray, PrimitiveArray};
+        use arrow_array::{DurationMicrosecondArray, DurationMillisecondArray, DurationNanosecondArray, DurationSecondArray};
+        use arrow_array::{Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray};
+        use std::collections::HashMap;
+        let day = 86_400;
+        let columns: Vec<(&str, ArrayRef, [&str; 2])> = vec![
+            ("t_s", Arc::new(Time32SecondArray::from(vec![Some(0), None, Some(day - 1)])), ["00:00:00", "23:59:59"]),
+            ("t_ms", Arc::new(Time32MillisecondArray::from(vec![Some(37_230_500), None, Some(7)])), ["10:20:30.500", "00:00:00.007"]),
+            ("t_us", Arc::new(Time64MicrosecondArray::from(vec![Some(37_230_000_000), None, Some(1)])), ["10:20:30", "00:00:00.000001"]),
+            (
+                "t_ns",
+                Arc::new(Time64NanosecondArray::from(vec![Some(1_500_000_000), None, Some(1)])),
+                ["00:00:01.500", "00:00:00.000000001"],
+            ),
+            ("d_s", Arc::new(DurationSecondArray::from(vec![Some(90), None, Some(-90)])), ["PT90S", "-PT90S"]),
+            ("d_ms", Arc::new(DurationMillisecondArray::from(vec![Some(0), None, Some(-1_500)])), ["PT0S", "-PT1.500S"]),
+            (
+                "d_us",
+                Arc::new(DurationMicrosecondArray::from(vec![Some(5), None, Some(i64::MIN)])),
+                ["PT0.000005S", "-PT9223372036854.775808S"],
+            ),
+            (
+                "d_ns",
+                Arc::new(DurationNanosecondArray::from(vec![Some(1), None, Some(day as i64 * 1_000_000_000)])),
+                ["PT0.000000001S", "PT86400S"],
+            ),
+        ];
+        let text = |s: &str| FieldValue::Text(s.into());
+        let mut fields = vec![Field::new("geometry", DataType::Binary, true)];
+        let points = (0..3).map(|i| Geometry::point(i as f64, 0.0).to_wkb());
+        let mut arrays: Vec<ArrayRef> = vec![Arc::new(arrow_array::BinaryArray::from_iter_values(points))];
+        for (name, array, _) in &columns {
+            let keys = PrimitiveArray::<Int32Type>::from(vec![2, 1, 0]);
+            let dictionary = DictionaryArray::new(keys, array.clone());
+            assert_eq!(field_type(dictionary.data_type()), FieldType::Text, "{name}");
+            let item = Arc::new(Field::new("item", array.data_type().clone(), true));
+            let list = ListArray::new(item, arrow_buffer::OffsetBuffer::from_lengths([1, 1, 1]), array.clone(), None);
+            let member = StructArray::from(vec![(Arc::new(Field::new("m", array.data_type().clone(), true)), array.clone())]);
+            let nested: [(&str, ArrayRef); 4] =
+                [("", array.clone()), ("_dictionary", Arc::new(dictionary)), ("_list", Arc::new(list)), ("_struct", Arc::new(member))];
+            for (suffix, array) in nested {
+                fields.push(Field::new(format!("{name}{suffix}"), array.data_type().clone(), true));
+                arrays.push(array);
+            }
+        }
+        let geo = r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":[]}}}"#;
+        let schema = Arc::new(Schema::new(fields).with_metadata(HashMap::from([("geo".to_string(), geo.to_string())])));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("times.parquet").to_str().unwrap().to_string();
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema.clone(), None).unwrap();
+        writer.write(&RecordBatch::try_new(schema, arrays).unwrap()).unwrap();
+        writer.close().unwrap();
+        let layer = read_filtered(&path, None).unwrap();
+        for (name, _, [first, last]) in columns {
+            let of = |field: String| {
+                let i = layer.schema.field_index(&field).unwrap_or_else(|| panic!("{field}"));
+                layer.features.iter().map(|f| f.attributes[i].clone()).collect::<Vec<_>>()
+            };
+            assert_eq!(of(name.into()), [text(first), FieldValue::Null, text(last)], "{name}");
+            assert_eq!(of(format!("{name}_dictionary")), [text(last), FieldValue::Null, text(first)], "{name}");
+            assert_eq!(of(format!("{name}_struct.m")), [text(first), FieldValue::Null, text(last)], "{name}");
+            let lists = [format!("[\"{first}\"]"), "[null]".into(), format!("[\"{last}\"]")];
+            assert_eq!(of(format!("{name}_list")), lists.map(|l| text(&l)), "{name}");
+            let mut options = crate::stream::ConvertOptions::default();
+            options.translate.where_clause = Some(format!("{name} = '{last}'"));
+            let out = dir.path().join(format!("{name}.csv")).to_str().unwrap().to_string();
+            crate::stream::convert(&path, &out, &options).unwrap();
+            assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 2, "{name}");
+        }
+    }
 
     /// Each row of a GeoArrow point column decodes to its own point, from that row alone: decoding
     /// row after row of 20000 takes milliseconds (it took minutes when each row decoded the column).
@@ -4443,6 +5023,123 @@ mod tests {
         }
     }
 
+    /// `GEOPARQUET_VERSION=2.0` writes what version 2.0.0 of the specification asks: WKB in a column of
+    /// the `Geometry` logical type, `geo` metadata of that version, whose geometry types are those of
+    /// the statistics and whose CRS is that of the logical type (PROJJSON, or `null` beside `srid:0`),
+    /// and a covering column only when asked.
+    #[test]
+    fn geoparquet_2_files_follow_the_specification() {
+        let mixed = [
+            Some(Geometry::Point(Coord { x: 7.0, y: 46.0, z: Some(3.0), m: Some(1.0) })),
+            Some(Geometry::polygon(vec![Coord::xy(7.0, 46.0), Coord::xy(8.0, 46.0), Coord::xy(8.0, 47.0)], vec![])),
+            None,
+            Some(Geometry::Point(Coord { x: 7.5, y: 46.5, z: None, m: Some(2.0) })),
+        ];
+        for (epsg, native) in [(Some(4326), None), (Some(2056), Some("{")), (None, Some("srid:0"))] {
+            let mut layer = Layer::new("t");
+            layer.set_crs_epsg(epsg);
+            for (fid, geometry) in mixed.iter().enumerate() {
+                layer.push(Feature { fid: fid as u64, geometry: geometry.clone(), attributes: vec![] });
+            }
+            for covering in [false, true] {
+                let mut o = ParquetOptions::default();
+                o.set("GEOPARQUET_VERSION", "2.0").unwrap();
+                if covering {
+                    o.set("WRITE_COVERING_BBOX", "YES").unwrap();
+                }
+                let bytes = to_bytes_with(&layer, &o).unwrap();
+                let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone())).unwrap().metadata().clone();
+                let geo = file_geo(&meta);
+                assert_eq!((geo["version"].as_str(), geo["primary_column"].as_str()), (Some("2.0.0"), Some("geometry")));
+                let column = &geo["columns"]["geometry"];
+                assert_eq!(column["encoding"], "WKB");
+                assert_eq!(column.get("covering").is_some(), covering);
+                assert_eq!(meta.file_metadata().schema_descr().num_columns(), if covering { 5 } else { 1 });
+                let descr = meta.file_metadata().schema_descr().column(0);
+                let Some(LogicalType::Geometry(g)) = descr.logical_type_ref() else { panic!("no Geometry logical type") };
+                assert_eq!(g.crs.is_some(), native.is_some());
+                assert!(g.crs.as_deref().unwrap_or_default().starts_with(native.unwrap_or_default()), "{:?}", g.crs);
+                match (epsg, column.get("crs")) {
+                    (Some(4326), None) | (None, Some(Value::Null)) => {}
+                    (Some(2056), Some(crs)) => assert_eq!(Some(crs), serde_json::from_str(g.crs.as_deref().unwrap()).ok().as_ref()),
+                    other => panic!("crs {other:?}"),
+                }
+                let codes = meta.row_group(0).column(0).geo_statistics().unwrap().geospatial_types().unwrap().clone();
+                let mut types: Vec<String> = codes.into_iter().map(|c| wkb_type_code_name(c).unwrap()).collect();
+                let mut listed: Vec<String> = serde_json::from_value(column["geometry_types"].clone()).unwrap();
+                types.sort_unstable();
+                listed.sort_unstable();
+                assert_eq!(listed, types);
+                assert_eq!(listed, ["Point M", "Point ZM", "Polygon"]);
+                assert_eq!(column["bbox"], json!([7.0, 46.0, 3.0, 1.0, 8.0, 47.0, 3.0, 2.0]));
+                let back = parse(bytes, "t").unwrap();
+                assert_eq!(back.crs_epsg(), epsg);
+                assert!(back.features.iter().map(|f| &f.geometry).eq(&mixed));
+            }
+        }
+    }
+
+    /// A GeoParquet 2.0 file holds the linear form of curves, does not list the type of an empty
+    /// geometry, and gives the range of Z beside those of X and Y, in the input's order and sorted.
+    #[test]
+    fn geoparquet_2_lists_the_types_and_ranges_of_its_statistics() {
+        let z = |x: f64, y: f64, z: f64| Coord { x, y, z: Some(z), m: None };
+        let arc = Geometry::CircularString(vec![Coord::xy(0.0, 0.0), Coord::xy(1.0, 1.0), Coord::xy(2.0, 0.0)]);
+        let empty = Geometry::polygon(vec![], vec![]);
+        let layer = |geometries: &[Geometry]| {
+            let mut layer = Layer::new("t");
+            layer.set_crs_epsg(Some(4326));
+            for (fid, g) in geometries.iter().enumerate() {
+                layer.push(Feature { fid: fid as u64, geometry: Some(g.clone()), attributes: vec![] });
+            }
+            layer
+        };
+        let column = |geometries: &[Geometry], version: &str, sort: &str| {
+            let mut o = ParquetOptions::default();
+            o.set("GEOPARQUET_VERSION", version).unwrap();
+            o.set("SORT_BY_BBOX", sort).unwrap();
+            let bytes = to_bytes_with(&layer(geometries), &o).unwrap();
+            let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone())).unwrap().metadata().clone();
+            (file_geo(&meta)["columns"]["geometry"].clone(), parse(bytes, "t").unwrap())
+        };
+        for sort in ["NO", "YES"] {
+            let mixed = [arc.clone(), Geometry::GeometryCollection(vec![arc.clone()]), empty.clone(), Geometry::Point(Coord::xy(1.0, 0.5))];
+            let (geo, back) = column(&mixed, "2.0", sort);
+            assert_eq!(geo["geometry_types"], json!(["LineString", "GeometryCollection", "Point"]), "{sort}");
+            assert!(back.features.iter().filter_map(|f| f.geometry.as_ref()).all(|g| !g.is_curved()), "{sort}");
+            assert!(back.features.iter().any(|f| f.geometry == Some(arc.to_linear())), "{sort}");
+            let (geo, back) = column(&mixed, "1.1", sort);
+            assert_eq!(geo["geometry_types"], json!(["CircularString", "GeometryCollection", "Polygon", "Point"]), "{sort}");
+            assert!(back.features.iter().any(|f| f.geometry.as_ref() == Some(&arc)), "{sort}");
+            let points = [Geometry::Point(z(1.0, 2.0, 3.0)), Geometry::Point(z(4.0, 5.0, -6.0)), Geometry::Point(Coord::xy(0.0, 9.0))];
+            assert_eq!(column(&points, "2.0", sort).0["bbox"], json!([0.0, 2.0, -6.0, 4.0, 9.0, 3.0]), "{sort}");
+            assert_eq!(column(&points, "1.1", sort).0["bbox"], json!([0.0, 2.0, 4.0, 9.0]), "{sort}");
+            let measured = [Geometry::Point(Coord { x: 1.0, y: 2.0, z: None, m: Some(3.0) })];
+            assert_eq!(column(&measured, "2.0", sort).0["bbox"], json!([1.0, 2.0, 1.0, 2.0]), "{sort}");
+            let unbounded = [Geometry::Point(z(1.0, 2.0, f64::NAN)), Geometry::Point(z(1.0, 2.0, 3.0))];
+            assert!(column(&unbounded, "2.0", sort).0.get("bbox").is_none(), "{sort}");
+        }
+    }
+
+    /// A CRS that has no PROJJSON form is written as WKT in a GeoParquet 1.1 file, and refused in a
+    /// 2.0 file, which takes PROJJSON only.
+    #[test]
+    fn geoparquet_2_refuses_a_crs_without_projjson() {
+        let mut layer = Layer::new("t");
+        layer.push(Feature { fid: 0, geometry: Some(Geometry::Point(Coord::xy(7.0, 46.0))), attributes: vec![] });
+        let geographic = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        layer.set_crs_wkt(Some(format!(r#"PROJCS["custom",{geographic},PROJECTION["Not_A_Projection"],UNIT["metre",1]]"#)));
+        let write = |version: &str| {
+            let mut o = ParquetOptions::default();
+            o.set("GEOPARQUET_VERSION", version).unwrap();
+            to_bytes_with(&layer, &o)
+        };
+        let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(write("1.1").unwrap())).unwrap().metadata().clone();
+        assert!(file_geo(&meta)["columns"]["geometry"]["crs"].is_string());
+        let refused = write("2.0").unwrap_err();
+        assert!(matches!(&refused, Error::Unsupported(m) if m.contains("PROJJSON")), "{refused}");
+    }
+
     /// `USE_PARQUET_GEO_TYPES=NO|YES|ONLY` writes Parquet `Geometry` logical types and per-row-group
     /// geospatial statistics matching GDAL 3.13.3, omits `geo` metadata and the default covering
     /// bbox under `ONLY`, and preserves statistics across ZSTD compression and row-group boundaries.
@@ -4814,5 +5511,183 @@ mod tests {
         let reference = read_filtered(src.to_str().unwrap(), Some((-0.1, -0.1, 1.1, 1.1))).unwrap();
         assert_eq!(inside.features.len(), reference.features.len());
         assert!(inside.features.len() < l.features.len());
+    }
+
+    /// A layer of many polygons with one hole each would otherwise hold room for others.
+    #[test]
+    fn geoarrow_polygons_take_no_more_room_than_their_rings() {
+        let square = |side: f64| vec![Coord::xy(0.0, 0.0), Coord::xy(side, 0.0), Coord::xy(side, side), Coord::xy(0.0, side)];
+        for holes in 0..4 {
+            let polygon = Geometry::polygon(square(9.0), (0..holes).map(|i| square(f64::from(i) + 1.0)).collect());
+            for layout in [CoordinateLayout::Separated, CoordinateLayout::Interleaved] {
+                let column = native_column_of(std::iter::once(Some(&polygon)), Native::Polygon, false, false, layout).unwrap();
+                let read = geometry(column.as_ref(), 0, "polygon");
+                assert_eq!(read.as_ref(), Some(&polygon), "{holes} holes");
+                let Some(Geometry::Polygon { interiors, .. }) = read else { unreachable!() };
+                assert_eq!(interiors.capacity(), interiors.len(), "{holes} holes");
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_non_null_empty_native_geoarrow_polygons_and_scalar_infinities() {
+        use crate::arrow::{ArrowWriteOptions, CoordinateLayout, GeometryEncoding, layer_from_arrow, layer_to_arrow};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::metadata::KeyValue;
+        use parquet::file::properties::WriterProperties;
+
+        let square = Geometry::polygon(vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 0.0), Coord::xy(2.0, 2.0), Coord::xy(0.0, 2.0)], vec![]);
+        let empty_poly = Geometry::polygon(vec![], vec![]);
+
+        let mut layer = Layer::new("polys").with_epsg(4326);
+        layer.add_field(FieldDef::new("val", FieldType::Float));
+        layer.push(Feature { fid: 0, geometry: Some(square.clone()), attributes: vec![FieldValue::Float(1.5)] });
+        layer.push(Feature { fid: 1, geometry: Some(empty_poly.clone()), attributes: vec![FieldValue::Float(f64::INFINITY)] });
+        layer.push(Feature { fid: 2, geometry: None, attributes: vec![FieldValue::Float(f64::NEG_INFINITY)] });
+        layer.push(Feature { fid: 3, geometry: Some(empty_poly.clone()), attributes: vec![FieldValue::Null] });
+
+        for (coordinates, geo_encoding) in [(CoordinateLayout::Separated, "polygon"), (CoordinateLayout::Interleaved, "geoarrow.polygon")] {
+            let table = layer_to_arrow(
+                &layer,
+                &ArrowWriteOptions { geometry_encoding: GeometryEncoding::GeoArrow, coordinates, ..Default::default() },
+            )
+            .unwrap();
+            let geo_json = serde_json::json!({
+                "version": "1.1.0",
+                "primary_column": "geometry",
+                "columns": {
+                    "geometry": {
+                        "encoding": geo_encoding,
+                        "geometry_types": ["Polygon"]
+                    }
+                }
+            })
+            .to_string();
+            let props = WriterProperties::builder().set_key_value_metadata(Some(vec![KeyValue::new("geo".to_string(), geo_json)])).build();
+            let mut buf = Vec::new();
+            {
+                let mut writer = ArrowWriter::try_new(&mut buf, table.schema.clone(), Some(props)).unwrap();
+                for b in &table.batches {
+                    writer.write(b).unwrap();
+                }
+                writer.close().unwrap();
+            }
+
+            let parsed = parse(buf.clone(), "polys").unwrap();
+            assert_eq!(parsed.features[0].geometry, Some(square.clone()));
+            assert_eq!(parsed.features[1].geometry, Some(empty_poly.clone()));
+            assert_eq!(parsed.features[2].geometry, None);
+            assert_eq!(parsed.features[3].geometry, Some(empty_poly.clone()));
+            assert_eq!(parsed.features[0].attributes[0], FieldValue::Float(1.5));
+            assert_eq!(parsed.features[1].attributes[0], FieldValue::Float(f64::INFINITY));
+            assert_eq!(parsed.features[2].attributes[0], FieldValue::Float(f64::NEG_INFINITY));
+            assert_eq!(parsed.features[3].attributes[0], FieldValue::Null);
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("polys.parquet");
+            std::fs::write(&path, &buf).unwrap();
+            let filtered = read_filtered(path.to_str().unwrap(), Some((0.0, 0.0, 10.0, 10.0))).unwrap();
+            assert_eq!(filtered.features.len(), 1);
+            assert_eq!(filtered.features[0].geometry, Some(square.clone()));
+
+            let batches: Vec<_> = crate::arrow::open_geoparquet(path.to_str().unwrap(), &Default::default())
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            let from_batches = layer_from_arrow(&batches[0].schema(), &batches, "polys").unwrap();
+            assert_eq!(from_batches.features[1].geometry, Some(empty_poly.clone()));
+            assert_eq!(from_batches.features[2].geometry, None);
+        }
+
+        // Malformed storage in a "polygon" column (both non-empty and zero-length List<Float64>,
+        // and nested scalar List<List<Float64>>) must return None, not POLYGON EMPTY.
+        let malformed =
+            arrow_array::ListArray::from_iter_primitive::<Float64Type, _, _>(vec![Some(vec![Some(1.0)]), Some(Vec::<Option<f64>>::new())]);
+        assert_eq!(geometry(&malformed, 0, "polygon"), None);
+        assert_eq!(geometry(&malformed, 1, "polygon"), None);
+
+        let flat_vals = Arc::new(arrow_array::Float64Array::from(vec![1.0])) as ArrayRef;
+        let flat_field = Arc::new(Field::new("item", DataType::Float64, false));
+        let inner_list = arrow_array::ListArray::new(flat_field, arrow_buffer::OffsetBuffer::from_lengths([1]), flat_vals, None);
+        let malformed_2d = arrow_array::ListArray::new(
+            Arc::new(Field::new("rings", inner_list.data_type().clone(), false)),
+            arrow_buffer::OffsetBuffer::from_lengths([1]),
+            Arc::new(inner_list),
+            None,
+        );
+        assert_eq!(geometry(&malformed_2d, 0, "polygon"), None);
+
+        // A zero-ring Struct missing `y` must return None, not POLYGON EMPTY.
+        let bad_fields = Fields::from(vec![Field::new("x", DataType::Float64, false)]);
+        let bad_coords =
+            Arc::new(StructArray::new(bad_fields.clone(), vec![Arc::new(Float64Array::from(Vec::<f64>::new()))], None)) as ArrayRef;
+        let bad_ring_list = arrow_array::ListArray::new(
+            Arc::new(Field::new("vertices", DataType::Struct(bad_fields), false)),
+            arrow_buffer::OffsetBuffer::from_lengths([0]),
+            bad_coords,
+            None,
+        );
+        let bad_poly_col = arrow_array::ListArray::new(
+            Arc::new(Field::new("rings", bad_ring_list.data_type().clone(), false)),
+            arrow_buffer::OffsetBuffer::from_lengths([0]),
+            Arc::new(bad_ring_list),
+            None,
+        );
+        assert_eq!(geometry(&bad_poly_col, 0, "polygon"), None);
+
+        // MultiPolygon containing an empty polygon part filters out the empty part cleanly.
+        let mut mp_layer = Layer::new("mpolys").with_epsg(4326);
+        let tri = (Ring::new(vec![Coord::xy(0.0, 0.0), Coord::xy(2.0, 0.0), Coord::xy(2.0, 2.0)]), vec![]);
+        mp_layer.push(Feature { fid: 0, geometry: Some(Geometry::MultiPolygon(vec![])), attributes: vec![] });
+        mp_layer.push(Feature {
+            fid: 1,
+            geometry: Some(Geometry::MultiPolygon(vec![(Ring::default(), vec![]), tri.clone()])),
+            attributes: vec![],
+        });
+        let mp_table =
+            layer_to_arrow(&mp_layer, &ArrowWriteOptions { geometry_encoding: GeometryEncoding::GeoArrow, ..Default::default() }).unwrap();
+        let mp_geo = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": { "geometry": { "encoding": "multipolygon", "geometry_types": ["MultiPolygon"] } }
+        })
+        .to_string();
+        let mp_props = WriterProperties::builder().set_key_value_metadata(Some(vec![KeyValue::new("geo".to_string(), mp_geo)])).build();
+        let mut mp_buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut mp_buf, mp_table.schema.clone(), Some(mp_props)).unwrap();
+            for b in &mp_table.batches {
+                writer.write(b).unwrap();
+            }
+            writer.close().unwrap();
+        }
+        let mp_parsed = parse(mp_buf, "mpolys").unwrap();
+        assert_eq!(mp_parsed.features[0].geometry, Some(Geometry::MultiPolygon(vec![])));
+        assert_eq!(mp_parsed.features[1].geometry, Some(Geometry::MultiPolygon(vec![tri])));
+    }
+
+    /// The raw footer key-value list carries a single `ARROW:schema` entry whose metadata holds
+    /// the same `geo` value as the footer (or none under `USE_PARQUET_GEO_TYPES=ONLY`).
+    #[test]
+    fn footer_arrow_schema_is_unique_and_carries_geo_metadata() {
+        let mut l = Layer::new("t").with_epsg(3857);
+        l.add_field(FieldDef::new("n", FieldType::Integer));
+        l.push(Feature { fid: 1, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Integer(1)] });
+        for (mode, expect_geo) in [("NO", true), ("YES", true), ("ONLY", false)] {
+            let mut options = ParquetOptions::default();
+            options.set("USE_PARQUET_GEO_TYPES", mode).unwrap();
+            let bytes = to_bytes_with(&l, &options).unwrap();
+            let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+            let file_meta = builder.metadata().file_metadata();
+            let kv = file_meta.key_value_metadata().unwrap();
+            let arrow_schemas: Vec<_> = kv.iter().filter(|k| k.key == "ARROW:schema").cloned().collect();
+            assert_eq!(arrow_schemas.len(), 1, "mode={mode}");
+            let footer_geo: Vec<_> = kv.iter().filter(|k| k.key == "geo").collect();
+            assert_eq!(footer_geo.len(), usize::from(expect_geo), "mode={mode}");
+            let embedded = parquet::arrow::parquet_to_arrow_schema(file_meta.schema_descr(), Some(&arrow_schemas)).unwrap();
+            let schema_geo = embedded.metadata().get("geo").map(String::as_str);
+            let expected = footer_geo.first().and_then(|k| k.value.as_deref());
+            assert_eq!(schema_geo, expected, "mode={mode}");
+        }
     }
 }

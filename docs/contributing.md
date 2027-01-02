@@ -145,6 +145,10 @@ node --test js/tests/node.test.mjs
 
 The R package lives in `r/`; its Rust crate, `r/src/rust`, is a separate Cargo workspace.
 
+The R bindings are designed from `terrio` core and GDAL rather than adapted from other R
+packages: algorithms live in `crates/terrio`, function names follow Python's with a `tr_`
+prefix, and documentation describes behavior and GDAL semantics directly.
+
 ```sh
 R CMD INSTALL r
 Rscript -e 'testthat::test_local("r")'
@@ -152,8 +156,11 @@ Rscript -e 'testthat::test_local("r")'
 
 The crate's `Cargo.lock` is generated from the root one by `r/tools/sync-lock.sh`, which
 `R CMD INSTALL` runs; it is not committed. `r/tools/vendor.R` builds the CRAN tarball, with
-the crate's dependencies vendored. The R workflow is not a required check: if a core change
-breaks it, mention it in the pull request and the R maintainers will follow up.
+the crate's dependencies vendored (crates no build uses are included as manifest stubs). Pass
+`--source --stage-dir=<dir>` to stage a standalone plain-source package with the terrio crates
+in `src/rust/crates/` and a synchronized `src/rust/Cargo.lock`, without vendored dependencies
+or `tools/`. The R workflow is not a required check: if a core change breaks it, mention it in
+the pull request and the R maintainers will follow up.
 
 ## Rust you will meet here
 

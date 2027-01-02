@@ -7,6 +7,20 @@ Builds with the optional `gdal` feature also open every format GDAL reads, and w
 GDAL's drivers (the formats marked * are written that way): see
 [the GDAL backend](gdal.md#the-optional-gdal-backend).
 
+## ECW and MrSID
+
+terrio does not read ECW (`.ecw`) or MrSID (`.sid`) rasters. Both are proprietary formats that
+need their vendor's SDK, which terrio does not include. Convert them to GeoTIFF first, with
+software that includes the SDK, such as a GDAL build with the `ECW` or `MrSID` driver:
+
+```sh
+gdalinfo --formats | grep -iE "ecw|mrsid"   # whether this GDAL build has the driver
+gdal_translate -of COG image.ecw image.tif
+```
+
+Most packaged GDAL builds do not have these drivers. A terrio built with the `gdal` feature against a
+GDAL build that has them opens the files directly.
+
 ## Rasters
 
 | Name | Format | Read | Write | Extensions |
@@ -17,6 +31,7 @@ GDAL's drivers (the formats marked * are written that way): see
 | Zarr | Zarr v2 and v3, GeoZarr (`spatial:`, `proj:`, `multiscales`); Icechunk repositories (read only) | ✓ | ✓ | zarr |
 | netCDF | netCDF classic and netCDF-4 (groups included); writes CDF-1/2/5 and netCDF-4 | ✓ | ✓ | nc, nc4, cdf |
 | HDF5 | HDF5 datasets, as GDAL's HDF5 driver reads them | ✓ | | h5, hdf5, he5 |
+| HDF4 | HDF4 and HDF-EOS2 grids, swaths, datasets and images (MODIS), as GDAL's HDF4 driver reads them | ✓ | | hdf (by content) |
 | GRIB | GRIB editions 1 and 2, as GDAL's GRIB driver reads them | ✓ | ✓ | grb, grb2, grib, grib2 |
 | HFA | ERDAS Imagine (written with the `gdal` feature) | ✓ | ✓* | img |
 | GPKG | GeoPackage tiles and gridded coverages | ✓ | ✓ | gpkg |
@@ -433,7 +448,11 @@ JPEG 2000 is decoded and encoded with the Rust port of OpenJPEG, the codec of GD
 driver, so pixels are GDAL's (Sentinel-2 L1C and L2A bands included). A window of a tiled file on
 disk keeps the bytes of a tile it covers in part in the block cache (`TERRIO_CACHEMAX`) for the
 reader's next windows, when they take at most a quarter of the cache and at most 16 MiB, so a
-later window of the reader that shares such a tile does not read it again. Georeferencing comes from
+later window of the reader that shares such a tile does not read it again. A tile written in more
+tile-parts than its headers declare (`TNsot`) is read whole. One case is not found at once: a remote
+file without `TLM` markers whose tiles seem complete, but have another part further on. Looking for
+such parts would cost a request for each, so a window can lack one, without an error, until a later
+read meets it. A local copy of the file is read right. Georeferencing comes from
 the GeoJP2 box or the GMLJP2 box (Sentinel-2's), a 1-bit alpha channel is promoted to 0 and 255 as
 GDAL does. Files default to lossless output with a GeoJP2 box, and nodata in a `.aux.xml`
 sidecar. The dataset metadata GDAL keeps in a JP2's GDAL metadata box (an `xml ` box written
@@ -752,6 +771,45 @@ GDAL computes them), and writes complex GeoTIFFs (`SampleFormat` 5 and 6) that G
 `CInt16`... `CFloat64`. Python's `read()` returns complex arrays. Other formats write the parts as
 bands. Groups that contain themselves (hard links to an ancestor) are walked once.
 
+HDF4 files, such as the land products of MODIS (HDF-EOS2), are found by their first bytes, whatever
+their name (`.hdf` names HDF5 and HEC-RAS files too), and read as GDAL's HDF4 driver reads them: the
+fields of a file's grids and swaths are subdatasets named `HDF4_EOS:EOS_GRID:"file.hdf":grid:field`
+and `HDF4_EOS:EOS_SWATH:"file.hdf":swath:field`, and in a file without those its scientific datasets
+and raster images are `HDF4_SDS:UNKNOWN:"file.hdf":0` and `HDF4_GR:UNKNOWN:"file.hdf":0`. A file
+with several subdatasets opens as the first supported subdataset and lists them all, reading only
+their descriptions. A grid has the geotransform and CRS of its structure (`StructMetadata.0`), as
+HDF-EOS5 grids do; `_FillValue` is a field's nodata, `scale_factor` and `add_offset` its scale and
+offset, which are reported and not applied (MODIS reflectance and vegetation indices keep the scale
+of 10000 their files say), and the metadata includes the granule's (`CoreMetadata.0`,
+`ArchiveMetadata.0`). A window reads the chunks it covers, several at once, from a local file, bytes
+in memory, or a remote file by range requests, which GDAL's driver does not do (unnamed HTTP or S3
+URLs without a `.hdf` suffix are not probed by the range opener and may fall back to downloading and
+decoding the file whole; pass an explicit subdataset name to use range reads). Values are read
+uncompressed or compressed with deflate, szip, skipping Huffman, n-bit, run lengths or, in images,
+IMCOMP; not from JPEG images or from files beside the one opened, and tables (`Vdata`) are not read
+as vector layers. One read may cover up to 1,048,576 chunks, written or not (a file holds at most
+65,535); a window exceeding that limit (including the full-height internal read used for
+column-first images) is refused, so request smaller parts where possible. Checked on MOD13A1,
+MYD13Q1, MYD09A1, MYD09Q1 and MYD11A2 granules, every cell against GDAL 3.13.4.
+
+A remote file is read by range in blocks of 4 KiB (up to 8 MiB, it is fetched whole). On a very fast
+link larger blocks take less time for a file of tens of thousands of chunks: `terrio info` on a
+MOD13A1 file of 57 MB, 50 ms away, took 1.4 s, and 0.8 s with 64 KiB, where nothing limited the
+bandwidth, but at 100 Mbit/s 1.4 s, and 2.9 s with 64 KiB. `TERRIO_HTTP_BLOCK_SIZE=65536` sets that
+size.
+
+terrio differs from GDAL's reading of HDF4 where that is wrong:
+
+- a `_FillValue` that is text and no number (the `NA` of the quality layers of MOD11 and MYD11) is
+  no nodata, where GDAL takes 0, the best quality, for nodata;
+- a field stored with its columns first keeps its rows and columns, and one of four dimensions has a
+  band for every combination of the other two;
+- longitude and latitude grids are on WGS 84, as in HDF-EOS5, where GDAL gives them a CRS on the
+  Clarke 1866 ellipsoid whatever the file says, and the angles of a projection are packed degrees,
+  minutes and seconds, as the format has them, not radians;
+- of a file GDAL wrote with a dataset for each band, each has its own band's nodata and description;
+- little-endian numbers are read, and the colours of images stored line by line or colour by colour.
+
 GeoPackage rasters are written as GDAL writes them: Byte rasters (1 to 4 bands) as PNG tiles, or
 JPEG with `--compress JPEG`; one-band Int16, UInt16 and Float32 rasters as gridded coverages
 (16-bit PNG or float TIFF tiles), with every zoom level of the pyramid. A GeoPackage holding
@@ -772,7 +830,8 @@ xarray writes them (a CF `grid_mapping` variable with `crs_wkt` and `GeoTransfor
 conventions are read too: [`spatial:`](https://github.com/zarr-conventions/spatial)
 (`spatial:dimensions`, `spatial:transform` with pixel or node registration, `spatial:bbox`),
 [`proj:`](https://github.com/zarr-conventions/proj) (`proj:code`, `proj:wkt2`, `proj:projjson`, and
-the EOPF samples' `proj:epsg`) on the array, its group or the multiscales group, and
+the EOPF samples' `proj:epsg`) on the array, its group or the multiscales group (for the `y`, `x`
+grids of an EOPF Sentinel-2 product, also the CRS its root group names), and
 [`multiscales`](https://github.com/zarr-conventions/multiscales) layouts, whose lower-resolution
 levels are the raster's overviews (`terrio info` lists them, `--overview N` reads one). A CF
 `grid_mapping` variable without `crs_wkt` gives its CRS by its CF parameters, as GDAL reads them,
@@ -1011,8 +1070,17 @@ that is not finite (GDAL reads NaN, which JSON cannot hold). Lists of lists, str
 dates or dictionaries, list views and maps stay JSON text: GDAL makes JSON of lists of lists
 and structs and of maps, a `StringList` of the raw bytes of binaries, and leaves the others out.
 GDAL reads the value bit of a null element of a boolean list, which Parquet leaves undefined;
-terrio reads `false`. Fields are not changed to or created as lists, and the lists of other
-formats are still JSON text of type `String(JSON)`.
+terrio reads `false`. The field operations do not change fields to lists or create them, and the
+lists of other formats are still JSON text of type `String(JSON)`.
+
+GeoParquet output holds the list fields of a file read by any of these formats as list columns,
+of the types GDAL 3.13.3 writes: `list<int32>`, `list<int64>`, `list<double>`, `list<string>`, and
+`list<bool>`, `list<int16>` or `list<float>` for the subtypes. `terrio convert` and
+`terrio.convert`, the `write` and `to_bytes` of Python's `Layer`, the `write` of a dataset of one
+layer, and JavaScript's `toBytes` do (Rust: `ParquetOptions::list_types`). `--append` keeps the
+list columns of the file whose new values have the same type (integer lists read from 8- or 16-bit
+Parquet columns are rewritten as `list<int32>`). The result of an SQL statement, and
+features appended with values of another type, are JSON text.
 
 A local vector file whose name points to no driver (`data`, `data.txt`, `data.xml`) is identified
 by its first 16 KiB. A JSON root `type` of `FeatureCollection`, `Feature` or a geometry type is
@@ -1878,7 +1946,8 @@ geometry-column options to distinguish it from coordinate-like attributes.
   bookkeeping in memory. GeoJSON, CSV and GML inputs are read twice, the first time to infer the
   fields, as GDAL does; CSV, Shapefile and GeoParquet outputs need the field widths, integer
   ranges and geometry types of all the features before the first is written, so the input is read
-  twice for them too (GeoParquet only with integer, date or date-time fields). GeoPackage outputs
+  twice for them too (GeoParquet only with integer, date or date-time fields, and not where it
+  keeps the column types of a [GeoParquet input](#vectors)). GeoPackage outputs
   read the input once, their geometry type, Z, M and integer declarations gathered as the rows
   are written (twice for a layer with neither a geometry type nor a CRS, and with
   `preserve_declared_geometry_type`, which refuses a feature of another type before an existing
@@ -1910,7 +1979,8 @@ geometry-column options to distinguish it from coordinate-like attributes.
   FeatureCollection records and other JSON values rather than converting them to empty
   features. This is a subset of RFC 8142's permitted GeoJSON text types. An empty sequence
   remains valid and contains zero features.
-- **GeoParquet** is written as GeoParquet 1.1: the CRS as PROJJSON (none for EPSG:4326, which
+- **GeoParquet** is read in versions 1.0, 1.1 and 2.0, and written as GeoParquet 1.1 (2.0 with
+  `GEOPARQUET_VERSION=2.0`, below): the CRS as PROJJSON (none for EPSG:4326, which
   the specification makes the default), a `geometry_bbox` covering column (Float32 as GDAL
   writes it, rounded outward so each box contains its geometry; a bounding-box read still
   tests the geometry, so its rows are exact), and row groups of 65536 rows with statistics,
@@ -1923,6 +1993,28 @@ geometry-column options to distinguish it from coordinate-like attributes.
   `ROW_GROUP_SIZE` bounds that. Reading with a bounding box (`terrio convert --spat` on a Parquet
   input, or `VectorOpenOptions::spatial_filter`) skips the row groups and rows whose covering
   bounding box is outside it.
+  Layers have no time type, so a time of day is read as `HH:MM:SS` text, with 3, 6 or 9 decimals
+  where it has a fraction, and a duration as ISO 8601 text in seconds (`PT90S`, `-PT1.500S`). GDAL
+  3.13.3 reads microsecond and nanosecond times as integers, and leaves durations out.
+  A GeoParquet file converted to GeoParquet (`terrio convert`, `terrio.convert`, and the commands
+  that change the geometries one by one, such as `simplify` and `vector-clip`, or join the fields of
+  another layer to them, `spatial-join`, when streamed) keeps the Arrow type and the values
+  of each attribute column, as GDAL does: lists (such as embeddings, `fixed_size_list<float>[768]`)
+  and maps, `Float32` and small integers, decimals, dictionaries, and timestamps with their unit
+  and time zone. A struct column (`names` of Overture Maps, say) stays one column. Its members are
+  columns of their own (`names.primary`), each with its type, when `--select` names them, or when
+  the struct's name would collide with the geometry, covering, or another output column. The columns
+  are written from the features instead, with the types terrio's vector model
+  has (a `Float32` is a `Float64`, a fixed-size list a list, a struct a column per member, and a list
+  is JSON text after `--sql` and the commands named below), with a range of
+  features, with `--sql`, with `--append` or an output that is the input
+  (including `vector-clip`), by the operations that split features or add fields
+  (`singlepart`, `vertices`, `is-valid`), by the commands that combine features
+  (`dissolve`, and [`concat`](cli.md#concat) of files whose columns differ), where the layer is not [converted as a
+  stream](cli.md#convert), for a file with an Arrow `Date64` column, and when
+  sorting (`SORT_BY_BBOX=YES` or `sort`) a file with an 8- or 16-bit dictionary
+  inside a list or struct. When sorting a GeoParquet source, top-level dictionary
+  columns with 8- or 16-bit keys keep their values with 32-bit (`Int32`) keys.
   `GEOMETRY_ENCODING=GEOARROW` (also `GEOARROW_STRUCT`) writes the geometries in GeoArrow's
   native encoding of GeoParquet 1.1 instead of WKB: the coordinates are in a struct (with Z
   and M when the features have them), and the `geo` metadata names the type (`point`,
@@ -1945,7 +2037,7 @@ geometry-column options to distinguish it from coordinate-like attributes.
   the interleaved files of GDAL and of other GeoArrow writers.
   `GEOMETRY_NAME` names the geometry column (`geometry` by default, and the `geo` metadata's
   `primary_column`), `WRITE_COVERING_BBOX=YES|NO|AUTO` controls the covering column and its
-  metadata (`AUTO` by default: written unless `USE_PARQUET_GEO_TYPES=ONLY`), and
+  metadata (`AUTO` by default: written unless `USE_PARQUET_GEO_TYPES=ONLY` or `GEOPARQUET_VERSION=2.0`), and
   `COVERING_BBOX_NAME` names it (`<geometry name>_bbox` by default), as GDAL 3.13.3's do. A name
   that another column has (a field, or the geometry or covering column) is refused before the
   output is created, where GDAL writes two columns of one name. Without a source option GDAL keeps
@@ -1956,11 +2048,21 @@ geometry-column options to distinguish it from coordinate-like attributes.
   that column's members as attributes. A file with neither covering column nor native
   geospatial statistics is read with a bounding box by testing each geometry, and no row group is
   skipped.
-  `USE_PARQUET_GEO_TYPES=NO|YES|ONLY` (`NO` by default, as GDAL 3.13.3) controls whether WKB
+  `GEOPARQUET_VERSION=2.0` writes [GeoParquet 2.0.0](https://github.com/opengeospatial/geoparquet/blob/v2.0.0/format-specs/geoparquet.md)
+  (`AUTO` by default, which is `1.1`): the geometries are WKB in a column of the Parquet `Geometry` logical type, whose
+  bounds in each row group take the place of the covering column, which is written only with
+  `WRITE_COVERING_BBOX=YES`. The option, its values and these defaults are those the documentation of
+  GDAL 3.14 (in development) gives. `USE_PARQUET_GEO_TYPES=NO` or `ONLY` and the GeoArrow encodings, which the 2.0
+  specification does not allow, are refused with it, as is a CRS that has no PROJJSON form. Curves are written
+  in their linear form (arcs in steps of 4 degrees). Edges are
+  written as planar and polygons in the order they have (no `orientation`), whatever the source declares.
+  `--append` rewrites the file with the options it is given: without `GEOPARQUET_VERSION=2.0`, a 2.0 file becomes
+  a 1.1 file.
+  `USE_PARQUET_GEO_TYPES=AUTO|NO|YES|ONLY` (`AUTO` by default: `YES` for GeoParquet 2.0, else `NO`, as GDAL 3.13.3) controls whether WKB
   geometries are annotated with the Parquet `Geometry` logical type (carrying the CRS when not
   WGS 84 / OGC:CRS84) and per-row-group `geospatial_statistics` (bounding box, including Z and M
   ranges when present, and sorted ISO WKB geometry type codes). `YES` writes both the Parquet
-  `Geometry` logical type/statistics and GeoParquet 1.1 `geo` metadata. `ONLY` writes the Parquet
+  `Geometry` logical type/statistics and `geo` metadata of the version chosen. `ONLY` writes the Parquet
   `Geometry` logical type/statistics without `geo` metadata, and omits the covering bounding-box
   column when `WRITE_COVERING_BBOX` is `AUTO` (default), so readers can prune row groups from the
   native Parquet statistics without the extra column. `USE_PARQUET_GEO_TYPES=YES|ONLY` requires
@@ -2286,6 +2388,13 @@ Vector layers convert to and from Apache Arrow record batches (`terrio::arrow`),
 separated or interleaved coordinates), the CRS as PROJJSON in the column's metadata. Python layers
 take the Arrow PyCapsule interface (`Layer.to_arrow()`, `terrio.from_arrow()`); JavaScript and
 Rust read and write Arrow IPC streams.
+
+`terrio::arrow::write_geoparquet`, and Python's `write_vector` of Arrow data or a GeoDataFrame, write
+record batches as GeoParquet with the column types they have, some of which a layer's fields do not
+hold (lists, Float32, dictionaries...). When a column cannot be written as-is (such as `date64`, a
+type Parquet does not store, or an empty, repeated, or reserved column name) or the write mode cannot
+replace the output directly, `terrio::arrow::write_geoparquet` returns `Ok(false)` without writing a
+file so callers can fall back to writing a `Layer`.
 
 ## Point clouds
 

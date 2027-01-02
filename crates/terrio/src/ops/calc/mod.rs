@@ -28,6 +28,9 @@
 //! - inputs with different extents (but the same resolution) are aligned on the union or the
 //!   intersection of their extents, or on a window, through [`mosaic`](super::mosaic).
 //!
+//! Every expression works pixel by pixel, so [`calc_to_path`] reads, computes and writes a strip
+//! of rows at a time.
+//!
 //! The expression language is the subset of Python and NumPy that raster algebra uses:
 //! arithmetic (`+ - * / // % **`), comparisons (chainable), `&`, `|`, `^`, `~`, `and`, `or`,
 //! `not`, and functions: `where`, `clip`, `minimum`/`maximum` (also `min`/`max` of two or more
@@ -47,13 +50,12 @@ pub use eval::DType;
 pub use expr::Expr;
 
 use super::mosaic::{MosaicOptions, MosaicSource, mosaic_allow_empty};
-use super::{Grid, build_raster_data};
+use super::{Grid, build_raster_data, raster_header};
 use crate::raster::DataType;
 use crate::raster::RasterData;
-use crate::{Error, RasterDataset, Result};
+use crate::{Error, LazyRaster, RasterDataset, RasterWriteOptions, Result, Window, WindowOptions};
 use eval::{Arr, Data, Evaluator, Val};
 use std::borrow::Cow;
-use std::ops::Range;
 
 /// An input of [`calc`]: a band of a raster, known by a name in the expressions.
 #[derive(Debug, Clone)]
@@ -62,6 +64,17 @@ pub struct CalcInput<'a> {
     pub name: String,
     /// The raster.
     pub ds: &'a RasterDataset,
+    /// The band, from 1.
+    pub band: usize,
+}
+
+/// An input of [`calc_to_path`]: a band of one of its sources, known by a name in the expressions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalcBand {
+    /// The name (`A`, `B`... or any identifier).
+    pub name: String,
+    /// The index of the raster in the sources, from 0. Several inputs can share a source.
+    pub source: usize,
     /// The band, from 1.
     pub band: usize,
 }
@@ -126,19 +139,6 @@ pub struct CalcOptions {
     pub all_bands: Option<String>,
     /// Fail when the inputs' CRSs differ (`--projectionCheck`).
     pub projection_check: bool,
-    /// [`calc_to_path`]: about how much memory (MiB) its strips of rows hold (256 by default).
-    pub max_memory_mib: Option<f64>,
-}
-
-/// An input of [`calc_to_path`]: a band of a raster file, known by a name in the expressions.
-#[derive(Debug, Clone)]
-pub struct CalcPathInput {
-    /// The name (`A`, `B`... or any identifier).
-    pub name: String,
-    /// The raster's path.
-    pub path: String,
-    /// The band, from 1.
-    pub band: usize,
 }
 
 /// GDAL's `GDALDataTypeUnion()`: the smallest type holding both types.
@@ -219,66 +219,28 @@ fn dtype_of(dt: DataType) -> DType {
     }
 }
 
-/// The values of an input's band over the pixels evaluated: those of `data` from `off`, read as
-/// type `dt` (the raster's declared type).
-#[derive(Clone, Copy)]
-struct BandValues<'a> {
-    data: &'a RasterData,
-    off: usize,
-    dt: DataType,
-}
-
-impl<'a> BandValues<'a> {
-    /// A band of a raster, from 1.
-    fn of_raster(r: &'a crate::raster::Raster, band: usize) -> Self {
-        Self { data: &r.data, off: (band - 1) * r.rows * r.cols, dt: r.data_type }
-    }
-
-    /// Whether the values are of the declared type (a raster's fields are public, so they may
-    /// not be): only then are they given to a compiled program.
-    fn typed(&self) -> bool {
-        self.data.data_type() == self.dt
-    }
-
-    /// Pixels `start..end` as an array.
-    fn chunk(&self, start: usize, end: usize) -> Arr {
-        let (s, e) = (self.off + start, self.off + end);
-        macro_rules! ints {
-            ($v:expr) => {
-                Data::I($v[s..e].iter().map(|x| *x as i128).collect())
-            };
-        }
-        let data = match self.data {
-            RasterData::U8(v) => ints!(v),
-            RasterData::I8(v) => ints!(v),
-            RasterData::U16(v) => ints!(v),
-            RasterData::I16(v) => ints!(v),
-            RasterData::U32(v) => ints!(v),
-            RasterData::I32(v) => ints!(v),
-            RasterData::U64(v) => ints!(v),
-            RasterData::I64(v) => ints!(v),
-            RasterData::F32(v) => Data::F(v[s..e].iter().map(|x| *x as f64).collect()),
-            RasterData::F64(v) => Data::F(v[s..e].to_vec()),
+/// Reads pixels `start..end` of a band as an array.
+fn read_chunk(r: &crate::raster::Raster, band: usize, start: usize, end: usize) -> Arr {
+    let off = (band - 1) * r.rows * r.cols;
+    let (s, e) = (off + start, off + end);
+    macro_rules! ints {
+        ($v:expr) => {
+            Data::I($v[s..e].iter().map(|x| *x as i128).collect())
         };
-        Arr { dt: dtype_of(self.dt), data }
     }
-
-    /// The first `n` pixels as a compiled program's input.
-    fn slice(&self, n: usize) -> compile::Slice<'a> {
-        let (s, e) = (self.off, self.off + n);
-        match self.data {
-            RasterData::U8(v) => compile::Slice::U8(&v[s..e]),
-            RasterData::I8(v) => compile::Slice::I8(&v[s..e]),
-            RasterData::U16(v) => compile::Slice::U16(&v[s..e]),
-            RasterData::I16(v) => compile::Slice::I16(&v[s..e]),
-            RasterData::U32(v) => compile::Slice::U32(&v[s..e]),
-            RasterData::I32(v) => compile::Slice::I32(&v[s..e]),
-            RasterData::U64(v) => compile::Slice::U64(&v[s..e]),
-            RasterData::I64(v) => compile::Slice::I64(&v[s..e]),
-            RasterData::F32(v) => compile::Slice::F32(&v[s..e]),
-            RasterData::F64(v) => compile::Slice::F64(&v[s..e]),
-        }
-    }
+    let data = match &r.data {
+        RasterData::U8(v) => ints!(v),
+        RasterData::I8(v) => ints!(v),
+        RasterData::U16(v) => ints!(v),
+        RasterData::I16(v) => ints!(v),
+        RasterData::U32(v) => ints!(v),
+        RasterData::I32(v) => ints!(v),
+        RasterData::U64(v) => ints!(v),
+        RasterData::I64(v) => ints!(v),
+        RasterData::F32(v) => Data::F(v[s..e].iter().map(|x| *x as f64).collect()),
+        RasterData::F64(v) => Data::F(v[s..e].to_vec()),
+    };
+    Arr { dt: dtype_of(r.data_type), data }
 }
 
 /// GDAL's conversion (`GDALCopyWords()`) of one value to an output type, as `f64`: integers are
@@ -444,247 +406,385 @@ fn calc_interpreted(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDatas
 }
 
 fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<RasterDataset> {
-    let mut plan = plan(inputs, o)?;
+    let plan = Plan::new(inputs, o)?;
     // Align inputs with different extents.
-    let sources: Vec<Cow<RasterDataset>> = match &plan.align {
-        None => inputs.iter().map(|a| Cow::Borrowed(a.ds)).collect(),
-        Some(mo) => inputs
-            .iter()
-            .map(|a| mosaic_allow_empty(&[MosaicSource { path: a.name.clone(), ds: a.ds }], mo).map(Cow::Owned))
-            .collect::<Result<_>>()?,
-    };
-    if plan.align.is_some() {
-        plan.geo_transform = sources[0].geo_transform();
-        (plan.width, plan.height) = (sources[0].raster.cols, sources[0].raster.rows);
+    let mut sources: Vec<Cow<RasterDataset>> = inputs.iter().map(|a| Cow::Borrowed(a.ds)).collect();
+    let (mut width, mut height) = plan.dims;
+    let mut geo_transform = plan.geo_transform;
+    if let Some(rect) = plan.align {
+        let mo = MosaicOptions { extent: Some((rect.x, rect.y, rect.max_x(), rect.max_y())), ..Default::default() };
+        for (s, a) in sources.iter_mut().zip(inputs) {
+            let m = mosaic_allow_empty(&[MosaicSource { path: a.name.clone(), ds: a.ds }], &mo)?;
+            *s = Cow::Owned(m);
+        }
+        geo_transform = sources[0].geo_transform();
+        (width, height) = (sources[0].raster.cols, sources[0].raster.rows);
     }
+
     // Aligned rasters can have different numbers of pixels, for example when their pixel sizes
-    // differ within the tolerance above.
-    if let Some(i) = sources.iter().position(|s| (s.raster.cols, s.raster.rows) != (plan.width, plan.height)) {
-        return Err(plan.size_error(&inputs[i].name, sources[i].raster.cols, sources[i].raster.rows));
+    // differ within the tolerance of the check.
+    if let Some(i) = sources.iter().position(|s| (s.raster.cols, s.raster.rows) != (width, height)) {
+        let (s, name) = (&sources[i].raster, &inputs[i].name);
+        return Err(Error::InvalidArgument(format!(
+            "input '{name}' is {} x {} pixels, not {width} x {height} as the first input (their pixel sizes differ within the tolerance)",
+            s.cols, s.rows
+        )));
     }
-    let n = plan.width * plan.height;
-    // Each band is written to the output as it is computed.
-    let mut data = RasterData::new_filled(plan.out_type, n * plan.band_count, 0.0);
-    let compiled = compiled && !plan.one_pixel_chunk();
-    for b in 0..plan.band_count {
-        let band_of = |i: usize| plan.input_band(inputs, i, b);
-        let values: Vec<BandValues> = sources.iter().enumerate().map(|(i, s)| BandValues::of_raster(&s.raster, band_of(i))).collect();
-        let nodata: Vec<Option<f64>> =
-            sources.iter().enumerate().map(|(i, s)| if o.hide_nodata { None } else { s.band_nodata(band_of(i)) }).collect();
-        plan.eval_band(inputs, b, &values, &nodata, compiled, &mut data, b * n..(b + 1) * n)?;
-    }
-    build_raster_data(plan.grid(), data, plan.band_count, plan.nodata(), &inputs[0].ds.crs())
+    let data = plan.compute(width, height, compiled && plan.compiles(width, height), |b, i| {
+        let (band, s) = (plan.band(b, i), &sources[i]);
+        Values { name: &inputs[i].name, raster: &s.raster, band, nodata: if o.hide_nodata { None } else { s.band_nodata(band) } }
+    })?;
+    let grid = Grid { width, height, geo_transform };
+    let out = build_raster_data(grid, data, plan.band_count, plan.written_nodata(), &inputs[0].ds.crs())?.unreferenced_as(&sources[0]);
+    Ok(plan.unreferenced(out))
 }
 
-/// The memory budget of [`calc_to_path`] when none is given.
-const DEFAULT_MEMORY_MIB: f64 = 256.0;
-
-/// [`calc`] over raster files, written to `path` a strip of rows at a time in about
-/// `max_memory_mib` of memory, instead of reading every input whole. The output is the one
-/// [`calc`] gives, value for value: inputs of different extents (`union`, `intersect`, a
-/// `projwin`) are aligned as [`mosaic`](crate::ops::mosaic::mosaic) aligns them for [`calc`], with
-/// its rounding, and every strip holds whole chunks of the rows [`calc`] evaluates at once.
+/// Evaluates expressions over bands of rasters, as [`calc`], and writes the result to `path`.
 ///
-/// An output that is also an input is computed whole first. Formats written whole (not GeoTIFF)
-/// are buffered by the writer.
+/// GeoTIFF sources are read, and a GeoTIFF or COG is written, a strip of rows at a time: neither is
+/// held whole (outputs of other formats are gathered, then written whole). The values are those of
+/// [`calc`]. The sources are read whole when one is of another format (a window of a VRT that
+/// resamples can differ from the whole), when they must be aligned (inputs of different extents with
+/// [`CalcExtent::Union`] or [`CalcExtent::Intersect`], or a [`CalcOptions::projwin`]), when an
+/// existing output cannot be staged so a failed write would empty it (for example a hard-linked
+/// file), and when `path` is one of their files.
+///
+/// # Examples
 ///
 /// ```no_run
-/// use terrio::ops::calc::{CalcOptions, CalcPathInput, calc_to_path};
+/// use terrio::ops::calc::{CalcBand, CalcOptions, calc_to_path};
 ///
-/// let inputs = [CalcPathInput { name: "A".into(), path: "dem.tif".into(), band: 1 }];
-/// let o = CalcOptions { calc: vec!["A * 0.3048".into()], max_memory_mib: Some(64.0), ..Default::default() };
-/// calc_to_path(&inputs, &o, "dem_m.tif", &Default::default())?;
+/// let mut sources = [terrio::open_raster_lazy("landsat.tif")?];
+/// let band = |name: &str, band| CalcBand { name: name.into(), source: 0, band };
+/// let o = CalcOptions { calc: vec!["(N - R * 1.0) / (N + R * 1.0)".into()], ..Default::default() };
+/// calc_to_path(&mut sources, &[band("R", 3), band("N", 4)], &o, "ndvi.tif", &Default::default())?;
 /// # Ok::<(), terrio::Error>(())
 /// ```
-pub fn calc_to_path(inputs: &[CalcPathInput], o: &CalcOptions, path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
-    if o.max_memory_mib.is_some_and(|m| m.is_nan() || m <= 0.0) {
-        return Err(Error::InvalidArgument("max_memory_mib must be positive".into()));
-    }
-    let paths: Vec<String> = inputs.iter().map(|a| a.path.clone()).collect();
-    let mut lazy = paths.iter().map(|p| crate::open_raster_lazy(p)).collect::<Result<Vec<_>>>()?;
-    let mut read = paths.clone();
-    for l in &lazy {
-        read.extend(l.input_paths()?);
-    }
-    let headers: Vec<RasterDataset> = lazy.iter().map(|l| l.header()).collect();
-    // An input that is also the output is read whole first.
-    if super::strips::overwrites(path, &read) {
-        drop(lazy);
-        let full = paths.iter().map(|p| crate::open_raster(p)).collect::<Result<Vec<_>>>()?;
-        let named: Vec<CalcInput> = inputs.iter().zip(&full).map(|(a, ds)| CalcInput { name: a.name.clone(), ds, band: a.band }).collect();
-        return crate::write_raster_dataset(&calc(&named, o)?, path, options);
-    }
-    let named: Vec<CalcInput> = inputs.iter().zip(&headers).map(|(a, ds)| CalcInput { name: a.name.clone(), ds, band: a.band }).collect();
-    let mut plan = plan(&named, o)?;
+///
+/// # Errors
+///
+/// Those of [`calc`], of reading the sources and of writing the output, and
+/// [`Error::InvalidArgument`] when an input names a source that is not given.
+pub fn calc_to_path(
+    sources: &mut [LazyRaster],
+    inputs: &[CalcBand],
+    o: &CalcOptions,
+    path: &str,
+    options: &RasterWriteOptions,
+) -> Result<()> {
+    calc_in_strips(sources, inputs, o, path, options, None)
+}
 
-    // Each input's bands read: directly, or drawn on the inputs' common grid.
-    let sources: Vec<[MosaicSource; 1]> = paths.iter().zip(&headers).map(|(p, ds)| [MosaicSource { path: p.clone(), ds }]).collect();
-    let vrts: Vec<Option<super::vrt::VrtDataset>> = match &plan.align {
-        Some(mo) => sources.iter().map(|s| super::mosaic::build_vrt_allow_empty(s, mo).map(Some)).collect::<Result<_>>()?,
-        None => (0..inputs.len()).map(|_| None).collect(),
-    };
-    if let Some(Some(v)) = vrts.first() {
-        // The grid of the first input's mosaic, as the mosaic's raster holds it.
-        (plan.width, plan.height) = (v.width, v.height);
-        let grid = Grid { width: v.width, height: v.height, geo_transform: v.geo_transform.unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]) };
-        plan.geo_transform = super::raster_header(grid, headers[0].raster.data_type, 1, None, &headers[0].crs())?.geo_transform();
+/// [`calc_to_path`] in strips of `rows` rows (by default, by the memory they take).
+fn calc_in_strips(
+    sources: &mut [LazyRaster],
+    inputs: &[CalcBand],
+    o: &CalcOptions,
+    path: &str,
+    options: &RasterWriteOptions,
+    rows: Option<usize>,
+) -> Result<()> {
+    if let Some(a) = inputs.iter().find(|a| a.source >= sources.len()) {
+        return Err(Error::InvalidArgument(format!("input '{}' is of source {}, of {} source(s)", a.name, a.source, sources.len())));
     }
-    let (w, h) = (plan.width, plan.height);
-    for (i, v) in vrts.iter().enumerate() {
-        let (cols, rows) = match v {
-            Some(v) => (v.width, v.height),
-            None => (headers[i].raster.cols, headers[i].raster.rows),
-        };
-        if (cols, rows) != (w, h) {
-            return Err(plan.size_error(&inputs[i].name, cols, rows));
+    fn named<'a>(inputs: &[CalcBand], ds: &'a [RasterDataset]) -> Vec<CalcInput<'a>> {
+        inputs.iter().map(|a| CalcInput { name: a.name.clone(), ds: &ds[a.source], band: a.band }).collect()
+    }
+    let headers: Vec<RasterDataset> = sources.iter().map(LazyRaster::whole_read_header).collect();
+    let header_inputs = named(inputs, &headers);
+    let plan = Plan::new(&header_inputs, o)?;
+    // The bands read of each source, each once, whichever inputs and output bands take them.
+    let mut read: Vec<Vec<usize>> = vec![Vec::new(); sources.len()];
+    for b in 0..plan.band_count {
+        for (i, a) in inputs.iter().enumerate() {
+            let band = plan.band(b, i);
+            if !read[a.source].contains(&band) {
+                read[a.source].push(band);
+            }
         }
     }
-    let bands: Vec<Vec<usize>> = (0..inputs.len())
-        .map(|i| {
-            let mut b: Vec<usize> = (0..plan.band_count).map(|k| plan.input_band(&named, i, k)).collect();
-            b.dedup();
-            b
-        })
-        .collect();
-    let mut strips = Vec::with_capacity(inputs.len());
-    // Each input's nodata values, by band read (the order of `bands[i]`).
-    let mut band_nodata: Vec<Vec<Option<f64>>> = Vec::with_capacity(inputs.len());
-    let mut value_bytes = 0;
-    for (i, vrt) in vrts.iter().enumerate() {
-        let nodata: Vec<Option<f64>> = match vrt {
-            Some(v) => {
-                let zero_based: Vec<usize> = bands[i].iter().map(|b| b - 1).collect();
-                strips.push(Some(super::mosaic::Strips::new(v, &sources[i], &zero_based)?));
-                value_bytes += bands[i].len() * v.bands[0].data_type.size_bytes();
-                let header = super::mosaic::mosaic_header(v)?;
-                bands[i].iter().map(|b| header.band_nodata(*b)).collect()
-            }
-            None => {
-                strips.push(None);
-                value_bytes += bands[i].len() * headers[i].raster.data_type.size_bytes();
-                bands[i].iter().map(|b| headers[i].band_nodata(*b)).collect()
-            }
-        };
-        band_nodata.push(nodata);
+    let mut options = options.clone();
+    // An existing output that a failed strip write cannot stage (e.g. a hard-linked file or a
+    // directory where creating a temporary file is refused) is computed whole before touching it.
+    let mut whole = plan.align.is_some() || !crate::drivers::gtiff_update::existing_file_survives_a_failed_write(path);
+    for (s, bands) in sources.iter().zip(&read) {
+        if bands.is_empty() {
+            continue;
+        }
+        s.keep_source_mask(&mut options, path);
+        // A window of another driver's raster can differ from the whole (a VRT that resamples).
+        whole = whole || !s.windows_are_whole_slices() || super::strips::overwrites(path, &s.input_paths()?);
     }
-    let in_nodata = |i: usize, band: usize| {
-        if o.hide_nodata { None } else { bands[i].iter().position(|b| *b == band).and_then(|k| band_nodata[i][k]) }
-    };
-    // As in `calc`: a raster whose last chunk has one pixel is left to the interpreter.
-    let compiled = !plan.one_pixel_chunk();
-
-    // Strips of whole chunks, sized to the budget: about three strips of inputs (read ahead,
-    // read, evaluated) and two of the output's values (computed, queued in the writer), plus the
-    // interpreter's temporary arrays of a chunk per thread.
-    let chunk = chunk_len(w);
-    let chunk_rows = (chunk / w.max(1)).max(1);
-    let budget = (o.max_memory_mib.unwrap_or(DEFAULT_MEMORY_MIB) * 1048576.0) as usize;
-    let row = w * (3 * value_bytes + 2 * plan.band_count * plan.out_type.size_bytes());
-    let per_thread = chunk * 16 * (inputs.len() + 4);
-    let threads = (budget / 3 / per_thread.max(1)).clamp(1, 16);
-    let rows = ((budget / 2 / row.max(1)) / chunk_rows * chunk_rows).max(chunk_rows);
-
-    let header = super::raster_header(plan.grid(), plan.out_type, plan.band_count.max(1), plan.nodata(), &headers[0].crs())?;
-    let mut out = super::strips::StripWriter::create(&header, path, options)?;
-    let span = |s: usize| (s * rows, ((s + 1) * rows).min(h));
+    if whole {
+        let mut datasets: Vec<Option<RasterDataset>> = vec![None; sources.len()];
+        for (s, (bands, slot)) in sources.iter_mut().zip(read.iter().zip(&mut datasets)) {
+            if !bands.is_empty() {
+                *slot = Some(s.read()?);
+            }
+        }
+        let whole_inputs: Vec<CalcInput<'_>> = inputs
+            .iter()
+            .map(|a| CalcInput { name: a.name.clone(), ds: datasets[a.source].as_ref().expect("a source read"), band: a.band })
+            .collect();
+        return crate::write_raster_dataset(&calc(&whole_inputs, o)?, path, &options);
+    }
+    let (w, h) = plan.dims;
+    let rows = rows.unwrap_or_else(|| {
+        let used = || sources.iter().zip(&read).filter(|(_, bands)| !bands.is_empty());
+        let bands = plan.band_count + read.iter().map(Vec::len).sum::<usize>();
+        let size = used().map(|(s, _)| s.data_type().size_bytes()).fold(plan.out_type.size_bytes(), usize::max);
+        // Whole rows of the tallest blocks: those of other sources that a strip splits are decoded twice.
+        let block = used().filter_map(|(s, _)| s.block_size()).map(|b| b.1).max();
+        super::strips::strip_rows(w, bands, size, super::strips::bounded_alignment(w, bands, size, block))
+    });
+    // The interpreter takes a chunk of one pixel for a scalar (see `Plan::compiles`), which only a
+    // raster one column wide can end with: its strips are made of whole chunks, so that they end
+    // with the chunk the whole raster ends with.
+    let rows = if w == 1 { rows.next_multiple_of(CHUNK_PIXELS) } else { rows };
+    let compiled = plan.compiles(w, h);
+    let grid = Grid { width: w, height: h, geo_transform: plan.geo_transform };
+    let first = header_inputs[0].ds;
+    let header = raster_header(grid, plan.out_type, plan.band_count, plan.written_nodata(), &first.crs())?.unreferenced_as(first);
+    let mut out = super::strips::StripWriter::create(&plan.unreferenced(header), path, &options)?;
     super::strips::pipelined(
         h.div_ceil(rows),
-        // Each input's bands over the strip, in its data type, one band after the other.
-        |s| {
-            let (y0, y1) = span(s);
-            let mut data = Vec::with_capacity(inputs.len());
-            for (i, l) in lazy.iter_mut().enumerate() {
-                data.push(match &strips[i] {
-                    Some(strip) => {
-                        let reads = strip.read(std::slice::from_mut(l), y0..y1)?;
-                        strip.draw(&reads, y0..y1)?
-                    }
-                    None => {
-                        let window = crate::Window::new(0, y0, w, y1 - y0);
-                        l.read_window(window, &crate::WindowOptions { bands: bands[i].clone(), ..Default::default() })?.raster.data
-                    }
-                });
-            }
-            Ok(data)
-        },
-        |s, data: Vec<RasterData>| {
-            let (y0, y1) = span(s);
-            let n = w * (y1 - y0);
-            let mut strip_out = RasterData::new_filled(plan.out_type, n * plan.band_count, 0.0);
-            crate::par::with_thread_limit(threads, || -> Result<()> {
-                for b in 0..plan.band_count {
-                    let values: Vec<BandValues> = (0..inputs.len())
-                        .map(|i| {
-                            let k = bands[i].iter().position(|x| *x == plan.input_band(&named, i, b)).expect("band read");
-                            BandValues { data: &data[i], off: k * n, dt: data[i].data_type() }
-                        })
-                        .collect();
-                    let nodata: Vec<Option<f64>> = (0..inputs.len()).map(|i| in_nodata(i, plan.input_band(&named, i, b))).collect();
-                    plan.eval_band(&named, b, &values, &nodata, compiled, &mut strip_out, b * n..(b + 1) * n)?;
+        |i| {
+            let (y0, y1) = (i * rows, ((i + 1) * rows).min(h));
+            let window = Window::new(0, y0, w, y1 - y0);
+            // No band of a source no input takes.
+            let strip = |(s, bands): (&mut LazyRaster, &Vec<usize>)| {
+                if bands.is_empty() {
+                    return Ok(None);
                 }
-                Ok(())
+                s.read_window(window, &WindowOptions { bands: bands.clone(), overview: None }).map(Some)
+            };
+            Ok((y1 - y0, sources.iter_mut().zip(&read).map(strip).collect::<Result<Vec<_>>>()?))
+        },
+        |_, (n, strips)| {
+            let data = plan.compute(w, n, compiled, |b, i| {
+                let (band, source) = (plan.band(b, i), inputs[i].source);
+                let index = read[source].iter().position(|r| *r == band).expect("a band read");
+                let strip = strips[source].as_ref().expect("a source read");
+                let nodata = if o.hide_nodata { None } else { headers[source].band_nodata(band) };
+                Values { name: &inputs[i].name, raster: &strip.raster, band: index + 1, nodata }
             })?;
-            drop(data);
-            out.write(strip_out, y1 - y0)
+            // Freed before the writer waits for its thread.
+            drop(strips);
+            out.write(data, n)
         },
     )?;
     out.finish()
 }
 
-/// The pixels of a chunk the interpreter evaluates at once: whole rows of about 32,768 pixels.
-/// Each operation of an expression makes a temporary array of a chunk (256 KiB as float64, 512 KiB
-/// as integers), so that they stay in a core's cache. Every chunk is evaluated on its own, so a
-/// strip of whole chunks gives the values of the whole raster.
-fn chunk_len(width: usize) -> usize {
-    (32_768 / width.max(1)).max(1) * width
+/// Expressions are interpreted in chunks of rows of about this many pixels: each operation of an
+/// expression makes a temporary array of a chunk (256 KiB as float64, 512 KiB as integers), so
+/// that they stay in a core's cache.
+const CHUNK_PIXELS: usize = 32_768;
+
+/// The pixels of a chunk of a raster of `width` columns.
+fn chunk_pixels(width: usize) -> usize {
+    (CHUNK_PIXELS / width.max(1)).max(1) * width
 }
 
-/// What [`calc`] computes, checked and planned from the inputs' headers (their pixels are not
+/// The values an input gives an output band.
+struct Values<'a> {
+    name: &'a str,
+    raster: &'a crate::raster::Raster,
+    /// The band of `raster`, from 1.
+    band: usize,
+    /// The nodata value, unless it is ignored.
+    nodata: Option<f64>,
+}
+
+/// What [`calc`] computes, from its options and the metadata of its inputs (their pixels are not
 /// read).
 struct Plan {
     exprs: Vec<Expr>,
-    /// The output's size and geotransform (for aligned inputs, set from their aligned grid).
-    width: usize,
-    height: usize,
+    /// The band of each input.
+    bands: Vec<usize>,
+    /// The input whose bands each give an output band.
+    all_bands_index: Option<usize>,
+    band_count: usize,
+    /// The size and geotransform of the output, unless the inputs are aligned.
+    dims: (usize, usize),
     geo_transform: [f64; 6],
+    /// The extent to align the inputs on.
+    align: Option<Rect>,
     out_type: DataType,
     out_nodata: Option<Val>,
-    band_count: usize,
-    all_bands_index: Option<usize>,
-    /// The mosaic each input is aligned with (inputs of different extents, or a window).
-    align: Option<MosaicOptions>,
+    /// Whether no input has a geotransform.
+    unreferenced: bool,
 }
 
 impl Plan {
-    /// The band of input `i` evaluated for output band `b`, from 1.
-    fn input_band(&self, inputs: &[CalcInput], i: usize, b: usize) -> usize {
-        if self.all_bands_index == Some(i) { b + 1 } else { inputs[i].band }
+    fn new(inputs: &[CalcInput], o: &CalcOptions) -> Result<Self> {
+        if o.calc.is_empty() {
+            return Err(Error::InvalidArgument("no calculation provided".into()));
+        }
+        if inputs.is_empty() {
+            return Err(Error::InvalidArgument("no input raster".into()));
+        }
+        let exprs = o.calc.iter().map(|c| Expr::parse(c)).collect::<Result<Vec<_>>>()?;
+        for (i, a) in inputs.iter().enumerate() {
+            if inputs[..i].iter().any(|b| b.name == a.name) {
+                return Err(Error::InvalidArgument(format!("input '{}' is given twice", a.name)));
+            }
+            if a.band == 0 || a.band > a.ds.raster.bands {
+                return Err(Error::InvalidArgument(format!("input '{}' has no band {}", a.name, a.band)));
+            }
+        }
+        let names: Vec<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
+        for e in &exprs {
+            for n in e.names() {
+                if !names.contains(&n.as_str())
+                    && DType::parse(&n).is_none()
+                    && !matches!(
+                        n.as_str(),
+                        "pi" | "e" | "nan" | "NaN" | "NAN" | "inf" | "Inf" | "Infinity" | "PINF" | "NINF" | "infty" | "euler_gamma"
+                    )
+                {
+                    return Err(Error::InvalidArgument(format!("name '{n}' is not defined (inputs: {})", names.join(", "))));
+                }
+            }
+        }
+
+        // Check the inputs' sizes and georeferencing.
+        let ignore = o.extent == CalcExtent::Ignore && o.projwin.is_none();
+        let first = inputs[0].ds;
+        let dims = (first.raster.cols, first.raster.rows);
+        let mut gt_check = first.geo_transform();
+        let mut differ = false;
+        for a in inputs {
+            let d = (a.ds.raster.cols, a.ds.raster.rows);
+            if d != dims {
+                differ = true;
+                if matches!(o.extent, CalcExtent::Ignore | CalcExtent::Fail) && o.projwin.is_none() {
+                    return Err(Error::InvalidArgument(format!(
+                        "the size of input '{}' ({}x{}) differs from the other inputs' ({}x{}): use an extent mode",
+                        a.name, d.0, d.1, dims.0, dims.1
+                    )));
+                }
+            }
+            if o.projection_check && !a.ds.crs().same_as(&first.crs()) {
+                return Err(Error::InvalidArgument(format!("the CRS of input '{}' differs from the other inputs'", a.name)));
+            }
+            let gt = a.ds.geo_transform();
+            if ignore {
+                gt_check = gt;
+            } else if gt != gt_check {
+                let g0 = &first.geo_transform();
+                let eps = 0.000001;
+                let offset = eps >= (g0[0] - gt[0]).abs() + (g0[3] - gt[3]).abs();
+                let pixel = eps >= (g0[1] - gt[1]).abs() + (g0[5] - gt[5]).abs();
+                let rotation = eps >= (g0[2] - gt[2]).abs() + (g0[4] - gt[4]).abs();
+                if !(offset && pixel && rotation) {
+                    differ = true;
+                    let reason = if !offset && o.extent == CalcExtent::Fail {
+                        Some("different offset")
+                    } else if !pixel {
+                        Some("different pixel size")
+                    } else if !rotation {
+                        Some("different rotation")
+                    } else if g0[2] != 0.0 || g0[4] != 0.0 || gt[2] != 0.0 || gt[4] != 0.0 {
+                        Some("non zero rotation")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        return Err(Error::InvalidArgument(format!("the geotransform of input '{}' is incompatible ({reason})", a.name)));
+                    }
+                }
+            }
+        }
+
+        // All bands of one input.
+        let mut all_bands_index = None;
+        let band_count = match &o.all_bands {
+            Some(name) => {
+                if exprs.len() > 1 {
+                    return Err(Error::InvalidArgument("all_bands implies a single expression".into()));
+                }
+                let i = inputs
+                    .iter()
+                    .position(|a| &a.name == name)
+                    .ok_or_else(|| Error::InvalidArgument(format!("all_bands: no input named '{name}'")))?;
+                let n = inputs[i].ds.raster.bands;
+                if n > 1 {
+                    all_bands_index = Some(i);
+                }
+                n
+            }
+            None => exprs.len(),
+        };
+        // The extent of the output, when it is not the inputs'.
+        let mut align = None;
+        if !matches!(o.extent, CalcExtent::Fail) && !ignore && (differ || o.projwin.is_some()) {
+            let rect = match o.projwin {
+                Some((ulx, uly, lrx, lry)) => Rect::from_min_max(ulx, lrx, lry, uly).align(&first.geo_transform()),
+                None => {
+                    let mut r: Option<Rect> = None;
+                    for a in inputs {
+                        let e = Rect::of(&a.ds.geo_transform(), a.ds.raster.cols, a.ds.raster.rows);
+                        r = Some(match r {
+                            None => e,
+                            Some(r) if o.extent == CalcExtent::Union => r.union(&e),
+                            Some(r) => r.intersect(&e),
+                        });
+                    }
+                    r.expect("inputs")
+                }
+            };
+            if rect.w <= 0.0 || rect.h <= 0.0 {
+                return Err(Error::InvalidArgument("the requested extent is empty".into()));
+            }
+            align = Some(rect);
+        }
+
+        // The output type and nodata value.
+        let out_type = match o.output_type {
+            Some(t) => t,
+            None => inputs.iter().map(|a| a.ds.raster.data_type).reduce(data_type_union).expect("inputs"),
+        };
+        let out_nodata: Option<Val> = match o.nodata {
+            CalcNodata::Default if o.hide_nodata => None,
+            CalcNodata::Default => default_nodata(out_type),
+            CalcNodata::None => None,
+            CalcNodata::Value(v) => Some(Val::Float(v)),
+        };
+        Ok(Self {
+            exprs,
+            bands: inputs.iter().map(|a| a.band).collect(),
+            all_bands_index,
+            band_count,
+            dims,
+            geo_transform: gt_check,
+            align,
+            out_type,
+            out_nodata,
+            unreferenced: inputs.iter().all(|a| a.ds.geotransform_present == Some(false)),
+        })
     }
 
-    fn grid(&self) -> Grid {
-        Grid { width: self.width, height: self.height, geo_transform: self.geo_transform }
+    /// The band input `i` gives output band `b` (from 0).
+    fn band(&self, b: usize, i: usize) -> usize {
+        if self.all_bands_index == Some(i) { b + 1 } else { self.bands[i] }
     }
 
-    /// Whether the last chunk has one pixel. The interpreter, which is the reference, takes an
-    /// array of one pixel for a scalar in places (a power by an array of one pixel is a power by
-    /// a number, `x * x` for `x ** 2`), so its results can depend on the chunks: such a raster is
-    /// left to it. Chunks are whole rows, so this is a single-column raster whose height is one
-    /// more than a multiple of the chunk's rows (32,768), or a raster of one pixel.
-    fn one_pixel_chunk(&self) -> bool {
-        let n = self.width * self.height;
-        n > 0 && (n - 1).is_multiple_of(chunk_len(self.width))
+    /// Whether expressions over a raster of this size can be compiled.
+    ///
+    /// A workaround for an inconsistency of the interpreter, which is the reference: it takes an
+    /// array of one pixel for a scalar in places (a power by an array of one pixel is a power by a
+    /// number, `x * x` for `x ** 2`), so its results can depend on the chunks. A band whose last
+    /// chunk has one pixel is left to it. Chunks are whole rows, so this is a single-column raster
+    /// whose height is one more than a multiple of the chunk's rows (32,768), or a raster of one
+    /// pixel.
+    fn compiles(&self, width: usize, height: usize) -> bool {
+        let n = width * height;
+        n > 0 && !(n - 1).is_multiple_of(chunk_pixels(width))
     }
 
-    /// The error for an aligned input whose size is not the output's.
-    fn size_error(&self, name: &str, cols: usize, rows: usize) -> Error {
-        Error::InvalidArgument(format!(
-            "input '{name}' is {cols} x {rows} pixels, not {} x {} as the first input (their pixel sizes differ within the tolerance)",
-            self.width, self.height
-        ))
-    }
-
-    /// The output nodata value.
-    fn nodata(&self) -> Option<f64> {
+    /// The output nodata value, as GDAL records it.
+    fn written_nodata(&self) -> Option<f64> {
         self.out_nodata.as_ref().map(|v| match v {
             Val::Int(i) => *i as f64,
             // GDAL reads a Float32 nodata value this close to the largest float as that float.
@@ -694,237 +794,118 @@ impl Plan {
         })
     }
 
-    /// Evaluates output band `b` into `range` of `data`, from the inputs' `values` over the same
-    /// pixels (in the inputs' order), each input's pixels equal to its `nodata` value masked:
-    /// with a compiled program when `compiled` and the expression compiles, otherwise with the
-    /// interpreter in chunks of rows.
-    #[allow(clippy::too_many_arguments)]
-    fn eval_band(
-        &self,
-        inputs: &[CalcInput],
-        b: usize,
-        values: &[BandValues],
-        nodata: &[Option<f64>],
-        compiled: bool,
-        data: &mut RasterData,
-        range: Range<usize>,
-    ) -> Result<()> {
-        let expr = &self.exprs[if self.exprs.len() > 1 { b } else { 0 }];
-        let n = range.len();
-        if compiled && n > 0 && values.iter().all(BandValues::typed) {
-            let compile_inputs: Vec<compile::Input> = inputs
-                .iter()
-                .zip(values)
-                .zip(nodata)
-                .map(|((a, v), nd)| compile::Input { name: a.name.clone(), dt: dtype_of(v.dt), nodata: *nd })
-                .collect();
-            let slices = || values.iter().map(|v| v.slice(n)).collect();
-            if try_run_compiled(expr, &compile_inputs, slices, self.out_nodata.as_ref(), data, range.clone()) {
-                return Ok(());
-            }
+    /// `out`, without a geotransform when no input has one.
+    fn unreferenced(&self, mut out: RasterDataset) -> RasterDataset {
+        if self.unreferenced {
+            out.geotransform_present = Some(false);
         }
-        let chunk = chunk_len(self.width);
-        let run = |c: usize| -> Result<Arr> {
-            let (start, end) = (c * chunk, ((c + 1) * chunk).min(n));
-            let len = end - start;
-            let mut mask: Option<Vec<bool>> = None;
-            let mut vars: Vec<(String, Val)> = Vec::with_capacity(inputs.len());
-            for ((a, v), nd) in inputs.iter().zip(values).zip(nodata) {
-                let arr = v.chunk(start, end);
-                if let Some(nd) = *nd {
-                    let eq = eval::binary_compare_eq(&Val::Arr(arr.clone()), &Val::Float(nd))?;
-                    let m = mask.get_or_insert_with(|| vec![false; len]);
-                    for (m, e) in m.iter_mut().zip(eq) {
-                        *m |= e;
+        out
+    }
+
+    /// Evaluates every output band over rasters (or strips) of `width` x `height` pixels: `values`
+    /// gives those of an output band (from 0) and an input.
+    fn compute<'a>(&self, width: usize, height: usize, compiled: bool, values: impl Fn(usize, usize) -> Values<'a>) -> Result<RasterData> {
+        let n = width * height;
+        let chunk = chunk_pixels(width);
+        // Each chunk is written to the output as it is computed.
+        let mut data = RasterData::new_filled(self.out_type, n * self.band_count, 0.0);
+        for b in 0..self.band_count {
+            let expr = &self.exprs[if self.exprs.len() > 1 { b } else { 0 }];
+            let values: Vec<Values> = (0..self.bands.len()).map(|i| values(b, i)).collect();
+            // A raster whose declared type is not the type of its values (its fields are public) is
+            // left to the interpreter, which reads the values it holds.
+            if compiled && values.iter().all(|v| v.raster.data.data_type() == v.raster.data_type) {
+                let compile_inputs: Vec<compile::Input> = values
+                    .iter()
+                    .map(|v| compile::Input { name: v.name.to_string(), dt: dtype_of(v.raster.data_type), nodata: v.nodata })
+                    .collect();
+                let slices = || values.iter().map(|v| band_slice(v.raster, v.band)).collect();
+                if try_run_compiled(expr, &compile_inputs, slices, self.out_nodata.as_ref(), &mut data, b * n..(b + 1) * n) {
+                    continue;
+                }
+            }
+            let run = |c: usize| -> Result<Arr> {
+                let (start, end) = (c * chunk, ((c + 1) * chunk).min(n));
+                let len = end - start;
+                let mut mask: Option<Vec<bool>> = None;
+                let mut vars: Vec<(String, Val)> = Vec::with_capacity(values.len());
+                for v in &values {
+                    let arr = read_chunk(v.raster, v.band, start, end);
+                    if let Some(nd) = v.nodata {
+                        let eq = eval::binary_compare_eq(&Val::Arr(arr.clone()), &Val::Float(nd))?;
+                        let m = mask.get_or_insert_with(|| vec![false; len]);
+                        for (m, e) in m.iter_mut().zip(eq) {
+                            *m |= e;
+                        }
                     }
+                    vars.push((v.name.to_string(), Val::Arr(arr)));
                 }
-                vars.push((a.name.clone(), Val::Arr(arr)));
-            }
-            let lookup = |name: &str| vars.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
-            let mut result = Evaluator { lookup: &lookup }.eval(expr)?;
-            let is_array = matches!(&result, Val::Arr(a) if a.len() == len);
-            match (&mask, &self.out_nodata) {
-                (Some(m), Some(nd)) => {
-                    let keep = Val::Arr(Arr { dt: DType::I64, data: Data::I(m.iter().map(|x| (!x) as i128).collect()) });
-                    let masked = Val::Arr(Arr { dt: DType::I64, data: Data::I(m.iter().map(|x| *x as i128).collect()) });
-                    let kept = eval::binary(expr::BinOp::Mul, &keep, &result)?;
-                    let filled = eval::binary(expr::BinOp::Mul, nd, &masked)?;
-                    result = eval::binary(expr::BinOp::Add, &kept, &filled)?;
+                let lookup = |name: &str| vars.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+                let mut result = Evaluator { lookup: &lookup }.eval(expr)?;
+                let is_array = matches!(&result, Val::Arr(a) if a.len() == len);
+                match (&mask, &self.out_nodata) {
+                    (Some(m), Some(nd)) => {
+                        let keep = Val::Arr(Arr { dt: DType::I64, data: Data::I(m.iter().map(|x| (!x) as i128).collect()) });
+                        let masked = Val::Arr(Arr { dt: DType::I64, data: Data::I(m.iter().map(|x| *x as i128).collect()) });
+                        let kept = eval::binary(expr::BinOp::Mul, &keep, &result)?;
+                        let filled = eval::binary(expr::BinOp::Mul, nd, &masked)?;
+                        result = eval::binary(expr::BinOp::Add, &kept, &filled)?;
+                    }
+                    _ if !is_array => {
+                        let ones = Val::Arr(Arr { dt: DType::F64, data: Data::F(vec![1.0; len]) });
+                        result = eval::binary(expr::BinOp::Mul, &ones, &result)?;
+                    }
+                    _ => {}
                 }
-                _ if !is_array => {
-                    let ones = Val::Arr(Arr { dt: DType::F64, data: Data::F(vec![1.0; len]) });
-                    result = eval::binary(expr::BinOp::Mul, &ones, &result)?;
-                }
-                _ => {}
-            }
-            let arr = match result {
-                Val::Arr(a) if a.dt == DType::F16 => a.cast(DType::F32),
-                Val::Arr(a) => a,
-                weak => eval::binary(expr::BinOp::Mul, &Val::Arr(Arr { dt: DType::F64, data: Data::F(vec![1.0; len]) }), &weak)?.into_arr(),
+                let arr = match result {
+                    Val::Arr(a) if a.dt == DType::F16 => a.cast(DType::F32),
+                    Val::Arr(a) => a,
+                    weak => {
+                        eval::binary(expr::BinOp::Mul, &Val::Arr(Arr { dt: DType::F64, data: Data::F(vec![1.0; len]) }), &weak)?.into_arr()
+                    }
+                };
+                Ok(arr)
             };
-            Ok(arr)
-        };
-        let out_type = self.out_type;
-        macro_rules! fill {
-            ($v:expr) => {
-                run_chunks($v[range.clone()].chunks_mut(chunk.max(1)).collect(), &|c, out| to_output(&run(c)?, out_type, out, |x| x as _))?
-            };
+            macro_rules! fill {
+                ($v:expr) => {
+                    run_chunks($v[b * n..(b + 1) * n].chunks_mut(chunk.max(1)).collect(), &|c, out| {
+                        to_output(&run(c)?, self.out_type, out, |x| x as _)
+                    })?
+                };
+            }
+            match &mut data {
+                RasterData::U8(v) => fill!(v),
+                RasterData::I8(v) => fill!(v),
+                RasterData::U16(v) => fill!(v),
+                RasterData::I16(v) => fill!(v),
+                RasterData::U32(v) => fill!(v),
+                RasterData::I32(v) => fill!(v),
+                RasterData::U64(v) => fill!(v),
+                RasterData::I64(v) => fill!(v),
+                RasterData::F32(v) => fill!(v),
+                RasterData::F64(v) => fill!(v),
+            }
         }
-        match data {
-            RasterData::U8(v) => fill!(v),
-            RasterData::I8(v) => fill!(v),
-            RasterData::U16(v) => fill!(v),
-            RasterData::I16(v) => fill!(v),
-            RasterData::U32(v) => fill!(v),
-            RasterData::I32(v) => fill!(v),
-            RasterData::U64(v) => fill!(v),
-            RasterData::I64(v) => fill!(v),
-            RasterData::F32(v) => fill!(v),
-            RasterData::F64(v) => fill!(v),
-        }
-        Ok(())
+        Ok(data)
     }
 }
 
-/// Checks the expressions and the inputs (their headers only) and plans [`calc`]. The size and
-/// geotransform of aligned inputs are left to the caller, which aligns them.
-fn plan(inputs: &[CalcInput], o: &CalcOptions) -> Result<Plan> {
-    if o.calc.is_empty() {
-        return Err(Error::InvalidArgument("no calculation provided".into()));
+/// The pixels of a band.
+fn band_slice(r: &crate::raster::Raster, band: usize) -> compile::Slice<'_> {
+    let n = r.rows * r.cols;
+    let (s, e) = ((band - 1) * n, band * n);
+    match &r.data {
+        RasterData::U8(v) => compile::Slice::U8(&v[s..e]),
+        RasterData::I8(v) => compile::Slice::I8(&v[s..e]),
+        RasterData::U16(v) => compile::Slice::U16(&v[s..e]),
+        RasterData::I16(v) => compile::Slice::I16(&v[s..e]),
+        RasterData::U32(v) => compile::Slice::U32(&v[s..e]),
+        RasterData::I32(v) => compile::Slice::I32(&v[s..e]),
+        RasterData::U64(v) => compile::Slice::U64(&v[s..e]),
+        RasterData::I64(v) => compile::Slice::I64(&v[s..e]),
+        RasterData::F32(v) => compile::Slice::F32(&v[s..e]),
+        RasterData::F64(v) => compile::Slice::F64(&v[s..e]),
     }
-    if inputs.is_empty() {
-        return Err(Error::InvalidArgument("no input raster".into()));
-    }
-    let exprs = o.calc.iter().map(|c| Expr::parse(c)).collect::<Result<Vec<_>>>()?;
-    for (i, a) in inputs.iter().enumerate() {
-        if inputs[..i].iter().any(|b| b.name == a.name) {
-            return Err(Error::InvalidArgument(format!("input '{}' is given twice", a.name)));
-        }
-        if a.band == 0 || a.band > a.ds.raster.bands {
-            return Err(Error::InvalidArgument(format!("input '{}' has no band {}", a.name, a.band)));
-        }
-    }
-    let names: Vec<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
-    for e in &exprs {
-        for n in e.names() {
-            if !names.contains(&n.as_str())
-                && DType::parse(&n).is_none()
-                && !matches!(
-                    n.as_str(),
-                    "pi" | "e" | "nan" | "NaN" | "NAN" | "inf" | "Inf" | "Infinity" | "PINF" | "NINF" | "infty" | "euler_gamma"
-                )
-            {
-                return Err(Error::InvalidArgument(format!("name '{n}' is not defined (inputs: {})", names.join(", "))));
-            }
-        }
-    }
-
-    // Check the inputs' sizes and georeferencing.
-    let ignore = o.extent == CalcExtent::Ignore && o.projwin.is_none();
-    let first = inputs[0].ds;
-    let dims = (first.raster.cols, first.raster.rows);
-    let mut gt_check = first.geo_transform();
-    let mut differ = false;
-    for a in inputs {
-        let d = (a.ds.raster.cols, a.ds.raster.rows);
-        if d != dims {
-            differ = true;
-            if matches!(o.extent, CalcExtent::Ignore | CalcExtent::Fail) && o.projwin.is_none() {
-                return Err(Error::InvalidArgument(format!(
-                    "the size of input '{}' ({}x{}) differs from the other inputs' ({}x{}): use an extent mode",
-                    a.name, d.0, d.1, dims.0, dims.1
-                )));
-            }
-        }
-        if o.projection_check && !a.ds.crs().same_as(&first.crs()) {
-            return Err(Error::InvalidArgument(format!("the CRS of input '{}' differs from the other inputs'", a.name)));
-        }
-        let gt = a.ds.geo_transform();
-        if ignore {
-            gt_check = gt;
-        } else if gt != gt_check {
-            let g0 = &first.geo_transform();
-            let eps = 0.000001;
-            let offset = eps >= (g0[0] - gt[0]).abs() + (g0[3] - gt[3]).abs();
-            let pixel = eps >= (g0[1] - gt[1]).abs() + (g0[5] - gt[5]).abs();
-            let rotation = eps >= (g0[2] - gt[2]).abs() + (g0[4] - gt[4]).abs();
-            if !(offset && pixel && rotation) {
-                differ = true;
-                let reason = if !offset && o.extent == CalcExtent::Fail {
-                    Some("different offset")
-                } else if !pixel {
-                    Some("different pixel size")
-                } else if !rotation {
-                    Some("different rotation")
-                } else if g0[2] != 0.0 || g0[4] != 0.0 || gt[2] != 0.0 || gt[4] != 0.0 {
-                    Some("non zero rotation")
-                } else {
-                    None
-                };
-                if let Some(reason) = reason {
-                    return Err(Error::InvalidArgument(format!("the geotransform of input '{}' is incompatible ({reason})", a.name)));
-                }
-            }
-        }
-    }
-
-    // All bands of one input.
-    let mut all_bands_index = None;
-    let band_count = match &o.all_bands {
-        Some(name) => {
-            if exprs.len() > 1 {
-                return Err(Error::InvalidArgument("all_bands implies a single expression".into()));
-            }
-            let i = inputs
-                .iter()
-                .position(|a| &a.name == name)
-                .ok_or_else(|| Error::InvalidArgument(format!("all_bands: no input named '{name}'")))?;
-            let n = inputs[i].ds.raster.bands;
-            if n > 1 {
-                all_bands_index = Some(i);
-            }
-            n
-        }
-        None => exprs.len(),
-    };
-
-    // Align inputs with different extents.
-    let (width, height) = dims;
-    let mut align = None;
-    if !matches!(o.extent, CalcExtent::Fail) && !ignore && (differ || o.projwin.is_some()) {
-        let rect = match o.projwin {
-            Some((ulx, uly, lrx, lry)) => Rect::from_min_max(ulx, lrx, lry, uly).align(&first.geo_transform()),
-            None => {
-                let mut r: Option<Rect> = None;
-                for a in inputs {
-                    let e = Rect::of(&a.ds.geo_transform(), a.ds.raster.cols, a.ds.raster.rows);
-                    r = Some(match r {
-                        None => e,
-                        Some(r) if o.extent == CalcExtent::Union => r.union(&e),
-                        Some(r) => r.intersect(&e),
-                    });
-                }
-                r.expect("inputs")
-            }
-        };
-        if rect.w <= 0.0 || rect.h <= 0.0 {
-            return Err(Error::InvalidArgument("the requested extent is empty".into()));
-        }
-        align = Some(MosaicOptions { extent: Some((rect.x, rect.y, rect.max_x(), rect.max_y())), ..Default::default() });
-    }
-
-    // The output type and nodata value.
-    let out_type = match o.output_type {
-        Some(t) => t,
-        None => inputs.iter().map(|a| a.ds.raster.data_type).reduce(data_type_union).expect("inputs"),
-    };
-    let out_nodata: Option<Val> = match o.nodata {
-        CalcNodata::Default if o.hide_nodata => None,
-        CalcNodata::Default => default_nodata(out_type),
-        CalcNodata::None => None,
-        CalcNodata::Value(v) => Some(Val::Float(v)),
-    };
-    Ok(Plan { exprs, width, height, geo_transform: gt_check, out_type, out_nodata, band_count, all_bands_index, align })
 }
 
 /// Evaluates `expr` into `range` of `data` with a compiled program, or returns `false` (and
@@ -936,7 +917,7 @@ fn try_run_compiled<'a>(
     slices: impl FnOnce() -> Vec<compile::Slice<'a>>,
     out_nodata: Option<&Val>,
     data: &mut RasterData,
-    range: Range<usize>,
+    range: std::ops::Range<usize>,
 ) -> bool {
     let Some(program) = compile::compile(expr, inputs, out_nodata) else { return false };
     let slices = slices();
@@ -966,11 +947,16 @@ fn try_run_compiled<'a>(
 /// Runs a compiled program over a band, in parallel over chunks of blocks of pixels.
 fn run_compiled<O: compile::OutNative>(program: &compile::Program, inputs: &[compile::Slice], out: &mut [O], conv: &OutputConversion) {
     let size = crate::par::chunk_len(out.len(), 16 * compile::BLOCK).next_multiple_of(compile::BLOCK);
+    // The registers of the chunks computed, for the next ones: as many sets as chunks are computed at once.
+    let spare = std::sync::Mutex::new(Vec::new());
+    let sets = || spare.lock().expect("no panic while holding the lock");
     crate::par::chunks_mut_coarse(out, size, |c, part| {
-        let mut regs = program.registers();
+        let held = sets().pop();
+        let mut regs = held.unwrap_or_else(|| program.registers());
         for (k, block) in part.chunks_mut(compile::BLOCK).enumerate() {
             program.run_block(inputs, c * size + k * compile::BLOCK, &mut regs, block, conv);
         }
+        sets().push(regs);
     });
 }
 
@@ -1140,6 +1126,205 @@ mod tests {
         assert!(masked.iter().all(|i| got[*i] == -32768));
     }
 
+    /// Writes `out` by strips of `rows` rows and whole, and checks that they are the same raster.
+    fn check_strips(dir: &std::path::Path, files: &[&str], inputs: &[CalcBand], o: &CalcOptions, rows: Option<usize>, ext: &str) {
+        let path = |n: &str| dir.join(n).to_str().unwrap().to_string();
+        let read: Vec<RasterDataset> = files.iter().map(|f| crate::open_raster(&path(f)).unwrap()).collect();
+        let named: Vec<CalcInput> = inputs.iter().map(|a| CalcInput { name: a.name.clone(), ds: &read[a.source], band: a.band }).collect();
+        let (whole, strips) = (path(&format!("whole.{ext}")), path(&format!("strips.{ext}")));
+        crate::write_raster_dataset(&calc(&named, o).unwrap(), &whole, &Default::default()).unwrap();
+        let mut sources: Vec<LazyRaster> = files.iter().map(|f| crate::open_raster_lazy(&path(f)).unwrap()).collect();
+        calc_in_strips(&mut sources, inputs, o, &strips, &Default::default(), rows).unwrap();
+        let (a, b) = (crate::open_raster(&whole).unwrap(), crate::open_raster(&strips).unwrap());
+        let case = format!("{o:?} rows {rows:?} {ext}");
+        let bits = |d: &RasterDataset| d.raster.data.to_f64_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert!(bits(&a) == bits(&b), "{case}: the pixels differ");
+        assert_eq!((a.raster.cols, a.raster.rows, a.raster.bands), (b.raster.cols, b.raster.rows, b.raster.bands), "{case}");
+        assert_eq!(a.raster.data_type, b.raster.data_type, "{case}");
+        assert_eq!(a.geo_transform(), b.geo_transform(), "{case}");
+        assert_eq!(a.geotransform_present, b.geotransform_present, "{case}");
+        assert_eq!(a.raster.crs, b.raster.crs, "{case}");
+        assert_eq!(a.raster.metadata, b.raster.metadata, "{case}");
+        for band in 1..=a.raster.bands {
+            assert_eq!(a.band_nodata(band).map(f64::to_bits), b.band_nodata(band).map(f64::to_bits), "{case}");
+        }
+    }
+
+    fn band(name: &str, source: usize, band: usize) -> CalcBand {
+        CalcBand { name: name.into(), source, band }
+    }
+
+    /// A two-band Int16 file and a Float32 file, 13 x 11 pixels with nodata in several rows, shifted
+    /// by a pixel when `x0` is 1.
+    fn files(dir: &std::path::Path, x0: f64) {
+        let grid = Grid { width: 13, height: 11, geo_transform: [500_000.0, 10.0, 0.0, 4_000_000.0, 0.0, -10.0] };
+        let srs = crate::crs::SpatialRef::from_epsg(32631).unwrap();
+        let values = (0..2 * 13 * 11).map(|i| if i % 17 == 4 { -99 } else { (i * 37 % 101) as i16 - 40 }).collect();
+        let two = build_raster_data(grid, RasterData::I16(values), 2, Some(-99.0), &srs).unwrap();
+        crate::write_raster_dataset(&two, dir.join("two.tif").to_str().unwrap(), &Default::default()).unwrap();
+        let grid = Grid { geo_transform: [500_000.0 + 10.0 * x0, 10.0, 0.0, 4_000_000.0, 0.0, -10.0], ..grid };
+        let values = (0..13 * 11).map(|i| if i % 29 == 3 { f32::NAN } else { i as f32 * 0.37 - 9.0 }).collect();
+        let one = build_raster_data(grid, RasterData::F32(values), 1, Some(f64::NAN), &srs).unwrap();
+        crate::write_raster_dataset(&one, dir.join("one.tif").to_str().unwrap(), &Default::default()).unwrap();
+    }
+
+    /// Strips of any height give the file the whole computation gives, for bands of one file and of
+    /// several, several output bands, every band of an input, and other formats.
+    #[test]
+    fn strips_give_the_whole_result() {
+        let dir = tempfile::tempdir().unwrap();
+        files(dir.path(), 0.0);
+        let two_files = [band("A", 0, 2), band("B", 0, 1), band("C", 1, 1)];
+        let calc = |c: &[&str]| CalcOptions { calc: c.iter().map(|c| c.to_string()).collect(), ..Default::default() };
+        let cases = [
+            calc(&["A * 2 + B"]),
+            calc(&["sqrt(abs(A)) * C", "B", "C ** 2"]),
+            CalcOptions { hide_nodata: true, output_type: Some(DataType::U8), ..calc(&["A > B"]) },
+            CalcOptions { nodata: CalcNodata::Value(-1.0), ..calc(&["7"]) },
+            CalcOptions { nodata: CalcNodata::None, ..calc(&["A + C"]) },
+            CalcOptions { all_bands: Some("A".into()), ..calc(&["A - B"]) },
+            // Extents that are the same need no alignment.
+            CalcOptions { extent: CalcExtent::Union, ..calc(&["A + C"]) },
+        ];
+        for o in &cases {
+            for (rows, ext) in [(Some(1), "tif"), (Some(4), "tif"), (Some(11), "tif"), (None, "tif"), (Some(3), "asc")] {
+                // An ASCII grid holds one band.
+                if ext == "asc" && (o.calc.len() > 1 || o.all_bands.is_some()) {
+                    continue;
+                }
+                check_strips(dir.path(), &["two.tif", "one.tif"], &two_files, o, rows, ext);
+            }
+        }
+        // A source no input takes is not an error.
+        check_strips(dir.path(), &["two.tif", "one.tif"], &two_files[..2], &cases[0], Some(4), "tif");
+    }
+
+    /// Inputs that must be aligned are read whole.
+    #[test]
+    fn aligned_inputs_give_the_whole_result() {
+        let dir = tempfile::tempdir().unwrap();
+        files(dir.path(), 1.0);
+        let inputs = [band("A", 0, 1), band("C", 1, 1)];
+        let o = CalcOptions { calc: vec!["A + C".into()], ..Default::default() };
+        for o in [
+            CalcOptions { extent: CalcExtent::Union, ..o.clone() },
+            CalcOptions { extent: CalcExtent::Intersect, ..o.clone() },
+            CalcOptions { projwin: Some((500_020.0, 3_999_980.0, 500_060.0, 3_999_930.0)), ..o },
+        ] {
+            check_strips(dir.path(), &["two.tif", "one.tif"], &inputs, &o, Some(2), "tif");
+        }
+    }
+
+    /// A VRT that strongly downsamples is read whole: a window of it pads its read by a fixed margin,
+    /// which the reduction exceeds, so strips of it would lose kernel taps.
+    #[test]
+    fn a_downsampling_vrt_gives_the_whole_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut values = vec![0.0; 40];
+        values[6] = 100.0;
+        let a = ds(values, 1, 40, DataType::F32, None, 0.0);
+        crate::write_raster_dataset(&a, dir.path().join("a.tif").to_str().unwrap(), &Default::default()).unwrap();
+        // Two columns: the strips of a single one are of 32,768 rows.
+        let vrt = r#"<VRTDataset rasterXSize="2" rasterYSize="4"><GeoTransform>0, 0.5, 0, 40, 0, -10</GeoTransform>
+            <VRTRasterBand dataType="Float32" band="1"><SimpleSource resampling="bilinear">
+            <SourceFilename relativeToVRT="1">a.tif</SourceFilename><SourceBand>1</SourceBand>
+            <SrcRect xOff="0" yOff="0" xSize="1" ySize="40"/><DstRect xOff="0" yOff="0" xSize="2" ySize="4"/>
+            </SimpleSource></VRTRasterBand></VRTDataset>"#;
+        std::fs::write(dir.path().join("a.vrt"), vrt).unwrap();
+        // Row 1's kernel reaches source row 6, ten source rows per VRT row.
+        let whole = crate::open_raster(dir.path().join("a.vrt").to_str().unwrap()).unwrap();
+        assert!(whole.raster.get(0, 1, 0) > 0.0);
+        let o = CalcOptions { calc: vec!["A * 2".into()], ..Default::default() };
+        check_strips(dir.path(), &["a.vrt"], &[band("A", 0, 1)], &o, Some(1), "tif");
+    }
+
+    /// A raster one column wide can end with a chunk of one pixel, which the interpreter takes for a
+    /// scalar: its strips end with the same chunk.
+    #[test]
+    fn strips_of_a_single_column_give_the_whole_result() {
+        let dir = tempfile::tempdir().unwrap();
+        for h in [1, CHUNK_PIXELS, CHUNK_PIXELS + 1, 2 * CHUNK_PIXELS + 1] {
+            let a = ds((0..h).map(|i| (i % 1000) as f64 * 0.1 + 0.3).collect(), 1, h, DataType::F32, None, 0.0);
+            crate::write_raster_dataset(&a, dir.path().join("a.tif").to_str().unwrap(), &Default::default()).unwrap();
+            let o = CalcOptions { calc: vec!["A ** 2".into()], ..Default::default() };
+            check_strips(dir.path(), &["a.tif"], &[band("A", 0, 1)], &o, Some(100), "tif");
+        }
+    }
+
+    /// An output that is one of the sources is computed whole before it is written, and invalid
+    /// inputs fail before anything is.
+    #[test]
+    fn an_output_can_be_a_source() {
+        let dir = tempfile::tempdir().unwrap();
+        files(dir.path(), 0.0);
+        let path = dir.path().join("two.tif").to_str().unwrap().to_string();
+        let o = CalcOptions { calc: vec!["A + 1".into()], ..Default::default() };
+        let want = {
+            let read = crate::open_raster(&path).unwrap();
+            calc(&[input("A", &read)], &o).unwrap().raster.data.to_f64_vec()
+        };
+        let before = std::fs::read(&path).unwrap();
+        let mut sources = [crate::open_raster_lazy(&path).unwrap()];
+        for (bad, message) in [(band("A", 1, 1), "of source 1, of 1 source(s)"), (band("A", 0, 3), "has no band 3")] {
+            let e = calc_to_path(&mut sources, &[bad], &o, &path, &Default::default()).unwrap_err().to_string();
+            assert!(e.contains(message), "{e}");
+            assert!(std::fs::read(&path).unwrap() == before);
+        }
+        calc_to_path(&mut sources, &[band("A", 0, 1)], &o, &path, &Default::default()).unwrap();
+        assert_eq!(crate::open_raster(&path).unwrap().raster.data.to_f64_vec(), want);
+    }
+
+    /// A failed calculation leaves an existing destination intact even when it cannot be staged
+    /// (for example a hard-linked file on Unix).
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_calc_leaves_an_unstaged_destination_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        files(dir.path(), 0.0);
+        let src_path = dir.path().join("one.tif");
+        let out_path = dir.path().join("out.tif");
+        let link_path = dir.path().join("out_link.tif");
+        std::fs::copy(dir.path().join("two.tif"), &out_path).unwrap();
+        std::fs::hard_link(&out_path, &link_path).unwrap();
+        let before = std::fs::read(&out_path).unwrap();
+        let mut sources = [crate::open_raster_lazy(src_path.to_str().unwrap()).unwrap()];
+        let bad = CalcOptions { calc: vec!["unknown(A)".into()], ..Default::default() };
+        assert!(calc_to_path(&mut sources, &[band("A", 0, 1)], &bad, out_path.to_str().unwrap(), &Default::default()).is_err());
+        assert!(std::fs::read(&out_path).unwrap() == before);
+        assert!(std::fs::read(&link_path).unwrap() == before);
+        let ok = CalcOptions { calc: vec!["A + 1".into()], ..Default::default() };
+        calc_to_path(&mut sources, &[band("A", 0, 1)], &ok, out_path.to_str().unwrap(), &Default::default()).unwrap();
+        assert!(std::fs::read(&out_path).unwrap() != before);
+    }
+
+    /// Sources that no input names are neither checked for streaming nor read in the whole path.
+    #[test]
+    fn unused_sources_are_not_read() {
+        struct FailOnRead;
+        impl crate::cog::WindowSource for FailOnRead {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                Vec::new()
+            }
+            fn read(&mut self, _level: usize, _window: Window, _bands: &[usize]) -> Result<RasterData> {
+                Err(Error::InvalidData("unused source was read".into()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        files(dir.path(), 0.0);
+        let used_path = dir.path().join("one.tif");
+        let header = crate::open_raster_lazy(used_path.to_str().unwrap()).unwrap().whole_read_header();
+        let mut sources =
+            [crate::open_raster_lazy(used_path.to_str().unwrap()).unwrap(), LazyRaster::from_source(header, Box::new(FailOnRead))];
+        // Strip path: the unused non-GeoTIFF source must not force whole reads or be read.
+        let o = CalcOptions { calc: vec!["A + 1".into()], ..Default::default() };
+        let out_strip = dir.path().join("strip.tif");
+        calc_in_strips(&mut sources, &[band("A", 0, 1)], &o, out_strip.to_str().unwrap(), &Default::default(), Some(4)).unwrap();
+        // Whole path (`projwin`): the unused source must still not be read.
+        let o_whole = CalcOptions { projwin: Some((500_020.0, 3_999_980.0, 500_060.0, 3_999_930.0)), ..o };
+        let out_whole = dir.path().join("whole.tif");
+        calc_to_path(&mut sources, &[band("A", 0, 1)], &o_whole, out_whole.to_str().unwrap(), &Default::default()).unwrap();
+    }
+
     #[test]
     fn type_union() {
         assert_eq!(data_type_union(DataType::U8, DataType::I16), DataType::I16);
@@ -1163,143 +1348,5 @@ mod tests {
         assert!(to_output(&a, DataType::U8, &mut [0u8; 4], |x| x as u8).is_err());
         assert_eq!(py_mod(-7.5, 2.0), 0.5);
         assert_eq!(py_mod(1.0, -3.0), -2.0);
-    }
-}
-
-#[cfg(test)]
-mod streaming_tests {
-    use super::*;
-
-    /// A raster of `w` x `h` pixels of `bands` bands at `(x0, y_top)` with a 1-unit grid.
-    #[allow(clippy::too_many_arguments)]
-    fn raster(w: usize, h: usize, bands: usize, dt: DataType, nodata: Option<f64>, x0: f64, top: f64, seed: usize) -> RasterDataset {
-        let grid = Grid { width: w, height: h, geo_transform: [x0, 1.0, 0.0, top, 0.0, -1.0] };
-        let values = (0..bands)
-            .map(|b| {
-                (0..w * h)
-                    .map(|i| {
-                        let v = ((i * 7919 + seed * 104729 + b * 31) % 2003) as f64 - 400.0;
-                        if (i + seed).is_multiple_of(37) {
-                            nodata.unwrap_or(0.0)
-                        } else if dt == DataType::F32 {
-                            v * 0.37
-                        } else {
-                            v.abs() % 250.0
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        super::super::build_raster(grid, values, dt, nodata, &crate::crs::SpatialRef::default(), super::super::convert_value).unwrap()
-    }
-
-    /// A raster's value bits, geotransform, nodata, band count and type.
-    type Fingerprint = (Vec<u64>, [f64; 6], Option<f64>, usize, DataType);
-
-    /// The bits of a raster's values and its georeferencing, to compare outputs exactly.
-    fn fingerprint(ds: &RasterDataset) -> Fingerprint {
-        (
-            ds.raster.data.to_f64_vec().iter().map(|v| v.to_bits()).collect(),
-            ds.geo_transform(),
-            ds.nodata(),
-            ds.raster.bands,
-            ds.raster.data_type,
-        )
-    }
-
-    /// Writes rasters, returning their paths.
-    fn written(dir: &std::path::Path, rasters: &[&RasterDataset]) -> Vec<String> {
-        rasters
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let p = dir.join(format!("in{i}.tif")).to_str().unwrap().to_string();
-                crate::write_raster_dataset(r, &p, &Default::default()).unwrap();
-                p
-            })
-            .collect()
-    }
-
-    /// `calc_to_path` gives `calc`'s output for matching, unioned and intersected extents, a
-    /// window, mixed data types, every band of an input, and strips of one chunk or several.
-    #[test]
-    fn strips_give_the_whole_calculation() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = raster(700, 900, 1, DataType::F32, Some(-9999.0), 0.0, 900.0, 1);
-        let b = raster(700, 900, 3, DataType::I16, Some(-32768.0), 0.0, 900.0, 2);
-        let c = raster(650, 820, 1, DataType::U8, Some(255.0), 30.0, 870.0, 3);
-        // Off the others' grid by a fraction of a pixel: aligned by nearest neighbour.
-        let d = raster(500, 600, 1, DataType::F32, None, -40.4, 950.7, 4);
-        let paths = written(dir.path(), &[&a, &b, &c, &d]);
-        let all = [&a, &b, &c, &d];
-        // Each case: the inputs (raster, name, band) and the options.
-        type Case<'a> = (Vec<(usize, &'a str, usize)>, CalcOptions);
-        let cases: Vec<Case> = vec![
-            (vec![(0, "A", 1), (1, "B", 2)], CalcOptions { calc: vec!["A * 2 + B".into()], ..Default::default() }),
-            (
-                vec![(0, "A", 1), (1, "B", 3)],
-                CalcOptions {
-                    calc: vec!["where(A > B, A, B)".into(), "B // 3".into()],
-                    output_type: Some(DataType::I32),
-                    ..Default::default()
-                },
-            ),
-            (vec![(1, "B", 1)], CalcOptions { calc: vec!["B * 1.5".into()], all_bands: Some("B".into()), ..Default::default() }),
-            (vec![(0, "A", 1), (2, "C", 1)], CalcOptions { calc: vec!["A + C".into()], extent: CalcExtent::Union, ..Default::default() }),
-            (
-                vec![(0, "A", 1), (2, "C", 1), (3, "D", 1)],
-                CalcOptions { calc: vec!["A - C + D".into()], extent: CalcExtent::Intersect, hide_nodata: true, ..Default::default() },
-            ),
-            (
-                vec![(2, "C", 1), (3, "D", 1)],
-                CalcOptions {
-                    calc: vec!["C * (D > 0)".into()],
-                    extent: CalcExtent::Union,
-                    nodata: CalcNodata::Value(-1.0),
-                    ..Default::default()
-                },
-            ),
-            (
-                vec![(0, "A", 1), (1, "B", 1)],
-                CalcOptions { calc: vec!["A / B".into()], projwin: Some((12.3, 700.2, 512.9, 101.0)), ..Default::default() },
-            ),
-        ];
-        for (k, (named, o)) in cases.iter().enumerate() {
-            let inputs: Vec<CalcInput> =
-                named.iter().map(|(i, n, band)| CalcInput { name: n.to_string(), ds: all[*i], band: *band }).collect();
-            let whole = fingerprint(&calc(&inputs, o).unwrap());
-            let files: Vec<CalcPathInput> =
-                named.iter().map(|(i, n, band)| CalcPathInput { name: n.to_string(), path: paths[*i].clone(), band: *band }).collect();
-            // 0.01 MiB: strips of one chunk.
-            for mib in [None, Some(0.01), Some(1.3)] {
-                let out = dir.path().join(format!("out{k}.tif"));
-                calc_to_path(&files, &CalcOptions { max_memory_mib: mib, ..o.clone() }, out.to_str().unwrap(), &Default::default())
-                    .unwrap();
-                let back = crate::open_raster(out.to_str().unwrap()).unwrap();
-                assert!(fingerprint(&back) == whole, "case {k} ({:?}) at {mib:?} MiB", o.calc);
-            }
-        }
-        // The same refusals as calc.
-        let files = [
-            CalcPathInput { name: "A".into(), path: paths[0].clone(), band: 1 },
-            CalcPathInput { name: "C".into(), path: paths[2].clone(), band: 1 },
-        ];
-        let out = dir.path().join("x.tif");
-        let o = CalcOptions { calc: vec!["A + C".into()], ..Default::default() };
-        assert!(calc_to_path(&files, &o, out.to_str().unwrap(), &Default::default()).is_err());
-        let o = CalcOptions { calc: vec!["A + C".into()], extent: CalcExtent::Union, max_memory_mib: Some(0.0), ..Default::default() };
-        assert!(calc_to_path(&files, &o, out.to_str().unwrap(), &Default::default()).is_err());
-    }
-
-    /// An output that is also an input is computed whole first.
-    #[test]
-    fn an_input_overwritten_is_read_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = raster(300, 200, 1, DataType::F32, Some(-9999.0), 0.0, 200.0, 5);
-        let paths = written(dir.path(), &[&a]);
-        let o = CalcOptions { calc: vec!["A + 1".into()], max_memory_mib: Some(0.01), ..Default::default() };
-        let whole = fingerprint(&calc(&[CalcInput { name: "A".into(), ds: &a, band: 1 }], &o).unwrap());
-        calc_to_path(&[CalcPathInput { name: "A".into(), path: paths[0].clone(), band: 1 }], &o, &paths[0], &Default::default()).unwrap();
-        assert!(fingerprint(&crate::open_raster(&paths[0]).unwrap()) == whole);
     }
 }

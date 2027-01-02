@@ -44,10 +44,12 @@ mod pixel;
 #[cfg(feature = "pointcloud")]
 mod pointcloud;
 mod query;
+mod raster_clip;
 mod raster_tile;
 mod remote;
 mod render;
 mod rpftoc;
+mod stac_item;
 #[cfg(feature = "threads")]
 mod threads;
 mod tile_index;
@@ -103,6 +105,7 @@ const FEATURES: &[(&str, bool)] = &[
     ("lerc", cfg!(feature = "lerc")),
     ("lzma", cfg!(feature = "lzma")),
     ("netcdf-hdf5", cfg!(feature = "netcdf-hdf5")),
+    ("hdf4", cfg!(feature = "hdf4")),
     ("osm", cfg!(feature = "osm")),
     ("parquet", cfg!(feature = "parquet")),
     ("pointcloud", cfg!(feature = "pointcloud")),
@@ -628,9 +631,9 @@ pub fn open(bytes: Vec<u8>, filename: &str) -> Result<Dataset, JsError> {
     if terrio::tiles::is_archive(filename) && !terrio::tiles::TileArchive::from_bytes(bytes.clone()).map_err(js_err)?.is_vector() {
         return Ok(Dataset::from_lazy(terrio::memory::open_raster_lazy_bytes(bytes, filename).map_err(js_err)?));
     }
-    Ok(match terrio::memory::open_bytes(bytes, filename).map_err(js_err)? {
-        terrio::Dataset::Raster(r) => Dataset::from_raster(r),
-        terrio::Dataset::Vector(v) => Dataset::from_vector(v),
+    Ok(match terrio::memory::open_whole_bytes(bytes, filename).map_err(js_err)? {
+        terrio::WholeDataset::Raster(r) => Dataset::from_lazy(*r),
+        terrio::WholeDataset::Vector(v) => Dataset::from_vector(v),
     })
 }
 
@@ -721,6 +724,10 @@ pub fn open_zarr(store: JsValue) -> Result<Dataset, JsError> {
 ///
 /// `transform` is the GDAL-style geotransform `[x_origin, pixel_width, 0, y_origin, 0,
 /// -pixel_height]`; `crs` is `EPSG:4326`, WKT or a PROJ string.
+///
+/// Without `nodata`, the raster declares none. NaN in float data is a pixel value unless `nodata`
+/// is NaN. A `nodata` the data type cannot hold is dropped, with a warning for `takeWarnings()`.
+/// For a `Float32Array` the nearest Float32 is declared: 0.1 becomes 0.10000000149011612.
 #[wasm_bindgen(js_name = rasterFromArray)]
 pub fn raster_from_array(
     data: JsValue,
@@ -735,26 +742,14 @@ pub fn raster_from_array(
     if per_band == 0 || data.len() % per_band != 0 {
         return Err(JsError::new("the array length is not a multiple of width * height"));
     }
-    let g = transform;
-    if g.len() != 6 || !g.iter().all(|v| v.is_finite()) || g[2] != 0.0 || g[4] != 0.0 || g[1] <= 0.0 || g[5] >= 0.0 {
-        return Err(JsError::new("transform must be a north-up GDAL geotransform of 6 numbers"));
-    }
+    let g = <[f64; 6]>::try_from(transform)
+        .ok()
+        .filter(|g| g.iter().all(|v| v.is_finite()) && g[2] == 0.0 && g[4] == 0.0 && g[1] > 0.0 && g[5] < 0.0)
+        .ok_or_else(|| JsError::new("transform must be a north-up GDAL geotransform of 6 numbers"))?;
     let crs = crs.as_deref().map(SpatialRef::parse_literal).transpose().map_err(js_err)?.unwrap_or_default();
-    let cfg = terrio::RasterConfig {
-        cols: width,
-        rows: height,
-        bands: data.len() / per_band,
-        nodata: nodata.unwrap_or(-9999.0),
-        data_type: data.data_type(),
-        crs: crs.to_crs_info(),
-        ..Default::default()
-    };
-    let mut raster = terrio::raster_from_data(cfg, data).map_err(js_err)?;
-    raster.x_min = g[0];
-    raster.cell_size_x = g[1];
-    raster.cell_size_y = -g[5];
-    raster.y_min = g[3] + height as f64 * g[5];
-    Ok(Dataset::from_raster(RasterDataset::new(raster, nodata.is_some())))
+    let bands = data.len() / per_band;
+    let ds = terrio::dataset_from_array(data, bands, height, width, g, &crs, nodata).map_err(js_err)?;
+    Ok(Dataset::from_raster(ds))
 }
 
 /// Creates a vector dataset from geometries: GeoJSON (a FeatureCollection, a Feature or a
@@ -881,6 +876,20 @@ impl Dataset {
                 let ds = terrio::Dataset::Vector(terrio::VectorDataset::new(layers.clone(), *driver));
                 to_js(&terrio::info::info(&ds, &options))
             }
+        }
+    }
+
+    /// The STAC 1.1 Item of the raster at `location` (its URL or file name, which gives the item's
+    /// default id and its asset's href). Options: id, datetime (needed unless the file records its
+    /// time), startDatetime and endDatetime, collection, collectionUrl, properties, withProj, withRaster and withEo (which add
+    /// those extensions), extensions, assetName, assetMediaType, assetRoles, stats ("exact", the
+    /// default, "sample" or "none"), densifyGeom and geomPrecision.
+    #[wasm_bindgen(js_name = stacItem)]
+    pub fn stac_item(&self, location: &str, options: JsValue) -> Result<JsValue, JsError> {
+        let options = stac_item::options(&options)?;
+        match &mut *self.inner.borrow_mut() {
+            Inner::Raster(r) => to_js(&terrio::stac_item::stac_item(r, location, &options).map_err(js_err)?),
+            Inner::Vector(..) => Err(JsError::new("a STAC item describes a raster, not a vector dataset")),
         }
     }
 
@@ -1236,7 +1245,7 @@ impl Dataset {
                 r.prepare_output_mask(filename, &mut mask_options, window, o.overview).map_err(js_err)?;
                 let mask = mask_options.mask;
                 let mut ds = r.read_window(window, &opts).map_err(js_err)?;
-                if t_srs.is_none() && opts.overview.is_none() && opts.bands.is_empty() && window == Window::full(r.width(), r.height()) {
+                if opts.overview.is_none() && opts.bands.is_empty() && window == Window::full(r.width(), r.height()) {
                     ds.raster.metadata = r.metadata();
                 }
                 if let Some(dst) = t_srs {
@@ -1318,6 +1327,9 @@ impl Dataset {
                 options.citygml_version = o.citygml_version.as_deref().map(str::parse).transpose().map_err(js_err)?;
                 options.citygml_lod0_surface = o.citygml_lod0_surface.as_deref().map(str::parse).transpose().map_err(js_err)?;
                 options.kmz.resources = resources;
+                if let [layer] = &chosen[..] {
+                    options.parquet.list_types = self.list_types.get(&layer.name).cloned().unwrap_or_default();
+                }
                 options.set_creation_options(filename, creation_option_pairs(o.creation_options)?).map_err(js_err)?;
                 // A KML or KMZ output holds the shared styles; elsewhere each feature gets its style.
                 let output = options.driver.or_else(|| VectorDriver::for_extension(filename));
@@ -1469,8 +1481,8 @@ pub fn describe_crs(crs: &str) -> Result<JsValue, JsError> {
 }
 
 /// The CRSs of the registries terrio carries (EPSG, ESRI and IAU_2015), for searchable CRS
-/// pickers, as GDAL's `OSRGetCRSInfoListFromDatabase` describes them (PROJ 9.9.0's database, EPSG
-/// v13.102): `[{ authority, code, name, kind, deprecated, replaced_by, area_name, bounds,
+/// pickers, as GDAL's `OSRGetCRSInfoListFromDatabase` describes them (PROJ 9.9.1's database, EPSG
+/// v13.108): `[{ authority, code, name, kind, deprecated, replaced_by, area_name, bounds,
 /// projection_method, celestial_body }]`, in order of authority and code, `bounds` being `[west,
 /// south, east, north]` in degrees and `replaced_by` the codes of the CRSs that replace a
 /// deprecated EPSG CRS (`[5105]` for EPSG:4855). `` `${authority}:${code}` `` is a CRS the
@@ -1493,7 +1505,7 @@ pub fn crs_to_projjson(crs: &str) -> Result<String, JsError> {
     terrio_crs_js_bindings::crs_to_projjson::<TerrioCrs>(crs)
 }
 
-/// The PROJ string of a CRS as PROJ 9.9.0 writes it (`projinfo -o PROJ`), `undefined` for a CRS
+/// The PROJ string of a CRS as PROJ 9.9.1 writes it (`projinfo -o PROJ`), `undefined` for a CRS
 /// PROJ has none for (an engineering CRS). Like PROJ's, it leaves out the datum transformation of
 /// an EPSG CRS: keep the code or WKT to keep the CRS.
 #[wasm_bindgen(js_name = crsToProj4)]
@@ -1513,7 +1525,7 @@ pub fn crs_to_proj4_gdal(crs: &str) -> Result<Option<String>, JsError> {
 }
 
 /// The WKT 1 of a CRS without GDAL's `EXTENSION["PROJ4", ...]`, for formats whose readers ignore
-/// it (a `.prj` file), as PROJ 9.9.0 exports `WKT1_GDAL`; `undefined` where WKT 1 needs the
+/// it (a `.prj` file), as PROJ 9.9.1 exports `WKT1_GDAL`; `undefined` where WKT 1 needs the
 /// extension (a datum grid) or PROJ writes no WKT 1 (a geographic 3D CRS).
 #[wasm_bindgen(js_name = crsToWkt1Strict)]
 pub fn crs_to_wkt1_strict(crs: &str) -> Result<Option<String>, JsError> {

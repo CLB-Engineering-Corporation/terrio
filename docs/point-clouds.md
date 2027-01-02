@@ -8,6 +8,7 @@ terrio reads and writes lidar and laser scan point clouds in pure Rust:
 | LAZ | LASzip-compressed LAS (chunked, layered, and LASzip 1.x's unchunked compressor) | ✓ | ✓ | laz |
 | COPC | Cloud Optimized Point Cloud | ✓ | ✓ | copc.laz |
 | EPT | Entwine Point Tile (LASzip, binary and Zstandard tiles), local or remote | ✓ | ✓ | ept.json |
+| VPC | Virtual point cloud: an index of LAS, LAZ, COPC and EPT tiles, read as one point cloud | ✓ | ✓ (`vpc build`) | vpc |
 | PLY | Polygon File Format, ASCII and binary (the vertices) | ✓ | ✓ | ply |
 | E57 | ASTM E2807 laser scans (every scan, posed) | ✓ | ✓ | e57 |
 
@@ -438,6 +439,10 @@ zoned = points.overlay("zones.gpkg", "Classification", column="class")
 points.write("tile-ept/ept.json")        # an EPT dataset
 terrio.append_points("tile-ept/ept.json", ["tile-2.laz", "tile-3.laz"])  # added in place
 
+# Many tiles as one point cloud: only the tiles that meet the bounds are opened.
+terrio.build_vpc(["tiles/"], "tiles.vpc")  # the number of tiles
+area = terrio.open_points("tiles.vpc").read(bounds=(x0, y0, x1, y1))
+
 # Larger than memory: chunks in, chunks out.
 f = terrio.open_points("huge.laz")
 with terrio.PointCloudWriter("huge.copc.laz", f.template()) as w:
@@ -500,6 +505,4 @@ the cells are identical, and 99.996% once the coordinates are moved near the ori
 
 terrio also reads LASzip 1.2's first, unchunked compressor, which laspy's `lazrs` and PDAL's
 `lazperf` cannot read. PDAL does not read point formats 4, 5, 9 and 10 (waveforms); those files are
-compared with laspy only. terrio is faster than PDAL on these filters (SMRF on 4.07 million
-points: 48 s, PDAL 164 s; statistical outliers: 0.8 s, PDAL 21 s; CSF on autzen: 11.5 s, PDAL
-22 s).
+compared with laspy only.

@@ -50,7 +50,7 @@ patch = b04.read(1, window=(2000, 6000, 1024, 1024))
 # cli.md#serialized-virtual-rasters).
 mosaic = terrio.open_raster("mosaic.vrt", lazy=True)
 preview = mosaic.read_resampled((512, 512), resampling="average")
-mask = terrio.open_raster("masked.tif", lazy=True).read_mask()  # a GeoTIFF's internal mask, or None
+mask = terrio.open_raster("masked.tif").read_mask()  # a GeoTIFF's internal mask, or None; lazy or not
 
 # A GeoTIFF larger than memory, written in rows (band after band, from the top).
 w = terrio.GeoTiffWriter("big.tif", 100000, 80000, 1, "uint16", transform, crs="EPSG:32610",
@@ -75,6 +75,8 @@ out.write("dem.zarr", options={"FORMAT": "ZARR_V3", "GEOREFERENCING_CONVENTION":
 red = terrio.open_raster('STACIT:"https://earth-search.aws.element84.com/v1/search?collections=sentinel-2-l2a&bbox=-105.05,40.5,-104.95,40.6&datetime=2023-07-05":asset=red', lazy=True)
 terrio.open_raster("landsat.tif").write("landsat.pmtiles")  # Byte rasters as tiles (or .mbtiles)
 ```
+
+`Raster.from_array` declares a nodata value only when you pass `nodata`. NaN in float data is a pixel value; it is nodata only with `nodata=float("nan")`. A value the dtype cannot hold (-9999 or 1.5 on `uint8`), or, on an integer dtype, an integer that a 64-bit float cannot hold exactly (other than the largest `int64` and `uint64`, which work), gives a `UserWarning`, and the raster has no nodata value: integers are not clamped or rounded. On `float32` the nearest float32 is declared, as that is what the pixels hold: 0.1 becomes 0.10000000149011612. `terrio.rio` and `terrio.xarray` preserve their dataset's declared nodata value as given, without dropping out-of-range values or rounding float32.
 
 Complex GeoTIFF/COG writes accept NumPy `complex64` and `complex128` through
 `terrio.rio.open`, `Raster.from_array`, and the row writers. Each complex band remains
@@ -153,7 +155,7 @@ and layer creation options in `options`, by their GDAL names, as `terrio convert
 them (`GEOMETRY`, `SEPARATOR` for CSV; `RFC7946`, `ID_FIELD`, `ID_TYPE` for GeoJSON;
 `GEOMETRY`, `HEADER_STYLE`, `FREEZE_HEADER`, `AUTOFILTER`, `COLUMN_WIDTH` and the date formats
 for XLSX; `FID`, the primary key column, for GeoPackage; `SRSNAME_FORMAT` and `COMPOUND_CURVE` for GML; `COMPRESSION`, `COMPRESSION_LEVEL` and
-`ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX`, `COVERING_BBOX_NAME` and `USE_PARQUET_GEO_TYPES` for GeoParquet; `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION` for FlatGeobuf;
+`ROW_GROUP_SIZE`, `GEOMETRY_ENCODING`, `SORT_BY_BBOX`, `GEOMETRY_NAME`, `WRITE_COVERING_BBOX`, `COVERING_BBOX_NAME`, `USE_PARQUET_GEO_TYPES` and `GEOPARQUET_VERSION` for GeoParquet; `SPATIAL_INDEX`, `TITLE` and `DESCRIPTION` for FlatGeobuf;
 `MINZOOM`, `MAXZOOM`, `EXTENT`, `BUFFER`, `SIMPLIFICATION`... for vector tiles; see
 [`--lco`](cli.md#convert)). A name no writer of the output takes, or a name given twice (names
 are case-insensitive), raises `InvalidArgumentError`; as with `--lco`, outputs other than XLSX and
@@ -258,6 +260,11 @@ When naive and timezone-aware strings appear together, the default treats naive
 values as UTC before conversion. With `mixed_offsets_as_utc=False`, naive values
 remain naive and aware values retain their offsets in the object column.
 
+`read_dataframe` reads a field that holds lists (a GeoParquet list column such as an embedding, a
+GeoJSON array) as one NumPy array per feature, of the type of the field: `int32`, `int64`,
+`float32`, `float64` or strings, booleans as `int32`. A missing real is NaN, a missing list None.
+`numpy.stack(frame["embedding"])` makes one matrix of lists of the same length.
+
 ### Streams
 
 Layers larger than memory are read a chunk of features at a time with `terrio.open_stream`
@@ -319,6 +326,34 @@ The pyogrio adapter prefers standard metadata, then this key, then the registere
 type's serializer. Consumers that save the stream schema may retain the key in their
 output. Ordinary `Layer` and `Layer.to_arrow()` exports do not add it.
 
+### NumPy arrays
+
+`Layer.from_arrays` makes a layer from coordinates and offsets in NumPy arrays, without Arrow, GeoPandas
+or Shapely. Every function that takes vector data takes the layer:
+
+```python
+# Triangles: coordinates of shape (n, 3, 2), and a value for each.
+layer = terrio.Layer.from_arrays(triangles, fields={"k": np.arange(len(triangles))}, crs="EPSG:2056")
+top = terrio.rasterize(layer, attribute="k", te=bounds, ts=(1250, 1250), ot="Int32", nodata=-1)
+
+# Polygons of any size: coordinates of shape (n, 2); ring i is coords[offsets[i]:offsets[i + 1]].
+layer = terrio.Layer.from_arrays(coords, offsets, fields={"name": names, "height": heights})
+
+# With holes: polygon i has the rings polygons[i]:polygons[i + 1], its exterior first.
+layer = terrio.Layer.from_arrays(coords, (rings, polygons))
+
+# What shapely.to_ragged_array returns.
+kind, coords, offsets = shapely.to_ragged_array(geometries)
+layer = terrio.Layer.from_arrays(coords, offsets, geometry_type=kind.name)
+```
+
+The offsets start at 0 and end at the number of coordinates (or rings, or polygons), so `n` parts take
+`n + 1` of them; others are refused. `geometry_type` also takes `"Point"`, `"LineString"`,
+`"MultiPoint"` and `"MultiLineString"`. Rings may be closed or not, and a third column gives heights.
+Points with both X and Y set to NaN keep their row and fields with a null geometry.
+Fields are arrays of integers, reals, booleans or text; masked values become null. In Rust,
+`terrio::vector::ragged::geometries_from_ragged` makes the geometries.
+
 ### Arrow
 
 Layers convert to and from [Apache Arrow](https://arrow.apache.org) through the
@@ -350,6 +385,22 @@ column's metadata, as
 PROJJSON. On import, the geometry column is found by its GeoArrow metadata (WKB, WKT or native),
 GDAL's `ogc.wkb`, GeoParquet `geo` metadata (as `pyarrow.parquet` keeps it), or a binary column
 named `geometry` or `wkb_geometry`; struct columns are flattened and lists become JSON, as in GDAL.
+
+A GeoDataFrame given to `write_vector`, or to another function that takes vector data, goes through
+Arrow too, with GeoPandas 1.0 or later and pyarrow. Its index becomes a column when GeoPandas'
+`to_file` writes it: when it has a name or does not hold integers; a named index whose name matches
+a column with different values is refused. A frame with a column of dicts or of mixed types goes
+through its `__geo_interface__`; several geometry columns, and columns of times, durations or
+periods, are refused. GeoParquet output takes dicts, times, durations and periods too:
+`write_vector` writes the columns of a GeoDataFrame or of Arrow data to a GeoParquet file with the
+types they have: lists such as embeddings, single-precision reals, small integers, categories,
+decimals, structs, times and time zones, which a `Layer`'s fields do not hold. With `SORT_BY_BBOX`,
+top-level categories (dictionaries) with 8- or 16-bit keys are written with `Int32` keys, keeping
+their values while widening the key type. The columns go through a `Layer`, as for the other
+formats (losing their Arrow types), when the file is appended to, when overwriting an existing file
+that cannot be replaced safely (such as a nonempty hard-linked file), when `SORT_BY_BBOX` meets an
+8- or 16-bit dictionary nested inside a list or struct, or when a column is a `date64`, has a type
+Parquet does not store, has no name, or shares the name of another column.
 
 #### GeoParquet from Arrow tables
 
@@ -394,8 +445,12 @@ terrio.create_vector("sites.gpkg", output_layer="sites", geometry_type="POINT", 
 
 These are `terrio concat`, `partition`, `set-field-type`, `make-point`, `export-schema` and
 `create` (GDAL's `gdal vector` commands of the same names); sources are paths or vector data in
-memory (`VectorDataset`, `Layer`, lists of layers, GeoJSON). Conversion warnings are issued as
-`UserWarning`s. See [Vector datasets](cli.md#vector-datasets) for the options, GDAL's rules
+memory (`VectorDataset`, `Layer`, lists of layers, GeoJSON). `concat` returns the layers it joins,
+so it holds them in memory; to join large files, `terrio.concat(files, "all.parquet", mode="single",
+load=False)` returns `None` and writes them a part at a time, as the command does when the output is
+one layer, every source is a local non-OSM file (not `/vsi*` or in-memory data), and the formats
+can be read and written as a stream (otherwise the sources are read whole). Conversion
+warnings are issued as `UserWarning`s. See [Vector datasets](cli.md#vector-datasets) for the options, GDAL's rules
 and the differences. Filesystem `partition` is unavailable in Pyodide;
 the remaining imported APIs remain available.
 
@@ -533,6 +588,9 @@ terrio.set_grid_search_paths(["/data/proj-grids"])  # grids are then read only f
 terrio.confine_grid_search_paths()  # preserve effective directories; refuse path-named grids
 terrio.register_grid("tiny.gtx", grid_bytes)  # encoded GeoTIFF, NTv2 or GTX bytes
 albers = terrio.list_crs("albers", authority="EPSG", kind="projected")  # registry CRSs, for a CRS picker
+meta = terrio.crs_info("EPSG:4326")  # epsg, authority, name, wkt, proj4, projjson, axes
+same = terrio.crs_equals("EPSG:4326", "OGC:CRS84", ignore_axis_order=True)
+proj4 = terrio.crs_to_proj4("EPSG:32610")  # also crs_to_proj4_gdal, crs_to_projjson, crs_to_wkt1_strict
 
 data = open("dem.tif", "rb").read()
 raster = terrio.open_bytes(data, "dem.tif")  # from bytes; to bytes with raster.to_bytes("x.tif")
@@ -565,6 +623,10 @@ supplies the tile dimensions. These GeoTIFF/COG precedence rules also apply to `
 Other formats use their own writer rules; for example, netCDF's `options["COMPRESS"]`
 takes precedence over `compress`.
 In `calc`, `options` is an output keyword rather than a raster variable name.
+`dem` refuses a non-default value for an option that the product does not use, such as
+`percent=True` with `"aspect"`, and `warp` a `wo` key it does not support (it has `SOURCE_EXTRA`,
+`SAMPLE_STEPS=ALL` and `CUTLINE_ALL_TOUCHED`).
+
 VRT outputs from `pansharpen`, `mosaic`, `warp` and color-relief reject `options` because they
 describe a virtual operation rather than a driver's pixel storage. Treat creation options as trusted writer
 configuration: internal `@`-prefixed keys can name local source files, as with `Raster.write`
@@ -721,8 +783,8 @@ Give a coarse `sum` a floating-point `ot`: a
 `"UInt16"` output stores 65535 for any larger sum. For paths and lazy inputs, a `sum` of one source without a cutline
 reads the window of an output too coarse to be split into chunks a strip of rows at a time, as
 `terrio warp` does (see [Warp source overviews](cli.md#warp-source-overviews)). The working-memory estimate applies per strip, with at least one row; two strips overlap during reading and computation, in addition to output and decoder buffers. An unmasked, already loaded `Raster` reuses its resident pixels and does not use strip reads or this source-read budget. For paths and lazy inputs, a `sum` whose
-source pixels held at once would exceed 4 GiB, as several sources or a cutline hold every source
-whole, raises `ResourceLimitError` (a `MemoryError`) before they are read, and so do a `sum` read
+source pixels held at once would exceed 4 GiB (of several sources, the window the output takes
+from one of them) raises `ResourceLimitError` (a `MemoryError`) before they are read, and so do a `sum` read
 of a `WarpedVRT` and a `sum` `terrio.rio.warp.reproject` of a band or dataset: `overview=n` sums a
 level (for the `terrio.rio` ones, a source opened with `overview_level=n`, whose pixels count
 the same way), and the `TERRIO_WARP_SUM_MAX_BYTES` environment variable, a positive integer
@@ -780,7 +842,8 @@ nearest = terrio.fill_nodata("image.tif", band=2, mask="validity.tif",
 ```
 
 Inputs and masks may also be `terrio.Raster` objects. The result is a new, single-band
-raster, retaining the selected band's type, nodata and georeferencing. The mask is zero
+raster, retaining the selected band's type, nodata, georeferencing, description, unit,
+scale, offset, color interpretation, color table, categories and attribute table. The mask is zero
 at holes and nonzero at donors; without it, the source mask or nodata defines holes.
 Distances are in pixels; zero searches the whole image. Smoothing affects only filled
 pixels and preserves the first/last rows. Valid source samples remain unchanged.
@@ -792,7 +855,8 @@ filled = terrio.interpolate_na("dem.tif", "filled.tif", method="linear")  # or n
 ```
 
 `nearest`, the default, keeps the band's type. `linear` and `cubic` return Float64 and leave nodata
-outside the convex hull of the valid pixels. `band` and `mask` are as above. See
+outside the convex hull of the valid pixels. `band` and `mask` are as above, and
+`nan_missing=True` also fills NaN pixels. See
 [CLI](cli.md#interpolate-na), and [xarray](xarray.md#interpolating-nodata) for DataArrays.
 
 ### Pansharpening
@@ -1004,8 +1068,8 @@ aliases are protected. Operations materialize the input/output. See
 GDAL differences.
 
 Python `Raster.write` and `to_bytes` retain dataset masks for GeoTIFF/COG
-outputs. Other writers omit separate dataset masks, as before; explicit masks
-passed to unsupported writers are rejected. Any raster with a dataset mask, including materialized
+outputs, whether the raster was opened lazily or whole. Other writers omit separate
+dataset masks, as before; explicit masks passed to unsupported writers are rejected. Any raster with a dataset mask, including materialized
 results, is refused for PMTiles/MBTiles writes and their byte serialization,
 since that streaming path supports alpha bands rather than separate masks.
 Normal raster writes materialize the full raster and its mask; remote inputs
@@ -1038,18 +1102,18 @@ keeps the pixels the polygon touches and sets the rest to nodata (0 without one)
 band with `add_alpha=True`. A region reaching beyond the raster is an error unless
 `allow_bbox_outside_source=True`, which pads with nodata (0 without one). A template collection
 holding a point or line beside its polygon widens the `only_bbox` window, as in GDAL, and cannot be a
-polygon mask. A source path with a dataset mask keeps the window's mask on the rectangle path, in a
-GeoTIFF or COG `dst` (padding is masked), and raises for another format or without `dst`. The
-returned `Raster` does not carry that mask: reopen `dst` to keep it. The polygon and alpha path applies the
-mask instead. A lazily opened `Raster` is clipped by window with its mask, as its path is; a
-`Raster` held in memory has no mask. `warp(cutline_all_touched=True)` masks with the same
+polygon mask. A source with a dataset mask, a path or a `Raster` opened lazily or whole, keeps the
+window's mask on the rectangle path (padding is masked): the returned `Raster` has it, and so has a
+GeoTIFF or COG `dst`; another format raises. The polygon and alpha path applies the
+mask instead. `warp(cutline_all_touched=True)` masks with the same
 all-touched rule.
 
 ## Analysis and topology
 
-`contour`, `footprint`, `zonal_stats`, `buffer`, `dissolve`, `make_valid`, `check_geometry`,
-`singlepart`, `clip_vector`, `clip_raster`, `layer_algebra`, `check_coverage`, `simplify_coverage`,
-`clean_coverage`, `blend`, `identify`, `check_dataset`, `pipeline`, `raster_tiles`, `retile`,
+`contour`, `footprint`, `sample`, `zonal_stats`, `buffer`, `centroid`, `vertices`, `clean`,
+`dissolve`, `overlay`, `make_valid`, `check_geometry`,
+`singlepart`, `clip_vector`, `clip_raster`, `layer_algebra`, `spatial_join`, `check_coverage`,
+`simplify_coverage`, `clean_coverage`, `blend`, `identify`, `check_dataset`, `pipeline`, `raster_tiles`, `retile`,
 `raster_index`, `vector_index` and `rpftoc_create` follow the matching
 [commands](cli.md); see `help(terrio.contour)` for each one's arguments. `list_layers(path)` and
 `write_raster(raster, path, ...)` are the plain I/O helpers.
@@ -1061,7 +1125,8 @@ options you trust. `write=True` remains the separate choice to write those outpu
 explicit command strings retain their requested outputs.
 
 `zonal_stats` reads rasters lazily (paths, URLs, STAC assets or `Raster` objects) and accepts
-labelled inputs: dicts, or a pandas DataFrame, with `raster`, `time`, `label` and `band`:
+labelled inputs: dicts, or a pandas DataFrame, with `raster`, `time`, `label` and `band`. It
+summarizes every band of each raster unless `bands` (or a labelled input's `band`) selects some:
 
 ```python
 # items: pystac Items, e.g. from pystac_client's search(...).items()
@@ -1236,6 +1301,26 @@ catalog and extension tables included. `tables()` lists them; `rows(table)` retu
 each value in its SQLite storage class. Going past a limit raises `ResourceLimitError`; a
 `WITHOUT ROWID` or virtual table, a pending write-ahead log or hot journal raise
 `UnsupportedError`. See [the policies and limits](cli.md#geopackage-stored-tables).
+
+## STAC items
+
+```python
+item = terrio.create_stac_raster("scene.tif", datetime="2024-06-01T10:30:00Z")  # a dict
+terrio.create_stac_raster("scene.tif", "items/scene.json", datetime="2024-06-01T10:30:00Z", with_proj=True)  # also written
+terrio.create_stac_pointcloud("tile.copc.laz", "items/tile.json", with_pointcloud=True)
+```
+
+`a_srs="EPSG:3089"` gives the CRS of a file with none or a wrong one.
+
+`create_stac_raster` returns the STAC 1.1 Item of the raster at a path, or of an open `terrio.Raster`
+(which needs `id` and `asset_href`), and `create_stac_pointcloud` that of the point cloud at a path;
+`pystac.Item.from_dict(item)` takes it. `datetime` is one time or `"START/END"`; `start_datetime` and
+`end_datetime` also give an interval, which `datetime` can then stand for. Extensions are off by default: `with_proj` adds the projection
+one, `with_raster` and `with_eo` those of rasters, and `with_pointcloud` a point cloud's point count,
+dimensions and statistics (`with_classification` counts the points of each class). Every pixel, or with `with_pointcloud` every point, is read for statistics
+(`stats="exact"`, recommended for DEMs); `stats="sample"` estimates those of a raster from a small
+overview, enough for imagery, and `stats="none"` reads only the header. See the options and defaults of
+[`terrio stac raster`](cli.md#stac-raster) and [`terrio stac pointcloud`](cli.md#stac-pointcloud).
 
 ## COG validation
 

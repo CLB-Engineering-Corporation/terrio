@@ -336,7 +336,8 @@ impl Node {
         if input.starts_with("/vsi") && !["/vsicurl/", "/vsis3/", "/vsigs/", "/vsiaz/"].iter().any(|p| input.starts_with(p)) {
             return Err(Error::Unsupported(format!("'{shown}': this virtual file system is not supported")));
         }
-        if let Some(rest) = input.strip_prefix("s3://").or_else(|| input.strip_prefix("/vsis3/")) {
+        let bare = crate::vfs::without_vsicurl(input);
+        if let Some(rest) = bare.strip_prefix("s3://").or_else(|| bare.strip_prefix("/vsis3/")) {
             let (bucket, _) = rest.split_once('/').unwrap_or((rest, ""));
             if bucket.is_empty() {
                 return Err(Error::InvalidArgument(format!("'{shown}': no bucket")));
@@ -344,6 +345,10 @@ impl Node {
             if !crate::vfs::valid_s3_bucket(bucket) {
                 return Err(Error::InvalidArgument(format!("'{shown}': invalid S3 bucket name")));
             }
+        }
+        // Not a local path: a copy would write to a directory of that name.
+        if let Some(reason) = crate::vfs::invalid_store_location(input) {
+            return Err(Error::InvalidArgument(reason));
         }
         Ok(match crate::vfs::Location::parse_unarchived(input) {
             // Trimming only classifies the input; a local path keeps its exact bytes.
@@ -2214,6 +2219,15 @@ pub fn output_exists(path: &str, driver: Option<crate::formats::RasterDriver>) -
 /// An object is the exact key: objects below `path/` do not make it exist.
 pub fn file_output_exists(path: &str) -> Result<bool> {
     exists_at(path, false, true)
+}
+
+/// [`file_output_exists`] for a vector dataset in the format of `driver`, or else of its extension. A
+/// Shapefile exists when one of the files that writing it replaces does: `roads.shp` for `roads`.
+pub fn vector_output_exists(path: &str, driver: Option<crate::formats::VectorDriver>) -> Result<bool> {
+    use crate::formats::VectorDriver;
+    let shapefile = driver.or_else(|| VectorDriver::for_extension(path)) == Some(VectorDriver::Shapefile);
+    let parts = shapefile && crate::vfs::Location::parse(path).is_local();
+    Ok(parts && crate::drivers::vector::shapefile::any_component_exists(path) || file_output_exists(path)?)
 }
 
 /// `exact`: an object is only the exact key; otherwise a prefix with objects below it exists too.

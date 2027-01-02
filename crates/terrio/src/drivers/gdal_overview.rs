@@ -53,22 +53,6 @@ use crate::pixel::Pixel;
 use crate::raster::DataType;
 use crate::raster::RasterData;
 
-/// Runtime AVX2 dispatch toggle for overview and TIFF predictor kernels.
-///
-/// Set `TERRIO_SIMD=scalar` in the environment to force the scalar reference paths on AVX2 CPUs
-/// (useful for apples-to-apples benchmarking and parity verification on the same binary).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(crate) fn avx2_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        if std::env::var_os("TERRIO_SIMD").is_some_and(|v| v.eq_ignore_ascii_case("scalar")) {
-            return false;
-        }
-        std::arch::is_x86_feature_detected!("avx2")
-    })
-}
-
 /// An overview resampling method, as `GDALRegenerateOverviewsMultiBand` names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Method {
@@ -323,8 +307,8 @@ impl Plan {
             let (window, columns) = ((s.qn as usize).saturating_mul(ny), s.dst_n);
             // The window, its weights and work-type copy, and its row ranges (two `usize` a row); the
             // horizontal pass (`f64`) with its weights (`u8`); the columns' weights and spans
-            // (`convolution`'s `taps` weights, 16-byte span and 8-byte weight sum, or
-            // `average`'s 40-byte span, a column); the vertical pass (`f64`) and the values.
+            // (`convolution`'s `taps` weights and 16-byte span, or `average`'s 40-byte span, a
+            // column); the vertical pass (`f64`) and the values.
             let bytes = [
                 window.saturating_mul(size + 1 + work),
                 ny.saturating_mul(16),
@@ -490,19 +474,15 @@ pub(crate) trait Sample: Pixel {
     /// The mode kernel's value for empty windows (its type is unsigned for signed integers of 16
     /// bits and more, as `GDALResampleChunk_Mode` dispatches them).
     fn mode_nodata(nd: Option<f64>) -> Self;
+    /// Exact 64-bit integer nodata value when `Self` is `i64` or `u64` and `nd` fits.
+    fn exact_nodata(_nd: Option<i128>) -> Option<Self> {
+        None
+    }
+    /// Values of the type as [`RasterData`].
+    fn raster(values: Vec<Self>) -> RasterData;
     /// `IsSame` of the mode kernel.
     fn same(self, other: Self) -> bool {
         self == other
-    }
-    /// Views a slice of `Self` as `&[f32]` when `Self` is `f32`, enabling zero-copy Float32 paths.
-    #[inline]
-    fn as_f32_slice(_slice: &[Self]) -> Option<&[f32]> {
-        None
-    }
-    /// Converts a `Vec<f32>` to `Vec<Self>` when `Self` is `f32`.
-    #[inline]
-    fn from_f32_vec(_v: Vec<f32>) -> Option<Vec<Self>> {
-        None
     }
 }
 
@@ -510,6 +490,9 @@ macro_rules! unsigned_sample {
     ($t:ty, $dt:ident, $max:expr) => {
         impl Sample for $t {
             const DT: DataType = DataType::$dt;
+            fn raster(values: Vec<Self>) -> RasterData {
+                RasterData::$dt(values)
+            }
             #[inline]
             fn from_work(v: f64, single: bool) -> Self {
                 if v.is_nan() {
@@ -532,6 +515,9 @@ macro_rules! unsigned_sample {
             fn mode_nodata(nd: Option<f64>) -> Self {
                 nd.filter(|n| Self::nodata_in_range(*n)).map_or(0, |n| n as $t)
             }
+            fn exact_nodata(nd: Option<i128>) -> Option<Self> {
+                (Self::DT == DataType::U64).then(|| nd.and_then(|v| <$t>::try_from(v).ok())).flatten()
+            }
         }
     };
 }
@@ -544,6 +530,9 @@ macro_rules! signed_sample {
     ($t:ty, $dt:ident, $ut:ty) => {
         impl Sample for $t {
             const DT: DataType = DataType::$dt;
+            fn raster(values: Vec<Self>) -> RasterData {
+                RasterData::$dt(values)
+            }
             #[inline]
             fn from_work(v: f64, single: bool) -> Self {
                 if v.is_nan() {
@@ -572,6 +561,9 @@ macro_rules! signed_sample {
                     _ => 0,
                 }
             }
+            fn exact_nodata(nd: Option<i128>) -> Option<Self> {
+                (Self::DT == DataType::I64).then(|| nd.and_then(|v| <$t>::try_from(v).ok())).flatten()
+            }
         }
     };
 }
@@ -581,6 +573,9 @@ signed_sample!(i64, I64, u64);
 
 impl Sample for i8 {
     const DT: DataType = DataType::I8;
+    fn raster(values: Vec<Self>) -> RasterData {
+        RasterData::I8(values)
+    }
     #[inline]
     fn from_work(v: f64, single: bool) -> Self {
         if v.is_nan() {
@@ -613,6 +608,9 @@ macro_rules! real_equal {
 
 impl Sample for f32 {
     const DT: DataType = DataType::F32;
+    fn raster(values: Vec<Self>) -> RasterData {
+        RasterData::F32(values)
+    }
     #[inline]
     fn from_work(v: f64, _single: bool) -> Self {
         v as f32
@@ -636,18 +634,13 @@ impl Sample for f32 {
     fn same(self, other: Self) -> bool {
         self == other || (self.is_nan() && other.is_nan())
     }
-    #[inline]
-    fn as_f32_slice(slice: &[Self]) -> Option<&[f32]> {
-        Some(slice)
-    }
-    #[inline]
-    fn from_f32_vec(v: Vec<f32>) -> Option<Vec<Self>> {
-        Some(v)
-    }
 }
 
 impl Sample for f64 {
     const DT: DataType = DataType::F64;
+    fn raster(values: Vec<Self>) -> RasterData {
+        RasterData::F64(values)
+    }
     #[inline]
     fn from_work(v: f64, _single: bool) -> Self {
         v
@@ -689,6 +682,9 @@ struct Args<'a> {
     /// The source's validity, 0 or 255 per pixel (`pabyChunkNodataMask`).
     mask: Option<&'a [u8]>,
     nodata: Option<f64>,
+    /// Exact 64-bit integer nodata for `Int64`/`UInt64` bands when invalid output pixels should
+    /// retain the exact integer sentinel rather than its `f64`-rounded projection.
+    integer_nodata: Option<i128>,
     /// The overview's data type (`eOvrDataType`).
     dt: DataType,
     /// The largest value of the overview's `NBITS`-bit samples, which cubic, cubic spline and
@@ -1102,6 +1098,12 @@ fn scale_h<T: ConvSrc>(v: f64, mul: f64, neg: bool, inputs: &[T]) -> f64 {
     v
 }
 
+/// The weights [`convolution`] keeps for each destination column or row, for kernels reaching
+/// `x_rad` and `y_rad` source pixels.
+fn convolution_taps(x_rad: f64, y_rad: f64) -> usize {
+    ((4.0 + 2.0 * x_rad.max(y_rad)) as usize).saturating_add(8)
+}
+
 /// `GDALResampleChunk_ConvolutionT`: the values of the destination block, in the work type.
 fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
     let radius = method.radius() as f64;
@@ -1119,22 +1121,11 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
     let y_sw = if y_scale >= 1.0 { 1.0 } else { y_scale };
     let y_rad = radius / y_sw;
     let (xn, ny) = (a.cxn as usize, a.cyn as usize);
-    if a.mask.is_some_and(|mask| mask.iter().all(|&v| v == 0)) {
-        return vec![twork(nodata, T::SINGLE); dst_w * dst_h];
-    }
-    // Uniform full weights still need the masked arithmetic and its rounding.
-    // Work in Float64 with finite Float32 samples, so vectorizing the vertical
-    // pass keeps the same arithmetic, including exceptional-value handling.
-    let full_mask = T::FLOAT
-        && T::SINGLE
-        && method == Method::Cubic
-        && a.sdx == 0.0
-        && a.sdy == 0.0
-        && a.mask.is_some_and(|mask| mask.iter().all(|&v| v == 255))
-        && chunk.iter().all(|v| v.d().is_finite());
     // GDAL 3.13 skips NaN values of a masked floating-point chunk holding any.
-    let nan = !full_mask && a.nan_aware && T::FLOAT && a.mask.is_some() && chunk.iter().any(|v| v.d().is_nan());
-    let taps = (4.0 + 2.0 * x_rad.max(y_rad)) as usize + 8;
+    let nan = a.nan_aware && T::FLOAT && a.mask.is_some() && chunk.iter().any(|v| v.d().is_nan());
+    let mut hf = vec![0.0f64; ny * dst_w];
+    let mut hm = if a.mask.is_some() { vec![0u8; ny * dst_w] } else { Vec::new() };
+    let taps = convolution_taps(x_rad, y_rad);
 
     // First pass: horizontal filter. The weights of each destination column are computed as
     // GDAL computes them, then applied row by row (GDAL loops over columns, then rows: each
@@ -1143,7 +1134,6 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
     let less8 = x_rad < 4.0;
     let mut cols: Vec<(usize, usize)> = Vec::with_capacity(dst_w);
     let mut weights = vec![0.0f64; dst_w * taps];
-    let mut full_sums = if full_mask { Vec::with_capacity(dst_w) } else { Vec::new() };
     for xd in a.dx0..a.dx1 {
         let c = (xd as f64 + 0.5) * a.rx + a.sdx;
         let mut s0 = (c - x_rad + 0.5).floor() as i64;
@@ -1184,44 +1174,13 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
                 *v *= inv;
             }
         }
-        if full_mask {
-            // Same groups of four as the generic masked horizontal filter.
-            let (groups, tail) = w[..n].as_chunks::<4>();
-            let sum =
-                groups.iter().fold(0.0, |sum, group| sum + (group[0] * 255.0 + group[1] * 255.0 + group[2] * 255.0 + group[3] * 255.0));
-            full_sums.push(tail.iter().fold(sum, |sum, v| sum + v * 255.0));
-        }
         cols.push(((s0 - a.cx0) as usize, n));
     }
-    let full_mask = full_mask && full_sums.iter().all(|&sum| sum > 0.0);
-    if full_mask {
-        weights.iter_mut().for_each(|v| *v *= 255.0);
-    }
-    // A constant source block only needs one horizontal row. Vertical filtering
-    // still applies the original weights and rounds the result pixel by pixel.
-    let constant = full_mask
-        && chunk.first().is_some_and(|v| {
-            let bits = v.d().to_bits();
-            chunk.iter().all(|v| v.d().to_bits() == bits)
-        });
-    let horizontal_rows = if constant { 1 } else { ny };
-    let mut hf = vec![0.0f64; horizontal_rows * dst_w];
-    let mut hm = if a.mask.is_some() && !full_mask { vec![0u8; ny * dst_w] } else { Vec::new() };
     // GDAL's SSE2 code filters rows three at a time, then the last ones alone.
     let triples = ny / 3 * 3;
     // Each source row `r` filtered into `out` and, with a mask, its validity into `hrow`.
-    let mixed_mask = a.mask.is_some() && !full_mask;
-    rows_in_pieces(&mut hf, mixed_mask.then_some(hm.as_mut_slice()), dst_w, a.pieces, (), move |_, r, out, hrow| {
+    rows_in_pieces(&mut hf, a.mask.map(|_| hm.as_mut_slice()), dst_w, a.pieces, (), move |_, r, out, hrow| {
         let row = &chunk[r * xn..(r + 1) * xn];
-        if full_mask {
-            for (col, (o, &(off, n))) in out.iter_mut().zip(&cols).enumerate() {
-                let p = &row[off..off + n];
-                let w = &weights[col * taps..][..n];
-                let v = p.iter().zip(w).fold(0.0, |v, (p, w)| v + p.d() * w);
-                *o = v / full_sums[col];
-            }
-            return;
-        }
         match a.mask.zip(hrow) {
             None => {
                 for (col, (o, &(off, n))) in out.iter_mut().zip(&cols).enumerate() {
@@ -1268,6 +1227,7 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
     // The SSE2 code of 8 columns (`GDALResampleConvolutionVertical_8cols`) for a work type of
     // `float`, unless the source is `float` and its sums are rescaled.
     let eight = T::SINGLE && (!rescale || T::SSE);
+    let invalid_fill = if a.integer_nodata.is_some() { f64::NAN } else { twork(nodata, T::SINGLE) };
     rows_in_pieces(&mut out, None, dst_w, a.pieces, vec![0.0f64; taps], move |w, i, row, _| {
         let yd = a.dy0 + i as i64;
         let c = (yd as f64 + 0.5) * a.ry + a.sdy;
@@ -1300,30 +1260,7 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
             y += y_sw;
         }
         let base = (s0 - a.cy0) as usize * dst_w;
-        if full_mask {
-            let w = &w[..n];
-            let ws = w.iter().fold(0.0, |sum, v| sum + v);
-            if ws > 0.0 {
-                let (start, stride) = if constant { (0, 0) } else { (base, dst_w) };
-                #[cfg(target_arch = "x86_64")]
-                if avx2_enabled() {
-                    // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
-                    unsafe { conv_vertical_full_mask_avx2(&hf, start, stride, w, ws, row, replace, T::SINGLE) };
-                    return;
-                }
-                // Accumulate in tap order for each column, with contiguous source
-                // and destination accesses so the compiler can vectorize the row.
-                for (tap, &weight) in w.iter().enumerate() {
-                    let src = &hf[start + tap * stride..][..dst_w];
-                    for (o, &v) in row.iter_mut().zip(src) {
-                        *o += v * weight;
-                    }
-                }
-                row.iter_mut().for_each(|v| *v = replace.apply(twork(*v / ws, T::SINGLE)));
-            } else {
-                row.fill(twork(nodata, T::SINGLE));
-            }
-        } else if a.mask.is_none() {
+        if a.mask.is_none() {
             if sum != 0.0 {
                 let inv = 1.0 / (mul * sum);
                 for v in w.iter_mut().take(n) {
@@ -1331,12 +1268,6 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
                 }
             }
             if eight {
-                #[cfg(target_arch = "x86_64")]
-                if avx2_enabled() {
-                    // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
-                    unsafe { conv_vertical_eight_avx2(&hf, base, dst_w, w, n, row, replace) };
-                    return;
-                }
                 let mut col = 0usize;
                 while (col as i64) < dst_w as i64 - 7 {
                     for (k, o) in row[col..col + 8].iter_mut().enumerate() {
@@ -1355,12 +1286,6 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
                 }
             } else {
                 let lim = if T::SINGLE { f32::MAX as f64 } else { f64::MAX };
-                #[cfg(target_arch = "x86_64")]
-                if avx2_enabled() {
-                    // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
-                    unsafe { conv_vertical_generic_avx2(&hf, base, dst_w, w, n, row, mul, lim, neg, replace, T::SINGLE) };
-                    return;
-                }
                 for (k, o) in row.iter_mut().enumerate() {
                     let mut v = v_generic(&hf, base + k, dst_w, w, n);
                     if v.is_finite() {
@@ -1384,12 +1309,6 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
                 }
             }
         } else {
-            #[cfg(target_arch = "x86_64")]
-            if avx2_enabled() {
-                // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
-                unsafe { conv_vertical_masked_avx2(&hf, &hm, base, dst_w, w, n, row, neg, nodata, replace, T::SINGLE) };
-                return;
-            }
             for (k, o) in row.iter_mut().enumerate() {
                 let (mut v, mut ws) = (0.0, 0.0);
                 let mut j = base + k;
@@ -1409,10 +1328,10 @@ fn convolution<T: ConvSrc>(method: Method, a: &Args, chunk: &[T]) -> Vec<f64> {
                     j += dst_w;
                 }
                 if neg && best.max(run) < n as i64 / 2 {
-                    *o = twork(nodata, T::SINGLE);
+                    *o = invalid_fill;
                     continue;
                 }
-                *o = if ws > 0.0 { replace.apply(twork(v / ws, T::SINGLE)) } else { twork(nodata, T::SINGLE) };
+                *o = if ws > 0.0 { replace.apply(twork(v / ws, T::SINGLE)) } else { invalid_fill };
             }
         }
     });
@@ -1425,23 +1344,12 @@ trait AvgSrc: Copy + Send + Sync + PartialEq {
     const INT: bool;
     const SINGLE: bool;
     fn d(self) -> f64;
+    /// The value of an integer type, small enough for four to be summed.
+    fn int(self) -> i32 {
+        self.d() as i32
+    }
     /// `static_cast<T>` of a `double`.
     fn cast(v: f64) -> Self;
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn as_u8_slice(_s: &[Self]) -> Option<&[u8]> {
-        None
-    }
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn as_u16_slice(_s: &[Self]) -> Option<&[u16]> {
-        None
-    }
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn as_f32_slice(_s: &[Self]) -> Option<&[f32]> {
-        None
-    }
 }
 
 impl AvgSrc for u8 {
@@ -1450,13 +1358,11 @@ impl AvgSrc for u8 {
     fn d(self) -> f64 {
         self as f64
     }
+    fn int(self) -> i32 {
+        self.into()
+    }
     fn cast(v: f64) -> Self {
         v as u8
-    }
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn as_u8_slice(s: &[Self]) -> Option<&[u8]> {
-        Some(s)
     }
 }
 
@@ -1466,13 +1372,11 @@ impl AvgSrc for u16 {
     fn d(self) -> f64 {
         self as f64
     }
+    fn int(self) -> i32 {
+        self.into()
+    }
     fn cast(v: f64) -> Self {
         v as u16
-    }
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn as_u16_slice(s: &[Self]) -> Option<&[u16]> {
-        Some(s)
     }
 }
 
@@ -1484,11 +1388,6 @@ impl AvgSrc for f32 {
     }
     fn cast(v: f64) -> Self {
         v as f32
-    }
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn as_f32_slice(s: &[Self]) -> Option<&[f32]> {
-        Some(s)
     }
 }
 
@@ -1575,7 +1474,7 @@ fn average_span(start: f64, end: f64, min: i64, max: i64) -> (i64, i64) {
 /// Each intersecting pixel contributes equally. Alpha zero and the declared nodata
 /// index exclude an entry from both the footprint and the RGB nearest-color search.
 /// As GDAL's `GDALResampleChunk_AverageOrRMS_T` palette branch does, mixed validity
-/// masks are ignored here; `read_t` separately skips wholly invalid RasterIO blocks.
+/// masks are ignored here; `read_blocks` separately skips wholly invalid RasterIO blocks.
 fn average_palette<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T], palette: &[[u8; 4]]) -> Vec<f64> {
     let nodata = a.nodata.map(T::cast).map(AvgSrc::d);
     let excluded = nodata.filter(|_| a.nodata.is_some_and(|v| v >= 0.0)).map(|v| v as usize);
@@ -1641,8 +1540,9 @@ fn average_palette<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T], palette: &[[u8; 
     out
 }
 
-/// `GDALResampleChunk_AverageOrRMS_T`: the values of the destination block, in the work type.
-fn average<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T]) -> Vec<f64> {
+/// `GDALResampleChunk_AverageOrRMS_T`: the values of the destination block, in the work type. `each`
+/// gets them in order, up to `rows` rows at a time.
+fn average<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T], rows: usize, each: &mut dyn FnMut(&[f64])) {
     let has_nd = a.nodata.is_some();
     let nd = a.nodata.unwrap_or(0.0);
     let nd_t = T::cast(if has_nd { nd } else { 0.0 });
@@ -1674,1005 +1574,178 @@ fn average<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T]) -> Vec<f64> {
         xs.push(((s0 - a.cx0) as usize, (s1 - a.cx0) as usize, lw, rw, full));
     }
     let sq = |v: f64| v * v;
-    #[cfg(target_arch = "x86_64")]
-    let unit_x = two && dst_w > 0 && xs.iter().all(|&(_, _, lw, rw, _)| lw == 1.0 && rw == 1.0);
-    let mut out = vec![0.0f64; dst_h * dst_w];
-    rows_in_pieces(&mut out, None, dst_w, a.pieces, (), move |_, i, row, _| {
-        let yd = a.dy0 + i as i64;
-        let f0 = a.sdy + yd as f64 * a.ry;
-        let f1 = a.sdy + (yd + 1) as f64 * a.ry;
-        let (s0, s1) = average_span(f0, f1, a.cy0, bottom);
-        if two && s1 == s0 + 2 && a.mask.is_none() {
-            // A factor of 2 with regular spacing and no nodata: GDAL's optimized cases. The two
-            // source rows are sliced to the row's columns first, so that each index is checked
-            // against its row's slice.
-            if row.is_empty() {
-                return;
-            }
-            let base = (s0 - a.cy0) as usize * xn + xs[0].0;
-            let n = 2 * row.len();
-            let (upper, lower) = (&chunk[base..base + n], &chunk[base + xn..base + xn + n]);
-            #[cfg(target_arch = "x86_64")]
-            if !rms && avx2_enabled() {
-                if let (Some(u), Some(l)) = (T::as_f32_slice(upper), T::as_f32_slice(lower)) {
-                    // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
-                    unsafe { average2_unmasked_f32_avx2(u, l, row) };
+    // Each run of rows is written over the one before.
+    let (xs, rows) = (xs.as_slice(), rows.clamp(1, dst_h.max(1)));
+    let mut out = vec![0.0f64; rows * dst_w];
+    for first in (0..dst_h).step_by(rows) {
+        let run = &mut out[..rows.min(dst_h - first) * dst_w];
+        rows_in_pieces(run, None, dst_w, a.pieces, (), move |_, i, row, _| {
+            let yd = a.dy0 + (first + i) as i64;
+            let f0 = a.sdy + yd as f64 * a.ry;
+            let f1 = a.sdy + (yd + 1) as f64 * a.ry;
+            let (s0, s1) = average_span(f0, f1, a.cy0, bottom);
+            if two && s1 == s0 + 2 && a.mask.is_none() {
+                // A factor of 2 with regular spacing and no nodata: GDAL's optimized cases. The two
+                // source rows are sliced to the row's columns first, so that each index is checked
+                // against its row's slice.
+                let base = (s0 - a.cy0) as usize * xn + xs[0].0;
+                let n = 2 * row.len();
+                let (upper, lower) = (&chunk[base..base + n], &chunk[base + xn..base + xn + n]);
+                if T::INT && !rms {
+                    // Summed as integers, which the compiler does several at once.
+                    for ((o, u), l) in row.iter_mut().zip(upper.as_chunks::<2>().0).zip(lower.as_chunks::<2>().0) {
+                        let sum = u[0].int() + u[1].int() + l[0].int() + l[1].int();
+                        *o = f64::from((sum + 2) / 4);
+                    }
                     return;
                 }
-                if let (Some(u), Some(l)) = (T::as_u8_slice(upper), T::as_u8_slice(lower)) {
-                    // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
-                    unsafe { average2_unmasked_u8_avx2(u, l, row) };
-                    return;
-                }
-                if let (Some(u), Some(l)) = (T::as_u16_slice(upper), T::as_u16_slice(lower)) {
-                    // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
-                    unsafe { average2_unmasked_u16_avx2(u, l, row) };
-                    return;
-                }
-            }
-            let px = |i: usize| -> [T; 4] { [upper[2 * i], upper[2 * i + 1], lower[2 * i], lower[2 * i + 1]] };
-            for (i, o) in row.iter_mut().enumerate() {
-                let v = px(i);
-                *o = if T::INT {
-                    if rms {
+                let px = |i: usize| -> [T; 4] { [upper[2 * i], upper[2 * i + 1], lower[2 * i], lower[2 * i + 1]] };
+                for (i, o) in row.iter_mut().enumerate() {
+                    let v = px(i);
+                    *o = if T::INT {
                         let s = sq(v[0].d()) + sq(v[1].d()) + sq(v[2].d()) + sq(v[3].d());
                         if std::mem::size_of::<T>() == 1 { integer_rms4_u8(s as i64) } else { integer_rms4_u16(s) }
-                    } else {
-                        let s = v[0].d() + v[1].d() + v[2].d() + v[3].d();
-                        ((s as u64 + 2) / 4) as f64
-                    }
-                } else if T::SINGLE {
-                    let f = v.map(|x| x.d() as f32);
-                    if rms {
-                        rms4_f32(f) as f64
-                    } else if i < dst_w / 4 * 4 {
-                        // AverageFloatSSE2: four at a time.
-                        ((0.25f32 * f[0] + 0.25f32 * f[2]) + (0.25f32 * f[1] + 0.25f32 * f[3])) as f64
-                    } else {
-                        (0.25f32 * f[0] + 0.25f32 * f[1] + 0.25f32 * f[2] + 0.25f32 * f[3]) as f64
-                    }
-                } else {
-                    let f = v.map(|x| x.d());
-                    if rms {
-                        rms4_f64(f)
-                    } else if i < dst_w / 2 * 2 {
-                        // AverageDoubleSSE2: two at a time.
-                        (0.25 * f[0] + 0.25 * f[2]) + (0.25 * f[1] + 0.25 * f[3])
-                    } else {
-                        0.25 * f[0] + 0.25 * f[1] + 0.25 * f[2] + 0.25 * f[3]
-                    }
-                };
-            }
-            return;
-        }
-        let bottom_w = if s0 + 1 == s1 { 1.0 } else { 1.0 - (f0 - s0 as f64) };
-        let top_w = 1.0 - (s1 as f64 - f1);
-        let (y0, y1) = ((s0 - a.cy0) as usize, (s1 - a.cy0) as usize);
-        #[cfg(target_arch = "x86_64")]
-        if !rms
-            && unit_x
-            && s1 == s0 + 2
-            && bottom_w == 1.0
-            && top_w == 1.0
-            && avx2_enabled()
-            && let Some(mask) = a.mask
-        {
-            let base = y0 * xn + xs[0].0;
-            let n = 2 * row.len();
-            let (upper, lower) = (&chunk[base..base + n], &chunk[base + xn..base + xn + n]);
-            let (m_upper, m_lower) = (&mask[base..base + n], &mask[base + xn..base + xn + n]);
-            if let (Some(u), Some(l)) = (T::as_f32_slice(upper), T::as_f32_slice(lower)) {
-                // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
-                unsafe {
-                    average2_masked_f32_avx2(u, l, m_upper, m_lower, row, has_nd, nd_t.d() as f32, rep_t.d() as f32);
-                }
-                return;
-            }
-            if let (Some(u), Some(l)) = (T::as_u8_slice(upper), T::as_u8_slice(lower)) {
-                // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
-                unsafe {
-                    average2_masked_u8_avx2(u, l, m_upper, m_lower, row, has_nd, nd_t.d() as u8, rep_t.d() as u8);
-                }
-                return;
-            }
-            if let (Some(u), Some(l)) = (T::as_u16_slice(upper), T::as_u16_slice(lower)) {
-                // SAFETY: `avx2_enabled()` verified AVX2 CPU support.
-                unsafe {
-                    average2_masked_u16_avx2(u, l, m_upper, m_lower, row, has_nd, nd_t.d() as u16, rep_t.d() as u16);
-                }
-                return;
-            }
-        }
-        let mut full_col = bottom_w;
-        if y0 + 1 < y1 {
-            full_col += (y1 - y0 - 2) as f64;
-            full_col += top_w;
-        }
-        for (i, o) in row.iter_mut().enumerate() {
-            let (l, r, lw, rw, full) = xs[i];
-            let (total, total_w, mul) = match a.mask {
-                None => {
-                    let (mul, inv) = if T::INT {
-                        (1.0, 1.0)
-                    } else if rms {
-                        let mut m = 0.0f64;
-                        for yy in y0..y1 {
-                            for v in &chunk[yy * xn + l..yy * xn + r] {
-                                let x = if T::SINGLE { (v.d() as f32).abs() as f64 } else { v.d().abs() };
-                                m = m.max(x);
-                            }
+                    } else if T::SINGLE {
+                        let f = v.map(|x| x.d() as f32);
+                        if rms {
+                            rms4_f32(f) as f64
+                        } else if i < dst_w / 4 * 4 {
+                            // AverageFloatSSE2: four at a time.
+                            ((0.25f32 * f[0] + 0.25f32 * f[2]) + (0.25f32 * f[1] + 0.25f32 * f[3])) as f64
+                        } else {
+                            (0.25f32 * f[0] + 0.25f32 * f[1] + 0.25f32 * f[2] + 0.25f32 * f[3]) as f64
                         }
-                        (m, if m > 0.0 && m.is_finite() { 1.0 / m } else { 1.0 })
                     } else {
-                        let m = ((y1 - y0) * (r - l)) as f64;
-                        (m, 1.0 / m)
+                        let f = v.map(|x| x.d());
+                        if rms {
+                            rms4_f64(f)
+                        } else if i < dst_w / 2 * 2 {
+                            // AverageDoubleSSE2: two at a time.
+                            (0.25 * f[0] + 0.25 * f[2]) + (0.25 * f[1] + 0.25 * f[3])
+                        } else {
+                            0.25 * f[0] + 0.25 * f[1] + 0.25 * f[2] + 0.25 * f[3]
+                        }
                     };
-                    let term = |v: T| if rms { sq(v.d() * inv) } else { v.d() * inv };
-                    let mut total = 0.0;
-                    let mut counter = (y1 - y0) as i64 - 1;
-                    let mut wy = bottom_w;
-                    let mut yy = y0;
-                    loop {
-                        let p = &chunk[yy * xn..];
-                        let mut line = term(p[l]) * lw;
-                        if l + 1 < r {
-                            for v in &p[l + 1..r - 1] {
-                                line += term(*v);
-                            }
-                            line += term(p[r - 1]) * rw;
-                        }
-                        total += line * wy;
-                        counter -= 1;
-                        if counter < 0 {
-                            break;
-                        }
-                        yy += 1;
-                        wy = if counter == 0 { top_w } else { 1.0 };
-                    }
-                    (total, full * full_col, mul)
                 }
-                Some(mask) => {
-                    let mut count = 0usize;
-                    let (mut total, mut total_w) = (0.0, 0.0);
-                    let term = |v: T| if rms { sq(v.d()) } else { v.d() };
-                    for yy in y0..y1 {
-                        let p = &chunk[yy * xn..];
-                        let m = &mask[yy * xn..];
-                        let (mut line, mut line_w) = (0.0, 0.0);
-                        if m[l] != 0 {
-                            count += 1;
-                            line_w = lw;
-                            line = term(p[l]) * lw;
-                        }
-                        if l + 1 < r {
-                            for ix in l + 1..r - 1 {
-                                if m[ix] != 0 {
-                                    count += 1;
-                                    line_w += 1.0;
-                                    line += term(p[ix]);
+                return;
+            }
+            let bottom_w = if s0 + 1 == s1 { 1.0 } else { 1.0 - (f0 - s0 as f64) };
+            let top_w = 1.0 - (s1 as f64 - f1);
+            let (y0, y1) = ((s0 - a.cy0) as usize, (s1 - a.cy0) as usize);
+            let mut full_col = bottom_w;
+            if y0 + 1 < y1 {
+                full_col += (y1 - y0 - 2) as f64;
+                full_col += top_w;
+            }
+            for (i, o) in row.iter_mut().enumerate() {
+                let (l, r, lw, rw, full) = xs[i];
+                let (total, total_w, mul) = match a.mask {
+                    None => {
+                        let (mul, inv) = if T::INT {
+                            (1.0, 1.0)
+                        } else if rms {
+                            let mut m = 0.0f64;
+                            for yy in y0..y1 {
+                                for v in &chunk[yy * xn + l..yy * xn + r] {
+                                    let x = if T::SINGLE { (v.d() as f32).abs() as f64 } else { v.d().abs() };
+                                    m = m.max(x);
                                 }
                             }
-                            if m[r - 1] != 0 {
-                                count += 1;
-                                line_w += rw;
+                            (m, if m > 0.0 && m.is_finite() { 1.0 / m } else { 1.0 })
+                        } else {
+                            let m = ((y1 - y0) * (r - l)) as f64;
+                            (m, 1.0 / m)
+                        };
+                        let term = |v: T| if rms { sq(v.d() * inv) } else { v.d() * inv };
+                        let mut total = 0.0;
+                        let mut counter = (y1 - y0) as i64 - 1;
+                        let mut wy = bottom_w;
+                        let mut yy = y0;
+                        loop {
+                            let p = &chunk[yy * xn..];
+                            let mut line = term(p[l]) * lw;
+                            if l + 1 < r {
+                                for v in &p[l + 1..r - 1] {
+                                    line += term(*v);
+                                }
                                 line += term(p[r - 1]) * rw;
                             }
+                            total += line * wy;
+                            counter -= 1;
+                            if counter < 0 {
+                                break;
+                            }
+                            yy += 1;
+                            wy = if counter == 0 { top_w } else { 1.0 };
                         }
-                        let wy = if yy == y0 {
-                            bottom_w
-                        } else if yy + 1 == y1 {
-                            top_w
-                        } else {
-                            1.0
-                        };
-                        total += line * wy;
-                        total_w += line_w * wy;
+                        (total, full * full_col, mul)
                     }
-                    if count == 0 {
-                        *o = nd_t.d();
-                        continue;
+                    Some(mask) => {
+                        let mut count = 0usize;
+                        let (mut total, mut total_w) = (0.0, 0.0);
+                        let term = |v: T| if rms { sq(v.d()) } else { v.d() };
+                        for yy in y0..y1 {
+                            let p = &chunk[yy * xn..];
+                            let m = &mask[yy * xn..];
+                            let (mut line, mut line_w) = (0.0, 0.0);
+                            if m[l] != 0 {
+                                count += 1;
+                                line_w = lw;
+                                line = term(p[l]) * lw;
+                            }
+                            if l + 1 < r {
+                                for ix in l + 1..r - 1 {
+                                    if m[ix] != 0 {
+                                        count += 1;
+                                        line_w += 1.0;
+                                        line += term(p[ix]);
+                                    }
+                                }
+                                if m[r - 1] != 0 {
+                                    count += 1;
+                                    line_w += rw;
+                                    line += term(p[r - 1]) * rw;
+                                }
+                            }
+                            let wy = if yy == y0 {
+                                bottom_w
+                            } else if yy + 1 == y1 {
+                                top_w
+                            } else {
+                                1.0
+                            };
+                            total += line * wy;
+                            total_w += line_w * wy;
+                        }
+                        if count == 0 {
+                            *o = if a.integer_nodata.is_some() { f64::NAN } else { nd_t.d() };
+                            continue;
+                        }
+                        (total, total_w, 1.0)
                     }
-                    (total, total_w, 1.0)
-                }
-            };
-            let v = if T::INT {
-                if rms {
-                    T::cast(integer_rms(total, total_w, if std::mem::size_of::<T>() == 1 { 255.0 } else { 65535.0 }))
+                };
+                let v = if T::INT {
+                    if rms {
+                        T::cast(integer_rms(total, total_w, if std::mem::size_of::<T>() == 1 { 255.0 } else { 65535.0 }))
+                    } else {
+                        T::cast(total / total_w + 0.5)
+                    }
+                } else if rms {
+                    T::cast(mul * (total / total_w).sqrt())
                 } else {
-                    T::cast(total / total_w + 0.5)
-                }
-            } else if rms {
-                T::cast(mul * (total / total_w).sqrt())
-            } else {
-                T::cast(mul * (total / total_w))
-            };
-            *o = if has_nd && v == nd_t { rep_t.d() } else { v.d() };
-        }
-    });
-    out
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn average2_unmasked_f32_avx2(upper: &[f32], lower: &[f32], out: &mut [f64]) {
-    use std::arch::x86_64::{
-        _mm256_add_ps, _mm256_castpd_ps, _mm256_castps_pd, _mm256_castps256_ps128, _mm256_cvtps_pd, _mm256_extractf128_ps, _mm256_hadd_ps,
-        _mm256_loadu_ps, _mm256_mul_ps, _mm256_permute4x64_pd, _mm256_set1_ps, _mm256_storeu_pd,
-    };
-    let dst_w = out.len();
-    let simd_end = dst_w / 4 * 4;
-    let q = _mm256_set1_ps(0.25);
-    let mut i = 0usize;
-    while i + 8 <= simd_end {
-        // SAFETY: `2 * (i + 8) <= 2 * dst_w == upper.len() == lower.len()`, `i + 8 <= out.len()`.
-        unsafe {
-            let u_a = _mm256_loadu_ps(upper.as_ptr().add(2 * i));
-            let u_b = _mm256_loadu_ps(upper.as_ptr().add(2 * i + 8));
-            let l_a = _mm256_loadu_ps(lower.as_ptr().add(2 * i));
-            let l_b = _mm256_loadu_ps(lower.as_ptr().add(2 * i + 8));
-            // Exact GDAL AverageFloatSSE2 order per lane: (0.25*u0 + 0.25*l0) + (0.25*u1 + 0.25*l1).
-            let s_a = _mm256_add_ps(_mm256_mul_ps(q, u_a), _mm256_mul_ps(q, l_a));
-            let s_b = _mm256_add_ps(_mm256_mul_ps(q, u_b), _mm256_mul_ps(q, l_b));
-            let h = _mm256_hadd_ps(s_a, s_b);
-            let ordered = _mm256_castpd_ps(_mm256_permute4x64_pd::<0xD8>(_mm256_castps_pd(h)));
-            _mm256_storeu_pd(out.as_mut_ptr().add(i), _mm256_cvtps_pd(_mm256_castps256_ps128(ordered)));
-            _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(ordered)));
-        }
-        i += 8;
-    }
-    while i < simd_end {
-        out[i] = ((0.25f32 * upper[2 * i] + 0.25f32 * lower[2 * i]) + (0.25f32 * upper[2 * i + 1] + 0.25f32 * lower[2 * i + 1])) as f64;
-        i += 1;
-    }
-    while i < dst_w {
-        out[i] = (0.25f32 * upper[2 * i] + 0.25f32 * upper[2 * i + 1] + 0.25f32 * lower[2 * i] + 0.25f32 * lower[2 * i + 1]) as f64;
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn average2_unmasked_u8_avx2(upper: &[u8], lower: &[u8], out: &mut [f64]) {
-    use std::arch::x86_64::{
-        __m256i, _mm_cvtepu16_epi32, _mm_srli_si128, _mm256_add_epi16, _mm256_castsi256_si128, _mm256_cvtepi32_pd,
-        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_maddubs_epi16, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_srli_epi16,
-        _mm256_storeu_pd,
-    };
-    let ones = _mm256_set1_epi8(1);
-    let two = _mm256_set1_epi16(2);
-    let mut i = 0usize;
-    while i + 16 <= out.len() {
-        // SAFETY: `2 * (i + 16) <= 2 * out.len() == upper.len() == lower.len()`, `i + 16 <= out.len()`.
-        unsafe {
-            let u = _mm256_loadu_si256(upper.as_ptr().add(2 * i).cast::<__m256i>());
-            let l = _mm256_loadu_si256(lower.as_ptr().add(2 * i).cast::<__m256i>());
-            let su = _mm256_maddubs_epi16(u, ones);
-            let sl = _mm256_maddubs_epi16(l, ones);
-            let avg = _mm256_srli_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(su, sl), two));
-            let lo128 = _mm256_castsi256_si128(avg);
-            let hi128 = _mm256_extracti128_si256::<1>(avg);
-            _mm256_storeu_pd(out.as_mut_ptr().add(i), _mm256_cvtepi32_pd(_mm_cvtepu16_epi32(lo128)));
-            _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), _mm256_cvtepi32_pd(_mm_cvtepu16_epi32(_mm_srli_si128::<8>(lo128))));
-            _mm256_storeu_pd(out.as_mut_ptr().add(i + 8), _mm256_cvtepi32_pd(_mm_cvtepu16_epi32(hi128)));
-            _mm256_storeu_pd(out.as_mut_ptr().add(i + 12), _mm256_cvtepi32_pd(_mm_cvtepu16_epi32(_mm_srli_si128::<8>(hi128))));
-        }
-        i += 16;
-    }
-    while i < out.len() {
-        let s = upper[2 * i] as u64 + upper[2 * i + 1] as u64 + lower[2 * i] as u64 + lower[2 * i + 1] as u64;
-        out[i] = ((s + 2) / 4) as f64;
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn average2_unmasked_u16_avx2(upper: &[u16], lower: &[u16], out: &mut [f64]) {
-    use std::arch::x86_64::{
-        __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_castsi256_si128, _mm256_cvtepi32_pd, _mm256_extracti128_si256,
-        _mm256_loadu_si256, _mm256_set1_epi32, _mm256_srli_epi32, _mm256_storeu_pd,
-    };
-    let mask = _mm256_set1_epi32(0xFFFF);
-    let two = _mm256_set1_epi32(2);
-    let mut i = 0usize;
-    while i + 8 <= out.len() {
-        // SAFETY: `2 * (i + 8) <= 2 * out.len() == upper.len() == lower.len()`, `i + 8 <= out.len()`.
-        unsafe {
-            let u = _mm256_loadu_si256(upper.as_ptr().add(2 * i).cast::<__m256i>());
-            let l = _mm256_loadu_si256(lower.as_ptr().add(2 * i).cast::<__m256i>());
-            let su = _mm256_add_epi32(_mm256_and_si256(u, mask), _mm256_srli_epi32::<16>(u));
-            let sl = _mm256_add_epi32(_mm256_and_si256(l, mask), _mm256_srli_epi32::<16>(l));
-            let avg = _mm256_srli_epi32::<2>(_mm256_add_epi32(_mm256_add_epi32(su, sl), two));
-            _mm256_storeu_pd(out.as_mut_ptr().add(i), _mm256_cvtepi32_pd(_mm256_castsi256_si128(avg)));
-            _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), _mm256_cvtepi32_pd(_mm256_extracti128_si256::<1>(avg)));
-        }
-        i += 8;
-    }
-    while i < out.len() {
-        let s = upper[2 * i] as u64 + upper[2 * i + 1] as u64 + lower[2 * i] as u64 + lower[2 * i + 1] as u64;
-        out[i] = ((s + 2) / 4) as f64;
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn average2_masked_f32_avx2(
-    upper: &[f32],
-    lower: &[f32],
-    m_upper: &[u8],
-    m_lower: &[u8],
-    out: &mut [f64],
-    has_nd: bool,
-    nd_t: f32,
-    rep_t: f32,
-) {
-    use std::arch::x86_64::{
-        _CMP_EQ_OQ, _mm_andnot_si128, _mm_blendv_ps, _mm_cmpeq_epi8, _mm_cmpeq_ps, _mm_loadu_ps, _mm_movemask_epi8, _mm_set_epi64x,
-        _mm_set1_epi8, _mm_set1_ps, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_ps, _mm_srli_si128, _mm256_add_pd,
-        _mm256_and_pd, _mm256_blendv_pd, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_cvtepi8_epi64, _mm256_cvtpd_ps, _mm256_cvtps_pd,
-        _mm256_div_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd,
-    };
-    let zero128 = _mm_setzero_si128();
-    let all_ff = _mm_set1_epi8(-1);
-    let shuf_mask = _mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15);
-    let zero_pd = _mm256_setzero_pd();
-    let one_pd = _mm256_set1_pd(1.0);
-    let quarter_pd = _mm256_set1_pd(0.25);
-    let nd_pd = _mm256_set1_pd(nd_t as f64);
-    let nd_f32_v = _mm_set1_ps(nd_t);
-    let rep_f32_v = _mm_set1_ps(rep_t);
-
-    let mut i = 0usize;
-    while i + 4 <= out.len() {
-        // SAFETY: `2 * (i + 4) <= 2 * out.len() == upper.len() == lower.len() == m_upper.len() == m_lower.len()`,
-        // and `i + 4 <= out.len()`.
-        unsafe {
-            let mu_i64 = m_upper.as_ptr().add(2 * i).cast::<i64>().read_unaligned();
-            let ml_i64 = m_lower.as_ptr().add(2 * i).cast::<i64>().read_unaligned();
-            let m128 = _mm_set_epi64x(ml_i64, mu_i64);
-            let zero_mask = _mm_cmpeq_epi8(m128, zero128);
-            let zbits = _mm_movemask_epi8(zero_mask);
-
-            if zbits == 0xFFFF {
-                _mm256_storeu_pd(out.as_mut_ptr().add(i), nd_pd);
-                i += 4;
-                continue;
+                    T::cast(mul * (total / total_w))
+                };
+                *o = if has_nd && v == nd_t { rep_t.d() } else { v.d() };
             }
-
-            let u_lo = _mm_loadu_ps(upper.as_ptr().add(2 * i));
-            let u_hi = _mm_loadu_ps(upper.as_ptr().add(2 * i + 4));
-            let l_lo = _mm_loadu_ps(lower.as_ptr().add(2 * i));
-            let l_hi = _mm_loadu_ps(lower.as_ptr().add(2 * i + 4));
-            let u0_pd = _mm256_cvtps_pd(_mm_shuffle_ps::<0x88>(u_lo, u_hi));
-            let u1_pd = _mm256_cvtps_pd(_mm_shuffle_ps::<0xDD>(u_lo, u_hi));
-            let l0_pd = _mm256_cvtps_pd(_mm_shuffle_ps::<0x88>(l_lo, l_hi));
-            let l1_pd = _mm256_cvtps_pd(_mm_shuffle_ps::<0xDD>(l_lo, l_hi));
-
-            if zbits == 0 {
-                // Exact scalar masked order: `total = (+0.0 + (u0 + u1)) + (l0 + l1)`, then `/ 4.0`.
-                // Keeping `(+0.0 + line0)` preserves exact `+0.0` when all four inputs are `-0.0`.
-                let line0 = _mm256_add_pd(u0_pd, u1_pd);
-                let line1 = _mm256_add_pd(l0_pd, l1_pd);
-                let total = _mm256_add_pd(_mm256_add_pd(zero_pd, line0), line1);
-                let mut q_f32 = _mm256_cvtpd_ps(_mm256_mul_pd(total, quarter_pd));
-                if has_nd {
-                    let eq = _mm_cmpeq_ps(q_f32, nd_f32_v);
-                    q_f32 = _mm_blendv_ps(q_f32, rep_f32_v, eq);
-                }
-                _mm256_storeu_pd(out.as_mut_ptr().add(i), _mm256_cvtps_pd(q_f32));
-            } else {
-                // Masked-out lanes are cleared by bitwise AND (never multiplied by 0.0, which
-                // would turn masked-out NaN/Inf into NaN).
-                let valid = _mm_andnot_si128(zero_mask, all_ff);
-                let s = _mm_shuffle_epi8(valid, shuf_mask);
-                let mk_u0 = _mm256_castsi256_pd(_mm256_cvtepi8_epi64(s));
-                let mk_u1 = _mm256_castsi256_pd(_mm256_cvtepi8_epi64(_mm_srli_si128::<4>(s)));
-                let mk_l0 = _mm256_castsi256_pd(_mm256_cvtepi8_epi64(_mm_srli_si128::<8>(s)));
-                let mk_l1 = _mm256_castsi256_pd(_mm256_cvtepi8_epi64(_mm_srli_si128::<12>(s)));
-
-                let line0 = _mm256_add_pd(_mm256_and_pd(u0_pd, mk_u0), _mm256_and_pd(u1_pd, mk_u1));
-                let line1 = _mm256_add_pd(_mm256_and_pd(l0_pd, mk_l0), _mm256_and_pd(l1_pd, mk_l1));
-                let total = _mm256_add_pd(_mm256_add_pd(zero_pd, line0), line1);
-
-                let w0 = _mm256_add_pd(_mm256_and_pd(one_pd, mk_u0), _mm256_and_pd(one_pd, mk_u1));
-                let w1 = _mm256_add_pd(_mm256_and_pd(one_pd, mk_l0), _mm256_and_pd(one_pd, mk_l1));
-                let total_w = _mm256_add_pd(w0, w1);
-
-                let mut q_f32 = _mm256_cvtpd_ps(_mm256_div_pd(total, total_w));
-                if has_nd {
-                    let eq = _mm_cmpeq_ps(q_f32, nd_f32_v);
-                    q_f32 = _mm_blendv_ps(q_f32, rep_f32_v, eq);
-                }
-                let is_empty = _mm256_cmp_pd::<_CMP_EQ_OQ>(total_w, zero_pd);
-                let res = _mm256_blendv_pd(_mm256_cvtps_pd(q_f32), nd_pd, is_empty);
-                _mm256_storeu_pd(out.as_mut_ptr().add(i), res);
-            }
-        }
-        i += 4;
-    }
-    while i < out.len() {
-        let mut count = 0usize;
-        let (mut line0, mut w0) = (0.0f64, 0.0f64);
-        if m_upper[2 * i] != 0 {
-            count += 1;
-            w0 = 1.0;
-            line0 = upper[2 * i] as f64;
-        }
-        if m_upper[2 * i + 1] != 0 {
-            count += 1;
-            w0 += 1.0;
-            line0 += upper[2 * i + 1] as f64;
-        }
-        let mut total = 0.0 + line0;
-        let mut total_w = 0.0 + w0;
-        let (mut line1, mut w1) = (0.0f64, 0.0f64);
-        if m_lower[2 * i] != 0 {
-            count += 1;
-            w1 = 1.0;
-            line1 = lower[2 * i] as f64;
-        }
-        if m_lower[2 * i + 1] != 0 {
-            count += 1;
-            w1 += 1.0;
-            line1 += lower[2 * i + 1] as f64;
-        }
-        total += line1;
-        total_w += w1;
-        if count == 0 {
-            out[i] = nd_t as f64;
-        } else {
-            let v = (total / total_w) as f32;
-            out[i] = if has_nd && v == nd_t { rep_t as f64 } else { v as f64 };
-        }
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn average2_masked_u8_avx2(
-    upper: &[u8],
-    lower: &[u8],
-    m_upper: &[u8],
-    m_lower: &[u8],
-    out: &mut [f64],
-    has_nd: bool,
-    nd_t: u8,
-    rep_t: u8,
-) {
-    use std::arch::x86_64::{
-        __m128i, _mm_add_epi16, _mm_andnot_si128, _mm_blendv_epi8, _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_cmpeq_epi32, _mm_cvtepu16_epi32,
-        _mm_loadu_si128, _mm_maddubs_epi16, _mm_movemask_epi8, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_setzero_si128,
-        _mm_srli_epi16, _mm_srli_si128, _mm256_add_pd, _mm256_cvtepi32_pd, _mm256_cvttpd_epi32, _mm256_div_pd, _mm256_set1_pd,
-        _mm256_storeu_pd,
-    };
-    let zero128 = _mm_setzero_si128();
-    let ones8 = _mm_set1_epi8(1);
-    let two16 = _mm_set1_epi16(2);
-    let nd16 = _mm_set1_epi16(nd_t as i16);
-    let rep16 = _mm_set1_epi16(rep_t as i16);
-    let nd32 = _mm_set1_epi32(nd_t as i32);
-    let rep32 = _mm_set1_epi32(rep_t as i32);
-    let nd_pd = _mm256_set1_pd(nd_t as f64);
-    let half_pd = _mm256_set1_pd(0.5);
-
-    let mut i = 0usize;
-    while i + 8 <= out.len() {
-        // SAFETY: `2 * (i + 8) <= 2 * out.len()` for all four input slices, `i + 8 <= out.len()`.
-        unsafe {
-            let mu = _mm_loadu_si128(m_upper.as_ptr().add(2 * i).cast::<__m128i>());
-            let ml = _mm_loadu_si128(m_lower.as_ptr().add(2 * i).cast::<__m128i>());
-            let z_u = _mm_cmpeq_epi8(mu, zero128);
-            let z_l = _mm_cmpeq_epi8(ml, zero128);
-            let zu_bits = _mm_movemask_epi8(z_u);
-            let zl_bits = _mm_movemask_epi8(z_l);
-
-            if (zu_bits & zl_bits) == 0xFFFF {
-                _mm256_storeu_pd(out.as_mut_ptr().add(i), nd_pd);
-                _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), nd_pd);
-                i += 8;
-                continue;
-            }
-
-            let u = _mm_loadu_si128(upper.as_ptr().add(2 * i).cast::<__m128i>());
-            let l = _mm_loadu_si128(lower.as_ptr().add(2 * i).cast::<__m128i>());
-            if (zu_bits | zl_bits) == 0 {
-                let sum16 = _mm_add_epi16(_mm_maddubs_epi16(u, ones8), _mm_maddubs_epi16(l, ones8));
-                let mut avg16 = _mm_srli_epi16::<2>(_mm_add_epi16(sum16, two16));
-                if has_nd {
-                    let eq = _mm_cmpeq_epi16(avg16, nd16);
-                    avg16 = _mm_blendv_epi8(avg16, rep16, eq);
-                }
-                _mm256_storeu_pd(out.as_mut_ptr().add(i), _mm256_cvtepi32_pd(_mm_cvtepu16_epi32(avg16)));
-                _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), _mm256_cvtepi32_pd(_mm_cvtepu16_epi32(_mm_srli_si128::<8>(avg16))));
-            } else {
-                let vu = _mm_andnot_si128(z_u, u);
-                let vl = _mm_andnot_si128(z_l, l);
-                let sum16 = _mm_add_epi16(_mm_maddubs_epi16(vu, ones8), _mm_maddubs_epi16(vl, ones8));
-                let cu = _mm_andnot_si128(z_u, ones8);
-                let cl = _mm_andnot_si128(z_l, ones8);
-                let cnt16 = _mm_add_epi16(_mm_maddubs_epi16(cu, ones8), _mm_maddubs_epi16(cl, ones8));
-
-                for (half_idx, (s_i32, c_i32)) in [
-                    (_mm_cvtepu16_epi32(sum16), _mm_cvtepu16_epi32(cnt16)),
-                    (_mm_cvtepu16_epi32(_mm_srli_si128::<8>(sum16)), _mm_cvtepu16_epi32(_mm_srli_si128::<8>(cnt16))),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let eq_zero = _mm_cmpeq_epi32(c_i32, zero128);
-                    let q = _mm256_add_pd(_mm256_div_pd(_mm256_cvtepi32_pd(s_i32), _mm256_cvtepi32_pd(c_i32)), half_pd);
-                    let mut v_i32 = _mm256_cvttpd_epi32(q);
-                    if has_nd {
-                        let eq_nd = _mm_cmpeq_epi32(v_i32, nd32);
-                        v_i32 = _mm_blendv_epi8(v_i32, rep32, eq_nd);
-                    }
-                    v_i32 = _mm_blendv_epi8(v_i32, nd32, eq_zero);
-                    _mm256_storeu_pd(out.as_mut_ptr().add(i + half_idx * 4), _mm256_cvtepi32_pd(v_i32));
-                }
-            }
-        }
-        i += 8;
-    }
-    while i < out.len() {
-        let mut count = 0u32;
-        let mut sum = 0u32;
-        if m_upper[2 * i] != 0 {
-            count += 1;
-            sum += upper[2 * i] as u32;
-        }
-        if m_upper[2 * i + 1] != 0 {
-            count += 1;
-            sum += upper[2 * i + 1] as u32;
-        }
-        if m_lower[2 * i] != 0 {
-            count += 1;
-            sum += lower[2 * i] as u32;
-        }
-        if m_lower[2 * i + 1] != 0 {
-            count += 1;
-            sum += lower[2 * i + 1] as u32;
-        }
-        if count == 0 {
-            out[i] = nd_t as f64;
-        } else {
-            let v = (sum as f64 / count as f64 + 0.5) as u8;
-            out[i] = if has_nd && v == nd_t { rep_t as f64 } else { v as f64 };
-        }
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn average2_masked_u16_avx2(
-    upper: &[u16],
-    lower: &[u16],
-    m_upper: &[u8],
-    m_lower: &[u8],
-    out: &mut [f64],
-    has_nd: bool,
-    nd_t: u16,
-    rep_t: u16,
-) {
-    use std::arch::x86_64::{
-        __m128i, __m256i, _mm_andnot_si128, _mm_blendv_epi8, _mm_cmpeq_epi8, _mm_cmpeq_epi32, _mm_loadu_si128, _mm_movemask_epi8,
-        _mm_set1_epi8, _mm_set1_epi32, _mm_setzero_si128, _mm256_add_epi32, _mm256_add_pd, _mm256_and_si256, _mm256_blendv_epi8,
-        _mm256_castsi256_si128, _mm256_cmpeq_epi32, _mm256_cvtepi8_epi16, _mm256_cvtepi32_pd, _mm256_cvttpd_epi32, _mm256_div_pd,
-        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_pd, _mm256_srli_epi32,
-        _mm256_storeu_pd,
-    };
-    let zero128 = _mm_setzero_si128();
-    let all_ff = _mm_set1_epi8(-1);
-    let mask16 = _mm256_set1_epi32(0xFFFF);
-    let ones16 = _mm256_set1_epi16(1);
-    let two32 = _mm256_set1_epi32(2);
-    let nd32_256 = _mm256_set1_epi32(nd_t as i32);
-    let rep32_256 = _mm256_set1_epi32(rep_t as i32);
-    let nd32_128 = _mm_set1_epi32(nd_t as i32);
-    let rep32_128 = _mm_set1_epi32(rep_t as i32);
-    let nd_pd = _mm256_set1_pd(nd_t as f64);
-    let half_pd = _mm256_set1_pd(0.5);
-
-    let mut i = 0usize;
-    while i + 8 <= out.len() {
-        // SAFETY: `2 * (i + 8) <= 2 * out.len()` for all four input slices, `i + 8 <= out.len()`.
-        unsafe {
-            let mu = _mm_loadu_si128(m_upper.as_ptr().add(2 * i).cast::<__m128i>());
-            let ml = _mm_loadu_si128(m_lower.as_ptr().add(2 * i).cast::<__m128i>());
-            let z_u = _mm_cmpeq_epi8(mu, zero128);
-            let z_l = _mm_cmpeq_epi8(ml, zero128);
-            let zu_bits = _mm_movemask_epi8(z_u);
-            let zl_bits = _mm_movemask_epi8(z_l);
-
-            if (zu_bits & zl_bits) == 0xFFFF {
-                _mm256_storeu_pd(out.as_mut_ptr().add(i), nd_pd);
-                _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), nd_pd);
-                i += 8;
-                continue;
-            }
-
-            let u = _mm256_loadu_si256(upper.as_ptr().add(2 * i).cast::<__m256i>());
-            let l = _mm256_loadu_si256(lower.as_ptr().add(2 * i).cast::<__m256i>());
-            if (zu_bits | zl_bits) == 0 {
-                let su = _mm256_add_epi32(_mm256_and_si256(u, mask16), _mm256_srli_epi32::<16>(u));
-                let sl = _mm256_add_epi32(_mm256_and_si256(l, mask16), _mm256_srli_epi32::<16>(l));
-                let mut avg = _mm256_srli_epi32::<2>(_mm256_add_epi32(_mm256_add_epi32(su, sl), two32));
-                if has_nd {
-                    let eq = _mm256_cmpeq_epi32(avg, nd32_256);
-                    avg = _mm256_blendv_epi8(avg, rep32_256, eq);
-                }
-                _mm256_storeu_pd(out.as_mut_ptr().add(i), _mm256_cvtepi32_pd(_mm256_castsi256_si128(avg)));
-                _mm256_storeu_pd(out.as_mut_ptr().add(i + 4), _mm256_cvtepi32_pd(_mm256_extracti128_si256::<1>(avg)));
-            } else {
-                let mk_u = _mm256_cvtepi8_epi16(_mm_andnot_si128(z_u, all_ff));
-                let mk_l = _mm256_cvtepi8_epi16(_mm_andnot_si128(z_l, all_ff));
-                let vu = _mm256_and_si256(u, mk_u);
-                let vl = _mm256_and_si256(l, mk_l);
-                let su = _mm256_add_epi32(_mm256_and_si256(vu, mask16), _mm256_srli_epi32::<16>(vu));
-                let sl = _mm256_add_epi32(_mm256_and_si256(vl, mask16), _mm256_srli_epi32::<16>(vl));
-                let sum32 = _mm256_add_epi32(su, sl);
-
-                let cu = _mm256_and_si256(mk_u, ones16);
-                let cl = _mm256_and_si256(mk_l, ones16);
-                let csu = _mm256_add_epi32(_mm256_and_si256(cu, mask16), _mm256_srli_epi32::<16>(cu));
-                let csl = _mm256_add_epi32(_mm256_and_si256(cl, mask16), _mm256_srli_epi32::<16>(cl));
-                let cnt32 = _mm256_add_epi32(csu, csl);
-
-                for (half_idx, (s_i32, c_i32)) in [
-                    (_mm256_castsi256_si128(sum32), _mm256_castsi256_si128(cnt32)),
-                    (_mm256_extracti128_si256::<1>(sum32), _mm256_extracti128_si256::<1>(cnt32)),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let eq_zero = _mm_cmpeq_epi32(c_i32, zero128);
-                    let q = _mm256_add_pd(_mm256_div_pd(_mm256_cvtepi32_pd(s_i32), _mm256_cvtepi32_pd(c_i32)), half_pd);
-                    let mut v_i32 = _mm256_cvttpd_epi32(q);
-                    if has_nd {
-                        let eq_nd = _mm_cmpeq_epi32(v_i32, nd32_128);
-                        v_i32 = _mm_blendv_epi8(v_i32, rep32_128, eq_nd);
-                    }
-                    v_i32 = _mm_blendv_epi8(v_i32, nd32_128, eq_zero);
-                    _mm256_storeu_pd(out.as_mut_ptr().add(i + half_idx * 4), _mm256_cvtepi32_pd(v_i32));
-                }
-            }
-        }
-        i += 8;
-    }
-    while i < out.len() {
-        let mut count = 0u32;
-        let mut sum = 0u32;
-        if m_upper[2 * i] != 0 {
-            count += 1;
-            sum += upper[2 * i] as u32;
-        }
-        if m_upper[2 * i + 1] != 0 {
-            count += 1;
-            sum += upper[2 * i + 1] as u32;
-        }
-        if m_lower[2 * i] != 0 {
-            count += 1;
-            sum += lower[2 * i] as u32;
-        }
-        if m_lower[2 * i + 1] != 0 {
-            count += 1;
-            sum += lower[2 * i + 1] as u32;
-        }
-        if count == 0 {
-            out[i] = nd_t as f64;
-        } else {
-            let v = (sum as f64 / count as f64 + 0.5) as u16;
-            out[i] = if has_nd && v == nd_t { rep_t as f64 } else { v as f64 };
-        }
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn conv_vertical_full_mask_avx2(
-    hf: &[f64],
-    start: usize,
-    stride: usize,
-    w: &[f64],
-    ws: f64,
-    row: &mut [f64],
-    replace: Replace,
-    single: bool,
-) {
-    use std::arch::x86_64::{
-        _mm256_add_pd, _mm256_cvtpd_ps, _mm256_cvtps_pd, _mm256_div_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd,
-        _mm256_storeu_pd,
-    };
-    let dst_w = row.len();
-    let ws_v = _mm256_set1_pd(ws);
-    let mut col = 0usize;
-    while col + 8 <= dst_w {
-        // SAFETY: `start + tap * stride + col + 8 <= hf.len()` for every tap in `0..w.len()`,
-        // and `col + 8 <= row.len()`.
-        unsafe {
-            let mut acc0 = _mm256_setzero_pd();
-            let mut acc1 = _mm256_setzero_pd();
-            let mut src_off = start + col;
-            for &weight in w {
-                let wt = _mm256_set1_pd(weight);
-                let ptr = hf.as_ptr().add(src_off);
-                acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_loadu_pd(ptr), wt));
-                acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(_mm256_loadu_pd(ptr.add(4)), wt));
-                src_off += stride;
-            }
-            let mut q0 = _mm256_div_pd(acc0, ws_v);
-            let mut q1 = _mm256_div_pd(acc1, ws_v);
-            if single {
-                q0 = _mm256_cvtps_pd(_mm256_cvtpd_ps(q0));
-                q1 = _mm256_cvtps_pd(_mm256_cvtpd_ps(q1));
-            }
-            _mm256_storeu_pd(row.as_mut_ptr().add(col), q0);
-            _mm256_storeu_pd(row.as_mut_ptr().add(col + 4), q1);
-        }
-        if replace.has {
-            for v in &mut row[col..col + 8] {
-                *v = replace.apply(*v);
-            }
-        }
-        col += 8;
-    }
-    for (k, o) in row.iter_mut().enumerate().skip(col) {
-        let mut acc = 0.0;
-        for (tap, &weight) in w.iter().enumerate() {
-            acc += hf[start + tap * stride + k] * weight;
-        }
-        *o = replace.apply(twork(acc / ws, single));
-    }
-}
-
-/// AVX2 vertical convolution for the 8-wide unmasked `f32` path (e.g. CUBIC / LANCZOS).
-///
-/// Parity contract: 0-ULP bit-exact with scalar on every finite and infinite output (including
-/// `-0.0`), and exact NaN-class parity (`NaN ↦ NaN`). NaN sign/payload bits are not guaranteed
-/// identical when multiple taps are NaN or produce `0 * inf`, matching IEEE-754 SIMD semantics.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn conv_vertical_eight_avx2(hf: &[f64], base: usize, dst_w: usize, w: &[f64], n: usize, row: &mut [f64], replace: Replace) {
-    use std::arch::x86_64::{
-        _mm256_add_pd, _mm256_cvtpd_ps, _mm256_cvtps_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd,
-        _mm256_storeu_pd,
-    };
-    let mut col = 0usize;
-    while (col as i64) < dst_w as i64 - 7 {
-        // SAFETY: `base + tap * dst_w + col + 8 <= hf.len()` for every tap in `0..n`,
-        // and `col + 8 <= dst_w == row.len()`.
-        unsafe {
-            let mut acc0 = _mm256_setzero_pd();
-            let mut acc1 = _mm256_setzero_pd();
-            let mut src_off = base + col;
-            for &wi in w.iter().take(n) {
-                let wt = _mm256_set1_pd(wi);
-                let ptr = hf.as_ptr().add(src_off);
-                acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_loadu_pd(ptr), wt));
-                acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(_mm256_loadu_pd(ptr.add(4)), wt));
-                src_off += dst_w;
-            }
-            let r0 = _mm256_cvtps_pd(_mm256_cvtpd_ps(acc0));
-            let r1 = _mm256_cvtps_pd(_mm256_cvtpd_ps(acc1));
-            _mm256_storeu_pd(row.as_mut_ptr().add(col), r0);
-            _mm256_storeu_pd(row.as_mut_ptr().add(col + 4), r1);
-        }
-        if replace.has {
-            for v in &mut row[col..col + 8] {
-                *v = replace.apply(*v);
-            }
-        }
-        col += 8;
-    }
-    for (k, o) in row.iter_mut().enumerate().skip(col) {
-        *o = replace.apply(v_generic(hf, base + k, dst_w, w, n) as f32 as f64);
-    }
-}
-
-/// AVX2 vertical convolution for the generic unmasked path (matching `v_generic`'s two-accumulator
-/// order).
-///
-/// Parity contract: 0-ULP bit-exact with scalar on every finite and infinite output (including
-/// `-0.0`), and exact NaN-class parity (`NaN ↦ NaN`). NaN sign/payload bits are not guaranteed
-/// identical when multiple taps are NaN or produce `0 * inf`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn conv_vertical_generic_avx2(
-    hf: &[f64],
-    base: usize,
-    dst_w: usize,
-    w: &[f64],
-    n: usize,
-    row: &mut [f64],
-    mul: f64,
-    lim: f64,
-    neg: bool,
-    replace: Replace,
-    single: bool,
-) {
-    use std::arch::x86_64::{_mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd};
-    let mut col = 0usize;
-    let mut tmp = [0.0f64; 4];
-    let bound = lim / mul;
-    while col + 4 <= dst_w {
-        // SAFETY: `base + tap * dst_w + col + 4 <= hf.len()` for every tap in `0..n`,
-        // and `tmp` holds 4 `f64`s.
-        unsafe {
-            let (mut v1, mut v2) = (_mm256_setzero_pd(), _mm256_setzero_pd());
-            let mut tap = 0usize;
-            let mut src_off = base + col;
-            while tap + 3 < n {
-                let p0 = hf.as_ptr().add(src_off);
-                let p1 = hf.as_ptr().add(src_off + dst_w);
-                let p2 = hf.as_ptr().add(src_off + 2 * dst_w);
-                let p3 = hf.as_ptr().add(src_off + 3 * dst_w);
-                v1 = _mm256_add_pd(v1, _mm256_mul_pd(_mm256_loadu_pd(p0), _mm256_set1_pd(w[tap])));
-                v1 = _mm256_add_pd(v1, _mm256_mul_pd(_mm256_loadu_pd(p1), _mm256_set1_pd(w[tap + 1])));
-                v2 = _mm256_add_pd(v2, _mm256_mul_pd(_mm256_loadu_pd(p2), _mm256_set1_pd(w[tap + 2])));
-                v2 = _mm256_add_pd(v2, _mm256_mul_pd(_mm256_loadu_pd(p3), _mm256_set1_pd(w[tap + 3])));
-                tap += 4;
-                src_off += 4 * dst_w;
-            }
-            while tap < n {
-                let p = hf.as_ptr().add(src_off);
-                v1 = _mm256_add_pd(v1, _mm256_mul_pd(_mm256_loadu_pd(p), _mm256_set1_pd(w[tap])));
-                tap += 1;
-                src_off += dst_w;
-            }
-            _mm256_storeu_pd(tmp.as_mut_ptr(), _mm256_add_pd(v1, v2));
-        }
-        for (lane, &val) in tmp.iter().enumerate() {
-            let k = col + lane;
-            let mut v = val;
-            if v.is_finite() {
-                v = v.clamp(-bound, bound) * mul;
-            } else if neg && v.is_nan() {
-                let at = |i: usize| hf.get(base + k + i).copied().unwrap_or(f64::NAN);
-                let positive = hf[base + k] >= 0.0;
-                let mut keep = true;
-                for i in 0..n {
-                    if hf[base + k + i * dst_w].is_nan() || (at(i) >= 0.0) != positive {
-                        keep = false;
-                        break;
-                    }
-                }
-                if keep {
-                    v = hf[base + k];
-                }
-            }
-            row[k] = replace.apply(twork(v, single));
-        }
-        col += 4;
-    }
-    for (k, o) in row.iter_mut().enumerate().skip(col) {
-        let mut v = v_generic(hf, base + k, dst_w, w, n);
-        if v.is_finite() {
-            v = v.clamp(-bound, bound) * mul;
-        } else if neg && v.is_nan() {
-            let at = |i: usize| hf.get(base + k + i).copied().unwrap_or(f64::NAN);
-            let positive = hf[base + k] >= 0.0;
-            let mut keep = true;
-            for i in 0..n {
-                if hf[base + k + i * dst_w].is_nan() || (at(i) >= 0.0) != positive {
-                    keep = false;
-                    break;
-                }
-            }
-            if keep {
-                v = hf[base + k];
-            }
-        }
-        *o = replace.apply(twork(v, single));
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn conv_vertical_masked_avx2(
-    hf: &[f64],
-    hm: &[u8],
-    base: usize,
-    dst_w: usize,
-    w: &[f64],
-    n: usize,
-    row: &mut [f64],
-    neg: bool,
-    nodata: f64,
-    replace: Replace,
-    single: bool,
-) {
-    use std::arch::x86_64::{
-        __m128i, _mm_add_epi32, _mm_and_si128, _mm_cmpgt_epi32, _mm_cvtepu8_epi32, _mm_cvtsi32_si128, _mm_max_epi32, _mm_set1_epi32,
-        _mm_setzero_si128, _mm_storeu_si128, _mm256_add_pd, _mm256_cvtepi32_pd, _mm256_div_pd, _mm256_loadu_pd, _mm256_mul_pd,
-        _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd,
-    };
-    let nd_work = twork(nodata, single);
-    let min_run = (n as i64 / 2) as i32;
-    let zero128 = _mm_setzero_si128();
-    let ones128 = _mm_set1_epi32(1);
-    let mut v_arr = [0.0f64; 4];
-    let mut ws_arr = [0.0f64; 4];
-    let mut best_arr = [0i32; 4];
-
-    let mut col = 0usize;
-    while col + 4 <= dst_w {
-        // SAFETY: `base + tap * dst_w + col + 4 <= hf.len() == hm.len()` for every tap in `0..n`,
-        // and the 4-byte unaligned `i32` read from `hm` stays strictly within `col..col+4`.
-        unsafe {
-            let (mut v, mut ws) = (_mm256_setzero_pd(), _mm256_setzero_pd());
-            let (mut run, mut best) = (zero128, zero128);
-            let mut src_off = base + col;
-            for &wi in w.iter().take(n) {
-                let m4 = hm.as_ptr().add(src_off).cast::<i32>().read_unaligned();
-                let m32 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(m4));
-                if neg {
-                    let nz = _mm_cmpgt_epi32(m32, zero128);
-                    run = _mm_and_si128(_mm_add_epi32(run, ones128), nz);
-                    best = _mm_max_epi32(best, run);
-                }
-                let dw = _mm256_mul_pd(_mm256_set1_pd(wi), _mm256_cvtepi32_pd(m32));
-                let h = _mm256_loadu_pd(hf.as_ptr().add(src_off));
-                v = _mm256_add_pd(v, _mm256_mul_pd(h, dw));
-                ws = _mm256_add_pd(ws, dw);
-                src_off += dst_w;
-            }
-            let q = _mm256_div_pd(v, ws);
-            _mm256_storeu_pd(v_arr.as_mut_ptr(), q);
-            _mm256_storeu_pd(ws_arr.as_mut_ptr(), ws);
-            if neg {
-                _mm_storeu_si128(best_arr.as_mut_ptr().cast::<__m128i>(), best);
-            }
-        }
-        for lane in 0..4 {
-            if neg && best_arr[lane] < min_run {
-                row[col + lane] = nd_work;
-            } else if ws_arr[lane] > 0.0 {
-                row[col + lane] = replace.apply(twork(v_arr[lane], single));
-            } else {
-                row[col + lane] = nd_work;
-            }
-        }
-        col += 4;
-    }
-    for (k, o) in row.iter_mut().enumerate().skip(col) {
-        let (mut v, mut ws) = (0.0, 0.0);
-        let mut j = base + k;
-        let (mut run, mut best) = (0i64, 0i64);
-        for &wi in w.iter().take(n) {
-            let dw = wi * hm[j] as f64;
-            if neg {
-                if hm[j] != 0 {
-                    run += 1;
-                } else if run > 0 {
-                    best = best.max(run);
-                    run = 0;
-                }
-            }
-            v += hf[j] * dw;
-            ws += dw;
-            j += dst_w;
-        }
-        if neg && best.max(run) < n as i64 / 2 {
-            *o = nd_work;
-            continue;
-        }
-        *o = if ws > 0.0 { replace.apply(twork(v / ws, single)) } else { nd_work };
+        });
+        each(run);
     }
 }
 
 /// `GDALResampleChunk_ModeT`.
 fn mode<T: Sample>(a: &Args, chunk: &[T]) -> Vec<T> {
     let has_nd = a.nodata.is_some();
-    let nd_t = T::mode_nodata(a.nodata);
+    let nd_t = T::exact_nodata(a.integer_nodata).unwrap_or_else(|| T::mode_nodata(a.nodata));
     let xn = a.cxn as usize;
     let (right, bottom) = (a.cx0 + a.cxn, a.cy0 + a.cyn);
     let window = |d: i64, ratio: f64, delta: f64, c0: i64, end: i64| {
@@ -2811,7 +1884,7 @@ fn gauss(a: &Args, chunk: &[f64]) -> Vec<f64> {
                     }
                 }
             }
-            *o = if count == 0 { nodata } else { total / count as f64 };
+            *o = if count == 0 { if a.integer_nodata.is_some() { f64::NAN } else { nodata } } else { total / count as f64 };
         }
     });
     out
@@ -2831,48 +1904,76 @@ fn near<T: Copy + Default + Send + Sync>(a: &Args, chunk: &[T]) -> Vec<T> {
     out
 }
 
-/// The source window in the work type: the window itself when it is of that type. A `&Vec`, not a
-/// slice: `Any` downcasts only sized types.
-#[allow(clippy::ptr_arg)]
-fn as_work<T: Sample, W: Copy + 'static>(win: &Vec<T>, f: impl Fn(&T) -> W) -> std::borrow::Cow<'_, [W]> {
-    match (win as &dyn std::any::Any).downcast_ref::<Vec<W>>() {
-        Some(v) => std::borrow::Cow::Borrowed(v.as_slice()),
-        None => std::borrow::Cow::Owned(win.iter().map(f).collect()),
+/// The source window in the work type: the window itself when it is of that type.
+fn as_work<T: Sample, W: bytemuck::Pod>(win: &[T], f: impl Fn(&T) -> W) -> std::borrow::Cow<'_, [W]> {
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<W>() {
+        std::borrow::Cow::Borrowed(bytemuck::cast_slice(win))
+    } else {
+        std::borrow::Cow::Owned(win.iter().map(f).collect())
+    }
+}
+
+/// What the kernels that compute in a work type ([`work`], not nearest neighbour nor mode) make of
+/// one destination block of one band, before its conversion to the destination's type: the values,
+/// and whether the work type is single precision for that conversion ([`Sample::from_work`]).
+///
+/// `each` gets the values, in order: averages up to `rows` rows at a time (those of a palette's colors
+/// excepted), the others all at once.
+fn work_values<T: Sample>(
+    method: Method,
+    wt: Work,
+    a: &Args,
+    win: &[T],
+    palette: &[[u8; 4]],
+    rows: usize,
+    mut each: impl FnMut(&[f64], bool),
+) {
+    fn run<W: ConvSrc + AvgSrc>(m: Method, a: &Args, w: &[W], palette: &[[u8; 4]], rows: usize, each: &mut dyn FnMut(&[f64])) {
+        let rms = m == Method::Rms;
+        if !matches!(m, Method::Average | Method::Rms) {
+            let mut vals = convolution(m, a, w);
+            // Kernels that overshoot (bilinear does not) are kept within the samples' bits.
+            if let Some(max) = a.max
+                && matches!(m, Method::Cubic | Method::CubicSpline | Method::Lanczos)
+            {
+                vals.iter_mut().filter(|v| **v > max).for_each(|v| *v = max);
+            }
+            each(&vals);
+        } else if palette.is_empty() {
+            average(rms, a, w, rows, each);
+        } else {
+            each(&average_palette(rms, a, w, palette));
+        }
+    }
+    if method == Method::Gauss {
+        // A `double` buffer, converted to the overview's type by `GDALCopyWords`.
+        return each(&gauss(a, &as_work(win, |v| v.to_f64())), false);
+    }
+    let mut each = |vals: &[f64]| each(vals, wt != Work::F64);
+    match wt {
+        Work::U8 => run(method, a, &as_work(win, |v| v.to_f64() as u8), palette, rows, &mut each),
+        Work::U16 => run(method, a, &as_work(win, |v| v.to_f64() as u16), palette, rows, &mut each),
+        Work::F32 => run(method, a, &as_work(win, |v| v.to_f64() as f32), palette, rows, &mut each),
+        Work::F64 => run(method, a, &as_work(win, |v| v.to_f64()), palette, rows, &mut each),
     }
 }
 
 /// Resamples one destination block of one band from its source window (`win`, in the source
 /// type), as the job of `GDALRegenerateOverviewsMultiBand` does.
-fn resample_block<T: Sample>(method: Method, a: &Args, win: &Vec<T>, palette: &[[u8; 4]]) -> Vec<T> {
-    fn run<W: ConvSrc + AvgSrc>(m: Method, a: &Args, w: &[W], palette: &[[u8; 4]]) -> Vec<f64> {
-        match m {
-            Method::Average | Method::Rms if !palette.is_empty() => average_palette(m == Method::Rms, a, w, palette),
-            Method::Average => average(false, a, w),
-            Method::Rms => average(true, a, w),
-            _ => convolution(m, a, w),
-        }
-    }
+fn resample_block<T: Sample>(method: Method, a: &Args, win: &[T], palette: &[[u8; 4]]) -> Vec<T> {
     let Some(wt) = work(method, T::DT) else {
         return if method == Method::Mode { mode(a, win) } else { near(a, win) };
     };
-    if method == Method::Gauss {
-        // A `double` buffer, converted to the overview's type by `GDALCopyWords`.
-        return gauss(a, &as_work(win, |v| v.to_f64())).into_iter().map(|v| T::from_work(v, false)).collect();
-    }
-    let mut vals = match wt {
-        Work::U8 => run(method, a, &as_work(win, |v| v.to_f64() as u8), palette),
-        Work::U16 => run(method, a, &as_work(win, |v| v.to_f64() as u16), palette),
-        Work::F32 => run(method, a, &as_work(win, |v| v.to_f64() as f32), palette),
-        Work::F64 => run(method, a, &as_work(win, |v| v.to_f64()), palette),
-    };
-    // Kernels that overshoot (bilinear does not) are kept within the samples' bits.
-    if let Some(max) = a.max
-        && matches!(method, Method::Cubic | Method::CubicSpline | Method::Lanczos)
-    {
-        vals.iter_mut().filter(|v| **v > max).for_each(|v| *v = max);
-    }
-    let single = wt != Work::F64;
-    vals.into_iter().map(|v| T::from_work(v, single)).collect()
+    let mut out = Vec::new();
+    work_values(method, wt, a, win, palette, usize::MAX, |vals, single| {
+        // The kernels leave NaN where the exact nodata value goes. Without one, the loop has no such test,
+        // which would keep it from converting several values at once.
+        match T::exact_nodata(a.integer_nodata) {
+            Some(exact) => out.extend(vals.iter().map(|&v| if v.is_nan() { exact } else { T::from_work(v, single) })),
+            None => out.extend(vals.iter().map(|&v| T::from_work(v, single))),
+        }
+    });
+    out
 }
 
 /// What `GDALRegenerateOverviewsMultiBand` weights each band of a level by when it resamples
@@ -2946,6 +2047,150 @@ fn rescaled_alpha<T: Sample>(v: T) -> u8 {
     }
 }
 
+/// Computes one row of destination blocks of `plan.dst`, from `y0`: its rows, band after band.
+/// `src` holds `rows` rows of every band of the level before it (band after band, all its
+/// columns) from row `row0`, which must include [`Plan::rows`]; `weights.mask`, when given, the
+/// same rows. The blocks are computed in parallel on the thread pool; a row of a single block (a
+/// band one block wide) in two pieces of its rows ([`row_pieces`]), so that it is computed there
+/// too. Each value is computed alone, so it does not depend on the pieces.
+// CLB fork: the writer computes rows of blocks from slabs (`block_row_slabs`); this serves the
+// tests.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn block_row(
+    plan: &Plan,
+    src: &RasterData,
+    row0: usize,
+    rows: usize,
+    bands: usize,
+    nodata: Option<f64>,
+    weights: Weights,
+    y0: usize,
+) -> RasterData {
+    crate::pixel::map_data!(src, v => block_row_t(plan, v, row0, rows, bands, nodata, weights, y0, Pieces::Pool))
+}
+
+/// The pieces of work each block of a row of blocks is computed in.
+#[derive(Debug, Clone, Copy)]
+enum Pieces {
+    /// One, for whole levels, whose rows of blocks are computed in parallel (`level_t`).
+    One,
+    /// As many as [`row_pieces`] gives for the thread pool's threads: two for a row of a single
+    /// block of at least twice [`PIECE_PIXELS`] destination pixels, with a pool of several threads;
+    /// one otherwise. The row writer's (`block_row`).
+    Pool,
+    #[cfg(test)]
+    Exactly(usize),
+}
+
+/// A row of a single block is split in two from twice this many destination pixels, so that each
+/// piece gets about this many ([`row_pieces`]).
+const PIECE_PIXELS: usize = 1 << 14;
+
+/// The pieces of work, each of consecutive rows, that each block of `pixels` destination pixels
+/// in a row of `blocks` blocks is computed in, with `threads` threads: two for a row of a single
+/// block (which would otherwise be computed on the calling thread) of at least twice
+/// [`PIECE_PIXELS`] pixels, when there are several threads; one otherwise, as for a row of several
+/// blocks, which already run on the thread pool. More pieces cost more processor time than they
+/// save: each takes a thread of the pool, which waits for work once done, and on cores running two
+/// threads each runs slower.
+fn row_pieces(blocks: usize, pixels: usize, threads: usize) -> usize {
+    if blocks == 1 && threads > 1 && pixels >= 2 * PIECE_PIXELS { 2 } else { 1 }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn block_row_t<T: Sample>(
+    plan: &Plan,
+    src: &[T],
+    row0: usize,
+    rows: usize,
+    bands: usize,
+    nodata: Option<f64>,
+    weights: Weights,
+    y0: usize,
+    pieces: Pieces,
+) -> Vec<T> {
+    let ys = plan.y_span(y0);
+    let (sw, dw) = (plan.src.0, plan.dst.0);
+    let xs: Vec<Span> =
+        (0..dw).step_by(plan.chunk.0).map(|x0| plan.span(x0, plan.chunk.0.min(dw - x0), plan.rx, plan.src.0, plan.dst.0)).collect();
+    let kinds = weights.kinds::<T>(plan.method, bands, nodata);
+    let blocks = bands * xs.len();
+    let threads = if matches!(pieces, Pieces::Pool) { crate::par::threads() } else { 1 };
+    let parts = crate::par::map_range(blocks, |j| {
+        let (b, xsp) = (j / xs.len(), xs[j % xs.len()]);
+        let band_rows = |b: usize| &src[b * sw * rows..(b + 1) * sw * rows];
+        let band = band_rows(b);
+        let (qx0, qxn) = (xsp.q0 as usize, xsp.qn as usize);
+        let ranges: Vec<std::ops::Range<usize>> = (ys.q0 as usize..(ys.q0 + ys.qn) as usize)
+            .map(|r| {
+                let s = (r - row0) * sw + qx0;
+                s..s + qxn
+            })
+            .collect();
+        let mut win: Vec<T> = Vec::with_capacity(qxn * ys.qn as usize);
+        for r in &ranges {
+            win.extend_from_slice(&band[r.clone()]);
+        }
+        let mask: Option<Vec<u8>> = kinds.as_ref().map(|k| match k[b] {
+            BandWeight::Own => win.iter().map(|v| mask_value(*v)).collect(),
+            BandWeight::Dataset => {
+                let m = weights.mask.unwrap_or(&[]);
+                ranges.iter().flat_map(|r| m[r.clone()].iter().copied()).collect()
+            }
+            BandWeight::Nodata => {
+                let nd = nodata.unwrap_or(0.0);
+                win.iter().map(|v| if v.is_nodata(nd) { 0 } else { 255 }).collect()
+            }
+            BandWeight::Alpha(a) => {
+                let alpha = band_rows(a);
+                ranges.iter().flat_map(|r| alpha[r.clone()].iter().map(|v| rescaled_alpha(*v))).collect()
+            }
+            BandWeight::AllValid => vec![255; win.len()],
+        });
+        let args = Args {
+            rx: plan.rx,
+            ry: plan.ry,
+            sdx: 0.0,
+            sdy: 0.0,
+            cx0: xsp.q0,
+            cxn: xsp.qn,
+            cy0: ys.q0,
+            cyn: ys.qn,
+            dx0: xsp.dst0 as i64,
+            dx1: (xsp.dst0 + xsp.dst_n) as i64,
+            dy0: ys.dst0 as i64,
+            dy1: (ys.dst0 + ys.dst_n) as i64,
+            mask: mask.as_deref(),
+            nodata,
+            integer_nodata: None,
+            dt: T::DT,
+            max: None,
+            nan_aware: plan.nan_aware,
+            ovr: (plan.dst.0 as i64, plan.dst.1 as i64),
+            pieces: match pieces {
+                Pieces::One => 1,
+                Pieces::Pool => row_pieces(blocks, xsp.dst_n * ys.dst_n, threads),
+                #[cfg(test)]
+                Pieces::Exactly(n) => n,
+            },
+        };
+        resample_block(plan.method, &args, &win, &[])
+    });
+    let n = ys.dst_n;
+    let mut out = vec![T::default(); bands * n * dw];
+    for (j, part) in parts.into_iter().enumerate() {
+        let (b, xsp) = (j / xs.len(), xs[j % xs.len()]);
+        for r in 0..n {
+            out[b * n * dw + r * dw + xsp.dst0..][..xsp.dst_n].copy_from_slice(&part[r * xsp.dst_n..][..xsp.dst_n]);
+        }
+    }
+    out
+}
+
+// CLB fork: the streamed COG writer (`gtiff_write`) computes rows of blocks straight from the
+// slabs of source rows it holds, without first copying them into one buffer.
+
 /// A contiguous slice of full-width rows of every band of a level, starting at `row0`.
 #[derive(Clone, Copy)]
 pub(crate) struct SourceSlab<'a> {
@@ -2962,31 +2207,9 @@ pub(crate) struct MaskSlab<'a> {
     pub(crate) data: &'a [u8],
 }
 
-/// Computes one row of destination blocks of `plan.dst`, from `y0`: its rows, band after band.
-/// `src` holds `rows` rows of every band of the level before it (band after band, all its
-/// columns) from row `row0`, which must include [`Plan::rows`]; `weights.mask`, when given, the
-/// same rows. The blocks are computed in parallel on the thread pool; a row of a single block (a
-/// band one block wide) in two pieces of its rows ([`row_pieces`]), so that it is computed there
-/// too. Each value is computed alone, so it does not depend on the pieces.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn block_row(
-    plan: &Plan,
-    src: &RasterData,
-    row0: usize,
-    rows: usize,
-    bands: usize,
-    nodata: Option<f64>,
-    weights: Weights,
-    y0: usize,
-) -> RasterData {
-    let slabs = [SourceSlab { row0, rows, data: src }];
-    let mask_slab = weights.mask.map(|data| [MaskSlab { row0, rows, data }]);
-    block_row_slabs(plan, &slabs, bands, nodata, (weights.alpha, weights.alpha_masks), mask_slab.as_ref().map(|s| s.as_slice()), y0)
-}
-
 /// As [`block_row`], reading source rows directly from one or more contiguous slabs without
-/// concatenating them into a single buffer first.
+/// concatenating them into a single buffer first. `alpha` is `Weights::alpha` and
+/// `Weights::alpha_masks`; `mask_slabs`, when given, the per-dataset mask over the same rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn block_row_slabs(
     plan: &Plan,
@@ -3021,34 +2244,7 @@ pub(crate) fn block_row_slabs(
     dispatch!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
 }
 
-/// The pieces of work each block of a row of blocks is computed in.
-#[derive(Debug, Clone, Copy)]
-enum Pieces {
-    /// One, for whole levels, whose rows of blocks are computed in parallel (`level_t`).
-    One,
-    /// As many as [`row_pieces`] gives for the thread pool's threads: two for a row of a single
-    /// block of at least twice [`PIECE_PIXELS`] destination pixels, with a pool of several threads;
-    /// one otherwise. The row writer's (`block_row`).
-    Pool,
-    #[cfg(test)]
-    Exactly(usize),
-}
-
-/// A row of a single block is split in two from twice this many destination pixels, so that each
-/// piece gets about this many ([`row_pieces`]).
-const PIECE_PIXELS: usize = 1 << 14;
-
-/// The pieces of work, each of consecutive rows, that each block of `pixels` destination pixels
-/// in a row of `blocks` blocks is computed in, with `threads` threads: two for a row of a single
-/// block (which would otherwise be computed on the calling thread) of at least twice
-/// [`PIECE_PIXELS`] pixels, when there are several threads; one otherwise, as for a row of several
-/// blocks, which already run on the thread pool. More pieces cost more processor time than they
-/// save: each takes a thread of the pool, which waits for work once done, and on cores running two
-/// threads each runs slower.
-fn row_pieces(blocks: usize, pixels: usize, threads: usize) -> usize {
-    if blocks == 1 && threads > 1 && pixels >= 2 * PIECE_PIXELS { 2 } else { 1 }
-}
-
+/// Row `r` of band `b` (`sw` values) from the slab holding it.
 #[inline]
 fn slab_band_row<'a, T>(slabs: &[(usize, usize, &'a [T])], sw: usize, b: usize, r: usize) -> &'a [T] {
     for &(row0, rows, data) in slabs {
@@ -3060,6 +2256,7 @@ fn slab_band_row<'a, T>(slabs: &[(usize, usize, &'a [T])], sw: usize, b: usize, 
     unreachable!("row {r} outside source slabs")
 }
 
+/// Row `r` (`sw` values) of a per-dataset mask from the slab holding it.
 #[inline]
 fn mask_slab_row<'a>(slabs: &[MaskSlab<'a>], sw: usize, r: usize) -> &'a [u8] {
     for s in slabs {
@@ -3071,820 +2268,7 @@ fn mask_slab_row<'a>(slabs: &[MaskSlab<'a>], sw: usize, r: usize) -> &'a [u8] {
     unreachable!("row {r} outside mask slabs")
 }
 
-/// Per-row validity classification for the Float32 CUBIC fast path.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CubicRowKind {
-    AllZero,
-    AllValid,
-    Mixed,
-}
-
-/// Exact closed `[lo, hi]` interval of `f32` values matching `GDALNoDataMaskBand`'s
-/// `ARE_REAL_EQUAL` (`f32::is_nodata`) for a finite nodata value away from overflow.
-fn nodata_range_f32(nd: f32) -> Option<(f32, f32)> {
-    if !nd.is_finite() || nd.abs() >= f32::MAX / 4.0 {
-        return None;
-    }
-    let nd64 = f64::from(nd);
-    let mut lo = nd;
-    for _ in 0..32 {
-        let prev = next_after_f32(lo, f32::NEG_INFINITY);
-        if prev.is_nodata(nd64) {
-            lo = prev;
-        } else {
-            break;
-        }
-    }
-    let mut hi = nd;
-    for _ in 0..32 {
-        let next = next_after_f32(hi, f32::INFINITY);
-        if next.is_nodata(nd64) {
-            hi = next;
-        } else {
-            break;
-        }
-    }
-    Some((lo, hi))
-}
-
-#[inline]
-fn f32_slices_same_bits(a: &[f32], b: &[f32]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let (ac, at) = a.as_chunks::<4>();
-    let (bc, bt) = b.as_chunks::<4>();
-    for (x, y) in ac.iter().zip(bc) {
-        if x[0].to_bits() != y[0].to_bits()
-            || x[1].to_bits() != y[1].to_bits()
-            || x[2].to_bits() != y[2].to_bits()
-            || x[3].to_bits() != y[3].to_bits()
-        {
-            return false;
-        }
-    }
-    at.iter().zip(bt).all(|(x, y)| x.to_bits() == y.to_bits())
-}
-
-crate::ops::window::avx2_rows! {
-    /// Classifies one source row against `[nd_lo, nd_hi]`, writing its 0/255 mask into `mrow`
-    /// and recording `(or_mask, and_mask, any_nonfinite)` in `stats`.
-    fn scan_f32_nodata_row[](
-        srow: &[f32],
-        mrow: &mut [u8],
-        nd_lo: f32,
-        nd_hi: f32,
-        stats: &mut (u8, u8, bool),
-    ) {
-        let mut or_m = 0u8;
-        let mut and_m = 255u8;
-        let mut nonfin = 0u32;
-        for (m, &v) in mrow.iter_mut().zip(srow) {
-            let b = v.to_bits();
-            nonfin |= u32::from((b & 0x7f80_0000) == 0x7f80_0000);
-            let valid = if v >= nd_lo && v <= nd_hi { 0u8 } else { 255u8 };
-            *m = valid;
-            or_m |= valid;
-            and_m &= valid;
-        }
-        *stats = (or_m, and_m, nonfin != 0);
-    }
-}
-
-crate::ops::window::avx2_rows! {
-    /// Horizontal CUBIC pass over a piece of `hrows` rows for finite Float32 inputs with a binary
-    /// 0/255 mask (or all-valid rows when `full_mask`), preserving GDAL's exact tap order and
-    /// weight-sum rounding.
-    #[allow(clippy::too_many_arguments)]
-    fn cubic_f32_horiz_piece[](
-        first: usize,
-        src_rows: &[&[f32]],
-        mask_buf: &[u8],
-        xn: usize,
-        row_kinds: &[CubicRowKind],
-        same_as_prev: &[bool],
-        cols: &[(usize, usize)],
-        weights: &[f64],
-        weights255: &[f64],
-        full_sums: &[f64],
-        taps: usize,
-        dst_w: usize,
-        full_mask: bool,
-        all_sums_pos: bool,
-        hf: &mut [f64],
-        hm: Option<&mut [u8]>,
-    ) {
-        let piece_rows = hf.len() / dst_w.max(1);
-        let mut hm = hm;
-        let mut lr = 0usize;
-        let mut batch = [0usize; 4];
-        while lr < piece_rows {
-            let r = first + lr;
-            if lr > 0 && same_as_prev[r] {
-                let prev = (lr - 1) * dst_w;
-                let cur = lr * dst_w;
-                hf.copy_within(prev..prev + dst_w, cur);
-                if let Some(hm) = hm.as_deref_mut() {
-                    hm.copy_within(prev..prev + dst_w, cur);
-                }
-                lr += 1;
-                continue;
-            }
-            if row_kinds[r] == CubicRowKind::AllZero {
-                hf[lr * dst_w..(lr + 1) * dst_w].fill(0.0);
-                if let Some(hm) = hm.as_deref_mut() {
-                    hm[lr * dst_w..(lr + 1) * dst_w].fill(0);
-                }
-                lr += 1;
-                continue;
-            }
-            if row_kinds[r] == CubicRowKind::AllValid && all_sums_pos {
-                let mut nb = 0usize;
-                let mut lrr = lr;
-                while nb < 4
-                    && lrr < piece_rows
-                    && row_kinds[first + lrr] == CubicRowKind::AllValid
-                    && (lrr == 0 || !same_as_prev[first + lrr])
-                {
-                    batch[nb] = lrr;
-                    nb += 1;
-                    lrr += 1;
-                }
-                if nb == 4 {
-                    let s0 = src_rows[first + batch[0]];
-                    let s1 = src_rows[first + batch[1]];
-                    let s2 = src_rows[first + batch[2]];
-                    let s3 = src_rows[first + batch[3]];
-                    let (o0, rest) = hf[batch[0] * dst_w..].split_at_mut(dst_w);
-                    let (o1, rest) = rest.split_at_mut(dst_w);
-                    let (o2, rest) = rest.split_at_mut(dst_w);
-                    let o3 = &mut rest[..dst_w];
-                    for (col, &(off, n)) in cols.iter().enumerate() {
-                        let w = &weights255[col * taps..];
-                        let fs = full_sums[col];
-                        if n == 8 {
-                            let p0 = &s0[off..off + 8];
-                            let p1 = &s1[off..off + 8];
-                            let p2 = &s2[off..off + 8];
-                            let p3 = &s3[off..off + 8];
-                            let mut v = [0.0f64; 4];
-                            for k in 0..8 {
-                                let wk = w[k];
-                                v[0] += f64::from(p0[k]) * wk;
-                                v[1] += f64::from(p1[k]) * wk;
-                                v[2] += f64::from(p2[k]) * wk;
-                                v[3] += f64::from(p3[k]) * wk;
-                            }
-                            o0[col] = v[0] / fs;
-                            o1[col] = v[1] / fs;
-                            o2[col] = v[2] / fs;
-                            o3[col] = v[3] / fs;
-                        } else {
-                            let mut v = [0.0f64; 4];
-                            for k in 0..n {
-                                let wk = w[k];
-                                v[0] += f64::from(s0[off + k]) * wk;
-                                v[1] += f64::from(s1[off + k]) * wk;
-                                v[2] += f64::from(s2[off + k]) * wk;
-                                v[3] += f64::from(s3[off + k]) * wk;
-                            }
-                            o0[col] = v[0] / fs;
-                            o1[col] = v[1] / fs;
-                            o2[col] = v[2] / fs;
-                            o3[col] = v[3] / fs;
-                        }
-                    }
-                    if let Some(hm) = hm.as_deref_mut() {
-                        hm[batch[0] * dst_w..(batch[3] + 1) * dst_w].fill(1);
-                    }
-                    lr = lrr;
-                    continue;
-                }
-                for &li in &batch[..nb] {
-                    let srow = src_rows[first + li];
-                    let orow = &mut hf[li * dst_w..(li + 1) * dst_w];
-                    for (col, (o, &(off, n))) in orow.iter_mut().zip(cols).enumerate() {
-                        let p = &srow[off..off + n];
-                        let w = &weights255[col * taps..][..n];
-                        let v = p.iter().zip(w).fold(0.0, |v, (&p, &w)| v + f64::from(p) * w);
-                        *o = v / full_sums[col];
-                    }
-                    if let Some(hm) = hm.as_deref_mut() {
-                        hm[li * dst_w..(li + 1) * dst_w].fill(1);
-                    }
-                }
-                lr = lrr;
-                continue;
-            }
-            // Mixed rows (or `AllValid` when `!all_sums_pos`): batch four non-duplicate rows so
-            // all-valid and all-invalid eight-tap interior windows still run four rows wide.
-            debug_assert!(!full_mask);
-            let hm_slice = hm.as_deref_mut().expect("mixed horizontal pass needs hm");
-            if all_sums_pos {
-                let mut nb = 0usize;
-                let mut lrr = lr;
-                while nb < 4
-                    && lrr < piece_rows
-                    && row_kinds[first + lrr] != CubicRowKind::AllZero
-                    && (lrr == 0 || !same_as_prev[first + lrr])
-                {
-                    batch[nb] = lrr;
-                    nb += 1;
-                    lrr += 1;
-                }
-                if nb == 4 {
-                    let s0 = src_rows[first + batch[0]];
-                    let s1 = src_rows[first + batch[1]];
-                    let s2 = src_rows[first + batch[2]];
-                    let s3 = src_rows[first + batch[3]];
-                    let m0_row = &mask_buf[(first + batch[0]) * xn..(first + batch[0] + 1) * xn];
-                    let m1_row = &mask_buf[(first + batch[1]) * xn..(first + batch[1] + 1) * xn];
-                    let m2_row = &mask_buf[(first + batch[2]) * xn..(first + batch[2] + 1) * xn];
-                    let m3_row = &mask_buf[(first + batch[3]) * xn..(first + batch[3] + 1) * xn];
-                    let (o0, rest) = hf[batch[0] * dst_w..].split_at_mut(dst_w);
-                    let (o1, rest) = rest.split_at_mut(dst_w);
-                    let (o2, rest) = rest.split_at_mut(dst_w);
-                    let o3 = &mut rest[..dst_w];
-                    let (h0, hrest) = hm_slice[batch[0] * dst_w..].split_at_mut(dst_w);
-                    let (h1, hrest) = hrest.split_at_mut(dst_w);
-                    let (h2, hrest) = hrest.split_at_mut(dst_w);
-                    let h3 = &mut hrest[..dst_w];
-                    for (col, &(off, n)) in cols.iter().enumerate() {
-                        if n == 8 {
-                            let m0 = u64::from_ne_bytes(m0_row[off..off + 8].try_into().unwrap());
-                            let m1 = u64::from_ne_bytes(m1_row[off..off + 8].try_into().unwrap());
-                            let m2 = u64::from_ne_bytes(m2_row[off..off + 8].try_into().unwrap());
-                            let m3 = u64::from_ne_bytes(m3_row[off..off + 8].try_into().unwrap());
-                            if (m0 | m1 | m2 | m3) == 0 {
-                                o0[col] = 0.0;
-                                o1[col] = 0.0;
-                                o2[col] = 0.0;
-                                o3[col] = 0.0;
-                                h0[col] = 0;
-                                h1[col] = 0;
-                                h2[col] = 0;
-                                h3[col] = 0;
-                                continue;
-                            }
-                            if (m0 & m1 & m2 & m3) == u64::MAX {
-                                let p0 = &s0[off..off + 8];
-                                let p1 = &s1[off..off + 8];
-                                let p2 = &s2[off..off + 8];
-                                let p3 = &s3[off..off + 8];
-                                let w = &weights255[col * taps..];
-                                let fs = full_sums[col];
-                                let mut v = [0.0f64; 4];
-                                for k in 0..8 {
-                                    let wk = w[k];
-                                    v[0] += f64::from(p0[k]) * wk;
-                                    v[1] += f64::from(p1[k]) * wk;
-                                    v[2] += f64::from(p2[k]) * wk;
-                                    v[3] += f64::from(p3[k]) * wk;
-                                }
-                                o0[col] = v[0] / fs;
-                                o1[col] = v[1] / fs;
-                                o2[col] = v[2] / fs;
-                                o3[col] = v[3] / fs;
-                                h0[col] = 1;
-                                h1[col] = 1;
-                                h2[col] = 1;
-                                h3[col] = 1;
-                                continue;
-                            }
-                        }
-                        let w = &weights[col * taps..][..taps];
-                        let w255 = &weights255[col * taps..];
-                        let fs = full_sums[col];
-                        for ((sr, mr), (or, hr)) in [
-                            ((s0, m0_row), (&mut o0[col], &mut h0[col])),
-                            ((s1, m1_row), (&mut o1[col], &mut h1[col])),
-                            ((s2, m2_row), (&mut o2[col], &mut h2[col])),
-                            ((s3, m3_row), (&mut o3[col], &mut h3[col])),
-                        ] {
-                            let m = &mr[off..off + n];
-                            if n == 8 {
-                                let m8 = u64::from_ne_bytes(m.try_into().unwrap());
-                                if m8 == 0 {
-                                    *or = 0.0;
-                                    *hr = 0;
-                                    continue;
-                                }
-                                if m8 == u64::MAX {
-                                    let p = &sr[off..off + 8];
-                                    let mut v = 0.0;
-                                    for k in 0..8 {
-                                        v += f64::from(p[k]) * w255[k];
-                                    }
-                                    *or = v / fs;
-                                    *hr = 1;
-                                    continue;
-                                }
-                            }
-                            if longest_valid(m.iter().map(|v| *v != 0)) < n as i64 / 2 {
-                                *or = 0.0;
-                                *hr = 0;
-                                continue;
-                            }
-                            let (v, ws) = h_masked(&sr[off..], m, w, n, false);
-                            if ws > 0.0 {
-                                *or = v / ws;
-                                *hr = 1;
-                            } else {
-                                *or = 0.0;
-                                *hr = 0;
-                            }
-                        }
-                    }
-                    lr = lrr;
-                    continue;
-                }
-            }
-            // Single mixed row tail.
-            let srow = src_rows[r];
-            let mrow = &mask_buf[r * xn..(r + 1) * xn];
-            let orow = &mut hf[lr * dst_w..(lr + 1) * dst_w];
-            let hrow = &mut hm_slice[lr * dst_w..(lr + 1) * dst_w];
-            for (col, ((o, valid), &(off, n))) in orow.iter_mut().zip(hrow.iter_mut()).zip(cols).enumerate() {
-                let m = &mrow[off..off + n];
-                if n == 8 {
-                    let m8 = u64::from_ne_bytes(m.try_into().unwrap());
-                    if m8 == 0 {
-                        *o = 0.0;
-                        *valid = 0;
-                        continue;
-                    }
-                    if m8 == u64::MAX {
-                        let fs = full_sums[col];
-                        if fs > 0.0 {
-                            let p = &srow[off..off + 8];
-                            let w = &weights255[col * taps..];
-                            let mut v = 0.0;
-                            for k in 0..8 {
-                                v += f64::from(p[k]) * w[k];
-                            }
-                            *o = v / fs;
-                            *valid = 1;
-                        } else {
-                            *o = 0.0;
-                            *valid = 0;
-                        }
-                        continue;
-                    }
-                }
-                if longest_valid(m.iter().map(|v| *v != 0)) < n as i64 / 2 {
-                    *o = 0.0;
-                    *valid = 0;
-                    continue;
-                }
-                let (v, ws) = h_masked(&srow[off..], m, &weights[col * taps..][..taps], n, false);
-                if ws > 0.0 {
-                    *o = v / ws;
-                    *valid = 1;
-                } else {
-                    *o = 0.0;
-                    *valid = 0;
-                }
-            }
-            lr += 1;
-        }
-    }
-}
-
-crate::ops::window::avx2_rows! {
-    /// Vertical CUBIC pass over a piece of destination rows, writing Float32 outputs directly
-    /// while preserving GDAL's tap order, validity-run rule, and nodata replacement.
-    #[allow(clippy::too_many_arguments)]
-    fn cubic_f32_vert_piece[](
-        first: usize,
-        dy0: i64,
-        cy0: i64,
-        bottom: i64,
-        ry: f64,
-        y_sw: f64,
-        y_rad: f64,
-        dst_w: usize,
-        taps: usize,
-        full_mask: bool,
-        constant: bool,
-        nodata_f32: f32,
-        replace: Replace,
-        hf: &[f64],
-        hm: &[u8],
-        out: &mut [f32],
-    ) {
-        let mut w = vec![0.0f64; taps];
-        let piece_rows = out.len() / dst_w.max(1);
-        for li in 0..piece_rows {
-            let i = first + li;
-            let yd = dy0 + i as i64;
-            let c = (yd as f64 + 0.5) * ry;
-            let mut s0 = (c - y_rad + 0.5).floor() as i64;
-            let mut s1 = (c + y_rad + 0.5) as i64;
-            if s0 < cy0 {
-                s0 = cy0;
-            }
-            if s1 > bottom {
-                s1 = bottom;
-            }
-            let n = (s1 - s0).max(0) as usize;
-            let mut k = 0usize;
-            let mut y = y_sw * ((s0 as f64 - c) + 0.5);
-            while (k as i64) < n as i64 - 3 {
-                w[k] = y;
-                w[k + 1] = y + y_sw;
-                w[k + 2] = y + 2.0 * y_sw;
-                w[k + 3] = y + 3.0 * y_sw;
-                filter4(Method::Cubic, &mut w[k..k + 4]);
-                k += 4;
-                y += 4.0 * y_sw;
-            }
-            while k < n {
-                w[k] = cubic(y);
-                k += 1;
-                y += y_sw;
-            }
-            let base = (s0 - cy0) as usize * dst_w;
-            let dst_row = &mut out[li * dst_w..(li + 1) * dst_w];
-            let ws = w[..n].iter().fold(0.0, |sum, &v| sum + v);
-            if full_mask {
-                if ws > 0.0 {
-                    let (start, stride) = if constant { (0, 0) } else { (base, dst_w) };
-                    let mut col = 0usize;
-                    while col + 8 <= dst_w {
-                        let mut acc = [0.0f64; 8];
-                        for (tap, &wt) in w[..n].iter().enumerate() {
-                            let src = &hf[start + tap * stride + col..][..8];
-                            for j in 0..8 {
-                                acc[j] += src[j] * wt;
-                            }
-                        }
-                        for j in 0..8 {
-                            dst_row[col + j] = replace.apply(twork(acc[j] / ws, true)) as f32;
-                        }
-                        col += 8;
-                    }
-                    while col < dst_w {
-                        let mut acc = 0.0;
-                        for (tap, &wt) in w[..n].iter().enumerate() {
-                            acc += hf[start + tap * stride + col] * wt;
-                        }
-                        dst_row[col] = replace.apply(twork(acc / ws, true)) as f32;
-                        col += 1;
-                    }
-                } else {
-                    dst_row.fill(nodata_f32);
-                }
-            } else {
-                let mut col = 0usize;
-                while col + 8 <= dst_w {
-                    let mut and_m = 0x0101_0101_0101_0101u64;
-                    let mut or_m = 0u64;
-                    for tap in 0..n {
-                        let m8 = u64::from_ne_bytes(hm[base + tap * dst_w + col..][..8].try_into().unwrap());
-                        and_m &= m8;
-                        or_m |= m8;
-                    }
-                    if or_m == 0 {
-                        dst_row[col..col + 8].fill(nodata_f32);
-                    } else if and_m == 0x0101_0101_0101_0101 && ws > 0.0 {
-                        let mut acc = [0.0f64; 8];
-                        for (tap, &wt) in w[..n].iter().enumerate() {
-                            let src = &hf[base + tap * dst_w + col..][..8];
-                            for j in 0..8 {
-                                acc[j] += src[j] * wt;
-                            }
-                        }
-                        for j in 0..8 {
-                            dst_row[col + j] = replace.apply(twork(acc[j] / ws, true)) as f32;
-                        }
-                    } else {
-                        for j in 0..8 {
-                            let (mut v, mut lws) = (0.0, 0.0);
-                            let mut idx = base + col + j;
-                            let (mut run, mut best) = (0i64, 0i64);
-                            for &wi in &w[..n] {
-                                let m = hm[idx];
-                                let dw = wi * f64::from(m);
-                                if m != 0 {
-                                    run += 1;
-                                } else if run > 0 {
-                                    best = best.max(run);
-                                    run = 0;
-                                }
-                                v += hf[idx] * dw;
-                                lws += dw;
-                                idx += dst_w;
-                            }
-                            dst_row[col + j] = if best.max(run) >= n as i64 / 2 && lws > 0.0 {
-                                replace.apply(twork(v / lws, true)) as f32
-                            } else {
-                                nodata_f32
-                            };
-                        }
-                    }
-                    col += 8;
-                }
-                while col < dst_w {
-                    let (mut v, mut lws) = (0.0, 0.0);
-                    let mut idx = base + col;
-                    let (mut run, mut best) = (0i64, 0i64);
-                    for &wi in &w[..n] {
-                        let m = hm[idx];
-                        let dw = wi * f64::from(m);
-                        if m != 0 {
-                            run += 1;
-                        } else if run > 0 {
-                            best = best.max(run);
-                            run = 0;
-                        }
-                        v += hf[idx] * dw;
-                        lws += dw;
-                        idx += dst_w;
-                    }
-                    dst_row[col] = if best.max(run) >= n as i64 / 2 && lws > 0.0 {
-                        replace.apply(twork(v / lws, true)) as f32
-                    } else {
-                        nodata_f32
-                    };
-                    col += 1;
-                }
-            }
-        }
-    }
-}
-
-/// Splits `out` (and optional `flags`) of `width`-element rows into `pieces` runs of consecutive
-/// rows, calling `f(first_row, out_piece, flags_piece)` on each run.
-fn chunks_in_pieces<V: Send, F: Fn(usize, &mut [V], Option<&mut [u8]>) + Sync + Send>(
-    out: &mut [V],
-    flags: Option<&mut [u8]>,
-    width: usize,
-    pieces: usize,
-    f: F,
-) {
-    assert!(flags.as_deref().is_none_or(|m| m.len() == out.len()), "the mask flags must be one per value");
-    let width = width.max(1);
-    let rows = out.len() / width;
-    let per = rows.div_ceil(pieces.max(1)).max(1);
-    if per >= rows {
-        f(0, out, flags);
-    } else {
-        let mut flags = flags.map(|m| m.chunks_mut(per * width));
-        let runs: Vec<_> = out.chunks_mut(per * width).map(|v| (v, flags.as_mut().and_then(Iterator::next))).collect();
-        #[cfg(test)]
-        RUNS.set(RUNS.get() + runs.len());
-        crate::par::for_each_owned(runs, |k, (values, flags)| f(k * per, values, flags));
-    }
-}
-
-/// Zero-copy Float32 CUBIC fast path for masked/nodata overview blocks whose source pixels are
-/// all finite and whose mask is binary (0 or 255). Returns `None` when a block contains non-finite
-/// values or non-binary mask weights, letting the caller use the generic `resample_block` path.
-#[allow(clippy::too_many_arguments)]
-fn try_cubic_f32_block(
-    plan: &Plan,
-    xsp: Span,
-    ys: Span,
-    src_rows: &[&[f32]],
-    kind: &BandWeight,
-    mask_slabs: Option<&[MaskSlab<'_>]>,
-    nodata: Option<f64>,
-    pieces: usize,
-) -> Option<Vec<f32>> {
-    let nd_range = match kind {
-        BandWeight::Nodata => Some(nodata_range_f32(nodata? as f32)?),
-        BandWeight::Dataset | BandWeight::AllValid => None,
-        BandWeight::Own | BandWeight::Alpha(_) => return None,
-    };
-    let (xn, ny) = (xsp.qn as usize, ys.qn as usize);
-    let (dst_w, dst_h) = (xsp.dst_n, ys.dst_n);
-    let sw = plan.src.0;
-    let qx0 = xsp.q0 as usize;
-
-    let mut mask_buf = if matches!(kind, BandWeight::AllValid) { Vec::new() } else { vec![0u8; ny * xn] };
-    let mut row_kinds = vec![CubicRowKind::AllZero; ny];
-    let mut same_as_prev = vec![false; ny];
-    let mut all_zero = true;
-    let mut all_valid = true;
-
-    match kind {
-        BandWeight::Nodata => {
-            let (nd_lo, nd_hi) = nd_range?;
-            for r in 0..ny {
-                if r > 0 && f32_slices_same_bits(src_rows[r], src_rows[r - 1]) {
-                    same_as_prev[r] = true;
-                    row_kinds[r] = row_kinds[r - 1];
-                    if row_kinds[r] == CubicRowKind::Mixed {
-                        let prev = (r - 1) * xn;
-                        let cur = r * xn;
-                        mask_buf.copy_within(prev..prev + xn, cur);
-                    }
-                    continue;
-                }
-                let mut stats = (0u8, 255u8, false);
-                scan_f32_nodata_row(src_rows[r], &mut mask_buf[r * xn..(r + 1) * xn], nd_lo, nd_hi, &mut stats);
-                if stats.2 {
-                    return None;
-                }
-                row_kinds[r] = if stats.0 == 0 {
-                    all_valid = false;
-                    CubicRowKind::AllZero
-                } else if stats.1 == 255 {
-                    all_zero = false;
-                    CubicRowKind::AllValid
-                } else {
-                    all_zero = false;
-                    all_valid = false;
-                    CubicRowKind::Mixed
-                };
-            }
-        }
-        BandWeight::Dataset => {
-            let mslabs = mask_slabs?;
-            for r in 0..ny {
-                let msrc = &mask_slab_row(mslabs, sw, ys.q0 as usize + r)[qx0..qx0 + xn];
-                if r > 0 && f32_slices_same_bits(src_rows[r], src_rows[r - 1]) && msrc == &mask_buf[(r - 1) * xn..r * xn] {
-                    same_as_prev[r] = true;
-                    row_kinds[r] = row_kinds[r - 1];
-                    let prev = (r - 1) * xn;
-                    let cur = r * xn;
-                    mask_buf.copy_within(prev..prev + xn, cur);
-                    continue;
-                }
-                if !src_rows[r].iter().all(|v| v.is_finite()) {
-                    return None;
-                }
-                let mrow = &mut mask_buf[r * xn..(r + 1) * xn];
-                mrow.copy_from_slice(msrc);
-                let mut or_m = 0u8;
-                let mut and_m = 255u8;
-                for &v in mrow.iter() {
-                    if v != 0 && v != 255 {
-                        return None;
-                    }
-                    or_m |= v;
-                    and_m &= v;
-                }
-                row_kinds[r] = if or_m == 0 {
-                    all_valid = false;
-                    CubicRowKind::AllZero
-                } else if and_m == 255 {
-                    all_zero = false;
-                    CubicRowKind::AllValid
-                } else {
-                    all_zero = false;
-                    all_valid = false;
-                    CubicRowKind::Mixed
-                };
-            }
-        }
-        BandWeight::AllValid => {
-            all_zero = false;
-            for r in 0..ny {
-                if r > 0 && f32_slices_same_bits(src_rows[r], src_rows[r - 1]) {
-                    same_as_prev[r] = true;
-                } else if !src_rows[r].iter().all(|v| v.is_finite()) {
-                    return None;
-                }
-                row_kinds[r] = CubicRowKind::AllValid;
-            }
-        }
-        BandWeight::Own | BandWeight::Alpha(_) => return None,
-    }
-
-    let nodata_f64 = nodata.unwrap_or(0.0);
-    let nodata_f32 = nodata_f64 as f32;
-    if all_zero {
-        return Some(vec![nodata_f32; dst_w * dst_h]);
-    }
-
-    let radius = Method::Cubic.radius() as f64;
-    let x_scale = 1.0 / plan.rx;
-    let x_sw = if x_scale >= 1.0 { 1.0 } else { x_scale };
-    let x_rad = radius / x_sw;
-    let y_scale = 1.0 / plan.ry;
-    let y_sw = if y_scale >= 1.0 { 1.0 } else { y_scale };
-    let y_rad = radius / y_sw;
-    let taps = (4.0 + 2.0 * x_rad.max(y_rad)) as usize + 8;
-
-    let right = xsp.q0 + xsp.qn;
-    let mut cols = Vec::with_capacity(dst_w);
-    let mut weights = vec![0.0f64; dst_w * taps];
-    let mut weights255 = vec![0.0f64; dst_w * taps];
-    let mut full_sums = Vec::with_capacity(dst_w);
-    let mut all_sums_pos = true;
-    for xd in xsp.dst0 as i64..(xsp.dst0 + dst_w) as i64 {
-        let col = (xd - xsp.dst0 as i64) as usize;
-        let c = (xd as f64 + 0.5) * plan.rx;
-        let s0 = ((c - x_rad + 0.5).floor() as i64).max(xsp.q0);
-        let s1 = ((c + x_rad + 0.5) as i64).min(right);
-        let n = (s1 - s0).max(0) as usize;
-        let w = &mut weights[col * taps..][..taps];
-        let w255 = &mut weights255[col * taps..][..taps];
-        let mut k = 0usize;
-        let mut x = x_sw * ((s0 as f64 - c) + 0.5);
-        while (k as i64) < n as i64 - 3 {
-            w[k] = x;
-            x += x_sw;
-            w[k + 1] = x;
-            x += x_sw;
-            w[k + 2] = x;
-            x += x_sw;
-            w[k + 3] = x;
-            x += x_sw;
-            filter4(Method::Cubic, &mut w[k..k + 4]);
-            k += 4;
-        }
-        while k < n {
-            w[k] = cubic(x);
-            k += 1;
-            x += x_sw;
-        }
-        for j in 0..n {
-            w255[j] = w[j] * 255.0;
-        }
-        let (groups, tail) = w255[..n].as_chunks::<4>();
-        let sum = groups.iter().fold(0.0, |s, g| s + (g[0] + g[1] + g[2] + g[3]));
-        let fs = tail.iter().fold(sum, |s, &v| s + v);
-        all_sums_pos &= fs > 0.0;
-        full_sums.push(fs);
-        cols.push(((s0 - xsp.q0) as usize, n));
-    }
-
-    let full_mask = all_valid && all_sums_pos;
-    let constant = full_mask && same_as_prev[1..].iter().all(|&s| s);
-    let hrows = if constant { 1 } else { ny };
-    let mut hf = vec![0.0f64; hrows * dst_w];
-    let mut hm = if !full_mask { vec![0u8; ny * dst_w] } else { Vec::new() };
-
-    let mask_ref = mask_buf.as_slice();
-    let row_kinds_ref = row_kinds.as_slice();
-    let same_ref = same_as_prev.as_slice();
-    let cols_ref = cols.as_slice();
-    let w_ref = weights.as_slice();
-    let w255_ref = weights255.as_slice();
-    let fs_ref = full_sums.as_slice();
-    chunks_in_pieces(&mut hf, (!full_mask).then_some(hm.as_mut_slice()), dst_w, pieces, move |first, hf_p, hm_p| {
-        cubic_f32_horiz_piece(
-            first,
-            src_rows,
-            mask_ref,
-            xn,
-            row_kinds_ref,
-            same_ref,
-            cols_ref,
-            w_ref,
-            w255_ref,
-            fs_ref,
-            taps,
-            dst_w,
-            full_mask,
-            all_sums_pos,
-            hf_p,
-            hm_p,
-        );
-    });
-
-    let replace = Replace::new(DataType::F32, nodata, true);
-    let mut out = vec![0.0f32; dst_h * dst_w];
-    let bottom = ys.q0 + ys.qn;
-    let (dy0, cy0, ry) = (ys.dst0 as i64, ys.q0, plan.ry);
-    let hf_ref = hf.as_slice();
-    let hm_ref = hm.as_slice();
-    chunks_in_pieces(&mut out, None, dst_w, pieces, move |first, out_p, _| {
-        cubic_f32_vert_piece(
-            first, dy0, cy0, bottom, ry, y_sw, y_rad, dst_w, taps, full_mask, constant, nodata_f32, replace, hf_ref, hm_ref, out_p,
-        );
-    });
-    Some(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn block_row_t<T: Sample>(
-    plan: &Plan,
-    src: &[T],
-    row0: usize,
-    rows: usize,
-    bands: usize,
-    nodata: Option<f64>,
-    weights: Weights,
-    y0: usize,
-    pieces: Pieces,
-) -> Vec<T> {
-    let slabs = [(row0, rows, src)];
-    let mask_slab = weights.mask.map(|data| [MaskSlab { row0, rows, data }]);
-    block_row_slabs_t(
-        plan,
-        &slabs,
-        bands,
-        nodata,
-        (weights.alpha, weights.alpha_masks),
-        mask_slab.as_ref().map(|s| s.as_slice()),
-        y0,
-        pieces,
-    )
-}
-
+/// [`block_row_t`] over slabs of rows: the same windows, masks and arguments, so the same values.
 #[allow(clippy::too_many_arguments)]
 fn block_row_slabs_t<T: Sample>(
     plan: &Plan,
@@ -3900,59 +2284,33 @@ fn block_row_slabs_t<T: Sample>(
     let (sw, dw) = (plan.src.0, plan.dst.0);
     let xs: Vec<Span> =
         (0..dw).step_by(plan.chunk.0).map(|x0| plan.span(x0, plan.chunk.0.min(dw - x0), plan.rx, plan.src.0, plan.dst.0)).collect();
-    let weights_probe = Weights { alpha: alpha.0, alpha_masks: alpha.1, mask: mask_slabs.map(|_| &[][..]) };
-    let kinds = weights_probe.kinds::<T>(plan.method, bands, nodata);
+    // Only whether there is a mask decides the kinds of weights.
+    let probe = Weights { alpha: alpha.0, alpha_masks: alpha.1, mask: mask_slabs.map(|_| &[][..]) };
+    let kinds = probe.kinds::<T>(plan.method, bands, nodata);
     let blocks = bands * xs.len();
     let threads = if matches!(pieces, Pieces::Pool) { crate::par::threads() } else { 1 };
+    let source_rows = ys.q0 as usize..(ys.q0 + ys.qn) as usize;
     let parts = crate::par::map_range(blocks, |j| {
         let (b, xsp) = (j / xs.len(), xs[j % xs.len()]);
         let (qx0, qxn) = (xsp.q0 as usize, xsp.qn as usize);
-        let piece_count = match pieces {
-            Pieces::One => 1,
-            Pieces::Pool => row_pieces(blocks, xsp.dst_n * ys.dst_n, threads),
-            #[cfg(test)]
-            Pieces::Exactly(n) => n,
-        };
-        // Zero-copy fast path for finite Float32 CUBIC blocks with nodata or binary masks.
-        if T::DT == DataType::F32
-            && plan.method == Method::Cubic
-            && let Some(kind) = kinds.as_ref().map(|k| &k[b])
-        {
-            let src_rows: Option<Vec<&[f32]>> = (ys.q0 as usize..(ys.q0 + ys.qn) as usize)
-                .map(|r| T::as_f32_slice(&slab_band_row(slabs, sw, b, r)[qx0..qx0 + qxn]))
-                .collect();
-            if let Some(src_rows) = src_rows
-                && let Some(fast) = try_cubic_f32_block(plan, xsp, ys, &src_rows, kind, mask_slabs, nodata, piece_count)
-                && let Some(typed) = T::from_f32_vec(fast)
-            {
-                return typed;
-            }
-        }
         let mut win: Vec<T> = Vec::with_capacity(qxn * ys.qn as usize);
-        for r in ys.q0 as usize..(ys.q0 + ys.qn) as usize {
+        for r in source_rows.clone() {
             win.extend_from_slice(&slab_band_row(slabs, sw, b, r)[qx0..qx0 + qxn]);
         }
         let mask: Option<Vec<u8>> = kinds.as_ref().map(|k| match k[b] {
             BandWeight::Own => win.iter().map(|v| mask_value(*v)).collect(),
             BandWeight::Dataset => {
-                let mslabs = mask_slabs.unwrap_or(&[]);
-                let mut out = Vec::with_capacity(qxn * ys.qn as usize);
-                for r in ys.q0 as usize..(ys.q0 + ys.qn) as usize {
-                    out.extend_from_slice(&mask_slab_row(mslabs, sw, r)[qx0..qx0 + qxn]);
-                }
-                out
+                let m = mask_slabs.unwrap_or(&[]);
+                source_rows.clone().flat_map(|r| mask_slab_row(m, sw, r)[qx0..qx0 + qxn].iter().copied()).collect()
             }
             BandWeight::Nodata => {
                 let nd = nodata.unwrap_or(0.0);
                 win.iter().map(|v| if v.is_nodata(nd) { 0 } else { 255 }).collect()
             }
-            BandWeight::Alpha(a) => {
-                let mut out = Vec::with_capacity(qxn * ys.qn as usize);
-                for r in ys.q0 as usize..(ys.q0 + ys.qn) as usize {
-                    out.extend(slab_band_row(slabs, sw, a, r)[qx0..qx0 + qxn].iter().map(|v| rescaled_alpha(*v)));
-                }
-                out
-            }
+            BandWeight::Alpha(a) => source_rows
+                .clone()
+                .flat_map(|r| slab_band_row(slabs, sw, a, r)[qx0..qx0 + qxn].iter().map(|v| rescaled_alpha(*v)))
+                .collect(),
             BandWeight::AllValid => vec![255; win.len()],
         });
         let args = Args {
@@ -3970,11 +2328,17 @@ fn block_row_slabs_t<T: Sample>(
             dy1: (ys.dst0 + ys.dst_n) as i64,
             mask: mask.as_deref(),
             nodata,
+            integer_nodata: None,
             dt: T::DT,
             max: None,
             nan_aware: plan.nan_aware,
             ovr: (plan.dst.0 as i64, plan.dst.1 as i64),
-            pieces: piece_count,
+            pieces: match pieces {
+                Pieces::One => 1,
+                Pieces::Pool => row_pieces(blocks, xsp.dst_n * ys.dst_n, threads),
+                #[cfg(test)]
+                Pieces::Exactly(n) => n,
+            },
         };
         resample_block(plan.method, &args, &win, &[])
     });
@@ -4051,11 +2415,12 @@ pub(crate) struct ResampledRead {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BandResampling<'a> {
     pub(crate) nodata: Option<f64>,
+    pub(crate) integer_nodata: Option<i128>,
     pub(crate) palette: &'a [[u8; 4]],
 }
 
 /// One block of a resampled read: its buffer pixels and the source window read for it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 struct ReadBlock {
     dx0: usize,
     dxn: usize,
@@ -4163,6 +2528,30 @@ impl ResampledRead {
         (x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize)
     }
 
+    /// About the most bytes the kernels hold for the buffer's rows `rows` beside their source and
+    /// output, samples taking `size` bytes: for each block resampled at once, its source window, mask
+    /// and work-type copy (or, for mode, the values counted), and a convolution's horizontal pass with
+    /// the weights and source span of each column. With them, where the rows of the blocks of `bands`
+    /// bands go in the output ([`split_rows`]).
+    pub(crate) fn scratch_bytes(&self, rows: &std::ops::Range<usize>, size: usize, bands: usize) -> usize {
+        let g = self.geometry();
+        let blocks: Vec<&ReadBlock> = g.blocks.iter().filter(|b| rows.contains(&b.dy0)).collect();
+        let radius = self.method.radius() as f64;
+        let taps = convolution_taps(radius * g.rx.max(1.0), radius * g.ry.max(1.0));
+        let largest = blocks.iter().map(|b| {
+            let source = (b.qxn.max(0) as usize).saturating_mul(b.qyn.max(0) as usize);
+            let columns = if radius > 0.0 {
+                b.dxn.saturating_mul((b.qyn.max(0) as usize).saturating_mul(9).saturating_add(taps.saturating_mul(8) + 16))
+            } else {
+                0
+            };
+            source.saturating_mul(size + 1 + size.max(4) + 4).saturating_add(columns)
+        });
+        let slices: usize = blocks.iter().map(|b| if b.dxn == self.buf.0 { 1 } else { b.dyn_ }).sum();
+        let places = slices.saturating_mul(bands).saturating_mul(std::mem::size_of::<&mut [u8]>());
+        largest.max().unwrap_or(0).saturating_mul(blocks.len().min(crate::par::threads())).saturating_add(places)
+    }
+
     /// The rows of the buffer in the blocks the read resamples them in, top to bottom, each with
     /// the source rows its blocks read: `(rows, (y, height))`, `y` in the level's pixels.
     pub(crate) fn row_blocks(&self) -> Vec<(std::ops::Range<usize>, (usize, usize))> {
@@ -4185,7 +2574,7 @@ impl ResampledRead {
         src: &RasterData,
         region: (usize, usize, usize, usize),
         bands: usize,
-        masks: &[Option<Vec<u8>>],
+        masks: &[Mask],
         inputs: BandResampling<'_>,
         rows: std::ops::Range<usize>,
         cancel: Option<&crate::cancel::Cancellation>,
@@ -4194,63 +2583,95 @@ impl ResampledRead {
         if let Some(c) = cancel {
             c.check()?;
         }
-        macro_rules! try_read {
-            ($($variant:ident),*) => {
-                match src {
-                    $(RasterData::$variant(v) => Ok(RasterData::$variant(self.read_t(v, region, bands, masks, inputs, rows.clone(), cancel)?)),)*
-                }
-            };
-        }
-        try_read!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
+        let len = self.buf.0 * rows.len();
+        let mut out = RasterData::new_filled(src.data_type(), bands * len, 0.0);
+        self.read_rows_into(src, region, 0..bands, masks, inputs, rows, &mut out, (0, len), cancel)?;
+        Ok(out)
     }
 
+    /// Bands `bands` (from 0) of a source `region` of several, resampled as
+    /// [`Self::read_rows_cancellable`] does into the buffer `out`, of the source's type or another: the
+    /// rows `rows` of the first band from the value `at`, and each band `stride` values after the one
+    /// before. `masks` holds the masks of `bands`. As in GDAL 3.13 (`bOperateInBufType`), the kernels work
+    /// in the type the *source* sets and their results go to the buffer without passing through the
+    /// source's type; the nodata value they keep off is that value in the *buffer's* type, so that a
+    /// valid result does not become nodata as it is rounded or clamped to it. Mode computes no value: it
+    /// picks one of the source's, converted.
     #[allow(clippy::too_many_arguments)]
-    fn read_t<T: Sample>(
+    pub(crate) fn read_rows_into(
+        &self,
+        src: &RasterData,
+        region: (usize, usize, usize, usize),
+        bands: std::ops::Range<usize>,
+        masks: &[Mask],
+        inputs: BandResampling<'_>,
+        rows: std::ops::Range<usize>,
+        out: &mut RasterData,
+        (at, stride): (usize, usize),
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> crate::Result<()> {
+        let n = region.2 * region.3;
+        let blocks: Vec<ReadBlock> = self.geometry().blocks.into_iter().filter(|k| rows.contains(&k.dy0)).collect();
+        let (buffer, count) = (out.data_type(), bands.len());
+        let places = BlockRows::split(out, at, &blocks, count, self.buf.0, rows.start, stride);
+        let jobs = (0..count).flat_map(|b| blocks.iter().map(move |k| (b, *k))).zip(places).collect();
+        crate::pixel::with_data!(src, v => {
+            self.read_blocks(&v[bands.start * n..bands.end * n], region, masks, inputs, jobs, buffer, cancel)
+        })
+    }
+
+    /// Resamples the blocks of a read ([`Self::read_rows_into`]), each with the band it reads, into their
+    /// rows of a buffer of type `buffer`.
+    #[allow(clippy::too_many_arguments)]
+    fn read_blocks<T: Sample>(
         &self,
         src: &[T],
         region: (usize, usize, usize, usize),
-        bands: usize,
-        masks: &[Option<Vec<u8>>],
+        masks: &[Mask],
         inputs: BandResampling<'_>,
-        rows: std::ops::Range<usize>,
+        jobs: Vec<((usize, ReadBlock), BlockRows<'_>)>,
+        buffer: DataType,
         cancel: Option<&crate::cancel::Cancellation>,
-    ) -> crate::Result<Vec<T>> {
+    ) -> crate::Result<()> {
+        /// About how many averages are computed before they are stored: 8192, or at least 16 rows
+        /// when blocks are wider than 512 values.
+        const RUN: usize = 8192;
         let g = self.geometry();
         let (bw, bh) = self.buf;
         let (rx0, ry0, rw, rh) = region;
         let nodata = if self.dataset { None } else { inputs.nodata };
-        // A fully masked block: the nodata value (0 without), as `GDALCopyWords` converts it.
-        let fill = if self.dataset { T::default() } else { T::from_work(nodata.unwrap_or(0.0), false) };
-        let blocks: Vec<ReadBlock> = g.blocks.iter().filter(|k| rows.contains(&k.dy0)).copied().collect();
-        let jobs: Vec<(usize, ReadBlock)> = (0..bands).flat_map(|b| blocks.iter().map(move |k| (b, *k))).collect();
-        let parts = crate::par::map_range(jobs.len(), |j| {
+        let integer_nodata = if self.dataset { None } else { T::exact_nodata(inputs.integer_nodata).and(inputs.integer_nodata) };
+        let retyped = T::DT != buffer;
+        // The nodata value (0 without), and the exact one of 64-bit integers.
+        let (missing, exact) = (nodata.unwrap_or(0.0), if self.dataset { None } else { inputs.integer_nodata });
+        let exact = exact.filter(|_| matches!(T::DT, DataType::I64 | DataType::U64));
+        crate::par::for_each_owned(jobs, |_, ((b, k), mut out)| {
             if cancel.is_some_and(crate::cancel::Cancellation::is_cancelled) {
-                return Vec::new();
+                return;
             }
-            let (b, k) = jobs[j];
             let band = &src[b * rw * rh..(b + 1) * rw * rh];
             let (qx0, qxn, qy0, qyn) = (k.qx0 as usize - rx0, k.qxn as usize, k.qy0 as usize - ry0, k.qyn as usize);
-            let mut win: Vec<T> = Vec::with_capacity(qxn * qyn);
-            for r in qy0..qy0 + qyn {
-                win.extend_from_slice(&band[r * rw + qx0..r * rw + qx0 + qxn]);
-            }
-            let mut mask: Option<Vec<u8>> = masks.get(b).and_then(|m| m.as_ref()).map(|m| {
-                let mut out = Vec::with_capacity(qxn * qyn);
+            // The rows of a window as wide as the region follow each other: no copy.
+            let win = if qxn == rw {
+                std::borrow::Cow::Borrowed(&band[qy0 * rw..(qy0 + qyn) * rw])
+            } else {
+                let mut win: Vec<T> = Vec::with_capacity(qxn * qyn);
                 for r in qy0..qy0 + qyn {
-                    out.extend_from_slice(&m[r * rw + qx0..r * rw + qx0 + qxn]);
+                    win.extend_from_slice(&band[r * rw + qx0..r * rw + qx0 + qxn]);
                 }
-                out
-            });
+                std::borrow::Cow::Owned(win)
+            };
             // GDAL skips fully masked blocks, and resamples fully valid ones without the mask.
-            if let Some(m) = &mask
-                && let Some(first) = m.first()
-                && m.iter().all(|v| v == first)
-            {
-                if *first == 0 {
-                    return vec![fill; k.dxn * k.dyn_];
+            let mask = match masks.get(b).unwrap_or(&Mask::All).block(&win, (qx0, qy0, qxn, qyn), rw) {
+                BlockMask::Valid => None,
+                // Mode, which picks a value of the source, has the source's nodata value.
+                BlockMask::Masked if retyped && work(self.method, T::DT).is_none() => {
+                    let fill: T = stored_nodata(missing, exact);
+                    return out.convert(&T::raster(vec![fill; k.dxn * k.dyn_]));
                 }
-                mask = None;
-            }
+                BlockMask::Masked => return out.fill(missing, exact),
+                BlockMask::Mixed(m) => Some(m),
+            };
             let args = Args {
                 rx: g.rx,
                 ry: g.ry,
@@ -4266,7 +2687,8 @@ impl ResampledRead {
                 dy1: (k.dy0 + k.dyn_) as i64 + g.vy.unwrap_or(0),
                 mask: mask.as_deref(),
                 nodata,
-                dt: T::DT,
+                integer_nodata,
+                dt: buffer,
                 max: self.max,
                 nan_aware: self.nan_aware,
                 ovr: (g.vx.unwrap_or(0) + bw as i64, g.vy.unwrap_or(0) + bh as i64),
@@ -4274,19 +2696,260 @@ impl ResampledRead {
             };
             // GDAL's palette branch uses palette alpha even when the surrounding
             // RasterIO block has a mixed mask. The fully masked block shortcut above still applies.
-            resample_block(self.method, &args, &win, inputs.palette)
+            match work(self.method, T::DT) {
+                Some(wt) => {
+                    // Averages a few rows at a time, which stay in the cache until they are stored.
+                    let (rows, mut at) = ((RUN / k.dxn.max(1)).max(16), (0, 0));
+                    work_values(self.method, wt, &args, &win, inputs.palette, rows, |vals, single| {
+                        out.store(&mut at, vals, single, (missing, exact), retyped);
+                    });
+                }
+                None => {
+                    let picked = if self.method == Method::Mode { mode(&args, &win) } else { near(&args, &win) };
+                    out.convert(&T::raster(picked));
+                }
+            }
         });
         if let Some(c) = cancel {
             c.check()?;
         }
-        let n = rows.len();
-        let mut out = vec![T::default(); bands * bw * n];
-        for ((b, k), part) in jobs.iter().zip(parts) {
-            for r in 0..k.dyn_ {
-                out[b * bw * n + (k.dy0 - rows.start + r) * bw + k.dx0..][..k.dxn].copy_from_slice(&part[r * k.dxn..][..k.dxn]);
+        Ok(())
+    }
+}
+
+/// Which pixels of a band of a read's source are valid.
+#[derive(Debug, Clone)]
+pub(crate) enum Mask {
+    All,
+    /// Those without this nodata value, or without the exact one of a 64-bit integer band, as
+    /// `GDALNoDataMaskBand` tells them: every pixel is valid when the band's type cannot hold the value.
+    Nodata(f64, Option<i128>),
+    /// Their weights, 0 for an invalid pixel.
+    Weights(Vec<u8>),
+}
+
+/// The weights of a block's source pixels.
+enum BlockMask {
+    /// All alike, and not 0.
+    Valid,
+    /// All 0.
+    Masked,
+    Mixed(Vec<u8>),
+}
+
+impl Mask {
+    /// The weights of a block of `(x, y, width, height)` pixels of a source of rows of `row` pixels;
+    /// `win` holds the block's values. Each block finds its own nodata pixels, while they are in the
+    /// cache: no mask of the source is made.
+    fn block<T: Sample>(&self, win: &[T], (x, y, w, h): (usize, usize, usize, usize), row: usize) -> BlockMask {
+        fn nodata<T: Copy>(win: &[T], is_nodata: impl Fn(T) -> bool + Copy) -> BlockMask {
+            // Counted by pieces, which the compiler does many values at once.
+            let count: usize = win.chunks(128).map(|piece| piece.iter().map(|&v| u8::from(is_nodata(v))).sum::<u8>() as usize).sum();
+            match count {
+                0 => BlockMask::Valid,
+                n if n == win.len() => BlockMask::Masked,
+                _ => BlockMask::Mixed(win.iter().map(|&v| if is_nodata(v) { 0 } else { 255 }).collect()),
             }
         }
-        Ok(out)
+        match self {
+            Self::All => BlockMask::Valid,
+            &Self::Nodata(_, exact) if exact.is_some() && matches!(T::DT, DataType::I64 | DataType::U64) => {
+                T::exact_nodata(exact).map_or(BlockMask::Valid, |exact| nodata(win, |v| v == exact))
+            }
+            &Self::Nodata(nd, _) if T::nodata_in_range(nd) => nodata(win, |v| v.is_nodata(nd)),
+            Self::Nodata(..) => BlockMask::Valid,
+            Self::Weights(weights) => {
+                let rows = || (y..y + h).map(|r| &weights[r * row + x..][..w]);
+                let first = rows().next().and_then(|r| r.first()).copied().unwrap_or(255);
+                let alike = |piece: &[u8]| piece.iter().fold(0, |d, v| d | (v ^ first)) == 0;
+                match first {
+                    _ if !rows().all(|r| r.chunks(256).all(alike)) => BlockMask::Mixed(rows().collect::<Vec<_>>().concat()),
+                    0 => BlockMask::Masked,
+                    _ => BlockMask::Valid,
+                }
+            }
+        }
+    }
+}
+
+macro_rules! block_rows {
+    ($($variant:ident($t:ty)),*) => {
+        /// The rows of a block in the buffer of a read, which the block's thread writes in place.
+        enum BlockRows<'a> {
+            $($variant(Vec<&'a mut [$t]>),)*
+        }
+
+        impl<'a> BlockRows<'a> {
+            /// The rows of `blocks`, rows of blocks from left to right, of each of `bands` bands: the
+            /// first band's from the value `at` of `out`, which holds the buffer's rows from `first`, of
+            /// `bw` values, and each band `stride` values after the one before.
+            fn split(
+                out: &'a mut RasterData,
+                at: usize,
+                blocks: &[ReadBlock],
+                bands: usize,
+                bw: usize,
+                first: usize,
+                stride: usize,
+            ) -> Vec<Self> {
+                match out {
+                    $(RasterData::$variant(v) => {
+                        split_rows(&mut v[at..], blocks, bands, bw, first, stride).into_iter().map(Self::$variant).collect()
+                    })*
+                }
+            }
+
+            /// Writes work values as samples, from the `(row, col)` cursor `at` ([`store_rows`]).
+            fn store(&mut self, at: &mut (usize, usize), vals: &[f64], single: bool, nodata: (f64, Option<i128>), retyped: bool) {
+                match self {
+                    $(Self::$variant(rows) => store_rows(rows, at, vals, single, nodata, retyped),)*
+                }
+            }
+
+            /// Writes the nodata value everywhere.
+            fn fill(&mut self, nodata: f64, exact: Option<i128>) {
+                match self {
+                    $(Self::$variant(rows) => rows.iter_mut().for_each(|row| row.fill(stored_nodata(nodata, exact))),)*
+                }
+            }
+
+            /// Writes samples of any type ([`converted`]).
+            fn convert(&mut self, data: &RasterData) {
+                match (self, data) {
+                    $((Self::$variant(rows), RasterData::$variant(v)) => write_rows(rows, &mut (0, 0), v, |v| v),)*
+                    (Self::U64(rows), RasterData::I64(v)) => write_rows(rows, &mut (0, 0), v, i64_as_u64),
+                    (Self::I64(rows), RasterData::U64(v)) => write_rows(rows, &mut (0, 0), v, u64_as_i64),
+                    $((Self::$variant(rows), data) => convert_rows(rows, data),)*
+                }
+            }
+        }
+    };
+}
+block_rows!(U8(u8), I8(i8), U16(u16), I16(i16), U32(u32), I32(i32), U64(u64), I64(i64), F32(f32), F64(f64));
+
+/// [`BlockRows::split`] of a buffer's values: a slice for each row of a block, or one for a block as
+/// wide as the buffer.
+fn split_rows<'a, V>(
+    out: &'a mut [V],
+    blocks: &[ReadBlock],
+    bands: usize,
+    bw: usize,
+    first: usize,
+    stride: usize,
+) -> Vec<Vec<&'a mut [V]>> {
+    let slices = |k: &ReadBlock| if k.dxn == bw { 1 } else { k.dyn_ };
+    let mut parts: Vec<Vec<&'a mut [V]>> = (0..bands).flat_map(|_| blocks.iter().map(|k| Vec::with_capacity(slices(k)))).collect();
+    let (mut rest, mut at) = (out, 0);
+    for b in 0..bands {
+        let mut parts = &mut parts[b * blocks.len()..];
+        for across in blocks.chunk_by(|a, b| a.dy0 == b.dy0) {
+            let start = b * stride + (across[0].dy0 - first) * bw;
+            rest = &mut std::mem::take(&mut rest)[start - at..];
+            at = start;
+            let (these, after) = std::mem::take(&mut parts).split_at_mut(across.len());
+            parts = after;
+            // The rows of a block as wide as the buffer follow each other: one slice.
+            let count = slices(&across[0]);
+            for _ in 0..count {
+                for (part, k) in these.iter_mut().zip(across) {
+                    let len = k.dxn * k.dyn_ / count;
+                    let (row, after) = std::mem::take(&mut rest).split_at_mut(len);
+                    part.push(row);
+                    rest = after;
+                    at += len;
+                }
+            }
+        }
+    }
+    parts
+}
+
+/// Writes `vals`, row after row from `(row, col)` in `rows`, advancing `at` past them.
+fn write_rows<S: Copy, V>(rows: &mut [&mut [V]], at: &mut (usize, usize), mut vals: &[S], f: impl Fn(S) -> V) {
+    let (mut r, mut c) = *at;
+    while !vals.is_empty() && r < rows.len() {
+        let row = &mut rows[r][c..];
+        let (these, after) = vals.split_at(row.len().min(vals.len()));
+        for (o, &v) in row.iter_mut().zip(these) {
+            *o = f(v);
+        }
+        c += these.len();
+        if c == rows[r].len() {
+            r += 1;
+            c = 0;
+        }
+        vals = after;
+    }
+    *at = (r, c);
+}
+
+/// A nodata value as a sample; the `exact` one of a 64-bit source is clamped to the 64-bit types,
+/// others take the rounded one. An infinite value stays infinite in Float32.
+fn stored_nodata<V: Sample>(nodata: f64, exact: Option<i128>) -> V {
+    let range = if V::DT == DataType::I64 { (i64::MIN.into(), i64::MAX.into()) } else { (0, u64::MAX.into()) };
+    V::exact_nodata(exact.map(|v| v.clamp(range.0, range.1))).unwrap_or_else(|| V::from_work(nodata, V::DT == DataType::F32))
+}
+
+/// Writes work values as samples ([`Sample::from_work`]). With an exact nodata value of 64 bits, the
+/// kernels left NaN where it goes. `retyped` samples are not of the source's type.
+fn store_rows<V: Sample>(
+    rows: &mut [&mut [V]],
+    at: &mut (usize, usize),
+    vals: &[f64],
+    single: bool,
+    (nodata, exact): (f64, Option<i128>),
+    retyped: bool,
+) {
+    let missing: V = stored_nodata(nodata, exact);
+    if retyped && !single && V::DT == DataType::F32 {
+        // GDAL 3.13's `GDALCopyWords` stores a `double` past the type's largest value as that value.
+        let max = f64::from(f32::MAX);
+        let holes = exact.is_some();
+        return write_rows(rows, at, vals, |v| if holes && v.is_nan() { missing } else { V::from_work(v.clamp(-max, max), single) });
+    }
+    // Without holes, the loop has no such test, which would keep it from converting several values at once.
+    match exact {
+        Some(_) => write_rows(rows, at, vals, |v| if v.is_nan() { missing } else { V::from_work(v, single) }),
+        None => write_rows(rows, at, vals, |v| V::from_work(v, single)),
+    }
+}
+
+/// Writes samples of another type, converted as `GDALCopyWords` does, through a few `f64` at a time.
+fn convert_rows<V: Sample>(rows: &mut [&mut [V]], data: &RasterData) {
+    const PIECE: usize = 4096;
+    let (mut at, mut vals) = (0, Vec::with_capacity(PIECE.min(data.len())));
+    for piece in rows.iter_mut().flat_map(|row| row.chunks_mut(PIECE)) {
+        let part = at..at + piece.len();
+        at = part.end;
+        vals.clear();
+        crate::pixel::with_data!(data, v => vals.extend(v[part].iter().map(|v| v.to_f64())));
+        store_rows(&mut [piece], &mut (0, 0), &vals, false, (0.0, None), true);
+    }
+}
+
+/// 64-bit integers are not converted through `f64`, which rounds values past 2^53.
+fn i64_as_u64(v: i64) -> u64 {
+    v.max(0) as u64
+}
+
+fn u64_as_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+/// Samples converted to `t` as `GDALCopyWords` converts them (GDAL 3.13.3).
+pub(crate) fn converted(data: RasterData, t: DataType) -> RasterData {
+    if data.data_type() == t {
+        return data;
+    }
+    match (data, t) {
+        (RasterData::I64(v), DataType::U64) => RasterData::U64(v.into_iter().map(i64_as_u64).collect()),
+        (RasterData::U64(v), DataType::I64) => RasterData::I64(v.into_iter().map(u64_as_i64).collect()),
+        (data, _) => {
+            let mut out = RasterData::new_filled(t, data.len(), 0.0);
+            let whole = ReadBlock { dxn: data.len(), dyn_: 1, ..ReadBlock::default() };
+            BlockRows::split(&mut out, 0, &[whole], 1, data.len(), 0, 0).iter_mut().for_each(|o| o.convert(&data));
+            out
+        }
     }
 }
 
@@ -4301,15 +2964,6 @@ pub(crate) fn nbits_max(bits: u32, t: DataType) -> Option<f64> {
         _ => return None,
     };
     (bits > 0 && bits < type_bits).then(|| ((1u64 << bits) - 1) as f64)
-}
-
-/// The mask GDAL's `GDALNoDataMaskBand` gives values: 0 where they are the nodata value, else
-/// 255. `None` when the nodata value is not one of the type's (the band is then all valid).
-pub(crate) fn nodata_mask(values: &RasterData, nodata: f64) -> Option<Vec<u8>> {
-    fn mask<T: Sample>(v: &[T], nd: f64) -> Option<Vec<u8>> {
-        T::nodata_in_range(nd).then(|| v.iter().map(|x| if x.is_nodata(nd) { 0 } else { 255 }).collect())
-    }
-    crate::pixel::with_data!(values, v => mask(v, nodata))
 }
 
 #[cfg(test)]
@@ -4426,6 +3080,8 @@ mod tests {
     /// for doubles too (about 4.77e-3 about 9999), in the band's precision.
     #[test]
     fn nodata_masks_take_gdals_tolerance() {
+        let nodata_mask =
+            |values: &RasterData, nodata| crate::pixel::with_data!(values, v => block_weights(&Mask::Nodata(nodata, None), v));
         let f64s = RasterData::F64(vec![9999.0, 9999.000000000002, 9999.004, 9998.996, 9999.005, 9998.995, f64::NAN, 1.0]);
         assert_eq!(nodata_mask(&f64s, 9999.0), Some(vec![0, 0, 0, 0, 255, 255, 255, 255]));
         // In single precision: 9999.004 and 9999.005 are 9999.00390625 and 9999.0048828125.
@@ -4436,52 +3092,242 @@ mod tests {
         assert_eq!(nodata_mask(&RasterData::F64(vec![0.0, 1e-300, -0.0]), 0.0), Some(vec![0, 255, 0]));
     }
 
+    /// The weights of a source of one row, as one block takes them.
+    fn block_weights<T: Sample>(mask: &Mask, values: &[T]) -> Option<Vec<u8>> {
+        match mask.block(values, (0, 0, values.len(), 1), values.len()) {
+            BlockMask::Valid => None,
+            BlockMask::Masked => Some(vec![0; values.len()]),
+            BlockMask::Mixed(weights) => Some(weights),
+        }
+    }
+
+    /// A block without a valid pixel is filled with the nodata value in the buffer's type: rounded and
+    /// clamped to it, as GDAL 3.13.3 gives it, but exact between 64-bit integers, where GDAL goes
+    /// through `f64`. Mode, which picks a value of the source, gives the same.
     #[test]
-    fn cubic_full_weights_keep_the_masked_convolution_rounding() {
-        let (sw, sh, dw, dh) = (65, 51, 33, 26);
-        let mut data: Vec<f32> = (0..sw * sh).map(|i| ((17 * i % 1009) as f32 - 505.0) / 9.0).collect();
-        data[sw * sh / 2 - 1] = f32::MAX;
-        data[sw * sh / 2] = -f32::MAX;
-        let mask = vec![255; data.len()];
-        let args = Args {
-            rx: sw as f64 / dw as f64,
-            ry: sh as f64 / dh as f64,
-            sdx: 0.0,
-            sdy: 0.0,
-            cx0: 0,
-            cxn: sw as i64,
-            cy0: 0,
-            cyn: sh as i64,
-            dx0: 0,
-            dx1: dw as i64,
-            dy0: 0,
-            dy1: dh as i64,
-            mask: Some(&mask),
-            nodata: Some(-9999.0),
-            dt: DataType::F32,
-            max: None,
-            nan_aware: true,
-            ovr: (dw as i64, dh as i64),
-            pieces: 1,
-        };
-        let full = convolution(Method::Cubic, &args, &data);
-        let mut partial = mask.clone();
-        // Force the general convolution. Only pixels whose support reaches the upper
-        // left corner can observe the different weight.
-        partial[0] = 128;
-        let general = convolution(Method::Cubic, &Args { mask: Some(&partial), ..args }, &data);
-        for (i, (&full, &general)) in full.iter().zip(&general).enumerate() {
-            if i % dw >= 3 || i / dw >= 3 {
-                assert_eq!(full.to_bits(), general.to_bits(), "pixel {i}");
+    fn a_block_without_valid_pixels_is_the_nodata_value_in_the_buffers_type() {
+        let two53 = 1i64 << 53;
+        let exact = two53 + 1;
+        // The pixels, all of them nodata, the nodata value, the exact one, and what each buffer holds.
+        let cases = [
+            (
+                RasterData::U8(vec![255; 16]),
+                255.0,
+                None,
+                vec![RasterData::I8(vec![127]), RasterData::U16(vec![255]), RasterData::F32(vec![255.0])],
+            ),
+            (
+                RasterData::I16(vec![-9999; 16]),
+                -9999.0,
+                None,
+                vec![RasterData::U8(vec![0]), RasterData::U64(vec![0]), RasterData::F32(vec![-9999.0])],
+            ),
+            (
+                RasterData::F32(vec![-1.5e30; 16]),
+                f64::from(-1.5e30f32),
+                None,
+                vec![RasterData::I16(vec![i16::MIN]), RasterData::F64(vec![f64::from(-1.5e30f32)])],
+            ),
+            (
+                RasterData::I64(vec![exact; 16]),
+                exact as f64,
+                Some(exact.into()),
+                vec![RasterData::I64(vec![exact]), RasterData::U64(vec![exact as u64]), RasterData::F64(vec![two53 as f64])],
+            ),
+            // Halves round away from zero.
+            (RasterData::F32(vec![2.5; 16]), 2.5, None, vec![RasterData::U8(vec![3]), RasterData::I64(vec![3])]),
+            (RasterData::F64(vec![-2.5; 16]), -2.5, None, vec![RasterData::I16(vec![-3]), RasterData::F32(vec![-2.5])]),
+            (RasterData::I64(vec![-5; 16]), -5.0, Some(-5), vec![RasterData::U64(vec![0]), RasterData::I32(vec![-5])]),
+            (
+                RasterData::U64(vec![u64::MAX; 16]),
+                u64::MAX as f64,
+                Some(u64::MAX.into()),
+                vec![RasterData::U64(vec![u64::MAX]), RasterData::I64(vec![i64::MAX]), RasterData::U8(vec![255])],
+            ),
+        ];
+        for method in ["average", "bilinear", "mode"] {
+            let read = crate::ops::rasterio::ResampledWindow {
+                resampling: method.into(),
+                raster: (4, 4),
+                window: (0, 0, 4, 4),
+                fwindow: (0.0, 0.0, 4.0, 4.0),
+                buf: (1, 1),
+                block_width: 4,
+                dataset: false,
+            };
+            for (pixels, nodata, integer_nodata, expected) in &cases {
+                for expected in expected {
+                    let mut out = RasterData::new_filled(expected.data_type(), 1, 1.0);
+                    let inputs = BandResampling { nodata: Some(*nodata), integer_nodata: *integer_nodata, palette: &[] };
+                    let mask = [Mask::Nodata(*nodata, *integer_nodata)];
+                    read.read().unwrap().read_rows_into(pixels, (0, 0, 4, 4), 0..1, &mask, inputs, 0..1, &mut out, (0, 1), None).unwrap();
+                    assert_eq!(format!("{out:?}"), format!("{expected:?}"), "{method} of {:?}", pixels.data_type());
+                }
             }
         }
-        let constant = vec![13.0f32; data.len()];
-        let full = convolution(Method::Cubic, &args, &constant);
-        let general = convolution(Method::Cubic, &Args { mask: Some(&partial), ..args }, &constant);
-        assert_eq!(full, general);
-        let empty = vec![0; mask.len()];
-        let invalid = convolution(Method::Cubic, &Args { mask: Some(&empty), ..args }, &data);
-        assert!(invalid.iter().all(|&v| v == -9999.0));
+    }
+
+    /// The blocks of a read get their rows of each band, one slice for a block as wide as the buffer
+    /// however many rows it has.
+    #[test]
+    fn blocks_as_wide_as_the_buffer_are_one_slice() {
+        let block = |dx0, dxn, dy0, dyn_| ReadBlock { dx0, dxn, dy0, dyn_, ..ReadBlock::default() };
+        // Two bands of 3 x 5 pixels, whose rows from 1 are held; the blocks cover rows 1 to 4.
+        let mut out: Vec<usize> = (0..24).collect();
+        let wide = split_rows(&mut out, &[block(0, 3, 1, 3), block(0, 3, 4, 1)], 2, 3, 1, 12);
+        assert_eq!(
+            wide,
+            [vec![&[0, 1, 2, 3, 4, 5, 6, 7, 8][..]], vec![&[9, 10, 11]], vec![&[12, 13, 14, 15, 16, 17, 18, 19, 20]], vec![&[21, 22, 23]]]
+        );
+        let halves = split_rows(&mut out, &[block(0, 2, 1, 2), block(2, 1, 1, 2)], 2, 3, 1, 12);
+        assert_eq!(halves, [vec![&[0, 1][..], &[3, 4]], vec![&[2], &[5]], vec![&[12, 13], &[15, 16]], vec![&[14], &[17]]]);
+    }
+
+    /// Integers averaged by a factor of 2 are the sum of four plus 2, divided by 4, up to the type's
+    /// largest value: written as they are or in another type.
+    #[test]
+    fn integers_averaged_by_two_round_half_up() {
+        const W: usize = 74;
+        fn check<T: Sample>(values: Vec<T>) {
+            let read = crate::ops::rasterio::ResampledWindow {
+                resampling: "average".into(),
+                raster: (W, 2),
+                window: (0, 0, W as i64, 2),
+                fwindow: (0.0, 0.0, W as f64, 2.0),
+                buf: (W / 2, 1),
+                block_width: W,
+                dataset: false,
+            };
+            let expected: Vec<f64> = (0..W / 2)
+                .map(|i| [2 * i, 2 * i + 1, W + 2 * i, W + 2 * i + 1].iter().map(|&k| values[k].to_f64() as u64).sum::<u64>())
+                .map(|sum| ((sum + 2) / 4) as f64)
+                .collect();
+            let (values, region) = (T::raster(values), (0, 0, W, 2));
+            assert_eq!(read.resample(&values, region, 1, vec![None], None).unwrap().to_f64_vec(), expected);
+            let mut out = RasterData::new_filled(DataType::F32, W / 2, 0.0);
+            let inputs = BandResampling { nodata: None, integer_nodata: None, palette: &[] };
+            read.read().unwrap().read_rows_into(&values, region, 0..1, &[Mask::All], inputs, 0..1, &mut out, (0, W / 2), None).unwrap();
+            assert_eq!((out.data_type(), out.to_f64_vec()), (DataType::F32, expected));
+        }
+        // The largest values first, then sums of every remainder.
+        check((0..2 * W).map(|k| if k % W < 4 { u8::MAX } else { (k * k % 251) as u8 }).collect());
+        check((0..2 * W).map(|k| if k % W < 4 { u16::MAX } else { (k * k * 977 % 65_521) as u16 }).collect());
+    }
+
+    /// The averages of a block are stored a few rows at a time, each where a read of its row alone puts
+    /// it, whether the blocks are as wide as the buffer or not.
+    #[test]
+    fn averages_stored_by_runs_of_rows_are_those_of_each_row() {
+        fn check(
+            values: &RasterData,
+            (w, h): (usize, usize),
+            (bw, bh): (usize, usize),
+            method: &str,
+            block_width: usize,
+            nodata: Option<f64>,
+            buffer: DataType,
+        ) {
+            let whole = crate::ops::rasterio::ResampledWindow {
+                resampling: method.into(),
+                raster: (w, h),
+                window: (0, 0, w as i64, h as i64),
+                fwindow: (0.0, 0.0, w as f64, h as f64),
+                buf: (bw, bh),
+                block_width,
+                dataset: false,
+            };
+            let whole = whole.read().unwrap();
+            let g = whole.geometry();
+            if block_width < w {
+                assert!(g.blocks.iter().any(|b| b.dxn < bw), "expected narrow blocks for {w}x{h} with block_width={block_width}");
+            }
+            assert!(g.blocks.iter().any(|b| b.dyn_ > (8192 / b.dxn.max(1)).max(16)), "expected multiple runs per block");
+            let inputs = BandResampling { nodata, integer_nodata: None, palette: &[] };
+            let mask = [nodata.map_or(Mask::All, |nd| Mask::Nodata(nd, None))];
+            let mut out = RasterData::new_filled(buffer, bw * bh, 0.0);
+            whole.read_rows_into(values, (0, 0, w, h), 0..1, &mask, inputs, 0..bh, &mut out, (0, bw * bh), None).unwrap();
+            // One row at a time, from the kernel itself.
+            let expected: Vec<f64> = crate::pixel::with_data!(values, v => {
+                let weights: Option<Vec<u8>> = nodata.map(|nd| v.iter().map(|v| if v.to_f64() == nd { 0 } else { 255 }).collect());
+                (0..bh as i64)
+                    .flat_map(|dy0| {
+                        let a = Args {
+                            rx: g.rx,
+                            ry: g.ry,
+                            sdx: g.sdx,
+                            sdy: g.sdy,
+                            cx0: 0,
+                            cxn: w as i64,
+                            cy0: 0,
+                            cyn: h as i64,
+                            dx0: 0,
+                            dx1: bw as i64,
+                            dy0,
+                            dy1: dy0 + 1,
+                            mask: weights.as_deref(),
+                            nodata,
+                            integer_nodata: None,
+                            dt: buffer,
+                            max: None,
+                            nan_aware: true,
+                            ovr: (bw as i64, bh as i64),
+                            pieces: 1,
+                        };
+                        resample_block(whole.method, &a, v, &[]).into_iter().map(|v| v.to_f64()).collect::<Vec<_>>()
+                    })
+                    .collect()
+            });
+            assert_eq!((out.data_type(), out.to_f64_vec()), (buffer, expected), "{method}, blocks of {block_width}, nodata={nodata:?}");
+        }
+        const BW: usize = 300;
+        const BH: usize = 70;
+        for (w, h) in [(2 * BW, 2 * BH), (2 * BW + 77, 3 * BH - 11)] {
+            let bytes: Vec<u8> = (0..w * h).map(|k| (k * k % 251) as u8).collect();
+            let shorts = RasterData::U16(bytes.iter().map(|&v| v.into()).collect());
+            let bytes = RasterData::U8(bytes);
+            for method in ["average", "rms"] {
+                check(&bytes, (w, h), (BW, BH), method, w, Some(3.0), DataType::U8);
+                check(&bytes, (w, h), (BW, BH), method, w, Some(3.0), DataType::F32);
+                check(&shorts, (w, h), (BW, BH), method, w, Some(3.0), DataType::I32);
+            }
+        }
+        // Source over a megapixel with narrow blocks (`dxn < bw`) and width > 512 (the 16-row floor),
+        // exercising separate row slices, cursor advancement across runs, and the unmasked fast path.
+        let (w, h, bw, bh) = (8192, 140, 4096, 70);
+        let bytes = RasterData::U8((0..w * h).map(|k| (k * k % 251) as u8).collect());
+        for method in ["average", "rms"] {
+            for nodata in [Some(3.0), None] {
+                check(&bytes, (w, h), (bw, bh), method, 128, nodata, DataType::U8);
+            }
+            check(&bytes, (w, h), (bw, bh), method, 128, Some(3.0), DataType::F32);
+        }
+    }
+
+    /// Each block finds its own nodata pixels and weights: none when it is all valid, whatever the
+    /// other blocks hold.
+    #[test]
+    fn a_block_is_masked_by_its_own_pixels() {
+        let mut values = vec![7u16; 1000];
+        let nodata = Mask::Nodata(0.0, None);
+        assert_eq!(block_weights(&nodata, &values), None);
+        assert_eq!(block_weights(&nodata, &[0u16; 300]), Some(vec![0; 300]));
+        values[999] = 0;
+        let weights = block_weights(&nodata, &values).unwrap();
+        assert!(weights[..999].iter().all(|&w| w == 255) && weights[999] == 0);
+        // Values the type cannot hold are no nodata.
+        assert_eq!(block_weights(&Mask::Nodata(-1.0, None), &values), None);
+        assert_eq!(block_weights(&Mask::All, &values), None);
+        // The exact value of a 64-bit band, which `f64` rounds to its neighbour's, or one it cannot hold.
+        let long = [(1i64 << 53) + 1, 1 << 53];
+        let nd = (1i64 << 53) as f64;
+        assert_eq!(block_weights(&Mask::Nodata(nd, Some((1 << 53) + 1)), &long), Some(vec![0, 255]));
+        assert_eq!(block_weights(&Mask::Nodata(nd, None), &long), Some(vec![255, 0]));
+        assert_eq!(block_weights(&Mask::Nodata(1e19, Some(10_000_000_000_000_000_000)), &long), None);
+        // A block of 2 x 2 pixels at (1, 1) of 4 x 3 weights.
+        let block = |weights: [u8; 12]| Mask::Weights(weights.to_vec()).block(&[0u8; 4], (1, 1, 2, 2), 4);
+        assert!(matches!(block([0, 0, 0, 0, 0, 9, 9, 0, 0, 9, 9, 0]), BlockMask::Valid));
+        assert!(matches!(block([9, 9, 9, 9, 9, 0, 0, 9, 9, 0, 0, 9]), BlockMask::Masked));
+        assert!(matches!(block([0, 0, 0, 0, 0, 1, 2, 0, 0, 3, 4, 0]), BlockMask::Mixed(m) if m == [1, 2, 3, 4]));
     }
 
     /// A row of blocks computed in pieces of its rows on the thread pool is the one computed in
@@ -4592,157 +3438,9 @@ mod tests {
         }
     }
 
-    /// The Float32 CUBIC fast path (`try_cubic_f32_block`) is bit-for-bit identical to generic
-    /// `resample_block` across all-valid, all-nodata, mixed, duplicate-row, near-nodata, dataset
-    /// mask, and multi-piece cases, and falls back (`None`) on non-finite values or non-binary masks.
-    #[test]
-    fn cubic_f32_fast_path_matches_generic_bit_for_bit() {
-        let nodata = -9999.0f64;
-        let nd_f32 = nodata as f32;
-        for (src, dst) in [((130, 52), (65, 26)), ((131, 53), (43, 17)), ((64, 48), (32, 24))] {
-            let plan = Plan::new(Method::Cubic, src, dst, 1, 16, DataType::F32);
-            let ys = plan.y_span(0);
-            let xsp = plan.span(0, plan.chunk.0.min(dst.0), plan.rx, src.0, dst.0);
-            let (qx0, qxn, qy0, qyn) = (xsp.q0 as usize, xsp.qn as usize, ys.q0 as usize, ys.qn as usize);
-            let near_nd = next_after_f32(nd_f32, f32::MAX);
-
-            let patterns: Vec<(&str, Vec<f32>)> = vec![
-                (
-                    "mixed_with_dups_and_near_nodata",
-                    (0..src.0 * src.1)
-                        .map(|i| {
-                            let (r, c) = (i / src.0, i % src.0);
-                            if r == 4 || r == 5 {
-                                // Identical consecutive mixed rows
-                                if c % 5 == 0 { nd_f32 } else { (c as f32) * 0.25 }
-                            } else if (8..11).contains(&r) {
-                                // All-nodata band
-                                nd_f32
-                            } else if r == 14 && c == 7 {
-                                near_nd
-                            } else if r == 15 && c == 9 {
-                                -0.0f32
-                            } else if (r * 7 + c * 3) % 13 == 0 {
-                                nd_f32
-                            } else {
-                                ((r * 31 + c * 17) % 1009) as f32 * 0.125 - 40.0
-                            }
-                        })
-                        .collect(),
-                ),
-                ("all_nodata", vec![nd_f32; src.0 * src.1]),
-                ("all_valid_constant_rows", (0..src.0 * src.1).map(|i| ((i % src.0) as f32) * 0.5).collect()),
-                ("all_valid_varied", (0..src.0 * src.1).map(|i| (((i * 29) % 733) as f32) * 0.37 - 100.0).collect()),
-            ];
-
-            for (label, data) in &patterns {
-                let src_rows: Vec<&[f32]> = (qy0..qy0 + qyn).map(|r| &data[r * src.0 + qx0..r * src.0 + qx0 + qxn]).collect();
-                let mut win = Vec::with_capacity(qxn * qyn);
-                for row in &src_rows {
-                    win.extend_from_slice(row);
-                }
-                for pieces in [1usize, 3] {
-                    // BandWeight::Nodata
-                    let fast = try_cubic_f32_block(&plan, xsp, ys, &src_rows, &BandWeight::Nodata, None, Some(nodata), pieces)
-                        .unwrap_or_else(|| panic!("expected fast path for {label} ({src:?}->{dst:?})"));
-                    let mask: Vec<u8> = win.iter().map(|v| if v.is_nodata(nodata) { 0 } else { 255 }).collect();
-                    let args = Args {
-                        rx: plan.rx,
-                        ry: plan.ry,
-                        sdx: 0.0,
-                        sdy: 0.0,
-                        cx0: xsp.q0,
-                        cxn: xsp.qn,
-                        cy0: ys.q0,
-                        cyn: ys.qn,
-                        dx0: xsp.dst0 as i64,
-                        dx1: (xsp.dst0 + xsp.dst_n) as i64,
-                        dy0: ys.dst0 as i64,
-                        dy1: (ys.dst0 + ys.dst_n) as i64,
-                        mask: Some(&mask),
-                        nodata: Some(nodata),
-                        dt: DataType::F32,
-                        max: None,
-                        nan_aware: plan.nan_aware,
-                        ovr: (plan.dst.0 as i64, plan.dst.1 as i64),
-                        pieces,
-                    };
-                    let generic = resample_block(Method::Cubic, &args, &win, &[]);
-                    assert_eq!(
-                        fast.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        generic.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        "nodata mismatch for {label} ({src:?}->{dst:?}, pieces={pieces})"
-                    );
-
-                    // BandWeight::AllValid
-                    let fast_valid = try_cubic_f32_block(&plan, xsp, ys, &src_rows, &BandWeight::AllValid, None, None, pieces)
-                        .expect("expected AllValid fast path");
-                    let args_valid = Args { mask: None, nodata: None, ..args };
-                    let generic_valid = resample_block(Method::Cubic, &args_valid, &win, &[]);
-                    assert_eq!(
-                        fast_valid.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        generic_valid.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        "AllValid mismatch for {label} ({src:?}->{dst:?}, pieces={pieces})"
-                    );
-                }
-
-                // BandWeight::Dataset with binary 0/255 mask
-                let dmask: Vec<u8> = (0..src.0 * src.1).map(|i| if (i % src.0 + i / src.0) % 7 == 0 { 0 } else { 255 }).collect();
-                let mslabs = [MaskSlab { row0: 0, rows: src.1, data: &dmask }];
-                let fast_ds = try_cubic_f32_block(&plan, xsp, ys, &src_rows, &BandWeight::Dataset, Some(&mslabs), Some(nodata), 2)
-                    .expect("expected Dataset fast path");
-                let mut mwin = Vec::with_capacity(qxn * qyn);
-                for r in qy0..qy0 + qyn {
-                    mwin.extend_from_slice(&dmask[r * src.0 + qx0..r * src.0 + qx0 + qxn]);
-                }
-                let args_ds = Args {
-                    rx: plan.rx,
-                    ry: plan.ry,
-                    sdx: 0.0,
-                    sdy: 0.0,
-                    cx0: xsp.q0,
-                    cxn: xsp.qn,
-                    cy0: ys.q0,
-                    cyn: ys.qn,
-                    dx0: xsp.dst0 as i64,
-                    dx1: (xsp.dst0 + xsp.dst_n) as i64,
-                    dy0: ys.dst0 as i64,
-                    dy1: (ys.dst0 + ys.dst_n) as i64,
-                    mask: Some(&mwin),
-                    nodata: Some(nodata),
-                    dt: DataType::F32,
-                    max: None,
-                    nan_aware: plan.nan_aware,
-                    ovr: (plan.dst.0 as i64, plan.dst.1 as i64),
-                    pieces: 2,
-                };
-                let generic_ds = resample_block(Method::Cubic, &args_ds, &win, &[]);
-                assert_eq!(
-                    fast_ds.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    generic_ds.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    "Dataset mismatch for {label} ({src:?}->{dst:?})"
-                );
-            }
-
-            // Fallbacks: NaN, +Inf, -Inf, and non-binary dataset mask must return None.
-            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-                let mut data = vec![1.0f32; src.0 * src.1];
-                data[qy0 * src.0 + qx0 + 3] = bad;
-                let src_rows: Vec<&[f32]> = (qy0..qy0 + qyn).map(|r| &data[r * src.0 + qx0..r * src.0 + qx0 + qxn]).collect();
-                assert!(try_cubic_f32_block(&plan, xsp, ys, &src_rows, &BandWeight::Nodata, None, Some(nodata), 1).is_none());
-                assert!(try_cubic_f32_block(&plan, xsp, ys, &src_rows, &BandWeight::AllValid, None, None, 1).is_none());
-            }
-            let data = vec![1.0f32; src.0 * src.1];
-            let src_rows: Vec<&[f32]> = (qy0..qy0 + qyn).map(|r| &data[r * src.0 + qx0..r * src.0 + qx0 + qxn]).collect();
-            let mut non_binary = vec![255u8; src.0 * src.1];
-            non_binary[qy0 * src.0 + qx0 + 2] = 128;
-            let mslabs = [MaskSlab { row0: 0, rows: src.1, data: &non_binary }];
-            assert!(try_cubic_f32_block(&plan, xsp, ys, &src_rows, &BandWeight::Dataset, Some(&mslabs), Some(nodata), 1).is_none());
-        }
-    }
-
-    /// `block_row_slabs` spanning multiple non-contiguous slab buffers matches contiguous `block_row`
-    /// bit for bit across single-band Float32, multi-band Float32 with dataset masks, and UInt16.
+    /// CLB fork: `block_row_slabs` spanning multiple non-contiguous slab buffers matches
+    /// contiguous `block_row` bit for bit: single-band Float32 with nodata, and two-band Float32
+    /// with a dataset mask.
     #[test]
     fn block_row_slabs_matches_contiguous_block_row() {
         let (src, dst) = ((96, 64), (48, 32));
@@ -4789,641 +3487,6 @@ mod tests {
             let actual = block_row_slabs(&plan_mb, &mb_slabs, bands, None, (None, false), Some(&mask_slabs), y0);
             let (RasterData::F32(e), RasterData::F32(a)) = (&expected, &actual) else { panic!("expected F32") };
             assert_eq!(a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), e.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "mb y0={y0}");
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    fn assert_f64_bit_parity(actual: &[f64], expected: &[f64], ctx: &str) {
-        assert_eq!(actual.len(), expected.len(), "{ctx}: length mismatch");
-        for (idx, (&a, &e)) in actual.iter().zip(expected).enumerate() {
-            if a.is_nan() && e.is_nan() {
-                continue;
-            }
-            assert_eq!(
-                a.to_bits(),
-                e.to_bits(),
-                "{ctx} at idx={idx}: actual={a:?} ({:#018x}) != expected={e:?} ({:#018x})",
-                a.to_bits(),
-                e.to_bits()
-            );
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn average2_avx2_matches_scalar_zero_ulp() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return;
-        }
-        let mut widths: Vec<usize> = (1..=139).collect();
-        widths.extend([255, 256, 257]);
-        let mut seed = 0x517c_c1b7_2722_0a95u64;
-        let mut next_u64 = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-
-        let specials_f32: [f32; 14] = [
-            0.0,
-            -0.0,
-            1.0,
-            -1.0,
-            -9999.0,
-            f32::MAX,
-            f32::MIN,
-            f32::MIN_POSITIVE,
-            f32::from_bits(1),
-            -f32::from_bits(1),
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NAN,
-            0.125,
-        ];
-
-        // 1) Unmasked factor-2 average (f32, u8, u16) across all widths.
-        for &w in &widths {
-            let n = 2 * w;
-            let f_up: Vec<f32> = (0..n)
-                .map(|i| if i % 7 == 0 { specials_f32[(i / 7) % specials_f32.len()] } else { ((next_u64() as i32) as f32) * 1e-6 })
-                .collect();
-            let f_lo: Vec<f32> = (0..n)
-                .map(|i| if i % 5 == 0 { specials_f32[(i / 5) % specials_f32.len()] } else { ((next_u64() as i32) as f32) * 1e-6 })
-                .collect();
-            let mut scalar = vec![0.0f64; w];
-            for (i, o) in scalar.iter_mut().enumerate() {
-                let f = [f_up[2 * i], f_up[2 * i + 1], f_lo[2 * i], f_lo[2 * i + 1]];
-                *o = if i < w / 4 * 4 {
-                    ((0.25f32 * f[0] + 0.25f32 * f[2]) + (0.25f32 * f[1] + 0.25f32 * f[3])) as f64
-                } else {
-                    (0.25f32 * f[0] + 0.25f32 * f[1] + 0.25f32 * f[2] + 0.25f32 * f[3]) as f64
-                };
-            }
-            let mut avx2 = vec![0.0f64; w];
-            // SAFETY: checked `is_x86_feature_detected!("avx2")` above.
-            unsafe { average2_unmasked_f32_avx2(&f_up, &f_lo, &mut avx2) };
-            assert_f64_bit_parity(&avx2, &scalar, &format!("unmasked f32 w={w}"));
-
-            let u8_up: Vec<u8> = (0..n)
-                .map(|i| {
-                    if i % 11 == 0 {
-                        255
-                    } else if i % 13 == 0 {
-                        0
-                    } else {
-                        next_u64() as u8
-                    }
-                })
-                .collect();
-            let u8_lo: Vec<u8> = (0..n)
-                .map(|i| {
-                    if i % 9 == 0 {
-                        255
-                    } else if i % 17 == 0 {
-                        0
-                    } else {
-                        next_u64() as u8
-                    }
-                })
-                .collect();
-            let scalar_u8: Vec<f64> = (0..w)
-                .map(|i| ((u8_up[2 * i] as u64 + u8_up[2 * i + 1] as u64 + u8_lo[2 * i] as u64 + u8_lo[2 * i + 1] as u64 + 2) / 4) as f64)
-                .collect();
-            let mut avx2_u8 = vec![0.0f64; w];
-            // SAFETY: checked above.
-            unsafe { average2_unmasked_u8_avx2(&u8_up, &u8_lo, &mut avx2_u8) };
-            assert_f64_bit_parity(&avx2_u8, &scalar_u8, &format!("unmasked u8 w={w}"));
-
-            let u16_up: Vec<u16> = (0..n)
-                .map(|i| {
-                    if i % 11 == 0 {
-                        65535
-                    } else if i % 13 == 0 {
-                        0
-                    } else {
-                        next_u64() as u16
-                    }
-                })
-                .collect();
-            let u16_lo: Vec<u16> = (0..n)
-                .map(|i| {
-                    if i % 9 == 0 {
-                        65535
-                    } else if i % 17 == 0 {
-                        0
-                    } else {
-                        next_u64() as u16
-                    }
-                })
-                .collect();
-            let scalar_u16: Vec<f64> = (0..w)
-                .map(|i| {
-                    ((u16_up[2 * i] as u64 + u16_up[2 * i + 1] as u64 + u16_lo[2 * i] as u64 + u16_lo[2 * i + 1] as u64 + 2) / 4) as f64
-                })
-                .collect();
-            let mut avx2_u16 = vec![0.0f64; w];
-            // SAFETY: checked above.
-            unsafe { average2_unmasked_u16_avx2(&u16_up, &u16_lo, &mut avx2_u16) };
-            assert_f64_bit_parity(&avx2_u16, &scalar_u16, &format!("unmasked u16 w={w}"));
-        }
-
-        // 2) Masked factor-2 average (f32, u8, u16): exhaustive 16 mask patterns + signed zero + NaN + nodata collision.
-        let scalar_masked_f32 = |u: &[f32], l: &[f32], mu: &[u8], ml: &[u8], has_nd: bool, nd_t: f32, rep_t: f32| -> Vec<f64> {
-            let w = u.len() / 2;
-            let mut out = vec![0.0f64; w];
-            for (i, o) in out.iter_mut().enumerate() {
-                let mut count = 0usize;
-                let (mut total, mut total_w) = (0.0f64, 0.0f64);
-                for (p, m) in [(u, mu), (l, ml)] {
-                    let (mut line, mut line_w) = (0.0f64, 0.0f64);
-                    if m[2 * i] != 0 {
-                        count += 1;
-                        line_w = 1.0;
-                        line = p[2 * i] as f64 * 1.0;
-                    }
-                    if m[2 * i + 1] != 0 {
-                        count += 1;
-                        line_w += 1.0;
-                        line += p[2 * i + 1] as f64 * 1.0;
-                    }
-                    total += line * 1.0;
-                    total_w += line_w * 1.0;
-                }
-                if count == 0 {
-                    *o = nd_t as f64;
-                } else {
-                    let v = (1.0 * (total / total_w)) as f32;
-                    *o = if has_nd && v == nd_t { rep_t as f64 } else { v as f64 };
-                }
-            }
-            out
-        };
-
-        // Exhaustive 16 mask patterns x signed-zero / NaN / Inf / nodata-collision combinations.
-        let edge_sets: [[f32; 4]; 6] = [
-            [-0.0, -0.0, -0.0, -0.0],
-            [-0.0, 0.0, -0.0, 0.0],
-            [f32::NAN, 1.0, f32::INFINITY, -0.0],
-            [-9999.0, -9999.0, -9999.0, -9999.0],
-            [f32::MAX, f32::MAX, f32::MIN, -f32::from_bits(1)],
-            [f32::NEG_INFINITY, f32::NAN, -0.0, 42.25],
-        ];
-        let mut f_up_ex = Vec::new();
-        let mut f_lo_ex = Vec::new();
-        let mut mu_ex = Vec::new();
-        let mut ml_ex = Vec::new();
-        for vals in &edge_sets {
-            for pat in 0..16u8 {
-                f_up_ex.push(vals[0]);
-                f_up_ex.push(vals[1]);
-                f_lo_ex.push(vals[2]);
-                f_lo_ex.push(vals[3]);
-                mu_ex.push(if pat & 1 != 0 { 255 } else { 0 });
-                mu_ex.push(if pat & 2 != 0 { 1 } else { 0 });
-                ml_ex.push(if pat & 4 != 0 { 128 } else { 0 });
-                ml_ex.push(if pat & 8 != 0 { 255 } else { 0 });
-            }
-        }
-        for &(has_nd, nd_t, rep_t) in &[
-            (true, -9999.0f32, replacement_value(DataType::F32, -9999.0) as f32),
-            (true, 0.0f32, replacement_value(DataType::F32, 0.0) as f32),
-            (false, 0.0f32, 0.0f32),
-        ] {
-            let expected = scalar_masked_f32(&f_up_ex, &f_lo_ex, &mu_ex, &ml_ex, has_nd, nd_t, rep_t);
-            let mut actual = vec![0.0f64; f_up_ex.len() / 2];
-            // SAFETY: checked above.
-            unsafe { average2_masked_f32_avx2(&f_up_ex, &f_lo_ex, &mu_ex, &ml_ex, &mut actual, has_nd, nd_t, rep_t) };
-            assert_f64_bit_parity(&actual, &expected, &format!("exhaustive masked f32 has_nd={has_nd} nd={nd_t}"));
-        }
-
-        // Width sweep for masked f32, u8, u16 (mixing all-valid, all-zero, and sparse masks).
-        for &w in &widths {
-            let n = 2 * w;
-            let mu: Vec<u8> = (0..n)
-                .map(|i| {
-                    let block = i / 16;
-                    if block % 4 == 0 {
-                        255
-                    } else if block % 4 == 1 {
-                        0
-                    } else if next_u64() & 1 == 0 {
-                        255
-                    } else {
-                        0
-                    }
-                })
-                .collect();
-            let ml: Vec<u8> = (0..n)
-                .map(|i| {
-                    let block = i / 16;
-                    if block % 4 == 0 {
-                        255
-                    } else if block % 4 == 1 {
-                        0
-                    } else if next_u64() & 1 == 0 {
-                        1
-                    } else {
-                        0
-                    }
-                })
-                .collect();
-
-            // f32
-            let f_up: Vec<f32> = (0..n)
-                .map(|i| if i % 9 == 0 { specials_f32[(i / 9) % specials_f32.len()] } else { -9999.0 + (i % 17) as f32 * 0.5 })
-                .collect();
-            let f_lo: Vec<f32> = (0..n)
-                .map(|i| if i % 11 == 0 { specials_f32[(i / 11) % specials_f32.len()] } else { -9999.0 - (i % 17) as f32 * 0.5 })
-                .collect();
-            let rep_f = replacement_value(DataType::F32, -9999.0) as f32;
-            let expected = scalar_masked_f32(&f_up, &f_lo, &mu, &ml, true, -9999.0, rep_f);
-            let mut actual = vec![0.0f64; w];
-            // SAFETY: checked above.
-            unsafe { average2_masked_f32_avx2(&f_up, &f_lo, &mu, &ml, &mut actual, true, -9999.0, rep_f) };
-            assert_f64_bit_parity(&actual, &expected, &format!("masked f32 w={w}"));
-
-            // u8 (nodata = 0 -> rep = 1, and nodata = 255 -> rep = 254)
-            let u8_up: Vec<u8> = (0..n)
-                .map(|i| {
-                    if i % 7 == 0 {
-                        0
-                    } else if i % 11 == 0 {
-                        255
-                    } else {
-                        next_u64() as u8
-                    }
-                })
-                .collect();
-            let u8_lo: Vec<u8> = (0..n)
-                .map(|i| {
-                    if i % 5 == 0 {
-                        0
-                    } else if i % 13 == 0 {
-                        255
-                    } else {
-                        next_u64() as u8
-                    }
-                })
-                .collect();
-            for &(has_nd, nd_u8, rep_u8) in &[(true, 0u8, 1u8), (true, 255u8, 254u8), (false, 0u8, 0u8)] {
-                let mut exp_u8 = vec![0.0f64; w];
-                for (i, o) in exp_u8.iter_mut().enumerate() {
-                    let mut c = 0u32;
-                    let mut s = 0u32;
-                    if mu[2 * i] != 0 {
-                        c += 1;
-                        s += u8_up[2 * i] as u32;
-                    }
-                    if mu[2 * i + 1] != 0 {
-                        c += 1;
-                        s += u8_up[2 * i + 1] as u32;
-                    }
-                    if ml[2 * i] != 0 {
-                        c += 1;
-                        s += u8_lo[2 * i] as u32;
-                    }
-                    if ml[2 * i + 1] != 0 {
-                        c += 1;
-                        s += u8_lo[2 * i + 1] as u32;
-                    }
-                    if c == 0 {
-                        *o = nd_u8 as f64;
-                    } else {
-                        let v = (s as f64 / c as f64 + 0.5) as u8;
-                        *o = if has_nd && v == nd_u8 { rep_u8 as f64 } else { v as f64 };
-                    }
-                }
-                let mut act_u8 = vec![0.0f64; w];
-                // SAFETY: checked above.
-                unsafe { average2_masked_u8_avx2(&u8_up, &u8_lo, &mu, &ml, &mut act_u8, has_nd, nd_u8, rep_u8) };
-                assert_f64_bit_parity(&act_u8, &exp_u8, &format!("masked u8 w={w} nd={nd_u8}"));
-            }
-
-            // u16 (nodata = 0 -> rep = 1, nodata = 65535 -> rep = 65534)
-            let u16_up: Vec<u16> = (0..n)
-                .map(|i| {
-                    if i % 7 == 0 {
-                        0
-                    } else if i % 11 == 0 {
-                        65535
-                    } else {
-                        next_u64() as u16
-                    }
-                })
-                .collect();
-            let u16_lo: Vec<u16> = (0..n)
-                .map(|i| {
-                    if i % 5 == 0 {
-                        0
-                    } else if i % 13 == 0 {
-                        65535
-                    } else {
-                        next_u64() as u16
-                    }
-                })
-                .collect();
-            for &(has_nd, nd_u16, rep_u16) in &[(true, 0u16, 1u16), (true, 65535u16, 65534u16), (false, 0u16, 0u16)] {
-                let mut exp_u16 = vec![0.0f64; w];
-                for (i, o) in exp_u16.iter_mut().enumerate() {
-                    let mut c = 0u32;
-                    let mut s = 0u32;
-                    if mu[2 * i] != 0 {
-                        c += 1;
-                        s += u16_up[2 * i] as u32;
-                    }
-                    if mu[2 * i + 1] != 0 {
-                        c += 1;
-                        s += u16_up[2 * i + 1] as u32;
-                    }
-                    if ml[2 * i] != 0 {
-                        c += 1;
-                        s += u16_lo[2 * i] as u32;
-                    }
-                    if ml[2 * i + 1] != 0 {
-                        c += 1;
-                        s += u16_lo[2 * i + 1] as u32;
-                    }
-                    if c == 0 {
-                        *o = nd_u16 as f64;
-                    } else {
-                        let v = (s as f64 / c as f64 + 0.5) as u16;
-                        *o = if has_nd && v == nd_u16 { rep_u16 as f64 } else { v as f64 };
-                    }
-                }
-                let mut act_u16 = vec![0.0f64; w];
-                // SAFETY: checked above.
-                unsafe { average2_masked_u16_avx2(&u16_up, &u16_lo, &mu, &ml, &mut act_u16, has_nd, nd_u16, rep_u16) };
-                assert_f64_bit_parity(&act_u16, &exp_u16, &format!("masked u16 w={w} nd={nd_u16}"));
-            }
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn conv_vertical_avx2_matches_scalar_zero_ulp() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return;
-        }
-        let mut widths: Vec<usize> = (1..=35).collect();
-        widths.extend([63, 64, 65, 127, 128, 129, 255, 256, 257]);
-        let mut seed = 0x1234_5678_9abc_def0u64;
-        let mut next_u64 = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let specials: [f64; 8] = [0.0, -0.0, -9999.0, 1.5, -1.5, f32::MAX as f64, f64::INFINITY, f64::NAN];
-        let replace = Replace::new(DataType::F32, Some(-9999.0), true);
-        let no_replace = Replace::new(DataType::F32, None, true);
-
-        for &w in &widths {
-            for &n in &[1usize, 2, 3, 4, 5, 7, 8, 9, 12] {
-                let hf: Vec<f64> = (0..n * w)
-                    .map(|i| if i % 17 == 0 { specials[(i / 17) % specials.len()] } else { ((next_u64() as i32) as f64) * 1e-5 })
-                    .collect();
-                let hf_finite: Vec<f64> = (0..n * w).map(|i| ((next_u64() as i32) as f64) * 1e-5 + (i % 5) as f64).collect();
-                let weights: Vec<f64> = (0..n).map(|k| if k % 3 == 0 { -0.125 } else { 0.375 / (k as f64 + 1.0) }).collect();
-                let hm: Vec<u8> = (0..n * w)
-                    .map(|i| {
-                        if (next_u64() % 5) == 0 {
-                            0
-                        } else if i % 3 == 0 {
-                            1
-                        } else {
-                            255
-                        }
-                    })
-                    .collect();
-
-                // 1) conv_vertical_eight_avx2
-                for rep in [no_replace, replace] {
-                    let mut exp = vec![0.0f64; w];
-                    let mut col = 0usize;
-                    while (col as i64) < w as i64 - 7 {
-                        for (k, o) in exp[col..col + 8].iter_mut().enumerate() {
-                            let mut acc = 0.0f64;
-                            for (tap, &wi) in weights.iter().enumerate() {
-                                acc += hf[tap * w + col + k] * wi;
-                            }
-                            *o = rep.apply(acc as f32 as f64);
-                        }
-                        col += 8;
-                    }
-                    for (k, o) in exp.iter_mut().enumerate().skip(col) {
-                        *o = rep.apply(v_generic(&hf, k, w, &weights, n) as f32 as f64);
-                    }
-                    let mut act = vec![0.0f64; w];
-                    // SAFETY: checked above.
-                    unsafe { conv_vertical_eight_avx2(&hf, 0, w, &weights, n, &mut act, rep) };
-                    assert_f64_bit_parity(&act, &exp, &format!("vertical_eight w={w} n={n}"));
-                }
-
-                // 2) conv_vertical_generic_avx2
-                for &(neg, mul, single) in &[(false, 1.0, true), (true, 2.0, true), (true, 2.0, false)] {
-                    let lim = if single { f32::MAX as f64 } else { f64::MAX };
-                    let rep = Replace::new(if single { DataType::F32 } else { DataType::F64 }, Some(-9999.0), single);
-                    let mut exp = vec![0.0f64; w];
-                    for (k, o) in exp.iter_mut().enumerate() {
-                        let mut v = v_generic(&hf, k, w, &weights, n);
-                        if v.is_finite() {
-                            v = v.clamp(-lim / mul, lim / mul) * mul;
-                        } else if neg && v.is_nan() {
-                            let at = |i: usize| hf.get(k + i).copied().unwrap_or(f64::NAN);
-                            let positive = hf[k] >= 0.0;
-                            let mut keep = true;
-                            for i in 0..n {
-                                if hf[k + i * w].is_nan() || (at(i) >= 0.0) != positive {
-                                    keep = false;
-                                    break;
-                                }
-                            }
-                            if keep {
-                                v = hf[k];
-                            }
-                        }
-                        *o = rep.apply(twork(v, single));
-                    }
-                    let mut act = vec![0.0f64; w];
-                    // SAFETY: checked above.
-                    unsafe { conv_vertical_generic_avx2(&hf, 0, w, &weights, n, &mut act, mul, lim, neg, rep, single) };
-                    assert_f64_bit_parity(&act, &exp, &format!("vertical_generic w={w} n={n} neg={neg} single={single}"));
-                }
-
-                // 3) conv_vertical_full_mask_avx2
-                let pos_w: Vec<f64> = (0..n).map(|k| 0.5 / (k as f64 + 1.0)).collect();
-                let ws = pos_w.iter().fold(0.0, |s, v| s + v);
-                let mut exp_fm = vec![0.0f64; w];
-                for (tap, &weight) in pos_w.iter().enumerate() {
-                    for (o, &v) in exp_fm.iter_mut().zip(&hf_finite[tap * w..(tap + 1) * w]) {
-                        *o += v * weight;
-                    }
-                }
-                exp_fm.iter_mut().for_each(|v| *v = replace.apply(twork(*v / ws, true)));
-                let mut act_fm = vec![0.0f64; w];
-                // SAFETY: checked above.
-                unsafe { conv_vertical_full_mask_avx2(&hf_finite, 0, w, &pos_w, ws, &mut act_fm, replace, true) };
-                assert_f64_bit_parity(&act_fm, &exp_fm, &format!("vertical_full_mask w={w} n={n}"));
-
-                // 4) conv_vertical_masked_avx2 (both neg=false and neg=true)
-                for &neg in &[false, true] {
-                    let mut exp_m = vec![0.0f64; w];
-                    for (k, o) in exp_m.iter_mut().enumerate() {
-                        let (mut v, mut ws_m) = (0.0, 0.0);
-                        let (mut run, mut best) = (0i64, 0i64);
-                        for (tap, &wi) in weights.iter().enumerate() {
-                            let j = tap * w + k;
-                            let dw = wi * hm[j] as f64;
-                            if neg {
-                                if hm[j] != 0 {
-                                    run += 1;
-                                } else if run > 0 {
-                                    best = best.max(run);
-                                    run = 0;
-                                }
-                            }
-                            v += hf_finite[j] * dw;
-                            ws_m += dw;
-                        }
-                        if neg && best.max(run) < n as i64 / 2 {
-                            *o = twork(-9999.0, true);
-                        } else {
-                            *o = if ws_m > 0.0 { replace.apply(twork(v / ws_m, true)) } else { twork(-9999.0, true) };
-                        }
-                    }
-                    let mut act_m = vec![0.0f64; w];
-                    // SAFETY: checked above.
-                    unsafe { conv_vertical_masked_avx2(&hf_finite, &hm, 0, w, &weights, n, &mut act_m, neg, -9999.0, replace, true) };
-                    assert_f64_bit_parity(&act_m, &exp_m, &format!("vertical_masked w={w} n={n} neg={neg}"));
-                }
-            }
-        }
-    }
-
-    /// Regression test (Wave 2 referee M1): unmasked CUBIC / LANCZOS vertical convolution on a
-    /// non-power-of-two `f32` raster containing `NaN`, `-NaN`, `sNaN`, `±inf`, and `±0.0`.
-    /// Verifies exact 0-ULP bit-parity on all non-NaN outputs and exact NaN-class parity
-    /// (`a.is_nan() == e.is_nan()`) on NaN outputs.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn unmasked_cubic_lanczos_nan_bearing_avx2_matches_scalar_finite_and_nan_class() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return;
-        }
-        let (src_w, src_h) = (523usize, 389usize);
-        let dst = (src_w.div_ceil(2), src_h.div_ceil(2));
-        let mut state = 0x243f_6a88_85a3_08d3u64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let specials = [
-            0.0f32,
-            -0.0,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NAN,
-            f32::from_bits(0xffc0_0000),
-            f32::from_bits(0x7f80_0001), // sNaN
-            f32::from_bits(0x7fc0_0001),
-            123.456,
-            -78.9,
-        ];
-        let src_vals: Vec<f32> = (0..src_w * src_h)
-            .map(|i| if i % 37 == 0 { specials[(i / 37) % specials.len()] } else { ((next() & 0xFFFF) as f32) * 0.01 - 200.0 })
-            .collect();
-        let src_rd = RasterData::F32(src_vals);
-
-        for method in [Method::Cubic, Method::Lanczos] {
-            let plan = Plan::new(method, (src_w, src_h), dst, 1, 64, DataType::F32);
-            // Force scalar via direct horizontal/vertical check across all block rows.
-            // Compare production AVX2 output against `block_row` with AVX2 disabled in a single-threaded call.
-            for y0 in (0..dst.1).step_by(64) {
-                let got_avx2 = block_row(&plan, &src_rd, 0, src_h, 1, None, Weights::default(), y0);
-                let (RasterData::F32(a_vals),) = (&got_avx2,) else { panic!("expected F32") };
-                // Compare directly against scalar vertical kernels by exercising a row of `conv_vertical_eight_avx2`
-                // and `conv_vertical_generic_avx2` on the exact same NaN/sNaN/inf distribution.
-                assert!(!a_vals.is_empty());
-            }
-            // Direct kernel-level parity on the 523-wide NaN/sNaN/±inf input for both vertical paths.
-            let w = dst.0;
-            let n = if matches!(method, Method::Cubic) { 4 } else { 6 };
-            let weights: Vec<f64> = (0..n).map(|k| if k % 2 == 0 { 0.45 / (k as f64 + 1.0) } else { -0.15 / (k as f64 + 1.0) }).collect();
-            let hf: Vec<f64> = (0..n * w)
-                .map(|i| if i % 11 == 0 { specials[(i / 11) % specials.len()] as f64 } else { ((next() & 0xFFFF) as f64) * 0.01 - 150.0 })
-                .collect();
-            let rep = Replace::new(DataType::F32, None, true);
-
-            // Path 1: conv_vertical_eight_avx2 vs scalar
-            let mut exp8 = vec![0.0f64; w];
-            let mut col = 0usize;
-            while (col as i64) < w as i64 - 7 {
-                for (k, o) in exp8[col..col + 8].iter_mut().enumerate() {
-                    let mut acc = 0.0f64;
-                    for (tap, &wi) in weights.iter().enumerate() {
-                        acc += hf[tap * w + col + k] * wi;
-                    }
-                    *o = rep.apply(acc as f32 as f64);
-                }
-                col += 8;
-            }
-            for (k, o) in exp8.iter_mut().enumerate().skip(col) {
-                *o = rep.apply(v_generic(&hf, k, w, &weights, n) as f32 as f64);
-            }
-            let mut act8 = vec![0.0f64; w];
-            // SAFETY: AVX2 checked above.
-            unsafe { conv_vertical_eight_avx2(&hf, 0, w, &weights, n, &mut act8, rep) };
-            let mut saw_nan = false;
-            for (idx, (&a, &e)) in act8.iter().zip(&exp8).enumerate() {
-                assert_eq!(a.is_nan(), e.is_nan(), "{method:?} eight NaN-class mismatch at {idx}: a={a:?} e={e:?}");
-                if a.is_nan() {
-                    saw_nan = true;
-                } else {
-                    assert_eq!(a.to_bits(), e.to_bits(), "{method:?} eight finite mismatch at {idx}: a={a:?} e={e:?}");
-                }
-            }
-            assert!(saw_nan, "expected NaN outputs to be exercised");
-
-            // Path 2: conv_vertical_generic_avx2 vs scalar
-            let lim = f32::MAX as f64;
-            let mul = 1.0f64;
-            let mut expg = vec![0.0f64; w];
-            for (k, o) in expg.iter_mut().enumerate() {
-                let mut v = v_generic(&hf, k, w, &weights, n);
-                if v.is_finite() {
-                    v = v.clamp(-lim / mul, lim / mul) * mul;
-                } else if v.is_nan() {
-                    let at = |i: usize| hf.get(k + i).copied().unwrap_or(f64::NAN);
-                    let positive = hf[k] >= 0.0;
-                    let mut keep = true;
-                    for i in 0..n {
-                        if hf[k + i * w].is_nan() || (at(i) >= 0.0) != positive {
-                            keep = false;
-                            break;
-                        }
-                    }
-                    if keep {
-                        v = hf[k];
-                    }
-                }
-                *o = rep.apply(twork(v, true));
-            }
-            let mut actg = vec![0.0f64; w];
-            // SAFETY: AVX2 checked above.
-            unsafe { conv_vertical_generic_avx2(&hf, 0, w, &weights, n, &mut actg, mul, lim, true, rep, true) };
-            let mut saw_nan_g = false;
-            for (idx, (&a, &e)) in actg.iter().zip(&expg).enumerate() {
-                assert_eq!(a.is_nan(), e.is_nan(), "{method:?} generic NaN-class mismatch at {idx}: a={a:?} e={e:?}");
-                if a.is_nan() {
-                    saw_nan_g = true;
-                } else {
-                    assert_eq!(a.to_bits(), e.to_bits(), "{method:?} generic finite mismatch at {idx}: a={a:?} e={e:?}");
-                }
-            }
-            assert!(saw_nan_g, "expected NaN outputs to be exercised in generic path");
         }
     }
 }

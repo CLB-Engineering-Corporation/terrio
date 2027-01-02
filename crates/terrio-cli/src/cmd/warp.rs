@@ -79,6 +79,10 @@ pub struct Args {
     /// Create an output alpha band to identify nodata (unset/transparent) pixels, as `gdalwarp -dstalpha`.
     #[arg(long)]
     dstalpha: bool,
+    /// Do not copy the sources' metadata items, band descriptions and units, as `gdalwarp -nomd`.
+    /// By default they are copied, with `*` for an item the sources disagree on.
+    #[arg(long)]
+    nomd: bool,
     /// The output data type (Byte, Int16, UInt16, Int32, UInt32, Float32, Float64...).
     #[arg(long)]
     ot: Option<String>,
@@ -109,7 +113,10 @@ pub struct Args {
     /// A transformer option, as `gdalwarp -to` takes it: `RPC_HEIGHT=`, `RPC_HEIGHT_SCALE=`,
     /// `RPC_DEM=`, `RPC_DEMINTERPOLATION=near|bilinear|cubic`, `RPC_DEM_MISSING_VALUE=`,
     /// `RPC_DEM_SRS=`, `RPC_DEM_APPLY_VDATUM_SHIFT=`, `RPC_PIXEL_ERROR_THRESHOLD=`,
-    /// `RPC_MAX_ITERATIONS=`, or `METHOD=RPC` (as `--rpc`).
+    /// `RPC_MAX_ITERATIONS=`, `METHOD=RPC` (as `--rpc`), `METHOD=GEOLOC_ARRAY` (as `--geoloc`),
+    /// `METHOD=GCP_TPS` (as `--tps`), `METHOD=GCP_POLYNOMIAL|GCP_HOMOGRAPHY|GEOTRANSFORM`, or a
+    /// coordinate operation option: `ALLOW_BALLPARK=YES|NO`, `ONLY_BEST=YES|NO`,
+    /// `PROMOTE_TO_3D=YES|NO`. Others are refused.
     #[arg(long = "to", value_name = "KEY=VALUE")]
     transformer_options: Vec<String>,
     /// A warp option, as `gdalwarp -wo` takes it: `SOURCE_EXTRA=n`, `SAMPLE_STEPS=ALL`,
@@ -122,12 +129,16 @@ pub struct Args {
     out: OutputArgs,
 }
 
+/// The transformer methods (`--to METHOD=`) this command takes: GDAL's, but `NO_GEOTRANSFORM`.
+const METHODS: [&str; 6] = ["GEOTRANSFORM", "GCP_POLYNOMIAL", "GCP_TPS", "GCP_HOMOGRAPHY", "RPC", "GEOLOC_ARRAY"];
+
 pub fn run(a: Args) -> terrio::Result<()> {
     let (output, inputs) = a.paths.split_last().expect("clap requires two paths");
     let inputs = &super::expand_file_lists(inputs)?[..];
     let pair = |v: &Option<Vec<f64>>| v.as_ref().map(|v| (v[0], v[1]));
     let to: Vec<(String, String)> =
         super::convert::key_values(&a.transformer_options)?.into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v.to_string())).collect();
+    terrio::__private::check_transformer_options(to.iter().map(|(k, _)| k.as_str()), &["METHOD", "SRC_METHOD"])?;
     let wo: Vec<(String, String)> =
         super::convert::key_values(&a.warp_options)?.into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v.to_string())).collect();
     let option = |list: &[(String, String)], k: &str| list.iter().rev().find(|(key, _)| key == k).map(|(_, v)| v.clone());
@@ -140,8 +151,17 @@ pub fn run(a: Args) -> terrio::Result<()> {
     if force_rpc && a.tps {
         return Err(terrio::Error::InvalidArgument("--tps and the RPC method exclude each other".into()));
     }
+    if let Some(m) = method.as_deref() {
+        if !METHODS.contains(&m) {
+            return Err(terrio::Error::InvalidArgument(format!("unsupported METHOD '{m}' (supported: {})", METHODS.join(", "))));
+        }
+        if (a.rpc && m != "RPC") || (a.geoloc && m != "GEOLOC_ARRAY") || (a.tps && m != "GCP_TPS") {
+            return Err(terrio::Error::InvalidArgument(format!("METHOD={m} excludes --rpc, --geoloc and --tps")));
+        }
+    }
     let rpc_options = RpcOptions::from_options(&to)?;
     let has_dem = rpc_options.dem.is_some();
+    terrio::__private::ensure_vrt_local_output(output, a.out.format.as_deref())?;
     let mut o = WarpOptions {
         kernel_version: terrio::ops::warp::KernelVersion::parse_or_configured(a.kernel_version.as_deref())?,
         transform_options: terrio::crs::TransformOptions::from_options(&to)?,
@@ -169,6 +189,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         output_type: a.ot.as_deref().map(parse_data_type).transpose()?,
         cutline: a.cutline.as_deref().map(|p| super::quiet(|| Cutline::open(p))).transpose()?,
         crop_to_cutline: a.crop_to_cutline,
+        copy_metadata: !a.nomd,
         // As gdalwarp: exact transformations with an RPC DEM.
         error_threshold: a.et.unwrap_or(if has_dem { 0.0 } else { 0.125 }),
         // The first input's GCPs are read by `warp_to_path`. As gdalwarp: `-order` sets the
@@ -186,6 +207,9 @@ pub fn run(a: Args) -> terrio::Result<()> {
     }
     if o.target_aligned_pixels && o.resolution.is_none() {
         return Err(terrio::Error::InvalidArgument("--tap needs --tr".into()));
+    }
+    if let Some(m) = method.as_deref() {
+        super::quiet(|| terrio::__private::apply_source_method(&mut o, inputs, m))?;
     }
     // A first source with RPCs, which the transformer may use (gdalwarp's FetchSrcMethod).
     let local = !inputs[0].contains("://") && !inputs[0].starts_with("/vsi");
@@ -246,5 +270,5 @@ pub fn run(a: Args) -> terrio::Result<()> {
             _ => eprintln!("terrio: warning: the warp option {k} is ignored"),
         }
     }
-    super::quiet(|| warp_to_path(inputs, &o, output, &a.out.options()?))
+    super::quiet_write(output, || warp_to_path(inputs, &o, output, &a.out.options()?))
 }

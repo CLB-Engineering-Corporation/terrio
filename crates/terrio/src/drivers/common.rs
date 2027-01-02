@@ -127,11 +127,13 @@ pub(crate) fn encode(r: &Raster, l: &Layout) -> Vec<u8> {
                             // A row's samples are next to each other in the file: copied as a run.
                             let src = &v[(b * r.rows + row) * r.cols..][..r.cols];
                             let start = l.offset + l.interleave.index(b, file_row, 0, r.cols, r.rows, r.bands) * size;
-                            let dst = out[start..start + r.cols * size].chunks_exact_mut(size);
+                            // Arrays of the type's size, not slices of `size` bytes: the compiler then
+                            // vectorizes the copy whether or not it works out `size`.
+                            let (dst, _) = out[start..start + r.cols * size].as_chunks_mut::<{ size_of::<$t>() }>();
                             if l.little_endian {
-                                dst.zip(src).for_each(|(d, x)| d.copy_from_slice(&x.to_le_bytes()));
+                                dst.iter_mut().zip(src).for_each(|(d, x)| *d = x.to_le_bytes());
                             } else {
-                                dst.zip(src).for_each(|(d, x)| d.copy_from_slice(&x.to_be_bytes()));
+                                dst.iter_mut().zip(src).for_each(|(d, x)| *d = x.to_be_bytes());
                             }
                             continue;
                         }
@@ -546,6 +548,10 @@ pub(crate) fn read_prj(path: &Path) -> Option<CrsInfo> {
 /// Dataset text must not name a local file to read for a definition.
 pub(crate) fn crs_from_text(text: &str) -> Option<CrsInfo> {
     let text = text.trim();
+    // Kept without a code, as its transformations are refused.
+    if terrio_crs::has_operation_extension(text) {
+        return Some(CrsInfo { epsg: None, wkt: Some(text.to_string()), proj4: None });
+    }
     // A WKT whose outermost node carries an EPSG identifier (WKT2 `ID`, WKT1 `AUTHORITY`).
     if let Some(code) = root_epsg(text) {
         // The registry's WKT for the code when the stored text is wbraster's or the registry's;
@@ -570,7 +576,7 @@ pub(crate) fn crs_from_text(text: &str) -> Option<CrsInfo> {
             s.epsg = None;
         }
     }
-    Some(CrsInfo { epsg: s.epsg, wkt: s.wkt.or_else(|| s.epsg.and_then(|c| crate::crs::epsg_crs_info(c).wkt)), proj4: s.proj4 })
+    Some(CrsInfo { epsg: s.epsg, wkt: s.wkt.or_else(|| s.epsg.and_then(|c| crate::raster::CrsInfo::from_epsg(c).wkt)), proj4: s.proj4 })
 }
 
 /// The EPSG code in the identifier that closes a WKT's outermost node.
@@ -629,7 +635,22 @@ pub(crate) fn spatial_ref(crs: &CrsInfo) -> SpatialRef {
 
 /// The CRS as WKT that GDAL recognizes.
 pub(crate) fn esri_wkt(crs: &CrsInfo) -> Option<String> {
-    super::wkt::gdal_wkt(&spatial_ref(crs))
+    let crs = spatial_ref(crs);
+    compound_wkt1(&crs).or_else(|| super::wkt::gdal_wkt(&crs))
+}
+
+/// The WKT 1 of a WKT 2 compound CRS without a code, made of two registered CRSs: GDAL 3.13.4 reads
+/// no CRS from a WKT 2 `.prj`. `None` for one with a datum shift of its own, which its codes leave
+/// out.
+fn compound_wkt1(crs: &SpatialRef) -> Option<String> {
+    let wkt = crs.wkt.as_deref().filter(|_| crs.epsg.is_none())?.trim_start().to_ascii_uppercase();
+    if !wkt.starts_with("COMPOUNDCRS") || wkt.contains("BOUNDCRS") {
+        return None;
+    }
+    crs.to_wkt1_strict().or_else(|| {
+        let (horizontal, vertical) = crs.compound_parts()?;
+        SpatialRef::compound(horizontal, vertical).ok()?.to_wkt1_strict()
+    })
 }
 
 /// Writes a `.prj` file next to `path` when the CRS is known.
@@ -662,6 +683,12 @@ pub(crate) fn format_value(v: f64, t: DataType) -> String {
     } else {
         format!("{v}")
     }
+}
+
+/// Formats a nodata value with the digits [`format_value`] gives pixels of type `t`, or those of a
+/// Float64 when the type cannot hold it: `1e39` is not a Float32 infinity.
+pub(crate) fn format_nodata(v: f64, t: DataType) -> String {
+    format_value(v, if crate::cog::nodata_for_data_type(v, t).is_some() { t } else { DataType::F64 })
 }
 
 /// Formats a number as C's `printf("%.<precision>g")` does (GDAL's metadata and histograms):
@@ -703,8 +730,12 @@ pub(crate) struct Pam {
     pub nodata: Option<f64>,
     /// Direct dataset-level fallback, distinct from a band-1 declaration.
     pub dataset_nodata: Option<f64>,
+    /// Exact 64-bit integer dataset-level nodata when `<NoDataValue>` holds an exact integer.
+    pub dataset_integer_nodata: Option<i128>,
     /// Explicit band nodata, with one-based band indices.
     pub band_nodata: Vec<(usize, f64)>,
+    /// Exact 64-bit integer band nodata, with one-based band indices.
+    pub band_integer_nodata: Vec<(usize, i128)>,
     /// Band color interpretations (`ColorInterp`) other than `Undefined`, with one-based band
     /// indices, as GDAL names them: `Alpha`, `Red`...
     pub band_color_interp: Vec<(usize, String)>,
@@ -944,6 +975,7 @@ pub(crate) fn parse_pam(xml: &str) -> Pam {
         let v: Vec<f64> = g.split(',').filter_map(|x| x.trim().parse().ok()).collect();
         <[f64; 6]>::try_from(v).ok()
     });
+    let parse_exact_i128 = |text: &str| text.trim().parse::<i128>().ok().filter(|&v| i64::try_from(v).is_ok() || u64::try_from(v).is_ok());
     let root = crate::drivers::vector::xml::parse(xml).ok();
     let band_nodata: Vec<(usize, f64)> = root
         .as_ref()
@@ -952,6 +984,16 @@ pub(crate) fn parse_pam(xml: &str) -> Pam {
                 .iter()
                 .filter(|e| e.name == "PAMRasterBand")
                 .filter_map(|e| Some((e.attr("band")?.parse::<usize>().ok()?, parse_f64(&e.child("NoDataValue")?.text)?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let band_integer_nodata: Vec<(usize, i128)> = root
+        .as_ref()
+        .map(|root| {
+            root.children
+                .iter()
+                .filter(|e| e.name == "PAMRasterBand")
+                .filter_map(|e| Some((e.attr("band")?.parse::<usize>().ok()?, parse_exact_i128(&e.child("NoDataValue")?.text)?)))
                 .collect()
         })
         .unwrap_or_default();
@@ -1020,6 +1062,7 @@ pub(crate) fn parse_pam(xml: &str) -> Pam {
         })
         .unwrap_or_default();
     let dataset_nodata = root.as_ref().and_then(|root| root.child("NoDataValue").and_then(|e| parse_f64(&e.text)));
+    let dataset_integer_nodata = root.as_ref().and_then(|root| root.child("NoDataValue").and_then(|e| parse_exact_i128(&e.text)));
     let nodata = band_nodata.iter().find(|(b, _)| *b == 1).map(|(_, v)| *v).or(dataset_nodata);
     let metadata = root.as_ref().map(pam_metadata).unwrap_or_default();
     let band_properties: Vec<(usize, PamBand)> = root
@@ -1038,7 +1081,9 @@ pub(crate) fn parse_pam(xml: &str) -> Pam {
         geo_transform,
         nodata,
         dataset_nodata,
+        dataset_integer_nodata,
         band_nodata,
+        band_integer_nodata,
         band_color_interp,
         band_color_table,
         band_categories,
@@ -1071,7 +1116,7 @@ pub(crate) fn pam_supports_color_table(driver: crate::formats::RasterDriver, ban
 /// Records differing band nodata for TIFF, which has only one embedded nodata tag.
 #[cfg(test)]
 pub(crate) fn write_band_nodata_pam(path: &Path, values: &[Option<f64>]) -> Result<()> {
-    write_band_pam(path, Some(values), None, None, false)
+    write_band_pam(path, Some(values), None, None, None, false)
 }
 
 /// Updates or creates a GeoTIFF/COG's `.aux.xml` sidecar with per-band nodata, optional band-1
@@ -1082,6 +1127,7 @@ pub(crate) fn write_band_nodata_pam(path: &Path, values: &[Option<f64>]) -> Resu
 pub(crate) fn write_band_pam(
     path: &Path,
     nodata: Option<&[Option<f64>]>,
+    integer_nodata: Option<&[Option<i128>]>,
     band_metadata: Option<&[crate::BandMetadata]>,
     band1_color_table: Option<&[[u8; 4]]>,
     replacing: bool,
@@ -1089,7 +1135,7 @@ pub(crate) fn write_band_pam(
     let mut aux = path.as_os_str().to_owned();
     aux.push(".aux.xml");
     let aux = Path::new(&aux);
-    crate::memfs::write(aux, band_pam_xml(&read_pam_bytes(aux, replacing)?, nodata, band_metadata, band1_color_table)?)?;
+    crate::memfs::write(aux, band_pam_xml(&read_pam_bytes(aux, replacing)?, nodata, integer_nodata, band_metadata, band1_color_table)?)?;
     Ok(())
 }
 
@@ -1111,6 +1157,7 @@ pub(crate) fn read_pam_bytes(aux: &Path, replacing: bool) -> Result<Vec<u8>> {
 pub(crate) fn band_pam_xml(
     existing: &[u8],
     nodata: Option<&[Option<f64>]>,
+    integer_nodata: Option<&[Option<i128>]>,
     band_metadata: Option<&[crate::BandMetadata]>,
     band1_color_table: Option<&[[u8; 4]]>,
 ) -> Result<Vec<u8>> {
@@ -1128,10 +1175,14 @@ pub(crate) fn band_pam_xml(
     let mut band = None;
     let mut seen = vec![false; band_count];
     let invalid = |e: quick_xml::Error| crate::Error::InvalidArgument(format!("invalid PAM XML: {e}"));
-    let write_nodata = |writer: &mut quick_xml::Writer<Vec<u8>>, value: Option<f64>| -> Result<()> {
+    let write_nodata = |writer: &mut quick_xml::Writer<Vec<u8>>, value: Option<f64>, exact: Option<i128>| -> Result<()> {
         if let Some(value) = value {
+            let formatted = match crate::dataset::exact_nodata(exact, Some(value)) {
+                Some(v) => v.to_string(),
+                None => super::gtiff_write::format_nodata(value),
+            };
             writer.write_event(Event::Start(BytesStart::new("NoDataValue")))?;
-            writer.write_event(Event::Text(BytesText::new(&super::gtiff_write::format_nodata(value))))?;
+            writer.write_event(Event::Text(BytesText::new(&formatted)))?;
             writer.write_event(Event::End(BytesEnd::new("NoDataValue")))?;
         }
         Ok(())
@@ -1207,7 +1258,8 @@ pub(crate) fn band_pam_xml(
                         if let Some(values) = nodata
                             && let Some(&value) = values.get(b)
                         {
-                            write_nodata(&mut writer, value)?;
+                            let exact = integer_nodata.and_then(|v| v.get(b).copied().flatten());
+                            write_nodata(&mut writer, value, exact)?;
                         }
                         if b == 0
                             && let Some(ct) = band1_ct
@@ -1223,6 +1275,7 @@ pub(crate) fn band_pam_xml(
                 } else if depth == 1 {
                     for b in (0..band_count).filter(|b| !seen[*b]) {
                         let nd = nodata.and_then(|v| v.get(b).copied().flatten());
+                        let exact = integer_nodata.and_then(|v| v.get(b).copied().flatten());
                         let ct = if b == 0 { band1_ct.unwrap_or(&[]) } else { &[] };
                         let cats = band_metadata.and_then(|m| m.get(b)).map_or(&[][..], |m| m.categories.as_slice());
                         if nodata.is_none() && ct.is_empty() && cats.is_empty() {
@@ -1232,7 +1285,7 @@ pub(crate) fn band_pam_xml(
                         let number = (b + 1).to_string();
                         element.push_attribute(("band", number.as_str()));
                         writer.write_event(Event::Start(element))?;
-                        write_nodata(&mut writer, nd)?;
+                        write_nodata(&mut writer, nd, exact)?;
                         write_color_table(&mut writer, ct)?;
                         write_categories(&mut writer, cats)?;
                         writer.write_event(Event::End(BytesEnd::new("PAMRasterBand")))?;
@@ -1448,6 +1501,11 @@ pub(crate) fn georeferenced(creation_options: &[(String, String)]) -> bool {
 /// Preserve a source's absent transform unless the output explicitly assigns one.
 pub(crate) fn keep_unreferenced(options: &mut crate::RasterWriteOptions, path: &str, present: bool) {
     let driver = options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path));
+    keep_unreferenced_as(options, driver, present);
+}
+
+/// [`keep_unreferenced`] for an output of a known driver.
+pub(crate) fn keep_unreferenced_as(options: &mut crate::RasterWriteOptions, driver: Option<crate::formats::RasterDriver>, present: bool) {
     if matches!(
         driver,
         Some(
@@ -1987,7 +2045,7 @@ mod tests {
             <GDALRasterAttributeTable tableType=\"thematic\"><FieldDefn index=\"0\"><Name>Old</Name><Type>0</Type><Usage>0</Usage></FieldDefn><Row index=\"0\"><F>1</F></Row></GDALRasterAttributeTable>\
             </PAMRasterBand></PAMDataset>";
         crate::memfs::write(&stale_aux, stale).unwrap();
-        write_band_pam(&stale_path, Some(&[None]), Some(&[]), None, false).unwrap();
+        write_band_pam(&stale_path, Some(&[None]), None, Some(&[]), None, false).unwrap();
         let updated = String::from_utf8(crate::memfs::read(&stale_aux).unwrap()).unwrap();
         assert!(updated.contains("keep_desc"), "{updated}");
         assert!(updated.contains("xml:test"), "{updated}");

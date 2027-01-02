@@ -50,10 +50,10 @@ fn source(py: Python<'_>, src: &Bound<'_, PyAny>, layers: Option<Vec<String>>) -
     Ok((input_layers(py, src, layers)?, d))
 }
 
-fn require_new_output(py: Python<'_>, dst: Option<&str>) -> PyResult<()> {
+pub(crate) fn require_new_output(py: Python<'_>, dst: Option<&str>, driver: Option<VectorDriver>) -> PyResult<()> {
     // An object is looked for in its store, also when the credentials cannot read it; without the GIL, as a read is.
     if let Some(path) = dst
-        && py.detach_result(|| terrio::vsi::file_output_exists(path)).py()?
+        && py.detach_result(|| terrio::vsi::vector_output_exists(path, driver)).py()?
     {
         let shown = terrio::vfs::shown_local_path(path);
         return Err(invalid(format!("'{shown}' already exists: choose a new output path")));
@@ -83,11 +83,15 @@ fn dataset(py: Python<'_>, layers: Vec<terrio::Layer>, driver: Option<VectorDriv
 ///     src_crs: The CRS of the sources, overriding what they declare.
 ///     dst_crs: Reproject every source to this CRS (otherwise to the first layer's).
 ///     format: The output format's short name, for `dst`.
+///     load: Return the concatenated layers. With `False`, `dst` is needed and `None` is returned:
+///         when the output is one layer, the sources are local files (other than OSM) and the
+///         formats allow it, features are read and written a part at a time; otherwise the
+///         sources are read whole, as `terrio concat` does.
 ///
 /// Returns:
-///     VectorDataset: The concatenated layers, in name order.
+///     VectorDataset | None: The concatenated layers, in name order, or `None` with `load=False`.
 #[pyfunction]
-#[pyo3(signature = (srcs, dst=None, *, layers=None, mode="merge-per-layer-name", output_layer=None, source_layer_field_name=None, source_layer_field_content=None, field_strategy="union", src_crs=None, dst_crs=None, format=None))]
+#[pyo3(signature = (srcs, dst=None, *, layers=None, mode="merge-per-layer-name", output_layer=None, source_layer_field_name=None, source_layer_field_content=None, field_strategy="union", src_crs=None, dst_crs=None, format=None, load=true))]
 #[allow(clippy::too_many_arguments)]
 fn concat(
     py: Python<'_>,
@@ -102,17 +106,9 @@ fn concat(
     src_crs: Option<&str>,
     dst_crs: Option<&str>,
     format: Option<&str>,
-) -> PyResult<PyVectorDataset> {
-    require_new_output(py, dst)?;
-    let mut sources = Vec::with_capacity(srcs.len());
-    for (i, s) in srcs.iter().enumerate() {
-        let name = path_of(s).unwrap_or_else(|| format!("dataset{i}"));
-        let (mut ls, _) = source(py, s, None)?;
-        if let Some(names) = &layers {
-            ls.retain(|l| names.contains(&l.name));
-        }
-        sources.push(ConcatSource { name, layers: ls });
-    }
+    load: bool,
+) -> PyResult<Option<PyVectorDataset>> {
+    require_new_output(py, dst, driver(format)?)?;
     let o = ConcatOptions {
         mode: ConcatMode::parse(mode).py()?,
         output_layer,
@@ -123,12 +119,51 @@ fn concat(
         dst_crs: srs(dst_crs)?,
         ..Default::default()
     };
+    if !load {
+        let Some(path) = dst else { return Err(invalid("load=False needs dst, the path to write to")) };
+        let files: Option<Vec<String>> = srcs.iter().map(crate::vector::vector_path).collect::<PyResult<_>>()?;
+        // No name of a layer means every layer there.
+        if let Some(files) = files.filter(|_| layers.as_ref().is_none_or(|l| !l.is_empty())) {
+            let options = terrio::VectorWriteOptions { driver: driver(format)?, ..Default::default() };
+            let layers = layers.unwrap_or_default();
+            with_warnings(py, || terrio::ops::concat::concat_to_file(&files, &layers, path, &o, &options))?;
+            return Ok(None);
+        }
+    }
+    let mut sources = Vec::with_capacity(srcs.len());
+    let paths: Option<Vec<String>> = srcs.iter().map(path_of).collect();
+    for (i, s) in srcs.iter().enumerate() {
+        let name = path_of(s).unwrap_or_else(|| format!("dataset{i}"));
+        let (mut ls, _) = source(py, s, None)?;
+        if let Some(names) = &layers {
+            ls.retain(|l| names.contains(&l.name));
+        }
+        sources.push(ConcatSource { name, layers: ls });
+    }
     let out = with_warnings(py, || terrio::ops::concat::concat(&sources, &o))?;
     if let Some(path) = dst {
         let options = terrio::VectorWriteOptions { driver: driver(format)?, ..Default::default() };
-        py.detach_result(|| terrio::write_vector(&out, path, &options)).py()?;
+        // Between local GeoParquet files merged into one layer without a source-layer label, the
+        // columns are written as the files store them: the layers read have no lists, Float32 or
+        // small integers.
+        let parquet = |p: &str| VectorDriver::for_extension(p) == Some(VectorDriver::Parquet);
+        let convert = terrio::stream::ConvertOptions { write: options.clone(), ..Default::default() };
+        let stored =
+            |p: &String| parquet(p) && terrio::vfs::Location::parse(p).is_local() && terrio::stream::can_convert_stream(p, path, &convert);
+        let files = paths.filter(|p| {
+            out.len() == 1
+                && o.source_layer_field_name.is_none()
+                && o.source_layer_field_content.is_none()
+                && options.driver.map_or(parquet(path), |d| d == VectorDriver::Parquet)
+                && p.iter().all(stored)
+        });
+        py.detach_result(|| match files {
+            Some(files) => terrio::ops::concat::concat_to_file(&files, layers.as_deref().unwrap_or_default(), path, &o, &options),
+            None => terrio::write_vector(&out, path, &options),
+        })
+        .py()?;
     }
-    dataset(py, out, None)
+    load.then(|| dataset(py, out, None)).transpose()
 }
 
 /// Partitions a vector dataset into files by field values, like `terrio partition`
@@ -393,7 +428,7 @@ fn rename_layer(
     format: Option<&str>,
 ) -> PyResult<PyVectorDataset> {
     if !in_place {
-        require_new_output(py, dst)?;
+        require_new_output(py, dst, driver(format)?)?;
     }
     use terrio::ops::vector_edit as ve;
     let o = ve::RenameOptions {
@@ -445,7 +480,7 @@ fn edit_vector(
     format: Option<&str>,
 ) -> PyResult<PyVectorDataset> {
     if !in_place {
-        require_new_output(py, dst)?;
+        require_new_output(py, dst, driver(format)?)?;
     }
     use terrio::ops::vector_edit as ve;
     let o = ve::EditOptions {

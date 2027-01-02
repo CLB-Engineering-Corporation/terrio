@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
+import { crc32 } from "node:zlib";
 
 const require = createRequire(import.meta.url);
 // TERRIO_JS_LOAD: the npm package's `load.js` (js/pkg, built by js/build.mjs), whose module the
@@ -81,6 +82,15 @@ test("periodicLongitude: false keeps bilinear inside a full-turn source's stored
   assert.ok(worst({}, turn) > 90, "the periodic default blends the two edge columns");
   // The plain difference: a value from the other stored edge would be 359 away.
   assert.ok(worst({periodicLongitude: false}, Math.abs) <= 1);
+});
+
+test("warp and reprojected toBytes keep metadata items; copyMetadata: false leaves them out", () => {
+  const plain = terrio.rasterFromArray(new Float64Array(64).fill(1), 8, 8, [10, 0.01, 0, 47, 0, -0.01], "EPSG:4326");
+  const source = terrio.open(plain.toBytes("items.tif", {metadata: {SENSOR: "ETM"}}), "items.tif");
+  const sensor = (d) => Object.fromEntries(d.info().metadata).SENSOR;
+  assert.equal(sensor(terrio.warp(source, {tSrs: "EPSG:3857"})), "ETM");
+  assert.equal(sensor(terrio.warp(source, {tSrs: "EPSG:3857", copyMetadata: false})), undefined);
+  assert.equal(sensor(terrio.open(source.toBytes("out.tif", {tSrs: "EPSG:3857"}), "out.tif")), "ETM");
 });
 
 test("wider-source area footprints use two nonduplicated placements", () => {
@@ -179,6 +189,55 @@ test("raster info includes the interior pole in geographic bounds", () => {
     assert.equal(bounds[pole > 0 ? 3 : 1], pole);
     ds.free();
   }
+});
+
+test("rasterFromArray declares nodata only when given", () => {
+  const data = new Float32Array([NaN, -9999]);
+  const args = [data, 2, 1, [0, 1, 0, 1, 0, -1], "EPSG:4326"];
+  for (const ds of [terrio.rasterFromArray(...args), terrio.rasterFromArray(...args, undefined), terrio.rasterFromArray(...args, null)]) {
+    for (const raster of [ds, terrio.open(ds.toBytes("x.tif"), "x.tif")]) {
+      assert.equal(raster.nodata, undefined);
+      assert.deepEqual([...raster.readBand(1)], [NaN, -9999]);
+    }
+  }
+});
+
+test("an Esri ASCII grid has a NODATA_value only when the raster declares one", () => {
+  const args = [new Float32Array([-9999, 1]), 2, 1, [0, 1, 0, 1, 0, -1], undefined];
+  for (const [nodata, line] of [[undefined, false], [-9999, true], [NaN, true]]) {
+    const bytes = terrio.rasterFromArray(...args, nodata).toBytes("x.asc");
+    assert.equal(new TextDecoder().decode(bytes).includes("NODATA_value"), line, String(nodata));
+    assert.equal(terrio.open(bytes, "x.asc").nodata, nodata);
+  }
+});
+
+test("Float32 nodata is the nearest Float32, in memory and in an Esri ASCII grid", () => {
+  const valid = (raster) => raster.info(true).bands[0].statistics.valid_count;
+  for (const nodata of [0.1, -9999.9, -3.4028235e38, NaN]) {
+    const raster = terrio.rasterFromArray(new Float32Array([nodata, 1]), 2, 1, [0, 1, 0, 1, 0, -1], undefined, nodata);
+    assert.equal(raster.nodata, Math.fround(nodata));
+    assert.equal(valid(raster), 1, String(nodata));
+    assert.equal(valid(terrio.open(raster.toBytes("x.asc"), "x.asc")), 1, `${nodata} in x.asc`);
+  }
+});
+
+test("rasterFromArray drops nodata the data type cannot hold, with a warning", () => {
+  const gt = [0, 1, 0, 1, 0, -1];
+  const cases = [[Uint8Array, -9999], [Uint8Array, 256], [Uint8Array, 1.5], [Uint8Array, NaN], [Float32Array, 1e40]];
+  for (const [Type, nodata] of cases) {
+    const label = `${Type.name} nodata=${nodata}`;
+    terrio.takeWarnings();
+    const ds = terrio.rasterFromArray(new Type([1, 2]), 2, 1, gt, "EPSG:4326", nodata);
+    const warnings = Array.from(terrio.takeWarnings());
+    assert.equal(warnings.length, 1, label);
+    assert.match(warnings[0], /cannot be held by \S+ pixels/, label);
+    assert.equal(ds.nodata, undefined, label);
+    assert.equal(terrio.open(ds.toBytes("x.tif"), "x.tif").nodata, undefined, label);
+  }
+  terrio.takeWarnings();
+  const kept = terrio.rasterFromArray(new Uint8Array([1, 255]), 2, 1, gt, "EPSG:4326", 255);
+  assert.deepEqual(Array.from(terrio.takeWarnings()), []);
+  assert.equal(kept.nodata, 255);
 });
 
 test("raster from array, to GeoTIFF bytes and back", () => {
@@ -1531,8 +1590,45 @@ test("operations on in-memory rasters and layers", () => {
     cropToCutline: true,
   });
   assert.deepEqual([cut.width, cut.height], [5, 5]);
+  // Reference: GDAL 3.13.3 `gdalwarp -wo CUTLINE_ALL_TOUCHED=YES`.
+  // The triangle covers the centres of 6 pixels and touches 4 more, those its long side crosses.
+  const grid = terrio.rasterize(SQUARES, { burn: 1, tr: [1, 1], te: [0, 0, 6, 6], ot: "Byte", init: 9 });
+  const triangle = { type: "Polygon", coordinates: [[[0, 0], [3.9, 0], [0, 3.9], [0, 0]]] };
+  const keptMask = (options) =>
+    Array.from(terrio.warp(grid, { cutline: triangle, dstNodata: 0, ...options }).readBand(1), (v) => (v !== 0 ? 1 : 0));
+  const centreMask = [
+    0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0,
+    1, 1, 0, 0, 0, 0,
+    1, 1, 1, 0, 0, 0,
+  ];
+  const touchedMask = [
+    0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0,
+    1, 1, 0, 0, 0, 0,
+    1, 1, 1, 0, 0, 0,
+    1, 1, 1, 1, 0, 0,
+  ];
+  assert.deepEqual(keptMask({}), centreMask);
+  assert.deepEqual(keptMask({ cutlineAllTouched: false }), centreMask);
+  assert.deepEqual(keptMask({ cutlineAllTouched: true }), touchedMask);
+  terrio.takeWarnings();
+  terrio.warp(grid, { cutlineAllTouched: true });
+  assert.ok(Array.from(terrio.takeWarnings()).some((w) => w.includes("cutline_all_touched")));
   assert.throws(() => terrio.warp(dem, { unknown: 1 }), /unknown field/);
   assert.throws(() => terrio.dem(dem, "color-relief"), /colorTable/);
+  // An option the product does not use is refused by its name; its default is not.
+  assert.throws(() => terrio.dem(dem, "aspect", { percent: true }), /percent applies to slope only/);
+  assert.throws(() => terrio.dem(dem, "slope", { azimuth: 315 }), /azimuth applies to hillshade only/);
+  assert.throws(() => terrio.dem(dem, "slope", { zeroForFlat: true }), /zeroForFlat applies to aspect only/);
+  assert.throws(
+    () => terrio.dem(dem, "color-relief", { colorTable: "0 0 0 255\n300 255 0 0\n", computeEdges: true }),
+    /computeEdges applies to the terrain products/,
+  );
+  assert.equal(terrio.dem(dem, "TPI", { percent: false, z: 1, kernelVersion: "3.12" }).count, 1);
   assert.throws(() => terrio.translate(squares, {}), /vector dataset/);
 });
 
@@ -1736,6 +1832,11 @@ async function serve(dir) {
     }
     stats.requests++;
     const m = /bytes=(\d*)-(\d+)?/.exec(req.headers.range ?? "");
+    // As hosts that compress (GitHub Pages): the length given is that of the compressed file.
+    if (req.method === "HEAD" && /gzip/.test(req.headers["accept-encoding"] ?? "")) {
+      res.writeHead(200, { "Content-Encoding": "gzip", "Content-Length": size >> 1 });
+      return res.end();
+    }
     if (req.method === "HEAD" || !m || (m[1] === "" && !m[2])) {
       res.writeHead(200, { "Content-Length": size });
       if (req.method === "HEAD") return res.end();
@@ -2005,7 +2106,7 @@ test("a failed range request cancels the bodies being read", { timeout: 20000 },
 });
 
 test("remote file ranges validate exposed positions and allow hidden headers", async () => {
-  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { mkdtempSync, statSync, writeFileSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const dir = mkdtempSync(join(tmpdir(), "terrio-range-validation-"));
   writeGrid(dir, writeFileSync);
@@ -2037,8 +2138,87 @@ test("remote file ranges validate exposed positions and allow hidden headers", a
         return new Response(response.body, { status: response.status, headers });
       },
     });
+    const fullSize = statSync(join(dir, "grid.fgb")).size;
+    assert.equal(hidden.size, fullSize);
     const layer = await hidden.read({ bbox: [-180, 0, 180, 0.5] });
     assert.equal(layer.toGeoJSON().features.length, 200);
+    // A 206 HEAD with a capped Content-Length uses the total from an exposed Content-Range.
+    const capped = await terrio.openUrl(url, {
+      blockSize: 512, fetch: async (url, options) => {
+        if (options?.method === "HEAD") {
+          return new Response(null, {
+            status: 206,
+            headers: { "Content-Range": `bytes 0-511/${fullSize}`, "Content-Length": "512" },
+          });
+        }
+        const response = await fetch(url, options);
+        const headers = new Headers(response.headers);
+        headers.delete("Content-Range");
+        return new Response(response.body, { status: response.status, headers });
+      },
+    });
+    assert.equal(capped.size, fullSize);
+    // A 206 HEAD with an unknown Content-Range total (`*`) is rejected rather than trusting a partial length.
+    await assert.rejects(terrio.openUrl(url, {
+      blockSize: 512, fetch: async (url, options) => {
+        if (options?.method === "HEAD") {
+          return new Response(null, {
+            status: 206,
+            headers: { "Content-Range": "bytes 0-511/*", "Content-Length": "512" },
+          });
+        }
+        const response = await fetch(url, options);
+        const headers = new Headers(response.headers);
+        headers.delete("Content-Range");
+        return new Response(response.body, { status: response.status, headers });
+      },
+    }), /Content-Length/);
+    // A server that rejects Range on HEAD falls back to a plain HEAD.
+    let headFallback = false;
+    const noRangedHead = await terrio.openUrl(url, {
+      blockSize: 512, fetch: async (url, options) => {
+        if (options?.method === "HEAD") {
+          if (options.headers?.Range) return new Response(null, { status: 400 });
+          headFallback = true;
+          return new Response(null, { status: 200, headers: { "Content-Length": String(fullSize) } });
+        }
+        const response = await fetch(url, options);
+        const headers = new Headers(response.headers);
+        headers.delete("Content-Range");
+        return new Response(response.body, { status: response.status, headers });
+      },
+    });
+    assert.ok(headFallback);
+    assert.equal(noRangedHead.size, fullSize);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+// The CRS is known once open, before any read, and is that of the file read whole.
+test("remote vector files give their CRS", async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "terrio-remote-crs-"));
+  const custom = "+proj=laea +lat_0=12 +lon_0=34 +datum=WGS84 +units=m";
+  const point = { type: "Point", coordinates: [500000, 4000000] };
+  const server = await serve(dir);
+  try {
+    for (const format of needs("parquet") ? ["fgb"] : ["fgb", "parquet"]) {
+      for (const [i, crs] of ["EPSG:32632", "EPSG:4326", custom, undefined].entries()) {
+        const name = `${i}.${format}`;
+        const written = terrio.fromGeoJSON(point, "a", crs);
+        const bytes = written.toBytes(name);
+        writeFileSync(join(dir, name), bytes);
+        const remote = await terrio.openUrl(server.url + name);
+        const opened = remote.crs;
+        assert.equal(opened, terrio.open(bytes, name).crs, name);
+        assert.equal((await remote.read({})).crs, opened, name);
+        if (i < 2) assert.equal(opened, crs);
+        if (i === 2) assert.match(opened, /Azimuthal/);
+      }
+    }
   } finally {
     server.close();
     rmSync(dir, { recursive: true });
@@ -2481,6 +2661,21 @@ test("remote real files read with range requests, as GDAL reads them", { skip: n
     const vt = await pm.read({ zoom: 7, bbox: [-9000000, 4000000, -8900000, 4100000] });
     assert.ok(vt.toGeoJSON().features.length > 0);
     assert.ok(pm.stats().bytes < pm.size / 10);
+  } finally {
+    server.close();
+  }
+});
+
+test("an Icechunk repository is opened by its link", { skip: needs("zarr"), timeout: 60000 }, async () => {
+  const server = await serve((await import("node:url")).fileURLToPath(new URL("../../crates/terrio/tests/data/icechunk/", import.meta.url)));
+  try {
+    for (const [url, options] of [["v2", { format: "Zarr" }], ["v2/", { format: "Zarr" }], ["v1", { format: "Zarr" }]]) {
+      const z = await terrio.openUrl(server.url + url, { array: "dem", ...options });
+      assert.deepEqual([z.kind, z.format, z.width, z.height, z.count], ["raster", "Zarr", 70, 80, 1], url);
+      assert.deepEqual(Array.from(await z.readBand(1, [2, 3, 2, 1])), [3 * 7919 + 4 * 31, 3 * 7919 + 9 * 31]);
+    }
+    // Known by its name too: there is no store of this one.
+    await assert.rejects(terrio.openUrl(server.url + "none.icechunk", { array: "dem" }), /no Zarr metadata/);
   } finally {
     server.close();
   }
@@ -3083,6 +3278,22 @@ test("warp from subsampled pixel-center geolocation arrays", () => {
   assert.throws(() => terrio.warp(source, { geoloc: true }), /no geolocation arrays/);
 });
 
+test("operations write a geotransform only when the source has one", () => {
+  // Whether the first image of a little-endian TIFF has a ModelTiepoint tag.
+  const referenced = (bytes) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const ifd = view.getUint32(4, true);
+    return Array.from({ length: view.getUint16(ifd, true) }, (_, i) => view.getUint16(ifd + 2 + 12 * i, true)).includes(33922);
+  };
+  const grid = terrio.open(new TextEncoder().encode("ncols 3\nnrows 3\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n0 1 2\n3 -9999 5\n6 7 8\n"), "holes.asc");
+  for (const [creationOptions, expected] of [[{ GEOREFERENCED: "NO" }, false], [{}, true]]) {
+    const src = terrio.open(grid.toBytes("source.tif", { creationOptions }), "source.tif");
+    assert.equal(referenced(src.toBytes("copy.tif")), expected);
+    assert.equal(referenced(src.toBytes("copy.tif", { format: "COG" })), expected);
+    assert.equal(referenced(terrio.fillNodata(src).toBytes("filled.tif")), expected);
+  }
+});
+
 test("fillNodata: holes, nearest ties, explicit masks and invalid options", () => {
   const src = terrio.open(new TextEncoder().encode("ncols 3\nnrows 3\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n0 1 2\n3 -9999 5\n6 7 8\n"), "holes.asc");
   const out = terrio.fillNodata(src, { maxDistance: 1 });
@@ -3120,6 +3331,10 @@ test("interpolateNa: methods, masks and invalid options", { skip: needs("vector-
   assert.deepEqual(filled({ bytes, filename: "holes.tif" }, {}), filled(src));
   const mask = terrio.open(new TextEncoder().encode("ncols 3\nnrows 3\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 0 1\n1 1 1\n1 1 1\n"), "mask.asc");
   assert.deepEqual(filled(src, { mask }), [0, 0, 2, 3, -9999, 5, -9999, 7, 8]);
+  const withNan = terrio.open(new TextEncoder().encode("ncols 3\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n0.5 nan 2.5\n0.5 -9999 2.5\n"), "nan.asc");
+  assert.ok(Number.isNaN(filled(withNan, { method: "linear" })[1]));
+  assert.deepEqual(filled(withNan, { method: "linear", nanMissing: true }), [0.5, 1.5, 2.5, 0.5, 1.5, 2.5]);
+  withNan.free();
   assert.throws(() => terrio.interpolateNa(src, { method: "quintic" }), /nearest, linear, cubic/);
   assert.throws(() => terrio.interpolateNa(src, { maxDistance: 1 }), /maxDistance/);
   src.free(); mask.free();
@@ -4554,6 +4769,40 @@ test("palette conversion APIs preserve colors, masks and serialized tables", () 
 });
 
 
+/** A zip archive of one stored file. */
+function storedZip(name, bytes) {
+  const encoded = Buffer.from(name);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32LE(crc32(bytes));
+  // The version needed, flags, method, time and date, then the checksum, sizes and name length.
+  const fields = Buffer.concat([Buffer.from([20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0]), crc, Buffer.alloc(12)]);
+  fields.writeUInt32LE(bytes.length, 14);
+  fields.writeUInt32LE(bytes.length, 18);
+  fields.writeUInt16LE(encoded.length, 22);
+  const local = Buffer.concat([Buffer.from("PK\x03\x04", "latin1"), fields, encoded, bytes]);
+  const central = Buffer.concat([Buffer.from("PK\x01\x02\x14\x00", "latin1"), fields, Buffer.alloc(14), encoded]);
+  const end = Buffer.alloc(22);
+  end.write("PK\x05\x06", "latin1");
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length, 12);
+  end.writeUInt32LE(local.length, 16);
+  return new Uint8Array(Buffer.concat([local, central, end]));
+}
+
+test("a masked GeoTIFF in a zip archive keeps its mask", () => {
+  const bytes = readFileSync(new URL("../../crates/terrio/tests/data/approx_min_max_mask_blocks.tif", import.meta.url));
+  const plain = terrio.open(bytes, "masked.tif");
+  const options = {size: [plain.width, plain.height]};
+  const masks = plain.readResampledMasks(options);
+  assert.ok(masks.includes(0) && masks.includes(255));
+  const zipped = terrio.open(storedZip("masked.tif", bytes), "masked.zip");
+  assert.deepEqual(zipped.readResampledMasks(options), masks);
+  const copy = terrio.open(zipped.toBytes("copy.tif"), "copy.tif");
+  assert.deepEqual(copy.readResampledMasks(options), masks);
+  for (const dataset of [plain, zipped, copy]) dataset.free();
+});
+
 test("masked sources warp with their mask and refuse reprojection", () => {
   const bytes = new Uint8Array(Buffer.from("SUkqAAgAAAANAAABAwABAAAAAgAAAAEBAwABAAAAAgAAAAIBAwABAAAACAAAAAMBAwABAAAAAQAAAAYBAwABAAAAAQAAABEBBAABAAAA8gAAABUBAwABAAAAAQAAABYBAwABAAAAAgAAABcBBAABAAAABAAAABwBAwABAAAAAQAAAFMBAwABAAAAAQAAAA6DDAADAAAAqgAAAIKEDAAGAAAAwgAAAPYAAAAAAAAAAADwPwAAAAAAAPA/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAABAQEBDQD+AAQAAQAAAAQAAAAAAQMAAQAAAAIAAAABAQMAAQAAAAIAAAACAQMAAQAAAAEAAAADAQMAAQAAAAgAAAAGAQMAAQAAAAQAAAARAQQAAQAAAJgBAAAVAQMAAQAAAAEAAAAWAQMAAQAAAAIAAAAXAQQAAQAAAA0AAAAcAQMAAQAAAAEAAAA9AQMAAQAAAAEAAABTAQMAAQAAAAEAAAAAAAAAeJwBAgD9/0DAAUIBAQ==", "base64"));
   const dataset = terrio.open(bytes, "masked.tif");
@@ -4594,6 +4843,49 @@ test("palette binary options bypass JSON serialization", () => {
 
 test("palette XML nesting fails as an error without trapping", () => {
   assert.throws(() => terrio.readColorTable("<a>".repeat(100000), "colors.qml"), /256 element levels/);
+});
+
+test("stacItem describes a raster at its location", () => {
+  const raster = terrio.createRaster(null, {size: [8, 4], burn: [7], crs: "EPSG:32611", bbox: [500000, 3999960, 500080, 4000000]});
+  const item = raster.stacItem("https://example.com/a.tif", {datetime: "2024-06-01", collection: "c", properties: {gsd: 10}, withProj: true});
+  assert.equal(item.id, "a");
+  assert.equal(item.assets.data.href, "https://example.com/a.tif");
+  assert.deepEqual(item.properties["proj:shape"], [4, 8]);
+  assert.equal(item.properties.datetime, "2024-06-01T00:00:00Z");
+  assert.equal(item.properties.gsd, 10);
+  assert.equal(item.links[0].rel, "collection");
+  assert.equal(item.assets.data.bands[0].statistics.mean, 7);
+  assert.equal(raster.stacItem("a.tif", {datetime: "2024-06-01", stats: "sample"}).assets.data.bands[0].statistics.mean, 7);
+  assert.equal(raster.stacItem("a.tif", {datetime: "2024-06-01", stats: "none"}).assets.data.bands[0].statistics, undefined);
+  const plain = raster.stacItem("a.tif", {datetime: "2024-06-01"});
+  assert.deepEqual([plain.stac_extensions, Object.keys(plain.properties)], [[], ["datetime"]]);
+  assert.throws(() => raster.stacItem("a.tif", {datetime: "2024-06-01", withPointcloud: true}), /not for rasters/);
+  const season = raster.stacItem("a.tif", {datetime: "2024-02-01", startDatetime: "2024-01-01", endDatetime: "2024-03-01"}).properties;
+  assert.deepEqual([season.datetime, season.start_datetime, season.end_datetime], ["2024-02-01T00:00:00Z", "2024-01-01T00:00:00Z", "2024-03-01T00:00:00Z"]);
+  const linked = raster.stacItem("https://example.com/a.tif?sig=x", {datetime: "2024-06-01", assetHref: "../a.tif"});
+  assert.deepEqual([linked.id, linked.assets.data.href], ["a", "../a.tif"]);
+  assert.throws(() => raster.stacItem("a.tif", {}), /give a datetime/);
+  assert.throws(() => raster.stacItem("a.tif", {unknown: true}), /unknown field/);
+  raster.free();
+});
+
+test("stacItem describes a point cloud", { skip: needs("pointcloud") }, () => {
+  const axis = Float64Array.from({length: 10}, (_, i) => i);
+  const points = terrio.pointsFromArrays({x: axis.map(v => 500000 + v), y: axis.map(v => 4000000 + v), z: axis}, "EPSG:32617");
+  const file = terrio.openPoints(points.toBytes("a.las"), "a.las");
+  const item = file.stacItem("https://example.com/a.las", {datetime: "2024-06-01", withProj: true, withPointcloud: true});
+  assert.equal(item.properties["pc:count"], 10);
+  assert.equal(item.properties["proj:code"], "EPSG:32617");
+  assert.equal(item.assets.data.type, "application/vnd.las");
+  assert.equal(item.properties["pc:statistics"][2].average, 4.5);
+  const moved = file.stacItem("a.las", {datetime: "2024-06-01", withProj: true, aSrs: "EPSG:32618"});
+  assert.equal(moved.properties["proj:code"], "EPSG:32618");
+  const classes = file.stacItem("a.las", {datetime: "2024-06-01", withClassification: true}).properties["classification:classes"];
+  assert.equal(classes.reduce((n, c) => n + c.count, 0), item.properties["pc:count"]);
+  const header = file.stacItem("a.las", {datetime: "2024-06-01", withPointcloud: true, stats: "none"});
+  assert.deepEqual([header.properties["pc:count"], header.properties["pc:statistics"]], [10, undefined]);
+  assert.deepEqual(Object.keys(file.stacItem("a.las", {datetime: "2024-06-01"}).properties), ["datetime"]);
+  file.free(); points.free();
 });
 
 test("COG validation profiles inspect uploaded block trailers", () => {
@@ -4958,6 +5250,89 @@ test("clipVector preserves attributes, boundary points and interpolated line Z",
   assert.throws(() => terrio.clipVector(src, {bbox:[0,0,2,2], layers:["missing"]}), /no layer/);
 });
 
+test("clipRaster clips by bbox, geometry, template, alpha and preserves masks", () => {
+  const data = new Float32Array(100);
+  for (let i = 0; i < 100; i++) data[i] = i + 1;
+  const raster = terrio.rasterFromArray(data, 10, 10, [0, 10, 0, 100, 0, -10], "EPSG:3857", -9999);
+  // Bbox clip on both a Dataset and raw GeoTIFF bytes.
+  const tiffBytes = raster.toBytes("src.tif");
+  for (const src of [raster, tiffBytes, { bytes: tiffBytes, filename: "src.tif" }]) {
+    const out = terrio.clipRaster(src, { bbox: [10, 50, 40, 80] });
+    assert.deepEqual([out.width, out.height, out.count], [3, 3, 1]);
+    assert.deepEqual(Array.from(out.transform), [10, 10, 0, 80, 0, -10]);
+    assert.deepEqual(Array.from(out.readBand(1)), [22, 23, 24, 32, 33, 34, 42, 43, 44]);
+    out.free();
+  }
+  // Triangle polygon masks pixels outside to nodata, while onlyBbox keeps the whole rectangle.
+  const triangle = { type: "Polygon", coordinates: [[[10, 80], [40, 80], [10, 50], [10, 80]]] };
+  const polyClip = terrio.clipRaster(raster, { geometry: triangle, geometryCrs: "EPSG:3857" });
+  assert.deepEqual([polyClip.width, polyClip.height], [3, 3]);
+  const polyVals = Array.from(polyClip.readBand(1));
+  assert.equal(polyVals[0], 22);
+  assert.equal(polyVals[8], -9999);
+  polyClip.free();
+  const bboxOnly = terrio.clipRaster(raster, { geometry: triangle, geometryCrs: "EPSG:3857", onlyBbox: true });
+  assert.deepEqual(Array.from(bboxOnly.readBand(1)), [22, 23, 24, 32, 33, 34, 42, 43, 44]);
+  bboxOnly.free();
+  // addAlpha appends an alpha band that is 0 outside the polygon.
+  const withAlpha = terrio.clipRaster(raster, { geometry: triangle, geometryCrs: "EPSG:3857", addAlpha: true });
+  assert.equal(withAlpha.count, 2);
+  const alpha = Array.from(withAlpha.readBand(2));
+  assert.equal(alpha[0], 255);
+  assert.equal(alpha[8], 0);
+  withAlpha.free();
+  // Vector template with likeWhere, and raster template.
+  const template = {
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: { keep: 1 }, geometry: { type: "Polygon", coordinates: [[[10, 50], [40, 50], [40, 80], [10, 80], [10, 50]]] } },
+      { type: "Feature", properties: { keep: 0 }, geometry: { type: "Polygon", coordinates: [[[60, 10], [90, 10], [90, 40], [60, 40], [60, 10]]] } },
+    ],
+  };
+  const tmpl = terrio.fromGeoJSON(template, undefined, "EPSG:3857");
+  const byVec = terrio.clipRaster(raster, { like: tmpl, likeWhere: "keep=1" });
+  assert.deepEqual(Array.from(byVec.readBand(1)), [22, 23, 24, 32, 33, 34, 42, 43, 44]);
+  byVec.free();
+  tmpl.free();
+  const subRaster = terrio.rasterFromArray(new Uint8Array(9), 3, 3, [10, 10, 0, 80, 0, -10], "EPSG:3857");
+  const byRas = terrio.clipRaster(raster, { like: subRaster });
+  assert.deepEqual(Array.from(byRas.readBand(1)), [22, 23, 24, 32, 33, 34, 42, 43, 44]);
+  byRas.free();
+  subRaster.free();
+  // allowBboxOutsideSource pads outside pixels with nodata; default rejects overhang.
+  assert.throws(() => terrio.clipRaster(raster, { bbox: [-10, 80, 20, 100] }), /within the source/);
+  const padded = terrio.clipRaster(raster, { bbox: [-10, 80, 20, 100], allowBboxOutsideSource: true });
+  assert.deepEqual([padded.width, padded.height], [3, 2]);
+  assert.equal(padded.readBand(1)[0], -9999);
+  assert.equal(padded.readBand(1)[1], 1);
+  padded.free();
+  // Dataset mask is preserved by bbox clip (kept in GeoTIFF, refused by reprojected toBytes).
+  const masked = terrio.open(
+    readFileSync(new URL("../../crates/terrio/tests/data/cog_copy/mask_after_overviews.tif", import.meta.url)),
+    "m.tif",
+  );
+  const [x0, dx, , y0, , dy] = masked.transform;
+  const subBbox = [x0, y0 + 2 * dy, x0 + 2 * dx, y0];
+  const expectedMask = Array.from(masked.readResampledMasks({ window: [0, 0, 2, 2], size: [2, 2], bands: [1] }));
+  const maskedClip = terrio.clipRaster(masked, { bbox: subBbox });
+  assert.deepEqual([maskedClip.width, maskedClip.height], [2, 2]);
+  assert.deepEqual(Array.from(maskedClip.readResampledMasks({ size: [2, 2], bands: [1] })), expectedMask);
+  const clippedTif = terrio.open(maskedClip.toBytes("clipped.tif"), "clipped.tif");
+  assert.deepEqual(Array.from(clippedTif.readResampledMasks({ size: [2, 2], bands: [1] })), expectedMask);
+  clippedTif.free();
+  assert.throws(() => maskedClip.toBytes("reproj.tif", { tSrs: "EPSG:4326" }), /mask/i);
+  maskedClip.free();
+  masked.free();
+  // Option validation.
+  assert.throws(() => terrio.clipRaster(raster, {}), /exactly one/);
+  assert.throws(() => terrio.clipRaster(raster, { bbox: [0, 0, 10, 10], geometry: triangle }), /exactly one/);
+  assert.throws(() => terrio.clipRaster(raster, { geometry: triangle, bboxCrs: "EPSG:3857" }), /bboxCrs/);
+  assert.throws(() => terrio.clipRaster(raster, { bbox: [0, 0, 10, 10], geometryCrs: "EPSG:3857" }), /geometryCrs/);
+  assert.throws(() => terrio.clipRaster(raster, { bbox: [0, 0, 10, 10], likeWhere: "keep=1" }), /like/);
+  assert.throws(() => terrio.clipRaster(raster, { bbox: [0, 0, 10, 10], unknownOpt: true }), /unknown/);
+  raster.free();
+});
+
 test("checkCoverage uses GDAL schema and flags overlaps and narrow gaps", () => {
   const coverage = (shift) => ({type: "FeatureCollection", features: [
     {type: "Feature", properties: {name: "west"}, geometry: {type: "Polygon", coordinates: [[[0,0],[1,0],[1,2],[0,2],[0,0]]]}},
@@ -5190,6 +5565,23 @@ test("layerAlgebra selects one layer from each source", () => {
   assert.deepEqual(result.toGeoJSON().features[0].properties,{a_id:1,b_id:1});
   assert.throws(()=>terrio.layerAlgebra(combined,a,"clip"),/one layer/);
   assert.throws(()=>terrio.layerAlgebra(a,b,"clip",{methodLayer:"missing"}),/not found/);
+});
+
+test("spatialJoin joins the fields of the features met", () => {
+  const point=x=>({type:"Point",coordinates:[x,0]}),square=(x0,x1)=>({type:"Polygon",coordinates:[[[x0,-1],[x1,-1],[x1,1],[x0,1],[x0,-1]]]});
+  const data=rows=>({type:"FeatureCollection",features:rows.map(([properties,geometry])=>({type:"Feature",properties,geometry}))});
+  const points=data([0,1,2,3].map(n=>[{n,name:`p${n}`},point(n)])),zones=data([[{name:"a"},square(0.5,3)],[{name:"b"},square(1.5,2.5)]]);
+  const pairs=(left,right,options)=>terrio.spatialJoin(left,right,options).toGeoJSON().features.map(f=>[f.properties.n,f.properties.name_right]);
+  assert.deepEqual(pairs(points,zones),[[1,"a"],[2,"a"],[2,"b"],[3,"a"]]);
+  assert.deepEqual(pairs(points,zones,{predicate:"within"}),[[1,"a"],[2,"a"],[2,"b"]]);
+  assert.deepEqual(pairs(points,zones,{how:"left"}),[[0,null],[1,"a"],[2,"a"],[2,"b"],[3,"a"]]);
+  assert.equal(terrio.spatialJoin(zones,points,{predicate:"contains"}).toGeoJSON().features.length,3);
+  const both=terrio.concat([terrio.fromGeoJSON(points,"points"),terrio.fromGeoJSON(zones,"zones")],{mode:"stack"}),[layer,rightLayer]=both.layerNames();
+  assert.equal(terrio.spatialJoin(both,both,{layer,rightLayer}).toGeoJSON().features.length,4);
+  assert.throws(()=>terrio.spatialJoin(points,both),/one layer/);
+  assert.throws(()=>terrio.spatialJoin(points,zones,{predicate:"near"}),/intersects, within or contains/);
+  assert.throws(()=>terrio.spatialJoin(points,zones,{how:"right"}),/inner or left/);
+  assert.throws(()=>terrio.spatialJoin(points,zones,{unknown:true}),/unknown field/);
 });
 
 test("pipeline composes vector aliases and exports deferred files", () => {
@@ -5597,18 +5989,32 @@ test("zonalStats labels inputs with time and band, and adds quantiles and mode",
   const raster=terrio.rasterFromArray(new Float32Array([1,2,3,-99,10,20,20,-99]),2,2,[0,1,0,2,0,-1],"EPSG:4326",-99);
   const zones={type:"Polygon",coordinates:[[[0,0],[2,0],[2,2],[0,2],[0,0]]]};
   const rows=[{raster,time:"2024-07-01",label:"B04"},{raster,time:"2024-07-11",label:"B04",band:2}];
-  const p=terrio.zonalStats(zones,rows,{stats:["mean","quantile_50","mode","variety"]}).toGeoJSON().features[0].properties;
+  const p=terrio.zonalStats(zones,rows,{bands:[1],stats:["mean","quantile_50","mode","variety"]}).toGeoJSON().features[0].properties;
   assert.equal(p["2024_07_01_B04_mean"],2);assert.equal(p["2024_07_01_B04_quantile_50"],2);
   assert.equal(p["2024_07_11_B04_mode"],20);assert.equal(p["2024_07_11_B04_variety"],2);
   assert.throws(()=>terrio.zonalStats(zones,rows,{prefixes:["a","b"]}),/prefixes/);
   assert.throws(()=>terrio.zonalStats(zones,[{time:"2024-07-01"}],{}),/raster/);
 });
 
+test("zonalStats summarizes every band by default, as GDAL does", () => {
+  const raster=terrio.rasterFromArray(new Float32Array([1,2,3,-99,10,20,30,-99]),2,2,[0,1,0,2,0,-1],"EPSG:4326",-99);
+  const one=terrio.rasterFromArray(new Float32Array([1,2,3,-99]),2,2,[0,1,0,2,0,-1],"EPSG:4326",-99);
+  const zones={type:"Polygon",coordinates:[[[0,0],[2,0],[2,2],[0,2],[0,0]]]};
+  const stats=(rasters,options={})=>terrio.zonalStats(zones,rasters,{stats:["mean"],...options}).toGeoJSON().features[0].properties;
+  const every={raster1_b1_mean:2,raster1_b2_mean:20,raster2_b1_mean:2};
+  assert.deepEqual(stats([raster,one]),every);
+  assert.deepEqual(stats([raster.toBytes("two.tif"),one.toBytes("one.tif")]),every);
+  assert.deepEqual(stats([raster,one],{bands:null}),every);
+  assert.deepEqual(stats([raster,one],{bands:[1]}),{raster1_b1_mean:2,raster2_b1_mean:2});
+  const rows=[{raster,label:"all"},{raster,label:"second",band:2},{raster:one,label:"single"}];
+  assert.deepEqual(stats(rows),{all_b1_mean:2,all_b2_mean:20,second_mean:20,single_mean:2});
+});
+
 test("zonalStats names numeric and Date times, and each band of a label", () => {
   const raster=terrio.rasterFromArray(new Float32Array([1,2,3,-99,10,20,20,-99]),2,2,[0,1,0,2,0,-1],"EPSG:4326",-99);
   const zones={type:"Polygon",coordinates:[[[0,0],[2,0],[2,2],[0,2],[0,0]]]};
   const rows=[{raster,time:2024,label:"B04"},{raster,time:new Date(Date.UTC(2024,6,1)),label:"B08",band:2}];
-  const p=terrio.zonalStats(zones,rows,{stats:["count"]}).toGeoJSON().features[0].properties;
+  const p=terrio.zonalStats(zones,rows,{bands:[1],stats:["count"]}).toGeoJSON().features[0].properties;
   assert.equal(p["2024_B04_count"],3);assert.equal(p["2024_07_01_B08_count"],3);
   const q=terrio.zonalStats(zones,[{raster,label:"B04"}],{bands:[1,2],stats:["mean"]}).toGeoJSON().features[0].properties;
   assert.equal(q.B04_b1_mean,2);assert.ok(Math.abs(q.B04_b2_mean-50/3)<1e-9);
@@ -5642,6 +6048,96 @@ test("singlepart recursively splits collections, retaining XYZ, attributes and n
  assert.deepEqual(result[0].geometry.coordinates,[1,2,3]);
  assert.deepEqual(result[2].geometry.coordinates,[[0,0,7],[1,1,8]]);
  assert.deepEqual(result[2].properties,{name:"parts"});assert.equal(result[3].geometry,null);
+});
+
+test("centroid, vertices, clean, overlay and sample work across JS bindings", () => {
+  const square = {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: { name: "box" },
+        geometry: { type: "Polygon", coordinates: [[[0, 0], [4, 0], [4, 2], [0, 2], [0, 0]]] },
+      },
+    ],
+  };
+  const c = terrio.centroid(square);
+  assert.deepEqual(c.toGeoJSON().features[0].geometry, { type: "Point", coordinates: [2, 1] });
+  assert.equal(c.toGeoJSON().features[0].properties.name, "box");
+  c.free();
+
+  const v = terrio.vertices(square);
+  assert.equal(v.toGeoJSON().features.length, 5);
+  assert.equal(v.toGeoJSON().features[0].properties.vertex_index, 0);
+  v.free();
+
+  const dirty = {
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: { id: 1 }, geometry: { type: "LineString", coordinates: [[0.01, 0], [0.02, 0], [1, 0]] } },
+    ],
+  };
+  const cl = terrio.clean(dirty, { snapGrid: 0.1 });
+  assert.deepEqual(cl.toGeoJSON().features[0].geometry.coordinates, [[0, 0], [1, 0]]);
+  cl.free();
+  assert.throws(() => terrio.clean(dirty, { snapGrid: -1 }), /nonnegative/);
+
+  const a = {
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: { name: "left" }, geometry: { type: "Polygon", coordinates: [[[0, 0], [2, 0], [2, 2], [0, 2], [0, 0]]] } },
+    ],
+  };
+  const b = {
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: { zone: "right" }, geometry: { type: "Polygon", coordinates: [[[1, 0], [3, 0], [3, 2], [1, 2], [1, 0]]] } },
+    ],
+  };
+  const inter = terrio.overlay(a, b);
+  assert.equal(inter.toGeoJSON().features.length, 1);
+  assert.equal(inter.toGeoJSON().features[0].properties.a_name, "left");
+  assert.equal(inter.toGeoJSON().features[0].properties.b_zone, "right");
+  inter.free();
+  const sym = terrio.overlay(a, b, { operation: "xor" });
+  assert.equal(sym.toGeoJSON().features.length, 2);
+  sym.free();
+  const diff = terrio.overlay(a, b, { operation: "difference" });
+  assert.equal(diff.toGeoJSON().features.length, 1);
+  assert.equal(diff.toGeoJSON().features[0].properties.b_zone, null);
+  diff.free();
+  const uni = terrio.overlay(a, b, { operation: "union" });
+  assert.equal(uni.toGeoJSON().features.length, 3);
+  uni.free();
+  // Filename-stem alias works when selecting overlay layers from file bytes.
+  const aBytes = { bytes: new TextEncoder().encode(JSON.stringify({ ...a, name: "roads" })), filename: "map.geojson" };
+  const byStem = terrio.overlay(aBytes, b, { layer: "map" });
+  assert.equal(byStem.toGeoJSON().features.length, 1);
+  byStem.free();
+  assert.throws(() => terrio.overlay(a, b, { operation: "bogus" }), /unknown overlay operation/);
+
+  const arr = new Float32Array([10.125, 20.5, 30.75, 40.0, 100.0, 200.0, 300.0, 400.0]);
+  const raster = terrio.rasterFromArray(arr, 2, 2, [0, 1, 0, 2, 0, -1], "EPSG:4326");
+  const pts = {
+    type: "FeatureCollection",
+    features: [
+      { type: "Feature", properties: { site: "nw" }, geometry: { type: "Point", coordinates: [0.5, 1.5] } },
+      { type: "Feature", properties: { site: "se" }, geometry: { type: "Point", coordinates: [1.5, 0.5] } },
+    ],
+  };
+  const sampledDefault = terrio.sample(pts, raster);
+  assert.equal(sampledDefault.toGeoJSON().features[0].properties.raster1_b1, 10.125);
+  assert.equal(sampledDefault.toGeoJSON().features[0].properties.raster1_b2, undefined);
+  sampledDefault.free();
+  const sampled = terrio.sample(pts, [raster], { bands: [1, 2], prefixes: ["dem"], dstSrs: "EPSG:3857", decimalPlaces: 1 });
+  assert.ok(sampled.crs.includes("3857"));
+  assert.equal(sampled.toGeoJSON().features[0].properties.dem_b1, 10.1);
+  assert.equal(sampled.toGeoJSON().features[0].properties.dem_b2, 100);
+  assert.equal(sampled.toGeoJSON().features[1].properties.dem_b1, 40);
+  sampled.free();
+  assert.throws(() => terrio.sample(pts, []), /no input rasters/);
+  assert.throws(() => terrio.sample(pts, raster, { prefixes: ["a", "b"] }), /one prefix/);
+  raster.free();
 });
 
 
@@ -5821,6 +6317,10 @@ test("list fields keep their OGR list types", () => {
   // The values are JSON arrays of that type, integers beyond 2^53 exact.
   const back = new TextDecoder().decode(ds.toBytes("o.geojson"));
   assert.ok(back.includes(`[${big}]`) && back.includes(`[-${big}]`), back);
+  // GeoParquet holds them as list columns, which read back as such.
+  if (!needs("parquet")) {
+    assert.deepEqual({ ...terrio.open(ds.toBytes("lists.parquet"), "lists.parquet").listTypes }, { lists: want });
+  }
   // Layers without lists, and rasters, have none.
   const plain = terrio.open(new TextEncoder().encode(`{"type":"Feature","geometry":null,"properties":{"n":1}}`), "p.geojson");
   assert.deepEqual({ ...plain.listTypes }, {});

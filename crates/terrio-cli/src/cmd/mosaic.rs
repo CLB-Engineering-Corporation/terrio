@@ -81,12 +81,13 @@ pub fn run(a: Args) -> terrio::Result<()> {
         Some(f) => terrio::formats::RasterDriver::from_name(f) == Some(terrio::formats::RasterDriver::VRT),
         None => output.to_ascii_lowercase().ends_with(".vrt"),
     };
+    terrio::__private::ensure_vrt_local_output(output, a.out.format.as_deref())?;
     if !is_vrt {
         // The inputs read by windows where they can be.
-        return super::quiet(|| mosaic_to_path(inputs, &o, output, &a.out.options()?));
+        return super::quiet_write(output, || mosaic_to_path(inputs, &o, output, &a.out.options()?));
     }
     // The XML would replace the pixels of a source it names.
-    if inputs.iter().any(|p| terrio::ops::same_file(p, output)) {
+    if terrio::ops::overwrites(output, inputs) {
         return Err(terrio::Error::InvalidArgument("a virtual mosaic cannot overwrite one of its sources".into()));
     }
     // A VRT only references its inputs: read their headers, not their pixels.

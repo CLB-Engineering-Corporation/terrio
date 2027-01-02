@@ -302,6 +302,7 @@ struct WarpArgs {
     kernel_version: Option<String>,
     grid_invariant: Option<bool>,
     periodic_longitude: Option<bool>,
+    copy_metadata: Option<bool>,
     geoloc: bool,
     s_srs: Option<String>,
     t_srs: Option<String>,
@@ -317,6 +318,7 @@ struct WarpArgs {
     src_alpha: Option<AlphaArg>,
     dst_alpha: Option<AlphaArg>,
     ot: Option<String>,
+    cutline_all_touched: bool,
     crop_to_cutline: bool,
     et: Option<f64>,
     wm: Option<f64>,
@@ -372,8 +374,11 @@ impl Drop for WarpProgressScope {
 /// (`near`, `bilinear`, `cubic`, `cubicspline`, `lanczos`, `average`, `rms`, `mode`, `min`,
 /// `max`, `med`, `q1`, `q3`, `sum`), `srcNodata` and `dstNodata` (a number, one per band, or
 /// `"none"`), `srcAlpha` and `dstAlpha` (`"auto"`, `"none"`, `"last"`, boolean, or 1-based band
-/// index), `ot`, `cutline` (polygons: a `Dataset`, bytes or GeoJSON), `cropToCutline`, `et`
-/// (the approximate transformer's error in pixels, 0.125 by default) and `wm` (working memory in
+/// index), `ot`, `cutline` (polygons: a `Dataset`, bytes or GeoJSON), `cutlineAllTouched` (keep
+/// every pixel the cutline touches, not only those whose centre it covers; with `cropToCutline`
+/// and no explicit resolution, crop tolerance can omit barely touched neighbors), `cropToCutline`, `et`
+/// (the approximate transformer's error in pixels, 0.125 by default), `copyMetadata` (`false` leaves
+/// out the sources' metadata items, band descriptions and units) and `wm` (working memory in
 /// bytes). `geoloc` requires array metadata; `geolocation: { x, y, pixelStep, lineStep,
 /// pixelOffset, lineOffset, pixelCenter, xBand, yBand, srs }` supplies coordinate rasters for the first source.
 ///
@@ -404,6 +409,7 @@ pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsValue> {
         kernel_version: terrio::ops::warp::KernelVersion::parse_or_configured(a.kernel_version.as_deref()).map_err(js_err)?,
         grid_invariant: a.grid_invariant.unwrap_or_else(|| WarpOptions::default().grid_invariant),
         periodic_longitude: a.periodic_longitude.unwrap_or_else(|| WarpOptions::default().periodic_longitude),
+        copy_metadata: a.copy_metadata.unwrap_or(true),
         geoloc: a.geoloc,
         src_srs: srs(a.s_srs.as_deref())?,
         dst_srs: srs(a.t_srs.as_deref())?,
@@ -420,6 +426,7 @@ pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsValue> {
         dst_alpha: alpha_arg(a.dst_alpha)?,
         output_type: a.ot.as_deref().map(parse_data_type).transpose().map_err(js_err)?,
         cutline,
+        cutline_all_touched: a.cutline_all_touched,
         crop_to_cutline: a.crop_to_cutline,
         error_threshold: a.et.unwrap_or(0.125),
         ..Default::default()
@@ -562,7 +569,8 @@ struct TranslateArgs {
 ///
 /// Options: `bands` (numbered from 1), `ot`, `srcwin` (`[colOff, rowOff, width, height]`),
 /// `projwin` (`[ulx, uly, lrx, lry]`), `projwinSrs`, `outsize` (`[width, height]`, pixels or
-/// percentages such as `"50%"`; 0 keeps the aspect ratio), `tr`, `resampling`, `scale` (`true`,
+/// percentages such as `"50%"`; 0 keeps the aspect ratio), `tr` (`[xres, yres]`, `xres` negative for a
+/// raster mirrored east to west), `resampling`, `scale` (`true`,
 /// `[srcMin, srcMax]` or `[srcMin, srcMax, dstMin, dstMax]`), `exponent`, `aNodata` (a number,
 /// `"nan"`, `"inf"`, `"-inf"` or `"none"`), `aSrs`, `aUllr`, `overview` (the stored resolution to read, as `gdal_translate
 /// -ovr`: `"AUTO"`, the default, `"AUTO-n"`, `"NONE"` or a level from 0). Inputs the lazy reader
@@ -814,7 +822,8 @@ impl Default for DemArgs {
 /// `multidirectional`, `igor`, `alg` (`Horn` or `ZevenbergenThorne`; `Riley` or `Wilson` for
 /// TRI), `percent`, `trigonometric`, `zeroForFlat`, `computeEdges`, and for color relief
 /// `colorTable` (the text of a color file: lines of `value R G B [A]`), `alpha`,
-/// `exactColorEntry`, `nearestColorEntry`.
+/// `exactColorEntry`, `nearestColorEntry`. An option set for a product that does not use it is an
+/// error; its default value is accepted for every product.
 #[wasm_bindgen]
 pub fn dem(src: JsValue, processing: &str, options: JsValue) -> Result<Dataset, JsError> {
     let a: DemArgs = parse_options(&options)?;
@@ -835,8 +844,32 @@ pub fn dem(src: JsValue, processing: &str, options: JsValue) -> Result<Dataset, 
     if color != a.color_table.is_some() {
         return Err(invalid("colorTable is needed by color-relief, and only by it"));
     }
+    let kernel_version = terrio::ops::warp::KernelVersion::parse(&a.kernel_version).map_err(js_err)?;
+    terrio::ops::dem::check_options_apply(
+        product,
+        &[
+            ("z", a.z != 1.0),
+            ("scale", a.scale.is_some()),
+            ("xscale", a.xscale.is_some()),
+            ("yscale", a.yscale.is_some()),
+            ("azimuth", a.azimuth.is_some()),
+            ("altitude", a.altitude.is_some()),
+            ("combined", a.combined),
+            ("multidirectional", a.multidirectional),
+            ("igor", a.igor),
+            ("percent", a.percent),
+            ("trigonometric", a.trigonometric),
+            ("zeroForFlat", a.zero_for_flat),
+            ("computeEdges", a.compute_edges),
+            ("alpha", a.alpha),
+            ("exactColorEntry", a.exact_color_entry),
+            ("nearestColorEntry", a.nearest_color_entry),
+            ("kernelVersion", kernel_version != terrio::ops::warp::KernelVersion::Gdal312),
+        ],
+    )
+    .map_err(js_err)?;
     let mut o = DemOptions {
-        kernel_version: terrio::ops::warp::KernelVersion::parse(&a.kernel_version).map_err(js_err)?,
+        kernel_version,
         band: a.band,
         z: a.z,
         scale: a.scale,
@@ -962,7 +995,6 @@ pub fn calc(expression: JsValue, inputs: JsValue, options: JsValue) -> Result<Da
         projwin: tuple4(a.projwin),
         all_bands: a.all_bands,
         projection_check: a.projection_check,
-        max_memory_mib: None,
     };
     let inputs: Vec<CalcInput> =
         named.iter().map(|(n, ds)| CalcInput { name: n.clone(), ds, band: a.bands.get(n).copied().unwrap_or(1) }).collect();
@@ -1274,19 +1306,21 @@ fn raster_and_validity(src: &JsValue, mask: Option<&JsValue>) -> Result<(RasterD
 struct InterpolateNaArgs {
     band: usize,
     method: String,
+    nan_missing: bool,
 }
 
 #[cfg(feature = "vector-ops")]
 impl Default for InterpolateNaArgs {
     fn default() -> Self {
-        Self { band: 1, method: "nearest".into() }
+        Self { band: 1, method: "nearest".into(), nan_missing: false }
     }
 }
 
 /// Fills the missing pixels of a band from all its valid ones, returning a single-band raster.
 /// Options: `band`, `mask` (a raster with zero at the pixels to fill), `method` (`nearest`, the
 /// default, `linear` or `cubic`; the last two return Float64, and leave nodata outside the convex
-/// hull of the valid pixels). Without a mask, uses the source's mask or nodata.
+/// hull of the valid pixels), `nanMissing` (also fill the NaN pixels, whatever the mask and the
+/// nodata value say). Without a mask, uses the source's mask or nodata.
 #[wasm_bindgen(js_name = interpolateNa)]
 pub fn interpolate_na(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
     #[cfg(feature = "vector-ops")]
@@ -1296,7 +1330,7 @@ pub fn interpolate_na(src: JsValue, options: JsValue) -> Result<Dataset, JsError
         let a: InterpolateNaArgs = parse_options(&rest)?;
         let method = InterpolateNaMethod::parse(&a.method).map_err(js_err)?;
         let (ds, bytes) = raster_and_validity(&src, taken[0].as_ref())?;
-        let o = InterpolateNaOptions { band: a.band, mask: bytes.as_deref(), method };
+        let o = InterpolateNaOptions { band: a.band, mask: bytes.as_deref(), method, nan_missing: a.nan_missing };
         Ok(Dataset::from_raster(terrio::ops::interpolate_na::interpolate_na(&ds, &o).map_err(js_err)?))
     }
     #[cfg(not(feature = "vector-ops"))]
@@ -1939,6 +1973,18 @@ impl Default for LayerAlgebraArgs {
         Self { layer: None, method_layer: None, keep_lower_dimension_geometries: true, input_prefix: None, method_prefix: None }
     }
 }
+/// The layer of a source named `name`, or its only one (`several` is the error for any other number).
+#[cfg(feature = "vector-ops")]
+fn one_layer(value: &JsValue, name: Option<String>, several: &str) -> Result<Layer, JsError> {
+    let mut layers = input_layers(value)?;
+    if let Some(name) = name {
+        return layers.into_iter().find(|l| l.name == name).ok_or_else(|| invalid(format!("layer {name:?} not found")));
+    }
+    if layers.len() != 1 {
+        return Err(invalid(several));
+    }
+    Ok(layers.remove(0))
+}
 /// Attribute-preserving planar XY layer algebra. Operations: intersection, union,
 /// sym-difference, identity, update, clip, erase. CRS must match. Options: layer,
 /// methodLayer, keepLowerDimensionGeometries (true), inputPrefix, methodPrefix.
@@ -1949,18 +1995,8 @@ pub fn layer_algebra(src: JsValue, method: JsValue, operation: &str, options: Js
     #[cfg(feature = "vector-ops")]
     {
         let args: LayerAlgebraArgs = parse_options(&options)?;
-        let select = |value: &JsValue, name: Option<String>| -> Result<Layer, JsError> {
-            let mut layers = input_layers(value)?;
-            if let Some(name) = name {
-                return layers.into_iter().find(|l| l.name == name).ok_or_else(|| invalid(format!("layer {name:?} not found")));
-            }
-            if layers.len() != 1 {
-                return Err(invalid("layer algebra requires one layer per source; choose layer or methodLayer"));
-            }
-            Ok(layers.remove(0))
-        };
-        let a = select(&src, args.layer)?;
-        let b = select(&method, args.method_layer)?;
+        let a = one_layer(&src, args.layer, "layer algebra requires one layer per source; choose layer or methodLayer")?;
+        let b = one_layer(&method, args.method_layer, "layer algebra requires one layer per source; choose layer or methodLayer")?;
         let op = operation.parse().map_err(js_err)?;
         let options = terrio::ops::layer_algebra::LayerAlgebraOptions {
             keep_lower_dimension_geometries: args.keep_lower_dimension_geometries,
@@ -1973,6 +2009,38 @@ pub fn layer_algebra(src: JsValue, method: JsValue, operation: &str, options: Js
     #[cfg(not(feature = "vector-ops"))]
     {
         let _ = (src, method, operation, options);
+        Err(js_err(crate::not_built("vector-ops")))
+    }
+}
+
+#[cfg(feature = "vector-ops")]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct SpatialJoinArgs {
+    predicate: Option<String>,
+    how: Option<String>,
+    layer: Option<String>,
+    right_layer: Option<String>,
+}
+/// Joins the fields of the features of `right` to the features of `left` they meet, one output
+/// feature per pair, with the geometry of `left`. CRS must match. Options: predicate (intersects,
+/// within or contains), how (inner, or left to keep the features without a match), layer,
+/// rightLayer. A field of `right` whose name is taken gets the suffix `_right`.
+#[wasm_bindgen(js_name=spatialJoin)]
+pub fn spatial_join(left: JsValue, right: JsValue, options: JsValue) -> Result<Dataset, JsError> {
+    #[cfg(feature = "vector-ops")]
+    {
+        let args: SpatialJoinArgs = parse_options(&options)?;
+        let a = one_layer(&left, args.layer, "a spatial join requires one layer per source; choose layer or rightLayer")?;
+        let b = one_layer(&right, args.right_layer, "a spatial join requires one layer per source; choose layer or rightLayer")?;
+        let predicate = args.predicate.as_deref().unwrap_or("intersects").parse().map_err(js_err)?;
+        let how = args.how.as_deref().unwrap_or("inner").parse().map_err(js_err)?;
+        let output = terrio::ops::spatial_join::spatial_join(&a, &b, predicate, how).map_err(js_err)?;
+        Ok(Dataset::from_layers(vec![output], VectorDriver::GeoJSON))
+    }
+    #[cfg(not(feature = "vector-ops"))]
+    {
+        let _ = (left, right, options);
         Err(js_err(crate::not_built("vector-ops")))
     }
 }

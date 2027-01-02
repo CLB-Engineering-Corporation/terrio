@@ -143,29 +143,11 @@ pub(crate) fn overwrites(output: &str, inputs: &[String]) -> bool {
         std::fs::canonicalize(parent).map(|parent| parent.join(name))
     });
     let Ok(out) = out else { return false };
-    inputs
-        .iter()
-        .any(|p| is_same_file(output_path, p) || std::fs::canonicalize(p).is_ok_and(|p| p == out || (p.is_dir() && out.starts_with(&p))))
-}
-
-/// Whether `a` and `b` are the same file: the same device and inode on Unix, or the same volume
-/// and file index on Windows, which a hard link shares with its target. Elsewhere, the file
-/// identity is not read, so it is false.
-#[cfg(unix)]
-fn is_same_file(a: &std::path::Path, b: &str) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-#[cfg(windows)]
-fn is_same_file(a: &std::path::Path, b: &str) -> bool {
-    same_file::is_same_file(a, b).unwrap_or(false)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn is_same_file(_: &std::path::Path, _: &str) -> bool {
-    false
+    inputs.iter().any(|p| {
+        // The file that a subdataset is in.
+        let p = super::vrt::subdataset_parts(p).ok().flatten().map_or(p.as_str(), |(_, file, _)| file);
+        super::same_file(output_path, p) || std::fs::canonicalize(p).is_ok_and(|p| p == out || (p.is_dir() && out.starts_with(&p)))
+    })
 }
 
 /// The overviews of a source that a COG written by [`StripWriter`] copies, as GDAL's COG driver
@@ -210,6 +192,7 @@ pub(crate) struct StripWriter {
     bands: usize,
     width: usize,
     nodata_pam: Option<Vec<Option<f64>>>,
+    integer_nodata_pam: Option<Vec<Option<i128>>>,
     band_metadata_pam: Option<Vec<crate::BandMetadata>>,
     band1_color_table_pam: Option<Vec<[u8; 4]>>,
     source_mask: bool,
@@ -286,7 +269,8 @@ impl StripWriter {
     }
 
     /// [`StripWriter::create_copying`], also reporting `reader_extra_elem` extra bytes per output
-    /// sample held by the caller's reader while converting or scaling the next strip.
+    /// sample held by the caller's reader while converting or scaling the next strip. No strip is `queued`
+    /// when the memory limit asks for strips in turn.
     pub(crate) fn create_copying_with_reader_extra(
         header: &RasterDataset,
         path: &str,
@@ -319,6 +303,7 @@ impl StripWriter {
         // would hold, never against the old file's.
         let pam = needs_pam || (aux_exists && !existed);
         let nodata_pam: Option<Vec<Option<f64>>> = pam.then(|| (1..=bands).map(|b| header.band_nodata(b)).collect());
+        let integer_nodata_pam: Option<Vec<Option<i128>>> = pam.then(|| (1..=bands).map(|b| header.band_integer_nodata(b)).collect());
         let sparse_check: Option<Vec<Option<f64>>> =
             (needs_pam || aux_exists).then(|| (1..=bands).map(|b| header.band_nodata(b)).collect());
         let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
@@ -359,7 +344,10 @@ impl StripWriter {
                     let handle = std::thread::spawn(move || {
                         let write = || {
                             for (level, data, n, mask) in rx {
-                                w.write_rows(level, data, n, mask)?;
+                                // [`StripWriter::settle`] gives none.
+                                if n > 0 {
+                                    w.write_rows(level, data, n, mask)?;
+                                }
                             }
                             w.finish()
                         };
@@ -387,6 +375,7 @@ impl StripWriter {
                 bands,
                 width,
                 nodata_pam,
+                integer_nodata_pam,
                 band_metadata_pam,
                 band1_color_table_pam,
                 source_mask,
@@ -408,6 +397,7 @@ impl StripWriter {
             bands,
             width,
             nodata_pam: None,
+            integer_nodata_pam: None,
             band_metadata_pam: None,
             band1_color_table_pam: None,
             source_mask,
@@ -415,6 +405,45 @@ impl StripWriter {
             keep_mask_sidecar,
             _threads: None,
         })
+    }
+
+    /// Creates an in-memory strip collector for `header` without opening any output file.
+    pub(crate) fn in_memory(header: &RasterDataset) -> Result<Self> {
+        let r = &header.raster;
+        let (width, rows, bands) = (r.cols, r.rows, r.bands);
+        let mut ds = header.clone();
+        crate::dataset::fallible::check_raster_buffer("the output gathered whole", width, rows, bands, r.data_type)?;
+        ds.raster.data = RasterData::new_filled(r.data_type, width * rows * bands, 0.0);
+        Ok(Self {
+            inner: Some(Inner::Whole { ds: Box::new(ds), options: Box::default(), done: 0 }),
+            path: String::new(),
+            staged: None,
+            remote: None,
+            rows,
+            bands,
+            width,
+            nodata_pam: None,
+            integer_nodata_pam: None,
+            band_metadata_pam: None,
+            band1_color_table_pam: None,
+            source_mask: false,
+            existed: false,
+            keep_mask_sidecar: false,
+            _threads: None,
+        })
+    }
+
+    /// Consumes an in-memory strip collector and returns the populated [`RasterDataset`].
+    pub(crate) fn into_dataset(mut self) -> Result<RasterDataset> {
+        match self.inner.take() {
+            Some(Inner::Whole { ds, done, .. }) => {
+                if done != self.rows {
+                    return Err(Error::InvalidArgument(format!("{done} rows written of {}", self.rows)));
+                }
+                Ok(*ds)
+            }
+            _ => Err(Error::InvalidArgument("strip writer is not in-memory".into())),
+        }
     }
 
     /// Writes the next `rows` rows of every band (`data`: band after band, of the output's type).
@@ -438,6 +467,17 @@ impl StripWriter {
             return Err(Error::InvalidArgument("give the rows of a copied overview and, with a source mask, their mask".into()));
         }
         self.send(level, data, rows, mask)
+    }
+
+    /// Waits until the writer's thread is done with the strips given (a COG's may still have rows of tiles being
+    /// compressed): for a writer that queues none, whose caller would else read the next strip beside the last.
+    pub(crate) fn settle(&mut self) -> Result<()> {
+        match self.inner {
+            // The thread takes this one, of no rows, once it is done with the last.
+            #[cfg(not(target_family = "wasm"))]
+            Some(Inner::Thread { .. }) => self.send(0, RasterData::U8(Vec::new()), 0, None),
+            _ => Ok(()),
+        }
     }
 
     fn send(&mut self, level: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
@@ -507,12 +547,23 @@ impl StripWriter {
             if let Some(remote) = self.remote.take() {
                 return remote.send();
             }
-            let (nodata, metadata, table) =
-                (self.nodata_pam.as_deref(), self.band_metadata_pam.as_deref(), self.band1_color_table_pam.as_deref());
+            let (nodata, integer_nodata, metadata, table) = (
+                self.nodata_pam.as_deref(),
+                self.integer_nodata_pam.as_deref(),
+                self.band_metadata_pam.as_deref(),
+                self.band1_color_table_pam.as_deref(),
+            );
             let pam = nodata.is_some() || metadata.is_some();
             let Some(staged) = self.staged.take() else {
                 if pam {
-                    crate::drivers::common::write_band_pam(std::path::Path::new(&self.path), nodata, metadata, table, self.existed)?;
+                    crate::drivers::common::write_band_pam(
+                        std::path::Path::new(&self.path),
+                        nodata,
+                        integer_nodata,
+                        metadata,
+                        table,
+                        self.existed,
+                    )?;
                 }
                 return Ok(());
             };
@@ -521,7 +572,7 @@ impl StripWriter {
             let xml = if pam {
                 let aux = format!("{}.aux.xml", self.path);
                 let old = crate::drivers::common::read_pam_bytes(std::path::Path::new(&aux), self.existed)?;
-                Some(crate::drivers::common::band_pam_xml(&old, nodata, metadata, table)?)
+                Some(crate::drivers::common::band_pam_xml(&old, nodata, integer_nodata, metadata, table)?)
             } else {
                 None
             };
@@ -607,7 +658,7 @@ impl Tiff {
             return Ok(None);
         }
         // Compressions only wbraster encodes are written whole.
-        let Some(mut opts) = TiffOptions::from_write_options(options, cog, crate::dataset::tiff_nodata(header))? else { return Ok(None) };
+        let Some(mut opts) = TiffOptions::from_dataset(options, cog, header)? else { return Ok(None) };
         // Copying a source's overviews, or area-matched overviews, need the whole raster, as
         // `cog_rows` requires.
         if cog && (opts.source_overviews.is_some() || opts.cog_area_matched.is_some()) {
@@ -662,11 +713,23 @@ impl Tiff {
 /// memory limit holds a strip less).
 pub(crate) fn pipelined<R: Send>(
     n: usize,
+    read: impl FnMut(usize) -> Result<R> + Send,
+    work: impl FnMut(usize, R) -> Result<()>,
+) -> Result<()> {
+    pipelined_queueing(n, 1, read, work)
+}
+
+/// [`pipelined`], with `queued` strips read that wait between the one worked on and the one being read: 0 for
+/// a copy, which is read faster than it is written, and would only hold one more.
+pub(crate) fn pipelined_queueing<R: Send>(
+    n: usize,
+    queued: usize,
     mut read: impl FnMut(usize) -> Result<R> + Send,
     mut work: impl FnMut(usize, R) -> Result<()>,
 ) -> Result<()> {
     #[cfg(target_family = "wasm")]
     {
+        let _ = queued;
         for i in 0..n {
             work(i, read(i)?)?;
         }
@@ -679,18 +742,19 @@ pub(crate) fn pipelined<R: Send>(
         }
         Ok(())
     } else {
-        pipelined_ahead(n, read, work)
+        pipelined_ahead(n, queued, read, work)
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn pipelined_ahead<R: Send>(
     n: usize,
+    queued: usize,
     mut read: impl FnMut(usize) -> Result<R> + Send,
     mut work: impl FnMut(usize, R) -> Result<()>,
 ) -> Result<()> {
     std::thread::scope(|s| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel(queued);
         // A VRT opens its sources as they are read: with the caller's HTTP headers, for one.
         let settings = crate::par::CallerSettings::capture();
         s.spawn(move || {
@@ -831,6 +895,21 @@ mod tests {
     use crate::ops::{Grid, raster_header};
     use crate::raster::DataType;
 
+    #[cfg(unix)]
+    #[test]
+    fn writing_over_the_file_of_a_subdataset_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::write(at("a.hdf"), "a").unwrap();
+        std::fs::hard_link(at("a.hdf"), at("link.hdf")).unwrap();
+        std::fs::write(at("b.hdf"), "b").unwrap();
+        let inputs = [format!(r#"HDF4_SDS:UNKNOWN:"{}":0"#, at("a.hdf"))];
+        assert!(overwrites(&at("a.hdf"), &inputs) && overwrites(&at("link.hdf"), &inputs));
+        assert!(!overwrites(&at("b.hdf"), &inputs) && !overwrites(&at("new.hdf"), &inputs));
+        let netcdf = [format!(r#"NETCDF:"{}":var"#, at("a.hdf"))];
+        assert!(overwrites(&at("a.hdf"), &netcdf) && overwrites(&at("link.hdf"), &netcdf));
+    }
+
     /// The strip readers see the caller's configuration scopes, as a read on the caller's thread
     /// would (a VRT opening its sources as it reads them takes its HTTP headers from them).
     #[test]
@@ -962,7 +1041,7 @@ mod tests {
         };
         let (free, capped) = (dir.path().join("free.tif"), dir.path().join("capped.tif"));
         let (free_path, capped_path) = (free.to_str().unwrap().to_string(), capped.to_str().unwrap().to_string());
-        crate::par::alone(120, move || {
+        crate::par::alone_on(4, 120, move || {
             let write = |path: &str| -> Result<()> {
                 let before = crate::par::threads();
                 let mut out = StripWriter::create(&header, path, &options)?;

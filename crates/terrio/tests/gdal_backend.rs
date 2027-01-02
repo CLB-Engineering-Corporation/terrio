@@ -82,6 +82,9 @@ fn translate_input_policy_falls_back_to_whole_gdal_reads() {
     // The original public type and function remain compatible after policy consolidation.
     let legacy = terrio::memory::open_raster_lazy_bytes_or_whole(std::fs::read(path).unwrap(), "input.tif").unwrap();
     assert!(matches!(legacy, terrio::memory::OpenedRasterBytes::Whole(_)));
+    let whole = terrio::memory::open_raster_whole_bytes(std::fs::read(path).unwrap(), "input.tif").unwrap();
+    assert_same_raster(whole.dataset().unwrap(), &original, "bytes opened whole");
+    assert_same_raster(terrio::LazyRaster::open_whole(path).unwrap().dataset().unwrap(), &original, "path opened whole");
 }
 
 #[test]
@@ -344,7 +347,7 @@ fn vectors_match_terrio_drivers() {
 }
 
 /// A real DEM converted by GDAL into GRIB2, HDF4 and NITF, then opened by plain path through
-/// terrio's GRIB driver when enabled, or the GDAL fallback: the pixels must be the DEM's.
+/// terrio's GRIB and HDF4 drivers when enabled, or the GDAL fallback: the pixels must be the DEM's.
 #[test]
 fn real_rasters_written_by_gdal() {
     let Some(p) = data("srtm_sub.tif") else { return };
@@ -357,7 +360,11 @@ fn real_rasters_written_by_gdal() {
         let path = dir.path().join(format!("srtm_sub.{ext}")).to_string_lossy().into_owned();
         terrio::gdal_backend::write_raster(&src, &path, driver, &[]).unwrap();
         let back = terrio::open_raster(&path).unwrap_or_else(|e| panic!("{driver}: {e}"));
-        let expected_driver = if driver == "GRIB" && cfg!(feature = "grib") { RasterDriver::GRIB } else { RasterDriver::Gdal };
+        let expected_driver = match driver {
+            "GRIB" if cfg!(feature = "grib") => RasterDriver::GRIB,
+            "HDF4Image" if cfg!(feature = "hdf4") => RasterDriver::HDF4,
+            _ => RasterDriver::Gdal,
+        };
         assert_eq!(back.driver, expected_driver, "{driver}");
         assert_eq!((back.raster.cols, back.raster.rows), (src.raster.cols, src.raster.rows), "{driver}");
         assert_eq!(back.crs().epsg, Some(4326), "{driver}");
@@ -794,15 +801,25 @@ fn geojson_lists_through_gdal_match_the_native_reader() {
     assert_eq!(through.driver, VectorDriver::Gdal);
     let (a, b) = (&native.layers[0], &through.layers[0]);
     let names = |l: &terrio::Layer| l.schema.fields().iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    #[cfg(feature = "json-order")]
     assert_eq!(names(a), names(b));
+    #[cfg(not(feature = "json-order"))]
+    {
+        let mut na = names(a);
+        let mut nb = names(b);
+        na.sort();
+        nb.sort();
+        assert_eq!(na, nb);
+    }
     assert_eq!(native.list_types[&a.name], through.list_types[&b.name]);
     for i in 0..a.schema.len() {
         let name = &a.schema.fields()[i].name;
+        let j = b.schema.fields().iter().position(|f| f.name == *name).unwrap();
         let t = native.ogr_type(a, i);
-        assert_eq!(through.ogr_type(b, i), t, "type of {name}");
+        assert_eq!(through.ogr_type(b, j), t, "type of {name}");
         if t.field_type.is_list() {
-            let values = |l: &terrio::Layer| l.features.iter().map(|f| f.attributes[i].clone()).collect::<Vec<_>>();
-            assert_eq!(values(b), values(a), "values of {name}");
+            let values = |l: &terrio::Layer, col: usize| l.features.iter().map(|f| f.attributes[col].clone()).collect::<Vec<_>>();
+            assert_eq!(values(b, j), values(a, i), "values of {name}");
         }
     }
 }

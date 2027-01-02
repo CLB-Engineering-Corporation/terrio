@@ -22,6 +22,15 @@ fn err(e: terrio::Error) -> JsError {
     JsError::new(&e.to_string())
 }
 
+/// A JavaScript object of these properties.
+fn object<const N: usize>(properties: [(&str, JsValue); N]) -> JsValue {
+    let out = js_sys::Object::new();
+    for (name, value) in properties {
+        let _ = js_sys::Reflect::set(&out, &name.into(), &value);
+    }
+    out.into()
+}
+
 struct Inner {
     remote: Remote,
     array: RefCell<terrio::ZarrArray>,
@@ -34,7 +43,8 @@ pub struct ZarrArray {
 }
 
 /// Opens an array of the Zarr store at `url`. Options: `array` (its path in the store, when the
-/// URL is a group: a group's single array otherwise needs consolidated metadata), `cacheSize`
+/// URL is a group: a group's single array otherwise needs consolidated metadata; `"t2m:3:0"` is
+/// the array `t2m` at these positions of its first dimensions other than x and y), `cacheSize`
 /// (the bytes of objects kept between reads, 256 MB by default), `fetch` and `headers` (for
 /// requests), `allowMissingMetadata403` (anonymous S3 stores that answer 403 for absent keys).
 #[wasm_bindgen(js_name = openZarr)]
@@ -135,34 +145,60 @@ impl ZarrArray {
         js_sys::JSON::parse(&self.inner.array.borrow().attributes()).map_err(terrio_js_fetch::js_error)
     }
 
-    /// The requests sent and the bytes they returned: `{ requests, bytes }`.
-    pub fn stats(&self) -> JsValue {
-        let out = js_sys::Object::new();
-        let f = &self.inner.remote.fetcher;
-        let _ = js_sys::Reflect::set(&out, &"requests".into(), &(f.requests.get() as f64).into());
-        let _ = js_sys::Reflect::set(&out, &"bytes".into(), &(f.bytes.get() as f64).into());
-        out.into()
+    /// The array's dimensions in its order, x and y included: `[{ name, size }, ...]`, the name empty
+    /// when the store gives none.
+    #[wasm_bindgen(getter)]
+    pub fn dimensions(&self) -> js_sys::Array {
+        let array = self.inner.array.borrow();
+        let dimension = |(name, size): (&str, usize)| object([("name", name.into()), ("size", (size as f64).into())]);
+        array.dimensions().into_iter().map(dimension).collect()
     }
 
-    /// Reads a window of some bands: `{ window: [colOff, rowOff, width, height], bands: [1, 2] }`,
-    /// by default the whole array and every band. A promise of one typed array per band.
+    /// The coordinates of a dimension, such as the dates of the bands: a promise of
+    /// `{ values: Float64Array, attributes }`, or of `undefined` when the store has none. The values are
+    /// as stored: dates are numbers, to read with the `units` (`seconds since 1970-01-01`) and the
+    /// `calendar` of `attributes`.
+    pub fn coordinates(&self, name: String) -> js_sys::Promise {
+        let inner = self.inner.clone();
+        wasm_bindgen_futures::future_to_promise(async move {
+            let read = inner.remote.run(|| false, || inner.array.borrow().coordinates(&name)).await?.map_err(err)?;
+            let Some((values, attributes)) = read else { return Ok(JsValue::UNDEFINED) };
+            let attributes = js_sys::JSON::parse(&attributes).map_err(terrio_js_fetch::js_error)?;
+            Ok(object([("values", js_sys::Float64Array::from(&values[..]).into()), ("attributes", attributes)]))
+        })
+    }
+
+    /// The requests sent and the bytes they returned: `{ requests, bytes }`.
+    pub fn stats(&self) -> JsValue {
+        let f = &self.inner.remote.fetcher;
+        object([("requests", (f.requests.get() as f64).into()), ("bytes", (f.bytes.get() as f64).into())])
+    }
+
+    /// The size of each lower-resolution level of the array's multiscales layout: `[[width, height],
+    /// ...]`, largest first.
+    #[wasm_bindgen(getter)]
+    pub fn overviews(&self) -> js_sys::Array {
+        let sizes = self.inner.array.borrow().overviews();
+        sizes.into_iter().map(|(w, h)| JsValue::from(js_sys::Array::of2(&(w as f64).into(), &(h as f64).into()))).collect()
+    }
+
+    /// Reads a window of some bands: `{ window: [colOff, rowOff, width, height], bands: [1, 2],
+    /// overview: 0 }`, by default the whole array at full resolution and every band; the window is in
+    /// the overview's pixels. A promise of one typed array per band.
     pub fn read(&self, options: JsValue) -> js_sys::Promise {
         let inner = self.inner.clone();
         wasm_bindgen_futures::future_to_promise(async move {
-            let (cols, rows, count) = {
-                let a = inner.array.borrow();
-                (a.header().raster.cols, a.header().raster.rows, a.header().raster.bands)
-            };
             if !options.is_undefined() && !options.is_null() {
                 if !options.is_object() {
                     return Err(JsError::new("read: options must be an object").into());
                 }
                 for key in js_sys::Object::keys(&options.clone().into()).iter().filter_map(|k| k.as_string()) {
-                    if !["window", "bands"].contains(&key.as_str()) {
+                    if !["window", "bands", "overview"].contains(&key.as_str()) {
                         return Err(JsError::new(&format!("read: unknown option `{key}`")).into());
                     }
                 }
             }
+            let int = |x: JsValue| x.as_f64().filter(|n| *n >= 0.0 && n.fract() == 0.0 && *n <= u32::MAX as f64).map(|n| n as usize);
             // Arrays of non-negative integers; anything else is an error, not coerced.
             let numbers = |key: &str| -> Result<Option<Vec<usize>>, JsError> {
                 let v = get(&options, key);
@@ -173,8 +209,20 @@ impl ZarrArray {
                 if !js_sys::Array::is_array(&v) {
                     return Err(bad());
                 }
-                let n = |x: JsValue| x.as_f64().filter(|n| *n >= 0.0 && n.fract() == 0.0 && *n <= u32::MAX as f64).map(|n| n as usize);
-                js_sys::Array::from(&v).iter().map(|x| n(x).ok_or_else(bad)).collect::<Result<Vec<_>, _>>().map(Some)
+                js_sys::Array::from(&v).iter().map(|x| int(x).ok_or_else(bad)).collect::<Result<Vec<_>, _>>().map(Some)
+            };
+            let overview = match get(&options, "overview") {
+                v if v.is_undefined() || v.is_null() => None,
+                v => Some(int(v).ok_or_else(|| JsError::new("read: `overview` must be a non-negative integer"))?),
+            };
+            let (cols, rows, count) = {
+                let a = inner.array.borrow();
+                let r = &a.header().raster;
+                let size = match overview {
+                    None => (r.cols, r.rows),
+                    Some(i) => a.overviews().get(i).copied().ok_or_else(|| JsError::new(&format!("read: no overview {i}")))?,
+                };
+                (size.0, size.1, r.bands)
             };
             let window = match numbers("window")?.as_deref() {
                 Some(&[x, y, w, h]) => terrio::Window::new(x, y, w, h),
@@ -183,7 +231,14 @@ impl ZarrArray {
             };
             // An empty list reads every band, as no list does.
             let wanted = numbers("bands")?.filter(|b| !b.is_empty()).unwrap_or_else(|| (1..=count).collect());
-            let data = inner.remote.run(|| false, || inner.array.borrow_mut().read(window, &wanted)).await?.map_err(err)?;
+            let read = || {
+                let mut array = inner.array.borrow_mut();
+                match overview {
+                    None => array.read(window, &wanted),
+                    Some(i) => array.read_overview(i, window, &wanted),
+                }
+            };
+            let data = inner.remote.run(|| false, read).await?.map_err(err)?;
             Ok(typed_bands(data, wanted.len()).into())
         })
     }

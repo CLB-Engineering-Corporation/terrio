@@ -21,18 +21,11 @@
 //   alg/marching_squares/point.h are byte-identical in GDAL 3.13.3, which the tests and
 //   conformance comparisons also run against.
 
-//! Contour lines and polygons from a raster band, read a block of rows at a time. The
-//! marching-squares interpolation, nodata subdivision, line and ring assembly and polygon level
-//! setup follow GDAL's `alg/marching_squares` and `GDALContourGenerateEx` (MIT, Copyright 2018
-//! Oslandia and the GDAL authors; see `NOTICE`).
-//!
-//! Each sample is classified once by the number of levels below it, and squares whose corners
-//! share a class (no level passes between them) are skipped. The squares of a block's rows are
-//! traced in bands of rows on the shared pool, and their segments are then fed to GDAL's
-//! segment merger in the order of a single scan, row by row: the output is that of the serial
-//! tracer, bit for bit, for any number of threads.
+//! Contour lines and polygons from a raster band, read a row at a time. The marching-squares
+//! interpolation, nodata subdivision, line and ring assembly and polygon level setup follow
+//! GDAL's `alg/marching_squares` and `GDALContourGenerateEx` (MIT, Copyright 2018 Oslandia and
+//! the GDAL authors; see `NOTICE`).
 
-use crate::pixel::Pixel;
 use crate::vector::{Coord, Ring};
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, RasterDataset, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -134,25 +127,59 @@ pub fn parse_level(text: &str) -> Result<f64> {
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
-    super::sample::check_raster(ds)?;
-    super::sample::check_band(ds, options.band)?;
+    Source::Whole(ds).layer(options)
+}
+
+/// The raster contoured: in memory, or read by window in strips of `rows` rows.
+enum Source<'a> {
+    Whole(&'a RasterDataset),
+    Strips { src: &'a mut crate::LazyRaster, header: &'a RasterDataset, rows: usize },
+}
+
+impl Source<'_> {
+    /// The output layer without its features, once the raster and the options are checked.
+    fn schema(&self, options: &ContourOptions) -> Result<Layer> {
+        let ds = match self {
+            Self::Whole(ds) => ds,
+            Self::Strips { header, .. } => header,
+        };
+        super::sample::check_raster(ds)?;
+        super::sample::check_band(ds, options.band)?;
+        output_layer(ds, options)
+    }
+
+    /// Passes each contour to `emit` once it is finished, in output order.
+    fn features(self, options: &ContourOptions, emit: &mut dyn FnMut(Feature) -> Result<()>) -> Result<()> {
+        match self {
+            Self::Whole(ds) => contour_in_memory(ds, options, emit),
+            Self::Strips { src, header, rows } => contour_in_strips(src, header, options, rows, emit),
+        }
+    }
+
+    /// The contours as a layer.
+    fn layer(self, options: &ContourOptions) -> Result<Layer> {
+        let mut out = self.schema(options)?;
+        self.features(options, &mut |f| {
+            out.features.push(f);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// The contours of a raster in memory, passed to `emit`.
+fn contour_in_memory(ds: &RasterDataset, options: &ContourOptions, emit: &mut dyn FnMut(Feature) -> Result<()>) -> Result<()> {
     let r = &ds.raster;
     let n = r.cols * r.rows;
     let samples = (options.band - 1) * n..options.band * n;
-    // Blocks of about a million samples: the segments of a block's rows are held until they are
-    // merged in order.
-    let block = ((1 << 20) / r.cols.max(1)).max(1);
-    let rows = |each: &mut dyn FnMut(super::BandView, usize) -> Result<()>| {
-        let mut y = 0;
-        while y < r.rows {
-            let count = block.min(r.rows - y);
+    let rows = |each: &mut dyn FnMut(super::BandView) -> Result<()>| {
+        for y in 0..r.rows {
             let start = samples.start + y * r.cols;
-            each(super::BandView::of_samples(&r.data, start..start + count * r.cols), count)?;
-            y += count;
+            each(super::BandView::of_samples(&r.data, start..start + r.cols))?;
         }
         Ok(())
     };
-    generate(ds, options, rows)
+    generate(ds, options, rows, emit)
 }
 
 /// [`contour`] of a raster read by window: the band is read a strip of rows at a time while the
@@ -174,19 +201,98 @@ pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Result<Layer> {
+    with_source(src, options.band, |source| source.layer(options))
+}
+
+/// Contours a raster as [`contour_lazy`] and writes the layer to `path`, each line as soon as it is
+/// finished, so that neither the raster nor the output layer is held in memory: only the strips in
+/// flight, the lines not yet finished and the few chunks of about 16 MiB waiting to be written.
+/// GeoPackage and FlatGeobuf outputs also keep the bounds of each line for their spatial index.
+/// With [`ContourOptions::polygons`], the rings of every band are held until the last row is read,
+/// as in GDAL, and the bands are then written one at a time.
+///
+/// The file is that of [`crate::write_vector`] on the layer of [`contour_lazy`] (the pages of a
+/// GeoParquet file may be split elsewhere). GeoPackage,
+/// FlatGeobuf, GeoJSON, GeoJSON text sequence, CSV, Shapefile and GeoParquet outputs are written
+/// this way. The layer is built whole first for other formats, for options that need every feature
+/// (`sort_by_bbox`, `preserve_fid`), when `path` is the raster's own file or the raster cannot list
+/// its input files (such as a tile archive), and when a failure partway would lose what is already
+/// at `path` (an existing Shapefile, a hard-linked file). An existing file is replaced once the new
+/// one is complete.
+///
+/// ```no_run
+/// use terrio::ops::contour::{contour_to_path, ContourOptions};
+/// let mut dem = terrio::open_raster_lazy("dem.tif")?;
+/// let options = ContourOptions { interval: Some(10.0), ..Default::default() };
+/// contour_to_path(&mut dem, &options, "contours.gpkg", &Default::default())?;
+/// # Ok::<(), terrio::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Those of [`contour_lazy`] and of writing the output (a Shapefile holds at most 4 GB), and
+/// [`Error::ResourceLimit`] when a GeoParquet output written this way gets more than 2^31 contours,
+/// whose IDs its 32-bit column cannot hold.
+pub fn contour_to_path(src: &mut crate::LazyRaster, options: &ContourOptions, path: &str, write: &crate::VectorWriteOptions) -> Result<()> {
+    write_contours(src, options, path, write, CHUNK_BYTES)
+}
+
+/// The bytes of features [`contour_to_path`] gathers before writing them.
+const CHUNK_BYTES: usize = 16 << 20;
+
+/// [`contour_to_path`] in chunks of about `chunk` bytes of features.
+fn write_contours(
+    src: &mut crate::LazyRaster,
+    options: &ContourOptions,
+    path: &str,
+    write: &crate::VectorWriteOptions,
+    chunk: usize,
+) -> Result<()> {
+    // A source that cannot list its files (a tile archive) may be the output: it is written whole.
+    let own = src.input_paths().map_or(true, |inputs| super::strips::overwrites(path, &inputs));
+    with_source(src, options.band, |source| {
+        let schema = source.schema(options)?;
+        let output = if own { None } else { crate::stream::ChunkedOutput::new(path, write)? };
+        let Some(output) = output else {
+            return crate::write_vector(&[source.layer(options)?], path, write);
+        };
+        output.write(&schema, |send| {
+            let (mut features, mut held) = (Vec::new(), 0);
+            source.features(options, &mut |f| {
+                held += feature_bytes(&f);
+                features.push(f);
+                if held < chunk {
+                    return Ok(());
+                }
+                held = 0;
+                send(std::mem::take(&mut features))
+            })?;
+            if features.is_empty() { Ok(()) } else { send(features) }
+        })
+    })
+}
+
+/// About the bytes a contour takes in memory.
+fn feature_bytes(f: &Feature) -> usize {
+    let coords = f.geometry.as_ref().map_or(0, crate::vector::coord_count);
+    size_of::<Feature>() + f.attributes.len() * size_of::<FieldValue>() + coords * size_of::<Coord>()
+}
+
+/// Runs `run` on `src`: read by window when its windows give its whole read's values, or whole.
+fn with_source<T>(src: &mut crate::LazyRaster, band: usize, run: impl FnOnce(Source) -> Result<T>) -> Result<T> {
     if let Some(ds) = src.shared_dataset() {
-        return contour(&ds, options);
+        return run(Source::Whole(&ds));
     }
     // A source whose windows are not its whole read's (a VRT of resampled sources) is read whole,
     // as `translate` reads it.
     if !src.reads_by_window() {
-        return contour(&src.read()?, options);
+        return run(Source::Whole(&src.read()?));
     }
     let header = src.header();
     super::sample::check_raster(&header)?;
-    super::sample::check_band(&header, options.band)?;
-    let strip = lazy_strip_rows(src, options.band);
-    contour_in_strips(src, &header, options, strip)
+    super::sample::check_band(&header, band)?;
+    let rows = lazy_strip_rows(src, band);
+    run(Source::Strips { src, header: &header, rows })
 }
 
 /// The rows of each strip [`contour_lazy`] reads of `band` of `src`, aligned to the rows of the
@@ -213,11 +319,17 @@ fn contour_strip_rows(width: usize, value_size: usize, block_height: Option<usiz
 /// The most bytes of values in a row of blocks that [`contour_lazy`]'s strips are aligned to.
 const CONTOUR_BLOCK_ROW_BYTES: usize = 64 << 20;
 
-/// [`contour_lazy`] of a raster read by window, in strips of `strip` rows.
-fn contour_in_strips(src: &mut crate::LazyRaster, header: &RasterDataset, options: &ContourOptions, strip: usize) -> Result<Layer> {
+/// The contours of a raster read by window, in strips of `strip` rows, passed to `emit`.
+fn contour_in_strips(
+    src: &mut crate::LazyRaster,
+    header: &RasterDataset,
+    options: &ContourOptions,
+    strip: usize,
+    emit: &mut dyn FnMut(Feature) -> Result<()>,
+) -> Result<()> {
     let (w, h, strip) = (src.width(), src.height(), strip.max(1));
     let read = crate::WindowOptions { bands: vec![options.band], ..Default::default() };
-    let rows = |each: &mut dyn FnMut(super::BandView, usize) -> Result<()>| {
+    let rows = |each: &mut dyn FnMut(super::BandView) -> Result<()>| {
         let src = &mut *src;
         super::strips::pipelined(
             h.div_ceil(strip),
@@ -227,21 +339,18 @@ fn contour_in_strips(src: &mut crate::LazyRaster, header: &RasterDataset, option
             },
             |_, strip| {
                 let r = &strip.raster;
-                each(super::BandView::of_samples(&r.data, 0..r.rows * w), r.rows)
+                for y in 0..r.rows {
+                    each(super::BandView::of_samples(&r.data, y * w..(y + 1) * w))?;
+                }
+                Ok(())
             },
         )
     };
-    generate(header, options, rows)
+    generate(header, options, rows, emit)
 }
 
-/// The contours of band `options.band` of `ds`, whose pixels (absent from a header) are read by
-/// `rows`: each call passes the band's rows to its callback in order, from the first, in blocks
-/// of whole rows (the samples of a block and its number of rows).
-fn generate(
-    ds: &RasterDataset,
-    options: &ContourOptions,
-    mut rows: impl FnMut(&mut dyn FnMut(super::BandView, usize) -> Result<()>) -> Result<()>,
-) -> Result<Layer> {
+/// The layer the contours of `ds` go to, without features, once the options are checked.
+fn output_layer(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
     let reserved = |name: &str| name.trim().is_empty() || name.eq_ignore_ascii_case("ID");
     if options.polygons {
         if reserved(&options.min_field_name)
@@ -277,17 +386,6 @@ fn generate(
     if options.interval.is_none() && options.exp_base.is_none() && options.levels.is_empty() {
         return Err(Error::InvalidArgument("give an interval or an exponential base, or at least one fixed contour level".into()));
     }
-    let r = &ds.raster;
-    // GDALContourGenerateEx compares Float32 nodata at the band's stored precision, clamping a
-    // finite value outside the Float32 range to it (`GDALAdjustValueToDataType`).
-    let stored = |v: f64| match r.data_type {
-        crate::DataType::F32 if v.is_finite() => v.clamp(-f32::MAX as f64, f32::MAX as f64) as f32 as f64,
-        crate::DataType::F32 => v as f32 as f64,
-        _ => v,
-    };
-    let nodata = if options.ignore_nodata { None } else { options.nodata.or_else(|| ds.band_nodata(options.band)) };
-    let nodata = nodata.map(stored);
-
     let mut out = Layer::new(options.layer_name.clone());
     ds.crs().apply_to_layer(&mut out);
     out.schema.add_field(FieldDef::new("ID", FieldType::Integer));
@@ -299,6 +397,28 @@ fn generate(
         out.geom_type = Some(GeometryType::LineString);
         out.schema.add_field(FieldDef::new(&options.field_name, FieldType::Float));
     }
+    Ok(out)
+}
+
+/// Passes the contours of band `options.band` of `ds` to `emit`, each once it is finished. The
+/// pixels (absent from a header) are read by `rows`: each call passes the band's rows to its
+/// callback in order, from the first. The options are those [`output_layer`] checked.
+fn generate(
+    ds: &RasterDataset,
+    options: &ContourOptions,
+    mut rows: impl FnMut(&mut dyn FnMut(super::BandView) -> Result<()>) -> Result<()>,
+    emit: &mut dyn FnMut(Feature) -> Result<()>,
+) -> Result<()> {
+    let r = &ds.raster;
+    // GDALContourGenerateEx compares Float32 nodata at the band's stored precision, clamping a
+    // finite value outside the Float32 range to it (`GDALAdjustValueToDataType`).
+    let stored = |v: f64| match r.data_type {
+        crate::DataType::F32 if v.is_finite() => v.clamp(-f32::MAX as f64, f32::MAX as f64) as f32 as f64,
+        crate::DataType::F32 => v as f32 as f64,
+        _ => v,
+    };
+    let nodata = if options.ignore_nodata { None } else { options.nodata.or_else(|| ds.band_nodata(options.band)) };
+    let nodata = nodata.map(stored);
 
     let mut fixed = options.levels.clone();
     fixed.sort_by(f64::total_cmp);
@@ -310,7 +430,7 @@ fn generate(
     let (minimum, maximum) = if needs_range {
         match value_range(ds, options.band, stored, &mut rows)? {
             Some(range) => range,
-            None => return Ok(out),
+            None => return Ok(()),
         }
     } else {
         (f64::NAN, f64::NAN)
@@ -364,25 +484,30 @@ fn generate(
         return Err(Error::InvalidArgument("at most 100000 contour levels are supported".into()));
     }
     if levels.is_empty() {
-        return Ok(out);
+        return Ok(());
     }
+    let mut count = 0i64;
+    let mut contour = |geometry: Geometry, levels: &[f64]| {
+        let id = count;
+        count += 1;
+        let values = levels.iter().map(|&v| FieldValue::Float(v));
+        let attributes = std::iter::once(FieldValue::Integer(id)).chain(values).collect();
+        emit(Feature { fid: id as u64 + 1, geometry: Some(geometry), attributes })
+    };
     let gt = ds.geo_transform();
     let coord = |p: Position, z: f64| {
         let (x, y) = super::apply_gt(&gt, p.0, p.1);
         if options.with_z { Coord::xyz(x, y, z) } else { Coord::xy(x, y) }
     };
     let valid = |v: f64| v.is_finite() && nodata.is_none_or(|nd| v != nd);
-    // The spacing of the levels, when an interval generates them: it only speeds up classifying
-    // samples (see `Levels::class`), which a spacing the levels do not have leaves exact.
-    let spacing = options.interval;
     if options.polygons {
-        let mut generator = Generator::new(r.cols, &levels, spacing, Polygonizer::new(levels.clone(), top));
-        rows(&mut |block, count| {
-            generator.feed_block(block, count, &valid);
+        let mut generator = Generator::new(r.cols, &levels, Polygonizer::new(levels.clone(), top));
+        rows(&mut |row| {
+            generator.feed(Some(row), valid);
             Ok(())
         })?;
         generator.feed(None, valid);
-        for (lower, upper, parts) in generator.sink.finish(lowest) {
+        generator.sink.finish(lowest, |lower, upper, parts| {
             let ring = |points: Vec<Position>| {
                 let mut coords: Vec<Coord> = points.into_iter().map(|p| coord(p, upper)).collect();
                 if coords.len() > 1 && coords.first() == coords.last() {
@@ -391,37 +516,27 @@ fn generate(
                 Ring(coords)
             };
             let parts = parts.into_iter().map(|(exterior, holes)| (ring(exterior), holes.into_iter().map(ring).collect())).collect();
-            let id = out.features.len() as i64;
-            out.features.push(Feature {
-                fid: id as u64 + 1,
-                geometry: Some(Geometry::MultiPolygon(parts)),
-                attributes: vec![FieldValue::Integer(id), FieldValue::Float(lower), FieldValue::Float(upper)],
-            });
-        }
+            contour(Geometry::MultiPolygon(parts), &[lower, upper])
+        })?;
     } else {
-        let mut generator = Generator::new(r.cols, &levels, spacing, LineMerger::new(levels.len()));
+        let mut generator = Generator::new(r.cols, &levels, LineMerger::new(levels.len()));
         let mut write = |lines: &mut Vec<(usize, VecDeque<Position>)>| {
             for (slot, line) in lines.drain(..) {
                 let level = levels[slot];
                 let coords = line.into_iter().map(|p| coord(p, level)).collect();
-                let id = out.features.len() as i64;
-                out.features.push(Feature {
-                    fid: id as u64 + 1,
-                    geometry: Some(Geometry::LineString(coords)),
-                    attributes: vec![FieldValue::Integer(id), FieldValue::Float(level)],
-                });
+                contour(Geometry::LineString(coords), &[level])?;
             }
-        };
-        rows(&mut |block, count| {
-            generator.feed_block(block, count, &valid);
-            write(&mut generator.sink.done);
             Ok(())
+        };
+        rows(&mut |row| {
+            generator.feed(Some(row), valid);
+            write(&mut generator.sink.done)
         })?;
         generator.feed(None, valid);
         generator.sink.finish();
-        write(&mut generator.sink.done);
+        write(&mut generator.sink.done)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The band's range as `GDALContourGenerateEx` reads it: `STATISTICS_MINIMUM`/`MAXIMUM` metadata
@@ -431,7 +546,7 @@ fn value_range(
     ds: &RasterDataset,
     band: usize,
     stored: impl Fn(f64) -> f64,
-    rows: &mut impl FnMut(&mut dyn FnMut(super::BandView, usize) -> Result<()>) -> Result<()>,
+    rows: &mut impl FnMut(&mut dyn FnMut(super::BandView) -> Result<()>) -> Result<()>,
 ) -> Result<Option<(f64, f64)>> {
     let items = ds.band_metadata.get(band - 1).map(|m| m.items.as_slice()).unwrap_or_default();
     let statistic =
@@ -441,7 +556,7 @@ fn value_range(
     }
     let nodata = ds.band_nodata(band).map(stored);
     let (mut minimum, mut maximum) = (f64::INFINITY, f64::NEG_INFINITY);
-    rows(&mut |row, _| {
+    rows(&mut |row| {
         for i in 0..row.len() {
             let v = row.get(i);
             if v.is_finite() && nodata.is_none_or(|nd| v != nd) {
@@ -551,8 +666,6 @@ trait Sink {
 /// GDAL's `ContourGenerator`: squares between consecutive rows, the band's rows fed in order.
 struct Generator<'a, S> {
     levels: &'a [f64],
-    /// The levels, to classify samples by.
-    classes: Levels,
     /// The previous and current rows, invalid values as NaN, with a NaN column on either side.
     previous: Vec<f64>,
     current: Vec<f64>,
@@ -561,62 +674,8 @@ struct Generator<'a, S> {
 }
 
 impl<'a, S: Sink> Generator<'a, S> {
-    /// `spacing` is the spacing of `levels`, if they have one (see [`Levels::new`]).
-    fn new(cols: usize, levels: &'a [f64], spacing: Option<f64>, sink: S) -> Self {
-        let classes = Levels::new(levels, spacing);
-        Self { levels, classes, previous: vec![f64::NAN; cols + 2], current: vec![f64::NAN; cols + 2], row: 0, sink }
-    }
-
-    /// Processes the squares between the previous row and each of the `count` rows of `block`, as
-    /// [`Self::feed`] for each row in turn: the squares are traced in bands of rows in parallel,
-    /// and their segments passed to the sink in the order `feed` passes them.
-    fn feed_block(&mut self, block: super::BandView, count: usize, valid: &(impl Fn(f64) -> bool + Sync)) {
-        let cols = self.current.len() - 2;
-        if count == 0 {
-            return;
-        }
-        #[cfg(test)]
-        if SERIAL.with(std::cell::Cell::get) {
-            for y in 0..count {
-                self.feed(Some(block.slice(y * cols..(y + 1) * cols)), valid);
-            }
-            return;
-        }
-        let (levels, classes, previous, first) = (self.levels, &self.classes, &self.previous, self.row);
-        let chunk = band_rows(cols, count, levels.len());
-        let bands = crate::par::map_range_coarse(count.div_ceil(chunk), |band| {
-            let (start, end) = (band * chunk, ((band + 1) * chunk).min(count));
-            let (mut above, mut below) = (Row::new(cols), Row::new(cols));
-            match start.checked_sub(1) {
-                Some(y) => above.load(block.slice(y * cols..(y + 1) * cols), valid, classes),
-                None => above.take(previous, classes),
-            }
-            let mut recorder = Recorder::<S>::new();
-            for y in start..end {
-                below.load(block.slice(y * cols..(y + 1) * cols), valid, classes);
-                trace_row(first + y, &above, &below, levels, &mut recorder);
-                recorder.rows.push(recorder.segments.len());
-                std::mem::swap(&mut above, &mut below);
-            }
-            recorder
-        });
-        for recorder in bands {
-            let mut start = 0;
-            for &end in &recorder.rows {
-                for &(slot, a, b) in &recorder.segments[start..end] {
-                    self.sink.segment(slot as usize, a, b);
-                }
-                self.sink.end_of_row();
-                start = end;
-            }
-        }
-        // The last row, as `feed` keeps it for the next squares.
-        let last = block.slice((count - 1) * cols..count * cols);
-        for (c, out) in self.previous[1..=cols].iter_mut().enumerate() {
-            let v = last.get(c);
-            *out = if valid(v) { v } else { f64::NAN };
-        }
-        self.row += count;
+    fn new(cols: usize, levels: &'a [f64], sink: S) -> Self {
+        Self { levels, previous: vec![f64::NAN; cols + 2], current: vec![f64::NAN; cols + 2], row: 0, sink }
     }
 
     /// Processes the squares between the previous row and `row`, or the row of NaN below the
@@ -646,183 +705,6 @@ impl<'a, S: Sink> Generator<'a, S> {
         std::mem::swap(&mut self.previous, &mut self.current);
         self.row += 1;
         self.sink.end_of_row();
-    }
-}
-
-// In tests, traces every row as `Generator::feed` does, square by square without classes: the
-// serial reference of the differential tests.
-#[cfg(test)]
-thread_local! {
-    static SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The class of a missing sample (see [`Levels::class`]).
-const MISSING: u32 = u32::MAX;
-
-/// Sorted, distinct contour levels between an infinite sentinel at each end, to classify samples.
-struct Levels {
-    padded: Vec<f64>,
-    /// The inverse of the spacing, when the levels are evenly spaced.
-    scale: Option<f64>,
-}
-
-impl Levels {
-    /// `spacing` is the spacing of `levels`, if they have one. It only speeds up
-    /// [`Levels::class`]: a spacing the levels do not have gives the same classes, slower.
-    fn new(levels: &[f64], spacing: Option<f64>) -> Self {
-        let mut padded = Vec::with_capacity(levels.len() + 2);
-        padded.push(f64::NEG_INFINITY);
-        padded.extend_from_slice(levels);
-        padded.push(f64::INFINITY);
-        Self { padded, scale: spacing.map(|v| 1.0 / v) }
-    }
-
-    fn len(&self) -> usize {
-        self.padded.len() - 2
-    }
-
-    /// A likely class of `v`, at most the number of levels.
-    #[inline]
-    fn guess(&self, v: f64, hint: u32) -> u32 {
-        let guess = match self.scale {
-            Some(scale) if self.len() > 0 => ((v - self.padded[1]) * scale + 1.0) as u32,
-            _ => hint,
-        };
-        guess.min(self.len() as u32)
-    }
-
-    /// The number of levels below `v` after GDAL's perturbation, so that level `i` is below `v`
-    /// exactly when `i < class(v)`, or [`MISSING`] for NaN. `hint` is a likely class, used when the
-    /// levels are not evenly spaced.
-    ///
-    /// Being below `v` is monotonic over sorted levels, so one class alone has a level below `v`
-    /// before it and a level not below `v` after it. A guess is accepted only if it passes that
-    /// test, and the rounding of the division therefore never changes the result.
-    #[inline]
-    fn class(&self, v: f64, hint: u32) -> u32 {
-        if v.is_nan() {
-            return MISSING;
-        }
-        let n = self.len() as u32;
-        let guess = self.guess(v, hint);
-        let below = |class: u32| is_below(self.padded[class as usize], v);
-        match (below(guess), below(guess + 1)) {
-            (true, false) => return guess,
-            (true, true) if guess < n && !below(guess + 2) => return guess + 1,
-            (false, _) if guess > 0 && below(guess - 1) => return guess - 1,
-            _ => {}
-        }
-        self.padded[1..=n as usize].partition_point(|&l| is_below(l, v)) as u32
-    }
-}
-
-/// Whether `level` is below `value` as the marching squares compare them.
-#[inline]
-fn is_below(level: f64, value: f64) -> bool {
-    level < fudge(value, level)
-}
-
-/// A row of samples (invalid ones as NaN) and their classes, with a missing sample before the
-/// first and after the last.
-struct Row {
-    values: Vec<f64>,
-    classes: Vec<u32>,
-}
-
-impl Row {
-    fn new(cols: usize) -> Self {
-        Self { values: vec![f64::NAN; cols + 2], classes: vec![MISSING; cols + 2] }
-    }
-
-    /// Reads and classifies a row of the band.
-    fn load(&mut self, row: super::BandView, valid: &impl Fn(f64) -> bool, levels: &Levels) {
-        fn read<T: Pixel>(src: &[T], valid: &impl Fn(f64) -> bool, out: &mut [f64]) {
-            for (o, &v) in out.iter_mut().zip(src) {
-                let v = v.to_f64();
-                *o = if valid(v) { v } else { f64::NAN };
-            }
-        }
-        let cols = self.values.len() - 2;
-        let out = &mut self.values[1..=cols];
-        use super::BandView as B;
-        match row {
-            B::U8(v) => read(v, valid, out),
-            B::I8(v) => read(v, valid, out),
-            B::U16(v) => read(v, valid, out),
-            B::I16(v) => read(v, valid, out),
-            B::U32(v) => read(v, valid, out),
-            B::I32(v) => read(v, valid, out),
-            B::U64(v) => read(v, valid, out),
-            B::I64(v) => read(v, valid, out),
-            B::F32(v) => read(v, valid, out),
-            B::F64(v) => read(v, valid, out),
-        }
-        self.classify(levels);
-    }
-
-    /// Takes a row already read (as [`Generator::previous`]) and classifies it.
-    fn take(&mut self, values: &[f64], levels: &Levels) {
-        self.values.copy_from_slice(values);
-        self.classify(levels);
-    }
-
-    fn classify(&mut self, levels: &Levels) {
-        let mut hint = 0;
-        for (class, &v) in self.classes.iter_mut().zip(&self.values) {
-            *class = levels.class(v, hint);
-            if *class != MISSING {
-                hint = *class;
-            }
-        }
-    }
-}
-
-/// The rows of a block traced by each task: a few tasks per thread, of at least about 16 Ki
-/// squares, but fewer rows when there are so many levels that a task's segments would be many.
-fn band_rows(cols: usize, rows: usize, levels: usize) -> usize {
-    crate::par::chunk_len(rows, ((1 << 14) / (cols + 1)).max(1)).min(((1 << 22) / levels.max(1)).max(1))
-}
-
-/// Traces the squares between rows `above` and `below` (row `row` of the band and the one before
-/// it), as [`Generator::feed`] does, skipping the squares whose corners share a class: no level
-/// passes between them, so they have no segment.
-fn trace_row<S: Sink>(row: usize, above: &Row, below: &Row, levels: &[f64], sink: &mut S) {
-    let y = row as f64 - 0.5;
-    let values = above.values.windows(2).zip(below.values.windows(2));
-    let classes = above.classes.windows(2).zip(below.classes.windows(2));
-    for (i, ((va, vb), (ca, cb))) in values.zip(classes).enumerate() {
-        if ca[0] == ca[1] && ca[0] == cb[0] && ca[0] == cb[1] {
-            continue;
-        }
-        let x = i as f64 - 0.5;
-        let square = [
-            Point { x, y, v: va[0] },
-            Point { x: x + 1.0, y, v: va[1] },
-            Point { x, y: y + 1.0, v: vb[0] },
-            Point { x: x + 1.0, y: y + 1.0, v: vb[1] },
-        ];
-        process_square(square, 0, false, levels, sink);
-    }
-}
-
-/// The segments of a band of rows, recorded to be passed to the sink `S` in order: `rows` holds
-/// the end of each row's segments.
-struct Recorder<S> {
-    segments: Vec<(u32, Position, Position)>,
-    rows: Vec<usize>,
-    sink: std::marker::PhantomData<fn() -> S>,
-}
-
-impl<S> Recorder<S> {
-    fn new() -> Self {
-        Self { segments: Vec::new(), rows: Vec::new(), sink: std::marker::PhantomData }
-    }
-}
-
-impl<S: Sink> Sink for Recorder<S> {
-    const POLYGONIZE: bool = S::POLYGONIZE;
-    fn segment(&mut self, slot: usize, start: Position, end: Position) {
-        self.segments.push((slot as u32, start, end));
     }
 }
 
@@ -1300,9 +1182,9 @@ impl Polygonizer {
         }
     }
 
-    /// Bands as (lower level, upper level, parts) in ascending order. A band's lower level is the
-    /// level of the previous entry, starting from `lowest`.
-    fn finish(mut self, lowest: f64) -> Vec<(f64, f64, Vec<Part>)> {
+    /// Passes each band to `band`, as (lower level, upper level, parts), in ascending order. A
+    /// band's lower level is the level of the previous entry, starting from `lowest`.
+    fn finish(mut self, lowest: f64, mut band: impl FnMut(f64, f64, Vec<Part>) -> Result<()>) -> Result<()> {
         // Lines that never closed are written as they are, in slot and list order.
         for slot in 0..self.mergers.len() {
             if self.skipped(slot) {
@@ -1313,16 +1195,15 @@ impl Polygonizer {
             }
         }
         let mut current = lowest;
-        let mut out = Vec::new();
         for (LevelKey(level), tree) in self.rings {
             let lower = std::mem::replace(&mut current, level);
             let mut collected = Vec::new();
             parts(tree, &mut collected);
             if !collected.is_empty() {
-                out.push((lower, level, collected));
+                band(lower, level, collected)?;
             }
         }
-        out
+        Ok(())
     }
 }
 
@@ -1334,9 +1215,6 @@ impl Sink for Polygonizer {
         }
     }
 }
-
-#[cfg(test)]
-mod differential;
 
 #[cfg(test)]
 mod tests {
@@ -1355,6 +1233,11 @@ mod tests {
         let mut r = RasterDataset::new(crate::Raster::from_data(cfg, values).unwrap(), true);
         r.set_geo_transform([500., 2., 0.25, 900., 0.1, -2.]);
         r
+    }
+
+    /// The layer of a raster read by window in strips of `rows` rows.
+    fn strips_layer(src: &mut crate::LazyRaster, header: &RasterDataset, options: &ContourOptions, rows: usize) -> Layer {
+        Source::Strips { src, header, rows }.layer(options).unwrap()
     }
 
     #[test]
@@ -1377,7 +1260,7 @@ mod tests {
             let expected = contour(&ds, &options).unwrap();
             assert!(!expected.features.is_empty());
             for strip in [1, 2, 5, 29, 100] {
-                let out = contour_in_strips(&mut src, &header, &options, strip).unwrap();
+                let out = strips_layer(&mut src, &header, &options, strip);
                 // Features hold no `PartialEq`: their debug text compares every value, bit for bit.
                 assert_eq!(format!("{:?}", out.features), format!("{:?}", expected.features), "{options:?} in strips of {strip} rows");
                 assert_eq!(format!("{:?}", out.schema.fields()), format!("{:?}", expected.schema.fields()));
@@ -1385,6 +1268,195 @@ mod tests {
             }
             assert_eq!(format!("{:?}", contour_lazy(&mut src, &options).unwrap().features), format!("{:?}", expected.features));
         }
+    }
+
+    /// The files `path` consists of, by name.
+    fn files(path: &std::path::Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let stem = path.file_stem().unwrap();
+        let entries = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().path());
+        let mut files: Vec<_> = entries
+            .filter(|p| p.file_stem() == Some(stem))
+            .map(|p| {
+                let mut bytes = std::fs::read(&p).unwrap();
+                // A GeoPackage records when it was written, to the second.
+                crate::stream::tests::blank_timestamps(&mut bytes);
+                (p.extension().unwrap().to_owned(), bytes)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn chunks_of_any_size_write_the_file_of_the_whole_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let tif = dir.path().join("dem.tif");
+        let tif = tif.to_str().unwrap();
+        let ds = dem();
+        crate::write_raster_dataset(&ds, tif, &Default::default()).unwrap();
+        let formats = ["geojson", "geojsonl", "csv", "shp", "gpkg", "fgb", "parquet", "kml"];
+        let formats = formats
+            .into_iter()
+            .filter(|e| crate::formats::VectorDriver::for_extension(&format!("a.{e}")).unwrap().missing_feature().is_none());
+        for (k, ext) in formats.enumerate() {
+            for (n, options) in [
+                ContourOptions { interval: Some(2.5), ..Default::default() },
+                ContourOptions {
+                    interval: Some(2.5),
+                    with_z: true,
+                    field_name: "z".into(),
+                    layer_name: "a b".into(),
+                    ..Default::default()
+                },
+                ContourOptions { interval: Some(4.), polygons: true, with_z: true, ..Default::default() },
+                // No line: an empty layer.
+                ContourOptions { levels: vec![1e6], ..Default::default() },
+            ]
+            .iter()
+            .enumerate()
+            {
+                let name = |way: &str| {
+                    let folder = dir.path().join(format!("{way}{k}{n}"));
+                    std::fs::create_dir_all(&folder).unwrap();
+                    folder.join(format!("out.{ext}"))
+                };
+                // GeoParquet pages end where chunks do: its features are compared, not its bytes.
+                let same = |a: &std::path::Path, b: &std::path::Path| {
+                    let features = |p: &std::path::Path| {
+                        let layers = crate::open_vector(p.to_str().unwrap(), &Default::default()).unwrap().layers;
+                        layers.iter().map(|l| format!("{:?} {:?} {:?}", l.schema.fields(), l.geom_type, l.features)).collect::<Vec<_>>()
+                    };
+                    if ext == "parquet" { features(a) == features(b) } else { files(a) == files(b) }
+                };
+                let whole = name("whole");
+                crate::write_vector(&[contour(&ds, options).unwrap()], whole.to_str().unwrap(), &Default::default()).unwrap();
+                for chunk in [1, 5000, usize::MAX] {
+                    let path = name(&format!("chunk{chunk}-"));
+                    let mut lazy = crate::open_raster_lazy(tif).unwrap();
+                    write_contours(&mut lazy, options, path.to_str().unwrap(), &Default::default(), chunk).unwrap();
+                    assert!(same(&path, &whole), "{ext}, {options:?}, chunks of {chunk} bytes");
+                    // Again over the file written, from the raster in memory.
+                    let mut memory = crate::LazyRaster::from(ds.clone());
+                    write_contours(&mut memory, options, path.to_str().unwrap(), &Default::default(), chunk).unwrap();
+                    assert!(same(&path, &whole), "{ext}, {options:?}, chunks of {chunk} bytes over a file");
+                }
+            }
+        }
+    }
+
+    /// A raster whose last rows cannot be read: its first strips give contours before the failure.
+    #[test]
+    fn a_failed_read_leaves_the_output_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let tif = dir.path().join("dem.tif");
+        let side = 64;
+        let values = (0..side * side).map(|i| ((i % side) as f64 - 30.).hypot((i / side % 16) as f64 - 8.)).collect();
+        let cfg = crate::RasterConfig { cols: side, rows: side, bands: 1, data_type: crate::DataType::F32, ..Default::default() };
+        let ds = RasterDataset::new(crate::Raster::from_data(cfg, values).unwrap(), false);
+        let write = crate::RasterWriteOptions {
+            compression: Some("DEFLATE".into()),
+            creation_options: vec![("BLOCKYSIZE".into(), "8".into())],
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, tif.to_str().unwrap(), &write).unwrap();
+        let options = ContourOptions { levels: vec![3., 5.], ..Default::default() };
+        let mut bytes = std::fs::read(&tif).unwrap();
+        let tail = bytes.len() * 3 / 4;
+        bytes[tail..].fill(0xff);
+        std::fs::write(&tif, bytes).unwrap();
+        let run = |path: &std::path::Path| {
+            let mut src = crate::open_raster_lazy(tif.to_str().unwrap()).unwrap();
+            let header = src.header();
+            let mut sent = 0;
+            // Strips of 8 rows, a chunk a line: the output is begun before the read fails.
+            let path = path.to_str().unwrap();
+            let output = crate::stream::ChunkedOutput::new(path, &Default::default()).unwrap().unwrap();
+            let schema = output_layer(&header, &options).unwrap();
+            let done = output.write(&schema, |send| {
+                contour_in_strips(&mut src, &header, &options, 8, &mut |f| {
+                    sent += 1;
+                    send(vec![f])
+                })
+            });
+            assert!(done.is_err() && sent > 1, "{path}: {done:?} after {sent} lines");
+        };
+        let mut kept = 0;
+        for ext in ["geojson", "csv", "shp", "gpkg", "fgb", "parquet"] {
+            if crate::formats::VectorDriver::for_extension(&format!("a.{ext}")).unwrap().missing_feature().is_some() {
+                continue;
+            }
+            let path = dir.path().join(format!("new_{ext}.{ext}"));
+            run(&path);
+            assert!(files(&path).is_empty(), "{ext}");
+            if ext != "shp" {
+                std::fs::write(&path, "kept").unwrap();
+                run(&path);
+                assert_eq!(std::fs::read(&path).unwrap(), b"kept", "{ext}");
+                kept += 1;
+            }
+        }
+        // An existing Shapefile, whatever the case of its extensions, or a part of one is written
+        // whole, once every contour is known.
+        for (k, ext) in ["shp", "SHP", "dbf", "Prj", "qix"].into_iter().enumerate() {
+            std::fs::write(dir.path().join(format!("old{k}.{ext}")), "kept").unwrap();
+            let shp = dir.path().join(format!("old{k}.shp"));
+            assert!(crate::stream::ChunkedOutput::new(shp.to_str().unwrap(), &Default::default()).unwrap().is_none(), "{ext}");
+        }
+        // The raster, the outputs kept and the Shapefile parts: no temporary file is left.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), kept + 6);
+    }
+
+    #[test]
+    fn an_integer_wider_than_the_columns_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.shp");
+        let options = ContourOptions { interval: Some(2.5), ..Default::default() };
+        let layer = contour(&dem(), &options).unwrap();
+        let schema = output_layer(&dem(), &options).unwrap();
+        let output = crate::stream::ChunkedOutput::new(path.to_str().unwrap(), &Default::default()).unwrap().unwrap();
+        let mut wide = layer.features[1].clone();
+        wide.attributes[0] = FieldValue::Integer(i64::from(i32::MAX) + 1);
+        let failed = output
+            .write(&schema, |send| {
+                send(vec![layer.features[0].clone()])?;
+                send(vec![wide])
+            })
+            .unwrap_err();
+        assert!(matches!(failed, Error::ResourceLimit(_)), "{failed}");
+        assert!(!path.exists());
+    }
+
+    /// Levels past 32 bits are real numbers, which no output column narrows: only IDs are refused.
+    #[test]
+    fn levels_beyond_32_bits_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let values = (0..32 * 32).map(|i| (i / 32) as f64 * 1e9).collect();
+        let cfg = crate::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: crate::DataType::F64, ..Default::default() };
+        let ds = RasterDataset::new(crate::Raster::from_data(cfg, values).unwrap(), false);
+        let options = ContourOptions { levels: vec![0.5e9, 1.5e9, 5.5e9, 20.5e9], ..Default::default() };
+        let expected = contour(&ds, &options).unwrap();
+        assert_eq!(expected.features.len(), 4);
+        for ext in ["shp", "parquet"] {
+            if crate::formats::VectorDriver::for_extension(&format!("a.{ext}")).unwrap().missing_feature().is_some() {
+                continue;
+            }
+            let path = dir.path().join(format!("out.{ext}"));
+            let path = path.to_str().unwrap();
+            write_contours(&mut crate::LazyRaster::from(ds.clone()), &options, path, &Default::default(), 1).unwrap();
+            let read = crate::open_vector(path, &Default::default()).unwrap().layers.remove(0);
+            let levels = |l: &Layer| l.features.iter().map(|f| f.attributes[1].as_f64().unwrap()).collect::<Vec<_>>();
+            assert_eq!(levels(&read), levels(&expected), "{ext}");
+        }
+    }
+
+    #[test]
+    fn a_writer_that_fails_reports_its_own_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing/out.geojson");
+        let mut src = crate::LazyRaster::from(dem());
+        let options = ContourOptions { interval: Some(2.5), ..Default::default() };
+        let failed = write_contours(&mut src, &options, path.to_str().unwrap(), &Default::default(), 1).unwrap_err();
+        assert!(matches!(failed, Error::Io(_)), "{failed}");
     }
 
     /// A Zarr store is contoured a strip of rows at a time, as its windows are read alone, with
@@ -1411,7 +1483,7 @@ mod tests {
             assert!(!expected.features.is_empty());
             assert_eq!(format!("{:?}", expected.features), format!("{:?}", contour(&ds, &options).unwrap().features));
             for strip in [1, 5, 8, 100] {
-                let out = contour_in_strips(&mut src, &header, &options, strip).unwrap();
+                let out = strips_layer(&mut src, &header, &options, strip);
                 assert_eq!(format!("{:?}", out.features), format!("{:?}", expected.features), "{options:?} in strips of {strip} rows");
             }
             assert_eq!(format!("{:?}", contour_lazy(&mut src, &options).unwrap().features), format!("{:?}", expected.features));
@@ -1511,7 +1583,7 @@ mod tests {
                 format!("{:?}", contour(&dem, &ContourOptions { band: 1, ..options.clone() }).unwrap().features)
             );
             for strip in [1, 3, 29] {
-                let out = contour_in_strips(&mut src, &header, &options, strip).unwrap();
+                let out = strips_layer(&mut src, &header, &options, strip);
                 assert_eq!(format!("{:?}", out.features), format!("{:?}", expected.features), "{options:?} in strips of {strip} rows");
             }
         }

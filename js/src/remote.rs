@@ -12,6 +12,8 @@ use serde::Deserialize;
 use std::cell::RefCell;
 use std::rc::Rc;
 #[cfg(any(feature = "flatgeobuf", feature = "parquet"))]
+use terrio::crs::SpatialRef;
+#[cfg(any(feature = "flatgeobuf", feature = "parquet"))]
 use terrio::formats::VectorDriver;
 #[cfg(feature = "pointcloud")]
 use terrio::pointcloud::PointCloudReader;
@@ -64,9 +66,9 @@ enum Reader {
     #[cfg(feature = "pointcloud")]
     Points(Box<PointCloudReader>),
     #[cfg(feature = "flatgeobuf")]
-    FlatGeobuf(FlatGeobufInfo),
+    FlatGeobuf(FlatGeobufInfo, SpatialRef),
     #[cfg(feature = "parquet")]
-    Parquet(Vec<RowGroupInfo>),
+    Parquet(Vec<RowGroupInfo>, SpatialRef),
 }
 
 impl Reader {
@@ -161,9 +163,11 @@ fn check_built(format: &str) -> Result<(), JsError> {
 /// its header is read now, in a request or two; reads fetch only the bytes they need.
 ///
 /// A Zarr store (v2 or v3, sharded or not: a URL ending in `.zarr`, or `format: "Zarr"`) is read
-/// as a raster as well, the array `array` of the store or group at the URL (its path within it),
+/// as a raster as well, the array `array` of the store or group at the URL (its path within it;
+/// `"t2m:3:0"` is the array `t2m` at these positions of its first dimensions other than x and y),
 /// by window: opening fetches its metadata documents, and a window the shard indexes and chunks
-/// it needs, nearby inner chunks of a shard in one request.
+/// it needs, nearby inner chunks of a shard in one request. An Icechunk repository (a URL ending in
+/// `.icechunk`, or `format: "Zarr"`) is read in the same way, at the last commit of its `main` branch.
 ///
 /// Options: `headers` (sent with every request, for authorization), `fetch` (the function to
 /// call instead of `globalThis.fetch`), `blockSize` (64 KiB: reads fetch whole blocks),
@@ -185,7 +189,7 @@ pub async fn open_url(url: String, options: JsValue) -> Result<RemoteDataset, Js
         check_built(format)?;
     }
     if o.format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("zarr"))
-        || (o.format.is_none() && path.trim_end_matches('/').to_ascii_lowercase().ends_with(".zarr"))
+        || (o.format.is_none() && [".zarr", ".icechunk"].iter().any(|e| path.trim_end_matches('/').to_ascii_lowercase().ends_with(e)))
     {
         check_built("Zarr")?;
         #[cfg(feature = "zarr")]
@@ -257,11 +261,17 @@ fn open_reader(format: &'static str, file: &SparseFile, name: &str) -> terrio::R
         "COPC" => Reader::Points(Box::new(terrio::pointcloud::open_points_sparse(file.clone(), name)?)),
         #[cfg(feature = "flatgeobuf")]
         "FlatGeobuf" => {
-            let (info, _) = terrio::vector::read_flatgeobuf_header_sparse(file, name)?;
-            Reader::FlatGeobuf(info)
+            let (info, layer) = terrio::vector::read_flatgeobuf_header_sparse(file, name)?;
+            Reader::FlatGeobuf(info, SpatialRef::from_layer(&layer))
         }
         #[cfg(feature = "parquet")]
-        "Parquet" => Reader::Parquet(terrio::vector::geoparquet_row_groups_sparse(file)?),
+        "Parquet" => {
+            let groups = terrio::vector::geoparquet_row_groups_sparse(file)?;
+            // No row group: the footer alone, for the layer's CRS. A file whose rows cannot be read still
+            // opens, as `info` describes it.
+            let layer = terrio::vector::read_geoparquet_sparse(file, name, Some(&[]), None, None);
+            Reader::Parquet(groups, layer.map(|l| SpatialRef::from_layer(&l)).unwrap_or_default())
+        }
         // Checked before: see `check_built`.
         other => return Err(crate::not_built(feature_of(other).unwrap_or(other))),
     })
@@ -411,9 +421,9 @@ impl RemoteDataset {
             #[cfg(feature = "pointcloud")]
             Some(Reader::Points(p)) => to_js(p.header()),
             #[cfg(feature = "flatgeobuf")]
-            Some(Reader::FlatGeobuf(i)) => to_js(i),
+            Some(Reader::FlatGeobuf(i, _)) => to_js(i),
             #[cfg(feature = "parquet")]
-            Some(Reader::Parquet(g)) => to_js(&serde_json::json!({ "rowGroups": g })),
+            Some(Reader::Parquet(g, _)) => to_js(&serde_json::json!({ "rowGroups": g })),
             _ => Err(JsError::new("not open")),
         }
     }
@@ -471,6 +481,10 @@ impl RemoteDataset {
             Reader::Tiles(_, None) => Some("EPSG:3857".into()),
             #[cfg(feature = "pointcloud")]
             Reader::Points(p) => crs_string(p.crs()),
+            #[cfg(feature = "flatgeobuf")]
+            Reader::FlatGeobuf(_, crs) => crs_string(crs),
+            #[cfg(feature = "parquet")]
+            Reader::Parquet(_, crs) => crs_string(crs),
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -606,13 +620,13 @@ impl RemoteDataset {
                             }
                         }
                         #[cfg(feature = "flatgeobuf")]
-                        Some(Reader::FlatGeobuf(_)) => {
+                        Some(Reader::FlatGeobuf(..)) => {
                             let bbox = a.bbox.map(|[a, b, c, d]| (a, b, c, d));
                             let (_, layer) = terrio::vector::read_flatgeobuf_sparse(&file, &name, bbox)?;
                             Ok(Dataset::from_layers(spatial_filter(vec![layer], a.bbox)?, VectorDriver::FlatGeobuf))
                         }
                         #[cfg(feature = "parquet")]
-                        Some(Reader::Parquet(_)) => {
+                        Some(Reader::Parquet(..)) => {
                             let bbox = a.bbox.map(|[a, b, c, d]| (a, b, c, d));
                             let ds = terrio::vector::read_geoparquet_sparse_dataset(
                                 &file,

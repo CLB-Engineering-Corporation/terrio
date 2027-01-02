@@ -76,8 +76,9 @@ pub struct Args {
     /// COMPRESSION_LEVEL, ROW_GROUP_SIZE (default 65536),
     /// GEOMETRY_ENCODING=WKB|GEOARROW|GEOARROW_INTERLEAVED (a native GeoArrow column of the features' one geometry type, with the coordinates in a struct or in fixed-size lists),
     /// SORT_BY_BBOX=YES (rows in Hilbert order of their bounding boxes; the layer is held in memory, and refused beyond what the process can use when a memory limit is known),
-    /// GEOMETRY_NAME (default geometry), WRITE_COVERING_BBOX=YES|NO|AUTO (default AUTO: omits the covering column when USE_PARQUET_GEO_TYPES=ONLY),
-    /// COVERING_BBOX_NAME (default <geometry>_bbox), USE_PARQUET_GEO_TYPES=NO|YES|ONLY (Parquet Geometry logical type and per-row-group geospatial statistics; ONLY omits GeoParquet geo metadata);
+    /// GEOMETRY_NAME (default geometry), WRITE_COVERING_BBOX=YES|NO|AUTO (default AUTO: omits the covering column when USE_PARQUET_GEO_TYPES=ONLY or GEOPARQUET_VERSION=2.0),
+    /// COVERING_BBOX_NAME (default <geometry>_bbox), USE_PARQUET_GEO_TYPES=AUTO|NO|YES|ONLY (Parquet Geometry logical type and per-row-group geospatial statistics; ONLY omits GeoParquet geo metadata),
+    /// GEOPARQUET_VERSION=AUTO|1.1|2.0 (default AUTO, which is 1.1; 2.0 writes the Geometry logical type);
     /// FlatGeobuf: SPATIAL_INDEX=NO (no index, features in input order), TITLE, DESCRIPTION; vector tiles:
     /// MINZOOM, MAXZOOM, EXTENT, BUFFER, SIMPLIFICATION,
     /// SIMPLIFICATION_MAX_ZOOM, MAX_SIZE, MAX_FEATURES, CONF, NAME, DESCRIPTION, TYPE).
@@ -160,7 +161,7 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
         || a.srcwin.is_some()
         || a.overview.is_some()
         || !a.dataset_options.is_empty()
-        || a.vector.write_mode() != WriteMode::Create
+        || a.vector.write_mode() == WriteMode::Append
         || terrio::tiles::is_archive(&a.input)
     {
         return Ok(None);
@@ -208,7 +209,7 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
         Err(_) => return Ok(None),
         Ok(()) => {}
     }
-    let options = terrio::stream::ConvertOptions { open, translate, write, ..Default::default() };
+    let options = terrio::stream::ConvertOptions { open, translate, write, mode: a.vector.write_mode(), ..Default::default() };
     Ok(terrio::stream::can_convert_stream(&a.input, &a.output, &options).then_some(options))
 }
 
@@ -458,8 +459,12 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
             let kml_output = a.format.as_deref().map_or_else(|| VectorDriver::for_extension(&a.output), VectorDriver::from_name);
             let kml_output = kml_output.is_some_and(|d| d.holds_style_table());
             let style_table = if kml_output { v.style_table.clone() } else { Vec::new() };
-            let source = if kml_output { v.layers } else { v.into_resolved_layers() };
-            let layers = terrio::ops::vector_filter::translate_owned(source, &a.vector.to_options(t_srs)?)?;
+            let translate = a.vector.to_options(t_srs)?;
+            let (layers, list_types) = if kml_output {
+                (terrio::ops::vector_filter::translate_owned(v.layers, &translate)?, Default::default())
+            } else {
+                terrio::stream::translate_dataset(v, &translate)?
+            };
             #[cfg(feature = "gdal")]
             {
                 let gdal_driver = match a.format.as_deref() {
@@ -520,6 +525,7 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
                 }
                 options.kmz.resources = kmz_resources(&a.kmz_resources)?;
             }
+            options.parquet.list_types = list_types;
             options.set_creation_options(&a.output, key_values(&a.creation_options)?)?;
             terrio::ops::vector_filter::write_vector_with_mode(&layers, &a.output, &options, a.vector.write_mode())
         }
