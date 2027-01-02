@@ -25,6 +25,8 @@
 //! # Ok::<(), terrio::Error>(())
 //! ```
 
+// CLB fork: COGs with area-matched overviews written in strips.
+mod area_matched_stream;
 mod into;
 
 pub use into::TiffSample;
@@ -2660,6 +2662,12 @@ impl LazyRaster {
         context.check()?;
         let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
         self.refuse_masked_tile_archive(driver, options)?;
+        // CLB fork: a COG with area-matched overviews is written in strips, not from the raster
+        // read whole, when it can be.
+        if driver == Some(RasterDriver::Cog) && self.write_area_matched_with(path, options, area_matched_stream::Metadata::Tags)?.is_some()
+        {
+            return Ok(());
+        }
         if let Some(d) = driver.filter(|d| !matches!(d, RasterDriver::GTiff | RasterDriver::Cog)) {
             options.check_written_by_tiff_writer(d)?;
         }

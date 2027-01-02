@@ -265,6 +265,13 @@ impl PyRaster {
         mut options: RasterWriteOptions,
     ) -> PyResult<Option<terrio::OverviewReport>> {
         with_warnings(py, || {
+            // CLB fork: a COG with area-matched overviews from a GeoTIFF read in strips, in memory
+            // bounded by its width.
+            if self.inner.dataset().is_none()
+                && let Some(report) = self.inner.write_area_matched_streamed(path, &options)?
+            {
+                return Ok(Some(report));
+            }
             // A COG written from a GeoTIFF with overviews copies them in strips, as GDAL's COG driver does.
             if self.inner.copies_overviews(path, &options)? {
                 return self.inner.write(path, &options).map(|_| None);

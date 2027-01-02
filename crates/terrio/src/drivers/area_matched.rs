@@ -37,6 +37,8 @@
 // The CLB fork's area-matched overviews of COG_OVERVIEW_POLICY=SOURCE: ras2cng's own algorithm,
 // ceil-sized, output for output, with NaN optionally valid and a report of what each level keeps.
 pub(crate) mod ras2cng;
+// The same levels computed a row at a time, in memory bounded by the raster's width (CLB fork).
+pub(crate) mod stream;
 
 use crate::Result;
 use crate::pixel::Pixel;
@@ -256,6 +258,16 @@ fn select<T>(cells: &Cells<T>, target: u64, factor: u64) -> Result<Vec<bool>> {
     Ok(keep)
 }
 
+/// The nodata value as the type holds it, and whether it is one: an integer band has none when
+/// the value is not one of its values.
+pub(crate) fn nodata_key<T: Pixel>(nodata: f64, integral: bool) -> (T, bool) {
+    let key = T::from_f64(nodata);
+    let signed = T::from_f64(-1.0).to_f64() < 0.0;
+    let upper = 2.0f64.powi((T::SIZE * 8 - usize::from(signed)) as i32);
+    let lower = if signed { -upper } else { 0.0 };
+    (key, !integral || (nodata.fract() == 0.0 && nodata >= lower && nodata < upper))
+}
+
 /// The area-matched levels of a band of `cols x rows` samples, of the `sizes` given (each no
 /// larger than the one before), with their nominal decimation `factors` (which salt the tie
 /// breaking). `nodata` is the band's nodata value, `replacement` the value a mean equal to it
@@ -279,13 +291,7 @@ pub(crate) fn band<T: Pixel + PartialOrd>(
     replacement: f64,
     integral: bool,
 ) -> Result<(Vec<Vec<T>>, BandReport)> {
-    // The nodata value as the type holds it; an integer band has none when it is not one of its
-    // values.
-    let key = T::from_f64(nodata);
-    let signed = T::from_f64(-1.0).to_f64() < 0.0;
-    let upper = 2.0f64.powi((T::SIZE * 8 - usize::from(signed)) as i32);
-    let lower = if signed { -upper } else { 0.0 };
-    let has_key = !integral || (nodata.fract() == 0.0 && nodata >= lower && nodata < upper);
+    let (key, has_key) = nodata_key::<T>(nodata, integral);
     let valid = |v: T| !v.to_f64().is_nan() && !(has_key && v == key);
     let mut levels = Vec::with_capacity(sizes.len());
     let mut report = BandReport { area_ratios: Vec::with_capacity(sizes.len()), base_valid: 0 };
@@ -363,6 +369,12 @@ macro_rules! into_data {
     )*};
 }
 into_data!(u8 => U8, i8 => I8, u16 => U16, i16 => I16, u32 => U32, i32 => I32, u64 => U64, i64 => I64, f32 => F32, f64 => F64);
+
+/// Levels halving `n` times, for tests.
+#[cfg(test)]
+pub(crate) fn halving_for_tests(cols: usize, rows: usize, n: usize) -> Vec<(usize, usize)> {
+    (1..=n).map(|k| (cols >> k, rows >> k)).collect()
+}
 
 #[cfg(test)]
 mod tests {
