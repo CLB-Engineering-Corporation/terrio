@@ -4,7 +4,7 @@
 
 use crate::ops::input_layers;
 use crate::vector::{PyLayer, PyVectorDataset};
-use crate::{Detach, PyResultExt, invalid};
+use crate::{Detach, PyResultExt, invalid, with_warnings};
 use pyo3::prelude::*;
 use terrio::Layer;
 use terrio::ops::vector_geom::{
@@ -16,6 +16,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(simplify, m)?)?;
     m.add_function(wrap_pyfunction!(clip_vector, m)?)?;
     m.add_function(wrap_pyfunction!(layer_algebra, m)?)?;
+    m.add_function(wrap_pyfunction!(spatial_join, m)?)?;
 
     m.add_function(wrap_pyfunction!(check_coverage, m)?)?;
     m.add_function(wrap_pyfunction!(simplify_coverage, m)?)?;
@@ -32,15 +33,88 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// The single layer an operation works on: `src`'s only layer, or the one named `layer`.
 pub(crate) fn one_layer(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>) -> PyResult<Layer> {
-    let mut layers = input_layers(py, src, layer.clone().map(|l| vec![l]))?;
-    match layers.len() {
-        1 => Ok(layers.remove(0)),
-        0 => Err(invalid(match layer {
-            Some(l) => format!("no layer named '{l}'"),
-            None => "no input layer".to_string(),
-        })),
-        n => Err(invalid(format!("the input has {n} layers: choose one with layer="))),
+    layer_of(py, src, layer, "layer")
+}
+
+/// [`one_layer`], chosen by the argument `option`.
+pub(crate) fn layer_of(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>, option: &str) -> PyResult<Layer> {
+    Ok(layer_with_list_types(py, src, layer, option)?.0)
+}
+
+/// [`layer_of`], retaining the selected layer's typed list-field metadata when `src` carries it
+/// (a `Layer`, `VectorDataset`, list of `Layer`s, or vector path).
+pub(crate) fn layer_with_list_types(
+    py: Python<'_>,
+    src: &Bound<'_, PyAny>,
+    layer: Option<String>,
+    option: &str,
+) -> PyResult<(Layer, crate::vector::ListTypes)> {
+    let pick = |mut items: Vec<(Layer, crate::vector::ListTypes)>| -> PyResult<(Layer, crate::vector::ListTypes)> {
+        if let (0, Some(l)) = (items.len(), &layer) {
+            return Err(invalid(format!("no layer named '{l}'")));
+        }
+        match items.len() {
+            1 => Ok(items.remove(0)),
+            0 => Err(invalid("no input layer")),
+            n => Err(invalid(format!("the input has {n} layers: choose one with {option}="))),
+        }
+    };
+    if let Some(path) = crate::vector::vector_path(src)? {
+        let options = terrio::VectorOpenOptions { layers: layer.clone().into_iter().collect(), ..Default::default() };
+        let mut ds = py.detach_result(|| terrio::open_vector(&path, &options)).py()?;
+        let mut lists = std::mem::take(&mut ds.list_types);
+        let items = ds
+            .into_resolved_layers()
+            .into_iter()
+            .map(|l| {
+                let lt = crate::vector::ListTypes::new(lists.remove(&l.name).unwrap_or_default());
+                (l, lt)
+            })
+            .collect();
+        return pick(items);
     }
+    let all: Vec<(Layer, crate::vector::ListTypes)> = if let Ok(l) = src.cast::<PyLayer>() {
+        let b = l.borrow();
+        vec![(b.resolved().into_owned(), b.list_types.clone())]
+    } else if let Ok(ds) = src.cast::<PyVectorDataset>() {
+        ds.borrow().layer_copies_with_list_types(py)
+    } else if src.cast::<pyo3::types::PyList>().is_ok() || src.cast::<pyo3::types::PyTuple>().is_ok() {
+        let items: Vec<Bound<'_, PyAny>> = src.extract()?;
+        if !items.is_empty() && items.iter().all(|i| i.cast::<PyLayer>().is_ok()) {
+            items
+                .iter()
+                .map(|item| {
+                    let lb = item.cast::<PyLayer>()?.borrow();
+                    Ok((lb.resolved().into_owned(), lb.list_types.clone()))
+                })
+                .collect::<PyResult<_>>()?
+        } else {
+            crate::vector::layers_from_object(src, None, None)?.into_iter().map(|l| (l, Default::default())).collect()
+        }
+    } else {
+        crate::vector::layers_from_object(src, None, None)?.into_iter().map(|l| (l, Default::default())).collect()
+    };
+    let items = match &layer {
+        None => all,
+        Some(name) => {
+            let mut by_name: std::collections::HashMap<String, std::collections::VecDeque<crate::vector::ListTypes>> =
+                std::collections::HashMap::new();
+            let mut layers = Vec::with_capacity(all.len());
+            for (l, lt) in all {
+                by_name.entry(l.name.clone()).or_default().push_back(lt);
+                layers.push(l);
+            }
+            terrio::ops::vector_filter::select_layers(layers, std::slice::from_ref(name))
+                .py()?
+                .into_iter()
+                .map(|l| {
+                    let lt = by_name.get_mut(&l.name).and_then(std::collections::VecDeque::pop_front).unwrap_or_default();
+                    (l, lt)
+                })
+                .collect()
+        }
+    };
+    pick(items)
 }
 
 fn run(py: Python<'_>, src: &Bound<'_, PyAny>, layer: Option<String>, op: GeometryOp) -> PyResult<PyLayer> {
@@ -499,6 +573,78 @@ fn layer_algebra(
     let options = terrio::ops::layer_algebra::LayerAlgebraOptions { keep_lower_dimension_geometries, input_prefix, method_prefix };
     let inner = py.detach_result(|| terrio::ops::layer_algebra::layer_algebra(&a, &b, op, &options)).py()?;
     Ok(PyLayer::from(inner))
+}
+
+/// Joins the fields of a layer to the features of another by their location, as GeoPandas' `sjoin`.
+///
+/// Args:
+///     left: Vector data: a path, a `Layer`, a GeoDataFrame, GeoJSON... Its geometries are kept.
+///     right: The vector data whose fields are joined, in the CRS of `left`. A field whose name
+///         `left` has already is named `<name>_right`.
+///     dst: Write the result to this new file and return `None`: a file is then read and written a
+///         part at a time when the formats allow it, and the columns of GeoParquet files given by
+///         their paths, such as the lists of an embedding, keep their types in a GeoParquet file.
+///     predicate: What a feature of `left` must be to one of `right`: `"intersects"`, `"within"` or
+///         `"contains"`.
+///     how: The features written: `"inner"` (those with a match, once for each) or `"left"` (all,
+///         the fields joined null in those without a match).
+///     layer: The layer of `left` to use, when it has several.
+///     right_layer: The layer of `right` to use, when it has several.
+///
+/// Returns:
+///     Layer | None: The joined layer, in the order of `left`, or `None` with `dst`.
+#[pyfunction]
+#[pyo3(signature=(left, right, dst=None, *, predicate="intersects", how="inner", layer=None, right_layer=None))]
+#[allow(clippy::too_many_arguments)]
+fn spatial_join(
+    py: Python<'_>,
+    left: &Bound<'_, PyAny>,
+    right: &Bound<'_, PyAny>,
+    dst: Option<&str>,
+    predicate: &str,
+    how: &str,
+    layer: Option<String>,
+    right_layer: Option<String>,
+) -> PyResult<Option<PyLayer>> {
+    use terrio::ops::spatial_join::SpatialJoin;
+    use terrio::ops::vector_filter::{VectorTranslateOptions, translate_owned};
+    let (predicate, how) = (predicate.parse().py()?, how.parse().py()?);
+    crate::vector_dataset::require_new_output(py, dst, None)?;
+    let columns = match crate::vector::vector_path(right)? {
+        Some(path) => {
+            let open = terrio::VectorOpenOptions { layers: right_layer.iter().cloned().collect(), ..Default::default() };
+            py.detach_result(|| Ok(SpatialJoin::from_parquet(&path, &open, predicate, how))).py()?
+        }
+        None => None,
+    };
+    let join = match columns {
+        Some(join) => join,
+        None => {
+            let right = layer_of(py, right, right_layer, "right_layer")?;
+            py.detach_result(|| Ok(SpatialJoin::new(&right, predicate, how))).py()?
+        }
+    };
+    let translate = VectorTranslateOptions { join: Some(join), ..Default::default() };
+    if let (Some(dst), Some(path)) = (dst, crate::vector::vector_path(left)?) {
+        let options = terrio::stream::ConvertOptions {
+            open: terrio::VectorOpenOptions {
+                layers: layer.iter().cloned().collect(),
+                spatial_filter: translate.read_filter(&path),
+                ..Default::default()
+            },
+            translate: translate.clone(),
+            ..Default::default()
+        };
+        if terrio::stream::can_convert_stream(&path, dst, &options) {
+            with_warnings(py, || terrio::stream::convert(&path, dst, &options))?;
+            return Ok(None);
+        }
+    }
+    let left = one_layer(py, left, layer)?;
+    let joined = py.detach_result(|| Ok(translate_owned(vec![left], &translate)?.remove(0))).py()?;
+    let Some(dst) = dst else { return Ok(Some(PyLayer::from(joined))) };
+    with_warnings(py, || terrio::write_vector(&[joined], dst, &Default::default()))?;
+    Ok(None)
 }
 
 /// Snap and node polygon coverage boundaries, assigning overlaps and filling enclosed narrow gaps.

@@ -1,6 +1,9 @@
 # Coming from GDAL
 
 terrio's commands map onto GDAL's utilities, with GDAL's option names in kebab case.
+The commands, their options and what the options mean come from GDAL's utilities, and
+[GDAL's documentation](https://gdal.org/en/stable/programs/index.html) remains the fuller
+reference for them; [Differences to know](#differences-to-know) lists where terrio departs from it.
 
 | GDAL | terrio |
 |---|---|
@@ -62,7 +65,7 @@ terrio's commands map onto GDAL's utilities, with GDAL's option names in kebab c
 | `-ot`, `-scale`, `-exponent`, `-outsize`, `-a_nodata`, `-a_ullr` | `--ot`, `--scale`, `--exponent`, `--outsize`, `--a-nodata`, `--a-ullr` |
 | `-tr`, `-te`, `-te_srs`, `-ts`, `-tap`, `-r` | `--tr`, `--te`, `--te-srs`, `--ts`, `--tap`, `-r` |
 | `-ovr` (`gdal_translate`, `gdalwarp`) | `--overview` (or `--ovr`) |
-| `-srcnodata`, `-dstnodata`, `-srcalpha`, `-nosrcalpha`, `-dstalpha`, `-cutline`, `-crop_to_cutline`, `-et` | `--srcnodata`, `--dstnodata`, `--srcalpha`, `--nosrcalpha`, `--dstalpha`, `--cutline`, `--crop-to-cutline`, `--et` |
+| `-srcnodata`, `-dstnodata`, `-srcalpha`, `-nosrcalpha`, `-dstalpha`, `-cutline`, `-crop_to_cutline`, `-et`, `-nomd` | `--srcnodata`, `--dstnodata`, `--srcalpha`, `--nosrcalpha`, `--dstalpha`, `--cutline`, `--crop-to-cutline`, `--et`, `--nomd` |
 | `-where`, `-spat`, `-spat_srs`, `-select`, `-limit`, `-sql` | `--where`, `--spat`, `--spat-srs`, `--select`, `--limit`, `--sql` |
 | `-nln`, `-nlt`, `-explodecollections`, `-append`, `-overwrite` | `--nln`, `--nlt`, `--explodecollections`, `--append`, `--overwrite` |
 | `-oo`, `-lco` | `--oo`, `--lco` |
@@ -87,12 +90,16 @@ their outputs locally, except [GeoTIFFs and COGs](remote-data.md#writing-geotiff
   chunk, GRIB by band, and large vector layers and point clouds as streams. See
   [Formats](formats.md).
 - `translate` and `warp` read a downsampled output from an overview as GDAL does (`--overview
-  AUTO`, the default). `translate` reads full resolution to rescale, and for an output type other
-  than the source's with resampling other than nearest neighbour. `gdal_translate` reads its
+  AUTO`, the default). `translate` reads full resolution to rescale. `gdal_translate` reads its
   output in swaths of rows (and blocks, for bands other than the first ones in order), each on its
   own: at their edges, its average, RMS and mode outputs can come from the next source pixel,
   where `terrio translate` reads the output at once, as rasterio does.
-- `warp` and `terrio.rio` handle rotated geotransforms. `translate` refuses them.
+- `translate`, `warp` and `terrio.rio` handle rotated, south-up and mirrored geotransforms. As in
+  GDAL, `translate` takes no `--projwin` or `--tr` for a rotated raster. The corners of `--projwin`
+  are those of the window's first and last pixels, so they run from south to north on a south-up
+  raster and from east to west on a mirrored one, whose x resolution is negative (`--tr -60 60`).
+  With `--projwin-srs`, the window's bounds are placed along the raster's axes, where GDAL refuses
+  every window of a south-up or mirrored raster.
 - GeoTIFFs are written with terrio's own writer; COGs pass GDAL's COG validator.
 - Only the drivers listed in [Formats](formats.md) exist, unless terrio is built with the
   optional GDAL backend (below).
@@ -103,17 +110,23 @@ See [CAD drawings](formats.md#cad-drawings-dwg-and-dxf) for the native subset.
 
 ## Intentional divergences from GDAL
 
-Terrio aims for GDAL/PROJ parity by default, verified against GDAL 3.13.3 and PROJ 9.9.0 in
+Terrio aims for GDAL/PROJ parity by default, verified against GDAL 3.13.3 and PROJ 9.9.1 in
 CI conformance suites. The table below is the central registry of cases where terrio
 deliberately differs from GDAL, why, and how to select GDAL's behavior where an opt-in exists.
 
 | Area | Terrio default | GDAL behavior | Opt-in / control | Rationale & reference |
 |---|---|---|---|---|
 | Warp chunk-grid invariance | `TERRIO_WARP_GRID=STABLE` (resampling results do not vary with output tiling/chunking) | Chunk-dependent edge sampling in `gdalwarp` | Set `TERRIO_WARP_GRID=GDAL` or pass `--grid-invariant false` | Deterministic outputs across memory limits and streaming chunks ([CLI docs](cli.md)) |
+| `warp` area resamplers at the source's edges, and `mode` of floating-point values | Weighs each source pixel by its exact overlap with the output pixel's footprint (the quadrilateral of its corners for `sum`; the box between two opposite corners for the others, as in GDAL); leaves alone an output pixel that only touches the source, or reaches a source pixel by no more than the rounding of the grid's coordinates (1e-10 of a pixel, or more for fine pixels at large coordinates); `mode` takes the value that covers the most | `gdalwarp` weighs the source's edge pixels by the part of the output pixel beyond the edge, can repeat the edge row or column of a flipped source outside it, drops part of some `sum` footprints, allows 1e-10 of a pixel for rounding whatever the grid (and nothing for `sum`), so that pixels of about 0.1 m at UTM coordinates can be filled beside valid data, and its floating-point `mode` can return a value that covers less than another | N/A | Exact area weights ([#703](https://github.com/opengeos/terrio/issues/703)); the `warp-matrix` [conformance suite](testing.md) checks them |
 | GDAL release arithmetic profile | `TERRIO_GDAL_COMPAT=3.13` (GDAL 3.13.x resampling, NaN handling, and packed `NBITS` rules) | GDAL 3.12.x, which rasterio 1.5's wheels bundle, differs in cubic/lanczos/average/RMS kernels and `NBITS` handling | Set `TERRIO_GDAL_COMPAT=3.12` (or `--kernel-version 3.12` on `warp`) | Follows the current GDAL release while keeping GDAL 3.12 parity available ([CLI docs](cli.md)) |
+| `warp --crop-to-cutline --tr` with `CUTLINE_ALL_TOUCHED=YES` | Starts the output from the source's pixel edges, unless it is reprojected or rotated | `gdalwarp` starts it from multiples of the resolution, as with `-tap` | Add `--tap` for GDAL's grid (for a cutline in another CRS, see also below) | GDAL's grid can miss pixels the cutline touches when the source's edges are not on those multiples ([CLI docs](cli.md#warp)) |
+| `warp --crop-to-cutline` with `CUTLINE_ALL_TOUCHED=YES` on a south-up or east-west mirrored source | Rounds the extent outwards to the source's pixel edges, as for a north-up source. With neither `--tr` nor `--ts`, a north-up source mirrored east to west still gets a single column, as in GDAL | Without `-tr`, `gdalwarp` rounds the extent inwards along the flipped axis | N/A | GDAL's extent drops pixels the cutline touches |
+| `warp --crop-to-cutline` with a cutline in another CRS | Follows the curve of the cutline's edges in the source's CRS | `gdalwarp` transforms only the cutline's vertices to the source's CRS | Add vertices along the edges for the same extent in GDAL | GDAL's extent can cut off part of a cutline with long edges and few vertices |
 | GeoTIFF first-image mask flags (`1/5`) | Honors a reduced-resolution first image/mask pair marked `NewSubfileType` `1` and `5` (including external `.ovr` files) | GDAL 3.13.3 ignores a mask marked `5` on the first image | Normalize flags to `0/4` for identical reads in GDAL | Requested in [#748](https://github.com/opengeos/terrio/issues/748); see [Deliberate TIFF mask difference](gdal-parity-recommendations.md#deliberate-tiff-mask-difference) |
+| Metadata items of `warp` and `raster-clip` | Leaves out dataset `STATISTICS_*` items, a GeoTIFF's `TIFFTAG_*` items, those that PCRaster, GRIB and netCDF files are written by (a bounding-box clip keeps the GRIB ones), the `.prj` text of text grids and the `BAND_<n>#*` items of netCDF and GRIB bands, and keeps the band's unit in a bounding-box clip | `gdalwarp` and `gdal raster clip` copy dataset `STATISTICS_*` items; a bounding box smaller than the raster loses the unit | N/A | The statistics describe the source's pixels, not the output's; see [the CLI guide](cli.md) |
 | Antimeridian `transform_bounds` | Expands wrapping geographic longitude bounds to full `[-180, 180]` (in target angular units) | Can produce wrapped or split intervals depending on densification | Densify manually if an inverted `min_x > max_x` box is wanted | Guarantees valid `min_x <= max_x` bounding boxes for spatial queries and clipping |
 | `translate` whole-image `average`/`rms`/`mode` | Reads the translated window whole before aggregating | `gdal_translate` reads swaths/blocks independently, which can shift edge pixels | N/A (matches rasterio) | Avoids block-boundary artifacts in downsampled outputs |
+| `mosaic` of tiles that are resampled and reach past the output's last column or row by part of a pixel | Uses the whole tile, which ends past the output's edge | `gdalbuildvrt` cuts the tile at the output's edge (the output's size is a rounded number of pixels) and rounds the cut to whole source pixels when it is read, which scales the tile slightly | N/A | Every pixel is taken from its own place in the tile. With nearest neighbour, about one pixel in a thousand was that of a neighbour in GDAL's output, for a tile with pixels 0.7 times as large as the other's (GDAL 3.13.4) |
 | Invalid or lossy PROJJSON export/import | Refuses CRSs it would misdescribe (auxiliary spheres `+R_A`/`+R_C`, non-finite parameters, dynamic CRSs without epoch, unsupported parameters) | PROJ may drop unknown parameters or approximate lossy forms | Use WKT or an authority code when round-tripping full definitions | Prevents silent coordinate corruption during serialization |
 | Legacy GeoKey fallbacks | Reads `ProjScaleAtCenterGeoKey` on Stereographic when `ProjScaleAtNatOriginGeoKey` is absent, and `ProjStdParallel1GeoKey` on Polar Stereographic without an origin latitude | libgeotiff uses `k=1` for Stereographic and `lat_ts=0` at north pole for Polar Stereographic | Write standard `ProjScaleAtNatOriginGeoKey` and `ProjNatOriginLatGeoKey` | Preserves compatibility with files written by earlier terrio releases and third-party writers |
 | Vector tile (MBTiles / PMTiles) omitted FIDs | Assigns deterministic sequential feature IDs when MVT features omit `id` | OGR assigns 0-based or driver-specific synthetic FIDs | Include explicit feature IDs in source tiles | Deterministic feature iteration across streaming reads |
@@ -123,7 +136,7 @@ deliberately differs from GDAL, why, and how to select GDAL's behavior where an 
 
 ## The optional GDAL backend
 
-For the long tail of formats (HDF4, NITF, KEA, PCIDSK, SQLite, ODS and XLS spreadsheets...),
+For the long tail of formats (NITF, KEA, PCIDSK, SQLite, ODS and XLS spreadsheets...),
 terrio can hand files to GDAL. The backend is a cargo feature, `gdal`, off by default: it adds
 a C dependency, and builds need GDAL 3.4 or later installed where `pkg-config` (or
 `GDAL_HOME`) finds it.
@@ -151,7 +164,7 @@ With the feature enabled:
   for fallback. GDAL's own resource refusals are reported as such.
 - A `GDAL:` prefix forces GDAL, even for formats terrio reads itself: `terrio info GDAL:dem.tif`,
   or `--driver gdal` on `terrio info` and `terrio convert`.
-- GDAL's dataset names work as they are: `HDF4_SDS:UNKNOWN:"file.hdf":0`, and with a `GDAL:`
+- GDAL's dataset names work as they are: `NITF_IM:0:file.ntf`, and with a `GDAL:`
   prefix those terrio reads itself (`GDAL:HDF5:"file.h5"://group/dataset`,
   `GDAL:NETCDF:"file.nc":variable`). A container of subdatasets opens
   its first one and lists the others as `SUBDATASET_N_NAME` metadata, as `gdalinfo` does.

@@ -182,7 +182,7 @@
 //! - `parquet`: GeoParquet, the [`arrow`] module and Arrow streams;
 //! - `remote`: URLs, `s3://`, `gs://` and `az://` objects, read whole or by range (the [`http`]
 //!   and [`s3`] modules), and datum grids from the PROJ CDN; native builds only;
-//! - `netcdf-hdf5`: NetCDF, HDF5 and HDF-EOS;
+//! - `netcdf-hdf5`: NetCDF, HDF5 and HDF-EOS; `hdf4`: HDF4 and HDF-EOS2, such as MODIS products;
 //! - `sqlite`: GeoPackage and SQLite/SpatiaLite;
 //! - `tiles`: MBTiles, PMTiles and MVT ([`tiles`]); `avif`: their AVIF tiles;
 //! - `zarr`, `jp2` (JPEG 2000), `grib` (GRIB1 and GRIB2), `flatgeobuf`, `osm` (OpenStreetMap);
@@ -237,6 +237,7 @@
         feature = "remote",
         feature = "avif",
         feature = "netcdf-hdf5",
+        feature = "hdf4",
         feature = "osm",
         feature = "lzma",
         feature = "flatgeobuf",
@@ -255,6 +256,7 @@
     allow(dead_code)
 )]
 
+mod array_raster;
 #[cfg(feature = "parquet")]
 #[cfg_attr(docsrs, doc(cfg(feature = "parquet")))]
 pub mod arrow;
@@ -272,6 +274,7 @@ mod dataset;
 pub mod dataset_files;
 mod declared;
 mod deflate_compress;
+mod deflate_decompress;
 mod drivers;
 #[cfg(test)]
 mod entry_allow_list_tests;
@@ -308,6 +311,9 @@ pub use drivers::vector::ili2db::import_interlis_ili2db_bytes;
 pub use drivers::vector::interlis_gpkg::import_interlis_gpkg;
 #[cfg(feature = "sqlite")]
 pub use drivers::vector::interlis_gpkg::{ColumnType, InterlisImport, TextColumn, UnknownField, import_interlis_gpkg_bytes};
+#[cfg(feature = "hdf4")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hdf4")))]
+pub mod hdf4;
 mod hugepage_alloc;
 pub use hugepage_alloc::HugePageAllocator;
 #[cfg(remote)]
@@ -332,10 +338,13 @@ mod pixel;
 #[cfg_attr(docsrs, doc(cfg(feature = "pointcloud")))]
 pub mod pointcloud;
 mod rat;
+mod relative_link;
 mod resampled_read;
 #[cfg(remote)]
 #[cfg_attr(docsrs, doc(cfg(feature = "remote")))]
 pub mod s3;
+#[cfg(not(target_family = "wasm"))]
+mod spare_tiles;
 pub mod sparse;
 mod tiff_codecs;
 mod tiff_strip_rows;
@@ -349,6 +358,7 @@ pub mod check;
 /// In-memory raster data model: pixel storage, georeferencing, CRS records and raster errors.
 pub mod raster;
 pub mod stac;
+pub mod stac_item;
 mod stacta;
 pub mod stream;
 mod tiff_mask;
@@ -375,9 +385,9 @@ pub use cog_validate::{
 pub use dataset::fallible::usable_memory;
 pub use dataset::{
     BandMetadata, BigTiffPolicy, Dataset, Gcp, Geolocation, OVERVIEW_REPORT_DOMAIN, OverviewReport, OverviewReportMetadata, RasterDataset,
-    RasterWriteOptions, VectorDataset, VectorOpenOptions, VectorWriteOptions, format_fixed6, geo_transform, is_north_up, list_layers, open,
-    open_raster, open_raster_with_tiff_limits, open_vector, read_gcps, write_netcdf_groups, write_raster, write_raster_dataset,
-    write_raster_dataset_with_report, write_vector,
+    RasterWriteOptions, VectorDataset, VectorOpenOptions, VectorWriteOptions, WholeDataset, format_fixed6, geo_transform, is_north_up,
+    list_layers, open, open_raster, open_raster_with_tiff_limits, open_vector, open_whole, read_gcps, write_netcdf_groups, write_raster,
+    write_raster_dataset, write_raster_dataset_with_report, write_vector,
 };
 pub use drivers::gtiff_write::{CompressedTile, GeoTiffWriter, TileEncoder, TileGrid};
 pub use drivers::vector::citygml_write::{CityGmlLod0Surface, CityGmlVersion};
@@ -409,6 +419,7 @@ pub use resampled_read::{ResampledReadOptions, WindowSampling};
 #[cfg_attr(docsrs, doc(cfg(feature = "ndarray")))]
 pub use ndarray_ext::{ArrayError, BandLayout, FloatElement, RasterArrayExt};
 
+pub use array_raster::{dataset_from_array, declared_nodata};
 /// The raster type: pixels, georeferencing and CRS, in memory.
 pub use raster::{DataType, Raster, RasterConfig};
 // Building a `Raster` from its pixels without a nodata fill.
@@ -545,6 +556,46 @@ pub mod __private {
     /// Returns the active scoped thread limit on the calling thread, if any.
     pub fn scoped_thread_limit() -> Option<usize> {
         crate::par::scoped_thread_limit()
+    }
+
+    /// Refuses the transformer options of a warp (`gdalwarp -to`) that neither terrio nor the
+    /// binding or command, which reads `others` itself, knows.
+    pub fn check_transformer_options<'a>(names: impl IntoIterator<Item = &'a str>, others: &[&str]) -> crate::Result<()> {
+        crate::ops::warp::check_transformer_options(names, others)
+    }
+
+    /// Applies a transformer method (`gdalwarp -to METHOD=`) that reads the sources' own
+    /// georeferencing to a warp's options. Another method changes nothing.
+    pub fn apply_source_method(o: &mut crate::ops::warp::WarpOptions, paths: &[String], method: &str) -> crate::Result<()> {
+        crate::ops::warp::apply_source_method(o, paths, method)
+    }
+
+    /// Refuses an output that is not a local file, for a binding or command that writes a VRT file
+    /// itself or checks a VRT destination before opening its sources.
+    pub fn ensure_local_output(path: &str) -> crate::Result<()> {
+        crate::dataset::ensure_local_output(path)
+    }
+
+    /// Refuses a non-local destination when VRT output is selected by `format` (trimmed,
+    /// case-insensitive) or by a `.vrt` suffix on `path` (either whole or before `?` or `#`,
+    /// including a bare `.vrt` basename), so callers refuse remote destinations before opening
+    /// sources or cutlines without changing routing for literal local filenames such as `out.vrt?x`.
+    pub fn ensure_vrt_local_output(path: &str, format: Option<&str>) -> crate::Result<()> {
+        let has_vrt_suffix = |s: &str| {
+            let trimmed = s.trim_end_matches(['/', '\\']);
+            trimmed.len() >= 4 && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b".vrt")
+        };
+        let is_vrt = match format {
+            Some(f) => crate::formats::RasterDriver::from_name(f) == Some(crate::formats::RasterDriver::VRT),
+            None => {
+                let base = path.split(['?', '#']).next().unwrap_or(path);
+                has_vrt_suffix(path) || has_vrt_suffix(base)
+            }
+        };
+        if is_vrt {
+            crate::dataset::ensure_local_output(path)?;
+        }
+        Ok(())
     }
 }
 

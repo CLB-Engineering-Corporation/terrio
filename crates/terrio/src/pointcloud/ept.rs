@@ -382,7 +382,10 @@ impl EptReader {
             }
         }
         if let Some(limit) = options.max_points {
-            let deepest = super::copc::deepest_level_within(out.iter().map(|(k, n)| (k.d as usize, *n)), limit);
+            let inside = |(k, n): &(Key, u64)| {
+                (k.d as usize, super::copc::points_inside(*n, k.bounds(&cube), self.info.bounds_conforming, f.bounds))
+            };
+            let deepest = super::copc::deepest_level_within(out.iter().map(inside), limit);
             out.retain(|(k, _)| k.d as i32 <= deepest);
         }
         out.sort();

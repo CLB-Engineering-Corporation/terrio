@@ -151,6 +151,91 @@ impl Rpc {
         })
     }
 
+    /// Parses explicit user-supplied `RPC` metadata items, requiring all 14 mandatory GDAL 3.13.3
+    /// `GDALExtractRPCInfoV2` keys (`*_OFF`, `*_SCALE`, and 20-coefficient `*_COEFF` lists),
+    /// validating finite numeric values (and non-zero `*_SCALE` denominators), and rejecting
+    /// unknown keys so typos or truncated coefficient vectors cannot fall back silently.
+    ///
+    /// # Errors
+    /// When an unknown key is supplied, a mandatory item is missing, a scalar is non-finite (or a
+    /// scale is zero), or a `*_COEFF` item does not contain 20 finite numbers.
+    pub fn from_validated_metadata(items: &[(String, String)]) -> Result<Self> {
+        Self::parse_checked_metadata(items, true)
+    }
+
+    /// Parses an embedded dataset `RPC` metadata domain (Reference: GDAL 3.13.3
+    /// `GDALExtractRPCInfoV2`), requiring all 14 mandatory keys and 20 finite coefficients per
+    /// `*_COEFF` item while allowing extra driver/vendor metadata keys (such as `SATID`).
+    pub(crate) fn from_domain_metadata(items: &[(String, String)]) -> Result<Self> {
+        Self::parse_checked_metadata(items, false)
+    }
+
+    fn parse_checked_metadata(items: &[(String, String)], reject_unknown_keys: bool) -> Result<Self> {
+        const REQUIRED_SCALARS: [&str; 10] = [
+            "LINE_OFF",
+            "SAMP_OFF",
+            "LAT_OFF",
+            "LONG_OFF",
+            "HEIGHT_OFF",
+            "LINE_SCALE",
+            "SAMP_SCALE",
+            "LAT_SCALE",
+            "LONG_SCALE",
+            "HEIGHT_SCALE",
+        ];
+        const REQUIRED_COEFFS: [&str; 4] = ["LINE_NUM_COEFF", "LINE_DEN_COEFF", "SAMP_NUM_COEFF", "SAMP_DEN_COEFF"];
+        const OPTIONAL_SCALARS: [&str; 7] = ["ERR_BIAS", "ERR_RAND", "MIN_LONG", "MIN_LAT", "MAX_LONG", "MAX_LAT", "HEIGHT_DEFAULT"];
+
+        if reject_unknown_keys {
+            for (k, _) in items {
+                let known =
+                    REQUIRED_SCALARS.iter().chain(&REQUIRED_COEFFS).chain(&OPTIONAL_SCALARS).any(|allowed| k.eq_ignore_ascii_case(allowed));
+                if !known {
+                    return Err(Error::InvalidArgument(format!("unknown RPC metadata item '{k}'")));
+                }
+            }
+        }
+        let get = |k: &str| items.iter().find(|(key, _)| key.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
+        for key in REQUIRED_SCALARS {
+            let Some(raw) = get(key) else {
+                return Err(Error::InvalidArgument(format!("missing required RPC metadata item '{key}'")));
+            };
+            let toks = tokens(raw);
+            if toks.len() != 1 {
+                return Err(Error::InvalidArgument(format!("RPC item '{key}' must be a single number, found {} tokens", toks.len())));
+            }
+            let val = toks[0]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| Error::InvalidArgument(format!("RPC item '{key}' must be a finite number")))?;
+            if key.ends_with("_SCALE") && val == 0.0 {
+                return Err(Error::InvalidArgument(format!("RPC item '{key}' must be non-zero")));
+            }
+        }
+        for key in OPTIONAL_SCALARS {
+            if let Some(raw) = get(key) {
+                let toks = tokens(raw);
+                if toks.len() != 1 || toks[0].parse::<f64>().ok().filter(|v| v.is_finite()).is_none() {
+                    return Err(Error::InvalidArgument(format!("RPC item '{key}' must be a single finite number")));
+                }
+            }
+        }
+        for key in REQUIRED_COEFFS {
+            let Some(raw) = get(key) else {
+                return Err(Error::InvalidArgument(format!("missing required RPC metadata item '{key}'")));
+            };
+            let toks = tokens(raw);
+            if toks.len() != 20 {
+                return Err(Error::InvalidArgument(format!("RPC item '{key}' requires 20 coefficients, found {}", toks.len())));
+            }
+            if toks.iter().any(|t| t.parse::<f64>().ok().filter(|v| v.is_finite()).is_none()) {
+                return Err(Error::InvalidArgument(format!("RPC item '{key}' coefficients must be finite numbers")));
+            }
+        }
+        Self::from_metadata(items)
+    }
+
     /// Reads the 92 values of a GeoTIFF `RPCCoefficientTag`, as GDAL reads them: turned into its
     /// metadata items with 15 significant digits.
     ///
@@ -367,6 +452,19 @@ impl Default for RpcOptions {
 }
 
 impl RpcOptions {
+    /// The options [`Self::from_options`] reads.
+    pub(crate) const NAMES: [&'static str; 9] = [
+        "RPC_HEIGHT",
+        "RPC_HEIGHT_SCALE",
+        "RPC_DEM",
+        "RPC_DEMINTERPOLATION",
+        "RPC_DEM_MISSING_VALUE",
+        "RPC_DEM_SRS",
+        "RPC_DEM_APPLY_VDATUM_SHIFT",
+        "RPC_PIXEL_ERROR_THRESHOLD",
+        "RPC_MAX_ITERATIONS",
+    ];
+
     /// Options from GDAL's transformer options (`RPC_HEIGHT=...`, as `gdalwarp -to` takes them).
     /// Options not about RPCs are ignored.
     ///
@@ -601,7 +699,7 @@ impl Dem {
                         weight += wgt;
                     }
                 }
-                (weight != 0.0).then(|| sum / weight)
+                (weight != 0.0).then_some(sum / weight)
             }
             DemInterpolation::Bilinear => {
                 let (dx, dy) = (fx - ix as f64, fy - iy as f64);
@@ -1068,6 +1166,15 @@ impl RpcTransformer {
 /// # Errors
 /// When the file cannot be resolved (a remote file that cannot be fetched).
 pub fn read_rpc(path: &str) -> Result<Option<Rpc>> {
+    #[cfg(remote)]
+    if let Some(remote) = crate::geotiff::read_remote_geo_tags(path)? {
+        if let Some(tag) = remote.tags.and_then(|t| t.rpc) {
+            return Rpc::from_tiff_tag(&tag).map(Some);
+        }
+        if !remote.in_zip {
+            return Ok(None);
+        }
+    }
     let local = crate::vfs::resolve(path)?;
     crate::geotiff::check_tiff_allowed(local.path(), path)?;
     if let Some(tag) = crate::geotiff::read_geo_tags(local.path()).and_then(|t| t.rpc) {
@@ -1583,6 +1690,18 @@ pub(crate) mod tests {
         let (h_plain, _) = t.height_at(-179.5, 0.0);
         assert_eq!(h_wrapped, h_plain, "180.5 wraps to -179.5 in the DEM");
         assert!(h_wrapped.is_some());
+    }
+
+    /// `NAMES` are the options `from_options` reads: one of two values of each is refused or
+    /// changes the defaults.
+    #[test]
+    fn option_names_are_those_read() {
+        let defaults = format!("{:?}", RpcOptions::default());
+        for name in RpcOptions::NAMES {
+            let ignored =
+                |value: &str| RpcOptions::from_options(&[(name.to_string(), value.into())]).is_ok_and(|o| format!("{o:?}") == defaults);
+            assert!(!ignored("no") || !ignored("cubic"), "{name} is ignored");
+        }
     }
 
     #[test]

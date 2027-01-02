@@ -170,6 +170,92 @@ pub enum ZonalRaster {
     /// A path or URL, opened for its header and again while the source is reduced: a list of
     /// thousands of files keeps open only those being read, within the open-file limit.
     Path(String),
+    /// A path whose header is read already ([`ZonalRaster::with_headers`]), opened again only while
+    /// the source is reduced.
+    Described(DescribedRaster),
+}
+
+/// A path and the header its raster had when [`ZonalRaster::with_headers`] opened it.
+#[derive(Debug)]
+pub struct DescribedRaster {
+    path: String,
+    /// Boxed: far larger than the other rasters of a [`ZonalRaster`].
+    header: Box<(crate::RasterDataset, index::GridKey)>,
+}
+
+impl ZonalRaster {
+    /// The same rasters, with the header of each path read, a few at a time: their
+    /// [`band_count`](Self::band_count) is then known, and [`zonal_stats`] does not open them for
+    /// their headers again. Files are closed again, as for a [`ZonalRaster::Path`].
+    ///
+    /// ```no_run
+    /// use terrio::ops::zonal::{ZonalBand, ZonalRaster, ZonalSource, zonal_stats};
+    /// let zones = terrio::open_vector("counties.gpkg", &Default::default())?;
+    /// let rasters = ZonalRaster::with_headers(vec![ZonalRaster::Path("image.tif".into())])?;
+    /// // Every band of each raster.
+    /// let mut sources: Vec<_> = rasters
+    ///     .into_iter()
+    ///     .map(|raster| {
+    ///         let bands = 1..=raster.band_count().unwrap_or(1);
+    ///         ZonalSource { bands: bands.map(|b| ZonalBand::new(b, format!("image_b{b}"))).collect(), raster }
+    ///     })
+    ///     .collect();
+    /// let stats = zonal_stats(&zones.layers[0], &mut sources, &Default::default())?;
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
+    pub fn with_headers(rasters: Vec<Self>) -> Result<Vec<Self>> {
+        let headers = {
+            let paths: Vec<Option<&str>> =
+                rasters.iter().map(|r| if let Self::Path(path) = r { Some(path.as_str()) } else { None }).collect();
+            open_headers(&paths)?
+        };
+        rasters
+            .into_iter()
+            .zip(headers)
+            .map(|(raster, header)| match (raster, header) {
+                (Self::Path(path), Some((header, warnings))) => {
+                    warnings.into_iter().for_each(crate::warnings::warn);
+                    Ok(Self::Described(DescribedRaster { path, header: Box::new(header?) }))
+                }
+                (raster, _) => Ok(raster),
+            })
+            .collect()
+    }
+
+    /// The number of bands, complex ones counted once: `None` for a [`ZonalRaster::Path`], whose header is not read yet.
+    pub fn band_count(&self) -> Option<usize> {
+        match self {
+            Self::Open(raster) => Some(raster.header().band_count()),
+            Self::Described(raster) => Some(raster.header.0.band_count()),
+            Self::Path(_) => None,
+        }
+    }
+
+    /// The path of a raster opened only while it is read.
+    pub(crate) fn path(&self) -> Option<&str> {
+        match self {
+            Self::Open(_) => None,
+            Self::Path(path) | Self::Described(DescribedRaster { path, .. }) => Some(path),
+        }
+    }
+}
+
+/// The header and grid of a raster, or why it did not open, and the warnings of its opening.
+type OpenedHeader = (Result<(crate::RasterDataset, index::GridKey)>, Vec<String>);
+
+/// Opens each path for its header, a few at a time, and closes it again. The warnings of their
+/// opening are returned, to be recorded on the calling thread. The threads of `map_waiting` see
+/// the calling thread's options (an `Env`'s driver allow-list among them), which pool threads
+/// would not.
+fn open_headers(paths: &[Option<&str>]) -> Result<Vec<Option<OpenedHeader>>> {
+    // Keep small header batches on the caller, as before context propagation was added.
+    let threads = if paths.len() >= 4 { crate::par::threads() } else { 1 };
+    crate::par::map_waiting(paths.len(), threads, |i| {
+        Ok(paths[i].map(|path| {
+            let header = crate::open_raster_lazy(path).map(|r| (r.header(), index::GridKey::of(&r)));
+            (header, crate::warnings::take())
+        }))
+    })
 }
 
 impl From<LazyRaster> for ZonalRaster {
@@ -559,10 +645,7 @@ pub fn zonal_stats_with(
     // The grid of each source; none for a source without bands, which is not read.
     let mut source_grid: Vec<Option<usize>> = Vec::new();
     let mut nodata = Vec::new();
-    // Paths are opened for their headers a few at a time, and closed again (see
-    // `ZonalRaster::Path`); the warnings of their opening are recorded on the calling thread. The
-    // threads of `map_waiting` see the calling thread's options (an `Env`'s driver allow-list among
-    // them), which pool threads would not.
+    // Paths are opened for their headers a few at a time, and closed again (see `ZonalRaster::Path`).
     let paths: Vec<Option<&str>> = sources
         .iter()
         .map(|s| match &s.raster {
@@ -570,15 +653,7 @@ pub fn zonal_stats_with(
             _ => None,
         })
         .collect();
-    // Keep small header batches on the caller, as before context propagation was added.
-    let header_threads = if paths.len() >= 4 { crate::par::threads() } else { 1 };
-    let mut path_headers = crate::par::map_waiting(paths.len(), header_threads, |i| {
-        Ok(paths[i].map(|path| {
-            let header = crate::open_raster_lazy(path).map(|r| (r.header(), index::GridKey::of(&r)));
-            (header, crate::warnings::take())
-        }))
-    })?
-    .into_iter();
+    let mut path_headers = open_headers(&paths)?.into_iter();
     for source in sources.iter() {
         let path_header = path_headers.next().flatten();
         if source.bands.is_empty() {
@@ -588,6 +663,7 @@ pub fn zonal_stats_with(
         }
         let (header, grid) = match (&source.raster, path_header) {
             (ZonalRaster::Open(raster), _) => (raster.header(), index::GridKey::of(raster)),
+            (ZonalRaster::Described(raster), _) => (*raster.header).clone(),
             (ZonalRaster::Path(_), Some((header, warnings))) => {
                 warnings.into_iter().for_each(crate::warnings::warn);
                 header?
@@ -639,6 +715,8 @@ pub fn zonal_stats_with(
     // it were taken first and still run, so the error reported is the same.
     let failure: Mutex<Option<(usize, Error)>> = Mutex::new(None);
     let reduce_one = |s: usize, source: &mut ZonalSource| -> Result<()> {
+        #[cfg(test)]
+        crate::par::note_helper("TERRIO_TEST_HELPER");
         let Some(grid) = source_grid[s] else { return Ok(()) };
         if failure.lock().is_ok_and(|f| f.as_ref().is_some_and(|(first, _)| *first < s)) {
             return Ok(());
@@ -646,7 +724,7 @@ pub fn zonal_stats_with(
         let mut opened;
         let raster = match &mut source.raster {
             ZonalRaster::Open(raster) => raster,
-            ZonalRaster::Path(path) => {
+            ZonalRaster::Path(path) | ZonalRaster::Described(DescribedRaster { path, .. }) => {
                 opened = crate::open_raster_lazy(path)?;
                 if let Ok(mut w) = warnings.lock() {
                     w.extend(crate::warnings::take());
@@ -654,6 +732,12 @@ pub fn zonal_stats_with(
                 // The zones were built for the grid its header had: a file replaced since is refused.
                 if !index::GridKey::of(&opened).same(&grids[grid].0) {
                     return Err(Error::InvalidArgument(format!("{path} changed grid while zonal statistics were computed")));
+                }
+                // So is one whose nodata differs from its header's: its missing pixels would count.
+                let header = opened.header();
+                let same = |b: &ZonalBand, planned: &Option<f64>| header.band_nodata(b.band).map(f64::to_bits) == planned.map(f64::to_bits);
+                if !source.bands.iter().zip(&nodata[s]).all(|(b, planned)| same(b, planned)) {
+                    return Err(Error::InvalidArgument(format!("{path} changed nodata since its header was read for zonal statistics")));
                 }
                 &mut opened
             }
@@ -742,25 +826,24 @@ pub fn zonal_stats_with(
             }
         } else {
             let queue = Mutex::new(sources.iter_mut().enumerate());
-            // These threads do not inherit the calling thread's options (an `Env`'s driver
-            // allow-list among them) or its STAC asset read policy: each enters them. One that
+            // These threads do not inherit the calling thread's thread limit, options (an `Env`'s
+            // driver allow-list among them) or STAC asset read policy: each enters them. One that
             // cannot fails the next source it takes.
-            let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
+            let settings = crate::par::CallerSettings::capture();
             std::thread::scope(|scope| {
                 for _ in 0..drivers {
                     scope.spawn(|| {
-                        let _context = match context.enter() {
-                            Ok(entered) => entered,
-                            Err(e) => {
-                                if let Some((s, _)) = queue.lock().ok().and_then(|mut q| q.next()) {
-                                    record(s, Err(e));
-                                }
-                                return;
+                        let entered = settings.run(|| {
+                            while let Some((s, source)) = queue.lock().ok().and_then(|mut q| q.next()) {
+                                record(s, reduce_one(s, source));
+                                release_freed_memory();
                             }
-                        };
-                        while let Some((s, source)) = queue.lock().ok().and_then(|mut q| q.next()) {
-                            record(s, reduce_one(s, source));
-                            release_freed_memory();
+                            Ok(())
+                        });
+                        if let Err(e) = entered
+                            && let Some((s, _)) = queue.lock().ok().and_then(|mut q| q.next())
+                        {
+                            record(s, Err(e));
                         }
                     });
                 }
@@ -1084,6 +1167,32 @@ mod tests {
             assert_eq!(second.join().unwrap(), 40);
         });
         assert_eq!(*budget.0.lock().unwrap(), 0);
+    }
+
+    /// The threads that reduce sources take the caller's thread limit and options; with a limit of 1
+    /// the calling thread reduces them all.
+    #[test]
+    fn source_threads_take_the_callers_thread_limit() {
+        let source = || {
+            let cfg = RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let mut ds = RasterDataset::new(Raster::from_data(cfg, vec![1.0; 64]).unwrap(), false);
+            ds.set_geo_transform([0.0, 1.0, 0.0, 8.0, 0.0, -1.0]);
+            ZonalSource { raster: LazyRaster::from(ds).into(), bands: vec![ZonalBand::new(1, "v")] }
+        };
+        let ring = vec![Coord::xy(0., 0.), Coord::xy(4., 0.), Coord::xy(4., 4.), Coord::xy(0., 4.), Coord::xy(0., 0.)];
+        let mut zones = Layer::new("zones");
+        zones.features.push(Feature { fid: 0, geometry: Some(Geometry::polygon(ring, vec![])), attributes: vec![] });
+        let options = ZonalOptions { stats: vec![Statistic::Count], ..Default::default() };
+        for limit in [1, 2] {
+            let marker = format!("zonal-{limit}");
+            let out = crate::config::with_options(&[("TERRIO_TEST_HELPER", marker.as_str())], || {
+                crate::par::with_thread_limit(limit, || zonal_stats(&zones, &mut [source(), source(), source(), source()], &options))
+            });
+            assert_eq!(out.unwrap().features[0].attributes.len(), 4);
+            let helpers = crate::par::HELPERS.lock().unwrap();
+            let seen: Vec<_> = helpers.iter().filter(|(o, _)| o.as_deref() == Some(marker.as_str())).map(|(_, l)| *l).collect();
+            assert_eq!(seen, vec![Some(limit); 4], "limit {limit}");
+        }
     }
 
     #[test]

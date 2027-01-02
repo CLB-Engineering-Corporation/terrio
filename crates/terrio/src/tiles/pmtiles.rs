@@ -514,14 +514,60 @@ impl Reader {
         if z > 30 {
             return Ok(Vec::new());
         }
-        let (lo, hi) = (zoom_base(z), zoom_base(z + 1));
         let mut out = Vec::new();
         let root = self.root.clone();
-        self.collect(&root, lo, hi, &mut out, 0)?;
+        self.visit_runs(&root, (zoom_base(z), zoom_base(z + 1)), 0, &mut |_, ids| {
+            const MAX_TILES_PER_ZOOM: usize = 16_777_216;
+            if ids.end - ids.start > MAX_TILES_PER_ZOOM.saturating_sub(out.len()) as u64 {
+                return Err(Error::ResourceLimit(format!("PMTiles: zoom level lists more than {MAX_TILES_PER_ZOOM} tiles")));
+            }
+            out.extend(ids.map(|id| {
+                let (_, x, y) = tile_id_to_zxy(id);
+                (x, y)
+            }));
+            Ok(false)
+        })?;
         Ok(out)
     }
 
-    fn collect(&mut self, entries: &[Entry], lo: u64, hi: u64, out: &mut Vec<(u32, u32)>, depth: usize) -> Result<()> {
+    /// The bytes of the first tile at zoom `z`, in tile id order, that can be read: a damaged one is
+    /// passed over, and its error reported when no other has bytes. The directories are read only as far
+    /// as this tile: a large archive has hundreds of megabytes of them.
+    pub(crate) fn first_tile(&mut self, z: u8) -> Result<Option<Vec<u8>>> {
+        if z > 30 {
+            return Ok(None);
+        }
+        let (mut first, mut error) = (None, None);
+        let root = self.root.clone();
+        self.visit_runs(&root, (zoom_base(z), zoom_base(z + 1)), 0, &mut |reader, ids| {
+            // The tiles of a run have the same bytes.
+            let (z, x, y) = tile_id_to_zxy(ids.start);
+            match reader.tile(z, x, y) {
+                Ok(tile) => first = tile,
+                // Not the tile's fault, nor cured by asking for the next: a request that failed, or bytes
+                // the caller has yet to fetch.
+                Err(e @ (Error::Io(_) | Error::Http(_) | Error::Tls(_))) => return Err(e),
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+            Ok(first.is_some())
+        })?;
+        match (first, error) {
+            (None, Some(e)) => Err(e),
+            (first, _) => Ok(first),
+        }
+    }
+
+    /// Calls `visit` with each run of the ids `lo..hi` that the entries and the leaves below them
+    /// give the same tile, in order, until it returns whether to stop. Returns whether it did.
+    fn visit_runs(
+        &mut self,
+        entries: &[Entry],
+        (lo, hi): (u64, u64),
+        depth: usize,
+        visit: &mut dyn FnMut(&mut Self, std::ops::Range<u64>) -> Result<bool>,
+    ) -> Result<bool> {
         if depth > 4 {
             return Err(bad("directories nest too deeply"));
         }
@@ -531,27 +577,19 @@ impl Reader {
                 let end = entries.get(i + 1).map_or(u64::MAX, |n| n.tile_id);
                 if end > lo && e.tile_id < hi {
                     let leaf = self.leaf(e.offset, e.length)?;
-                    self.collect(&leaf, lo, hi, out, depth + 1)?;
+                    if self.visit_runs(&leaf, (lo, hi), depth + 1, visit)? {
+                        return Ok(true);
+                    }
                 }
                 continue;
             }
             let end = e.tile_id.checked_add(e.run_length as u64).ok_or_else(|| bad("tile run overflow"))?;
-            let start = e.tile_id.max(lo);
-            let stop = end.min(hi);
-            if start < stop {
-                const MAX_TILES_PER_ZOOM: usize = 16_777_216;
-                let count = stop - start;
-                let remaining = MAX_TILES_PER_ZOOM.saturating_sub(out.len()) as u64;
-                if count > remaining {
-                    return Err(Error::ResourceLimit(format!("PMTiles: zoom level lists more than {MAX_TILES_PER_ZOOM} tiles")));
-                }
-                for id in start..stop {
-                    let (_, x, y) = tile_id_to_zxy(id);
-                    out.push((x, y));
-                }
+            let ids = e.tile_id.max(lo)..end.min(hi);
+            if !ids.is_empty() && visit(self, ids)? {
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 

@@ -1,14 +1,29 @@
 # Benchmarks
 
-The previous tables have been withdrawn following [#246](https://github.com/opengeos/terrio/issues/246).
-They used a GDAL thread setting known to be slower for some tasks, did not validate outputs before
-scoring them, and included runs made while other work was using the machine. Those speed-up ratios
-are not supported as comparisons of equivalent work at each tool's best observed settings.
+The [benchmark dashboard](bench/index.html) tracks terrio on `main`. Use it to see when
+a change affected a particular operation. The [daily checks](#benchmark-history-on-main)
+count CPU instructions, estimate cycles and measure peak heap use. The dashboard also
+shows elapsed times against GDAL for selected operations. Those timings can vary on shared
+runners, so they don't trigger regression alerts.
 
-The replacement harness uses GDAL **3.13.3**, the current release listed on GDAL's
-[download page](https://gdal.org/en/stable/download.html), and a release build of Terrio. Results
-are measurements of complete command invocations, including startup, reading, and writing.
-They are machine-specific snapshots, not guarantees of performance on other data or hardware.
+The comparisons below time complete terrio and GDAL commands on the same data,
+including startup, reads and writes. Each tool gets its own CPU tuning. We publish a ratio
+only when the run passes the [output checks](#correctness-gates) and the background load check.
+
+## Timings on real data
+
+On a 14,412 × 14,412 mosaic, we tested both tools at 1, 2, 4, 8, 16 and 32 logical CPUs.
+GDAL was fastest at 16 and terrio at 32, so the comparison uses each tool's fastest
+measured configuration. At those settings, terrio ran hillshade 4.77× and slope 3.31×
+as fast as `gdaldem`.
+On one CPU, `gdaldem` ran those tasks 1.56× and 1.68× as fast as terrio
+([5 November](#terrain-rows-5-november-2026)).
+
+The [24 October run](#rerun-on-24-october-2026) compared each tool at its best tested
+CPU budget. Eight of 22 cases passed all checks, with terrio running 1.21× to 1.65×
+as fast as GDAL. In a [separate test at one or two CPUs](benchmark-253-current.md),
+each tool was faster in four of eight cases. These timings apply to the machines
+and datasets listed with each run.
 
 ## Method
 
@@ -50,21 +65,6 @@ They are machine-specific snapshots, not guarantees of performance on other data
 - Memory ratios are omitted: launching commands from a Python process that also validates large
   datasets can contaminate child peak-RSS accounting with inherited parent memory.
 
-## Output mismatch follow-up
-
-The [#253 investigation](benchmark-parity.md) records the underlying corrections.
-A [current release recheck](benchmark-253-current.md) at `328c3cc2` passes the established
-output validation on all eight original public-fixture cases against GDAL 3.13.3.
-It includes fresh timing samples and independent tuning at CPU budgets one and
-two; all eight rows pass the unchanged background-load gate. Separate checks at
-one, two, four and twelve CPUs match both GDAL and each tool's single-thread
-outputs. Full-image diagnostics and raw commands/samples are retained with the report.
-
-The [earlier rerun](benchmark-253-rerun.md), its six-pass result, and the older
-tables below are historical snapshots. Their samples are preserved rather than
-combined with the current measurements. The five vendor-reported reproductions
-still lack their exact inputs and commands, so #253 remains open for that scope.
-
 ## Correctness gates
 
 A zero exit status is insufficient. Failed commands, validation errors, differing outputs, and
@@ -88,18 +88,10 @@ all possible notions of vector equivalence.
 Summary cases check the captured JSON against the source. Statistics from **both** commands are
 checked against an independent NumPy reduction of valid source pixels, using relative tolerance
 `1e-6` and absolute tolerance `1e-8`. This matters for GDAL 3.13.3: the SRTM case returned incorrect
-statistics in our check, even though `gdalinfo` exited successfully. It must not receive a speed
-ratio for that result.
-
-A controlled check used the same `gdalinfo -json -stats srtm90.tif` command with
-`GDAL_PAM_ENABLED=NO`. The source had no stored `STATISTICS_*` keys and no nodata value.
-GDAL 3.13.3 with `GDAL_NUM_THREADS=1` matched the full-resolution NumPy reduction (minimum 15,
-maximum 4338); with eight threads it returned minimum 26 and maximum 4148. GDAL 3.12.2 matched
-NumPy at both thread counts. This identifies a thread-dependent discrepancy in the tested GDAL
-3.13.3 build, not a requested approximate-statistics mode or a stored-statistics cache. GDAL's
-reported valid percentage falls with the thread count, 12.54 at eight threads, as
-[measured here](benchmark-parity.md#gdal-multithreaded-statistics). Its internal cause remains
-unisolated; the invalid eight-thread result is excluded from speed comparisons.
+statistics in our check at eight threads (it matched NumPy with one), even though `gdalinfo`
+exited successfully, so that row has no speed ratio. The
+[original measurements](https://github.com/opengeos/terrio/blob/66cd00e8b2ff9b8c68decbc2f07ca5af072e2d09/docs/benchmark-parity.md#gdal-multithreaded-statistics)
+include the thread counts and GDAL versions tested.
 
 ## Rerun on 24 October 2026
 
@@ -209,6 +201,32 @@ Deflate mosaic: `terrio info --stats` of it alone takes about 4.1 s there, again
 whole of `gdaldem slope`. With all CPUs, slope is bound by that reading and the writing, so its
 faster rows barely show.
 
+## Output checks (#253)
+
+The 24 October rows that failed the exact output checks were investigated in
+[#253](https://github.com/opengeos/terrio/issues/253); [Benchmark Parity](benchmark-parity.md)
+records what differed and how it was fixed. The issue closed on 2 November 2026.
+The [recheck that day](benchmark-253-current.md) at `328c3cc2` passed output validation
+on all eight original public-fixture cases against GDAL 3.13.3.
+It includes fresh timing samples and independent tuning at CPU budgets one and
+two; all eight rows pass the unchanged background-load gate. Separate checks at
+one, two, four and twelve CPUs match both GDAL and each tool's single-thread
+outputs. Full-image diagnostics and raw commands/samples are retained with the report.
+
+The [earlier rerun](benchmark-253-rerun.md), its six-pass result, and the 24 October
+tables are earlier snapshots. Their samples are preserved rather than
+combined with the November measurements. The five cases reported by Bitruvius
+could not be reproduced with the original inputs and commands, which were unavailable.
+
+## History
+
+The previous tables have been withdrawn following [#246](https://github.com/opengeos/terrio/issues/246).
+They used a GDAL thread setting known to be slower for some tasks, did not validate outputs before
+scoring them, and included runs made while other work was using the machine. Those speed-up ratios
+are not supported as comparisons of equivalent work at each tool's best observed settings.
+
+The tables on this page replace them, with the method above.
+
 ## Running the benchmarks
 
 Use the latest GDAL release and matching Python bindings. The commands below pin the version
@@ -245,6 +263,13 @@ JSON. `--out FILE` writes Markdown and `FILE.json`, checkpointing completed rows
 `source_commit` identifies the harness checkout; the selected `TERRIO_BIN` and its reported version
 are recorded separately.
 
+`--modis DIR` times the HDF4 driver on MODIS land products (one granule each of MOD13A1 and MYD09Q1, two
+of MYD11A2), downloaded from NASA; it needs `libgdal-hdf4`. A subsampled GeoTIFF or window
+that lacks GDAL's band unit passes with a note, since GDAL drops the unit there. Its bilinear warp
+of a 4800 x 4800 tile is reported as differing, without a ratio: the tile is slanted in EPSG:4326 and
+reduced more than twofold along y, where GDAL sizes the kernel by the chunk and terrio's default by
+the pixel, so that its result does not depend on the memory.
+
 The regression tests cover wrong-but-successful commands, independent tuning, alternating order,
 fresh outputs, inherited CPU affinity, noisy measurements, pixel/mask/metadata differences,
 vector feature differences, and a deliberately corrupted GDAL statistics summary:
@@ -252,6 +277,23 @@ vector feature differences, and a deliberately corrupted GDAL statistics summary
 ```sh
 python -m unittest discover -s scripts/tests -v
 ```
+
+## Benchmark history on main
+
+The timings above are snapshots on one machine. To follow main over time, the daily `bench` run
+counts the CPU instructions, estimated cycles and peak heap of the instruction-count benchmarks
+(`crates/terrio/benches/instructions.rs` and the commands of `crates/terrio-cli/benches/cases.txt`)
+under Valgrind, and keeps every run on the `bench-data` branch. The [benchmark history
+dashboard](bench/index.html) shows them as a list of the benchmarks that moved, worst first, a
+heatmap of each run's steps, or one chart of all of them, filtered by regressions, improvements,
+release, area or name. Counts repeat between runs, where timings on shared runners vary by 10–30%,
+so a step of 2% in instructions, or 5% in estimated cycles or peak heap, is worth checking; a step
+between two environments (another Rust release, Valgrind, or CPU feature set) is shown as such, and
+reported only when it is large. Each regression of main adds a line to check per benchmark to one open
+`perf-regression` issue, and running `bench` by hand with `ref` set to an older commit of main
+narrows its range there. See [Testing: benchmark history on
+main](testing.md#benchmark-history-on-main) for what is recorded and how runs are compared. Counts
+are not time: confirm a step with a timing on real data, as above.
 
 ## Performance matrix
 
@@ -270,6 +312,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | GeoPackage tiles, PNG, WebP (`geopackage-tiles`) | one 4096 x 4096 RGB image: GeoPackage tiles (PNG, JPEG or WebP, 256 x 256, five zoom levels), a PNG file, a lossless or lossy WebP file | as GeoTIFF's; 8x decimated for the GeoPackages only |
 | Warped VRT (`warped-vrt`) | one 14400 x 7200 RGB uint8 LZW GeoTIFF, each band in its own plane, in one-row strips, 128-row strips or 256 x 256 tiles; a bilinear mosaic VRT of it, warped to EPSG:3857 in a VRT | 8 rows of 12 tiles of 235 x 235 pixels, through one handle or by 1, 2, 4 and 8 threads each with its own handle |
 | xarray reprojection (`xarray-reproject`) | one float32 DEM of 4096 x 4096 pixels, mirrored to 8192 x 8192, as a NumPy or a dask array | the whole array (NumPy); the whole dask array, or 512 x 512 pixels of the result |
+| Time cube (`stac-cube`) | 6 dates of two 2048 x 2048 uint16 bands and a class band at half their resolution, one COG each, 512 x 512 tiles | mean NDVI of 256 zones at each date, mean of a band over the dates (also on a grid of the next UTM zone, and of two images per day), 16 windows one after another |
 | GRIB | GRIB2 data representation (simple, complex, complex with second-order spatial differencing, IEEE, PNG, JPEG 2000), 3 or 12 messages of 2048 x 2048 float32 values packed at GDAL's bit width (11 to 16 bits; IEEE float32), read as float64 | as GeoTIFF's, with one message (`band`) in place of an overview |
 | netCDF, HDF5 (`netcdf`, `hdf5`) | classic or netCDF-4 file; contiguous, or chunks of 512 or 256 pixels, of one row, or of 512 pixels spanning the three time steps; DEFLATE with shuffle or none; float32 or int16. `hdf5`: three of the netCDF-4 files named `.h5` | of variable `b` (three 2048 x 2048 time steps as bands): as GeoTIFF's, with one time step (`band`) in place of an overview |
 | JPEG 2000 | reversible 5/3 (lossless) or irreversible 9/7 (`QUALITY=25`), tiles of 512 or 1024 pixels or one tile, 6, 3 or 1 resolution levels, 1 or 3 bands, uint16 or uint8 | as GeoTIFF's; the 8x decimated read decodes a resolution level |
@@ -526,6 +569,19 @@ to 6.14 between them). Pixel centres must match to 1e-6 pixel, and pixels on the
 NaN for one tool only are allowed up to 1 in 100,000. The report adds terrio's time and peak
 memory against the lowest of the other tools'. It needs rioxarray, odc-geo and dask, with a rasterio that uses the environment's GDAL
 (conda-forge's, not PyPI's wheel), and runs locally: `/perf-matrix` does not offer it.
+
+The `stac-cube` format reads a time series of remote COGs as one cube: STAC items opened with
+`terrio.xarray.open_stac` in dask chunks of one date and 512 x 512 pixels, computed by as many dask
+workers as `--threads`. The `gdal` tool reads the same chunks with GDAL in as many threads and computes the
+result in NumPy: the mean NDVI, over the pixels of two classes, of 256 zones at each date (`zonal`), a
+band's mean over the dates (`time_mean`), the same mean on a grid of the next UTM zone, onto which
+every image is reprojected (bilinear, `next_zone`), or with every two dates taken as two images of one day, the
+second one read where the first has no data (`merge_days`), and 16 windows of 256 x 256 pixels in no
+order, one after another (`windows`). terrio's values are compared with those: `zonal` to within
+1e-6, `windows` exactly, the means to within 0.01, or 2 for `next_zone`, where 1 value in 100,000 may
+be beyond that or NaN for one tool only: on the images' edge, a mean can lack a date for one of them. It
+runs over HTTP only, as most of the time is spent waiting for the server: `--latency-ms` sets how
+long each answer takes. It needs xarray, dask and Shapely: `/perf-matrix` does not offer it.
 
 GRIB fixtures are GRIB2 files that GDAL's GRIB driver writes from `terrain` data (float32,
 2048 x 2048) on a regular latitude/longitude grid in EPSG:4326, one message per band, in
@@ -1474,7 +1530,7 @@ On a pull request, a maintainer's comment `/perf-matrix` runs the matrix on a Gi
 format but the vector writes, `vector-ops`, `mcp`, `mcp-vector`, `warped-vrt` and the real-data formats (`geotiff-real`, `geoparquet-real`,
 `osm`) with one sample per tool
 (`geotiff-large`, `zarr-large` and `geoparquet-large` are meant to run locally, with
-`--memory-max`, and `xarray-reproject` needs more packages: the workflow does not offer them);
+`--memory-max`, and `xarray-reproject` and `stac-cube` need more packages: the workflow does not offer them);
 `/perf-matrix geoparquet --only geoarrow` runs one format with the options of `run`; options
 alone (`/perf-matrix --samples 5`) run the read formats except the real-data ones and `warped-vrt`;
 `/perf-matrix warp`, `/perf-matrix terrain`, `/perf-matrix rasterize`, `/perf-matrix zonal`,

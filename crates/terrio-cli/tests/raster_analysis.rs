@@ -286,6 +286,47 @@ fn zonal_inputs_csv_labels_dates_and_bands() {
     assert!(String::from_utf8_lossy(&r.stderr).contains("give it with --raster"), "{}", String::from_utf8_lossy(&r.stderr));
 }
 
+/// Without `--band`, `zonal-stats` summarizes every band, as `gdal raster zonal-stats` does, and
+/// `sample` takes band 1.
+#[test]
+fn zonal_summarizes_every_band_by_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    dated_rasters(d);
+    let cfg = terrio::RasterConfig { cols: 4, rows: 4, bands: 3, data_type: terrio::DataType::F64, cell_size: 1., ..Default::default() };
+    let values = (0..48).map(|v| (v / 16 + 1) as f64).collect();
+    let mut r = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, values).unwrap(), false);
+    r.raster.crs.epsg = Some(4326);
+    terrio::write_raster_dataset(&r, d.join("image.tif").to_str().unwrap(), &Default::default()).unwrap();
+    let fields = |file: &str| -> Vec<(String, terrio::FieldValue)> {
+        let l = layer(&d.join(file));
+        l.schema.fields().iter().map(|f| f.name.clone()).zip(l.features[0].attributes.clone()).skip(1).collect()
+    };
+    let float = |name: &str, v: f64| (name.to_string(), terrio::FieldValue::Float(v));
+    let one = "2024-07-01/B04.tif";
+    ok(&["zonal-stats", "zones.geojson", "every.gpkg", "--raster", "image.tif", "--raster", one, "--stats", "mean"], d);
+    let every = [float("image_b1_mean", 1.), float("image_b2_mean", 2.), float("image_b3_mean", 3.), float("B04_b1_mean", 8.5)];
+    assert_eq!(fields("every.gpkg"), every);
+    ok(&["zonal-stats", "zones.geojson", "second.gpkg", "--raster", "image.tif", "--band", "2", "--stats", "mean"], d);
+    assert_eq!(fields("second.gpkg"), [float("image_b2_mean", 2.)]);
+    // A labelled row without a band takes every band of its raster; `band` still selects one.
+    std::fs::write(d.join("rows.csv"), format!("path,label,band\nimage.tif,all,\nimage.tif,one,3\n{one},single,\n")).unwrap();
+    ok(&["zonal-stats", "zones.geojson", "rows.gpkg", "--inputs", "rows.csv", "--stats", "mean"], d);
+    assert_eq!(
+        fields("rows.gpkg"),
+        [float("all_b1_mean", 1.), float("all_b2_mean", 2.), float("all_b3_mean", 3.), float("one_mean", 3.), float("single_mean", 8.5)]
+    );
+    // The same bands along a cube's `band` dimension.
+    ok(&["zonal-stats", "zones.geojson", "cube.zarr", "--raster", "image.tif", "--stats", "mean"], d);
+    let ds = terrio::multidim::open(d.join("cube.zarr").to_str().unwrap()).unwrap();
+    let terrio::raster::RasterData::F64(v) = ds.array("cube").unwrap().read().unwrap().data().unwrap() else { panic!("not f64") };
+    assert_eq!(v, [1., 2., 3.]);
+    let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":{"type":"Point","coordinates":[0.5,0.5]}}]}"#;
+    std::fs::write(d.join("points.geojson"), point).unwrap();
+    ok(&["sample", "points.geojson", "sampled.gpkg", "--raster", "image.tif"], d);
+    assert_eq!(fields("sampled.gpkg"), [float("image_b1", 1.)]);
+}
+
 #[test]
 fn zonal_raster_file_list() {
     let tmp = tempfile::tempdir().unwrap();
@@ -492,6 +533,60 @@ fn zarr_cube_errors_name_the_files_and_come_before_reading() {
     )
     .unwrap();
     fails(&["zonal-stats", "null.geojson", "null.zarr", "--raster", "missing.tif"], "no geometry");
+}
+
+/// A tile archive does not list its files, so its contours are written whole: they are those of the
+/// archive's pixels in memory.
+#[test]
+fn contour_reads_a_raster_tile_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let res = 2.0 * 6378137.0 * std::f64::consts::PI / 256.0 / 1024.0;
+    let values = (0..64 * 64).map(|i| ((i % 64) as f64 - 31.5).hypot((i / 64) as f64 - 31.5) * 4.0).collect();
+    let cfg = terrio::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: terrio::DataType::U8, ..Default::default() };
+    let mut dem = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, values).unwrap(), false);
+    dem.set_geo_transform([1000.0 * res, res, 0.0, 3000.0 * res, 0.0, -res]);
+    dem.raster.crs.epsg = Some(3857);
+    for archive in ["dem.mbtiles", "dem.pmtiles"] {
+        let path = d.join(archive);
+        let path = path.to_str().unwrap();
+        terrio::write_raster_dataset(&dem, path, &Default::default()).unwrap();
+        let output = format!("{archive}.gpkg");
+        ok(&["contour", archive, &output, "--levels", "40,80"], d);
+        let options = terrio::ops::contour::ContourOptions { levels: vec![40.0, 80.0], ..Default::default() };
+        let expected = terrio::ops::contour::contour(&terrio::open_raster(path).unwrap(), &options).unwrap();
+        assert!(!expected.is_empty());
+        assert_eq!(format!("{:?}", layer(&d.join(output)).features), format!("{:?}", expected.features), "{archive}");
+    }
+}
+
+#[test]
+fn contour_writes_new_replaced_appended_and_named_outputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let values = (0..400).map(|i| ((i % 20) as f64 - 9.5).hypot((i / 20) as f64 - 9.5)).collect();
+    let cfg = terrio::RasterConfig { cols: 20, rows: 20, bands: 1, data_type: terrio::DataType::F32, ..Default::default() };
+    let dem = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, values).unwrap(), false);
+    terrio::write_raster_dataset(&dem, d.join("dem.tif").to_str().unwrap(), &Default::default()).unwrap();
+    let count = |file: &str| -> Vec<(String, usize)> {
+        let layers = terrio::open_vector(d.join(file).to_str().unwrap(), &Default::default()).unwrap().layers;
+        layers.iter().map(|l| (l.name.clone(), l.len())).collect()
+    };
+    let named = |name: &str, n: usize| (name.to_string(), n);
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "3,5"], d);
+    assert_eq!(count("out.gpkg"), [named("contour", 2)]);
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "4", "--append"], d);
+    assert_eq!(count("out.gpkg"), [named("contour", 3)]);
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "4", "--append", "--nln", "four"], d);
+    assert_eq!(count("out.gpkg"), [named("contour", 3), named("four", 1)]);
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "3,5", "--overwrite", "--nln", "four"], d);
+    assert_eq!(count("out.gpkg"), [named("contour", 3), named("four", 2)]);
+    // Without a mode, the file is replaced.
+    ok(&["contour", "dem.tif", "out.gpkg", "--levels", "4", "--nln", "only"], d);
+    assert_eq!(count("out.gpkg"), [named("only", 1)]);
+    // The format given, not the extension's.
+    ok(&["contour", "dem.tif", "out.dat", "--levels", "4", "-f", "GeoJSON"], d);
+    assert!(std::fs::read_to_string(d.join("out.dat")).unwrap().contains("FeatureCollection"));
 }
 
 #[cfg(feature = "gdal")]

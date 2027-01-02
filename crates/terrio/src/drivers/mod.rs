@@ -26,11 +26,16 @@ pub(crate) mod grib;
 mod gsbg;
 pub(crate) mod gtiff_update;
 pub(crate) mod gtiff_write;
+#[cfg(feature = "hdf4")]
+pub(crate) mod hdf4;
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) mod hdf5;
+#[cfg(all(feature = "netcdf-hdf5", any(unix, windows)))]
+mod hdf5_contiguous;
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) mod hdf5_write;
-#[cfg(feature = "netcdf-hdf5")]
+#[cfg(any(feature = "netcdf-hdf5", feature = "hdf4"))]
+#[cfg_attr(not(all(feature = "netcdf-hdf5", feature = "hdf4")), allow(dead_code))]
 pub(crate) mod hdfeos;
 #[cfg(feature = "hecras")]
 pub mod hecras;
@@ -107,6 +112,10 @@ fn read_own(path: &str) -> Option<Result<RasterDataset>> {
     #[cfg(feature = "netcdf-hdf5")]
     if by_extension.is_none() && netcdf::is_netcdf(p) {
         return Some(check_recognised(RasterDriver::NetCDF, path).and_then(|()| netcdf::read(p, None)));
+    }
+    #[cfg(feature = "hdf4")]
+    if by_extension.is_none() && hdf4::is_hdf4(p) {
+        return Some(check_recognised(RasterDriver::HDF4, path).and_then(|()| hdf4::read(p, path)));
     }
     #[cfg(feature = "grib")]
     if by_extension.is_none() && grib::is_grib(p) {
@@ -203,6 +212,10 @@ pub(crate) fn lone_file_driver(name: &str, head: &[u8], len: u64) -> Option<Rast
             return Some(RasterDriver::NetCDF);
         }
     }
+    #[cfg(feature = "hdf4")]
+    if hdf4::shows_hdf4(head) {
+        return Some(RasterDriver::HDF4);
+    }
     #[cfg(feature = "grib")]
     if grib::is_grib_bytes(head) {
         return Some(RasterDriver::GRIB);
@@ -257,6 +270,10 @@ fn raw_opener(path: &str) -> Option<RawOpener> {
     if by_extension.is_none() && (hdf5::is_hdf5(p) || netcdf::is_netcdf(p)) {
         return None;
     }
+    #[cfg(feature = "hdf4")]
+    if by_extension.is_none() && hdf4::is_hdf4(p) {
+        return None;
+    }
     if gsbg::is_gsbg(p) {
         return Some(gsbg::open_recognised);
     }
@@ -297,13 +314,15 @@ pub(crate) fn open_raw(path: &str) -> Option<Result<common::RawRaster>> {
 
 /// Opens a raster read by window with one of terrio's own drivers (raw layouts such as SRTM tiles
 /// and EHdr, ENVI or SAGA grids, read row by row; ERDAS Imagine by tile and overview; Zarr stores,
-/// local or remote, read chunk by chunk; JPEG 2000 by tile and resolution level; GRIB by message).
+/// local or remote, read chunk by chunk; JPEG 2000 by tile and resolution level; GRIB by message; HDF4 by chunk).
 /// `None` when none of them reads the file so.
 pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     if let Some(result) = open_raw(path) {
         return Some(result.map(common::RawRaster::into_lazy));
     }
-    if let Some(result) = hfa::open_lazy(path) {
+    // Not a TIFF's: these drivers each open the file for its first bytes, which are of one format.
+    let tiff = shows_tiff(path);
+    if !tiff && let Some(result) = hfa::open_lazy(path) {
         return Some(result);
     }
     #[cfg(feature = "zarr")]
@@ -311,11 +330,18 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
         return Some(result);
     }
     #[cfg(feature = "jp2")]
-    if let Some(result) = jp2::open_lazy(path) {
+    if !tiff && let Some(result) = jp2::open_lazy(path) {
         return Some(result);
     }
     #[cfg(feature = "grib")]
     if let Some(result) = grib::open_lazy(path) {
+        return Some(result);
+    }
+    if tiff {
+        return None;
+    }
+    #[cfg(feature = "hdf4")]
+    if let Some(result) = hdf4::open_lazy(path) {
         return Some(result);
     }
     if let Some(result) = png::open_lazy_png(path) {
@@ -325,6 +351,14 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
         return Some(result);
     }
     None
+}
+
+/// Whether the first bytes of a local file are a TIFF's.
+fn shows_tiff(path: &str) -> bool {
+    use std::io::Read;
+    let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(path) else { return false };
+    let mut head = [0u8; 4];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut head)).is_ok() && crate::formats::sniff(&head) == Some("GTIFF")
 }
 
 /// Whether a name starts with a prefix (a GDAL driver's, `NETCDF:`), case-insensitively, as GDAL's
@@ -342,10 +376,47 @@ pub(crate) fn open_in_place(path: &str) -> Option<Result<RasterDataset>> {
     (has_prefix(path, "ZARR:") || has_prefix(path, "ICECHUNK:")).then(|| Err(crate::Error::disabled("zarr")))
 }
 
+/// The parts of a name of a subdataset of an HDF4 file, in quotes or not: up to the file
+/// (`HDF4_EOS:EOS_GRID:`, `HDF4_SDS:UNKNOWN:`), the file, and what picks one of its subdatasets
+/// (`:grid:field`, `:0`).
+pub(crate) fn hdf4_name_parts(name: &str) -> Option<(&str, &str, &str)> {
+    let selectors = match () {
+        () if has_prefix(name, "HDF4_EOS:") => 2,
+        () if has_prefix(name, "HDF4_SDS:") || has_prefix(name, "HDF4_GR:") => 1,
+        () => return None,
+    };
+    // After the driver, a word for what is in the file or made it.
+    let start = name.match_indices(':').nth(1)?.0 + 1;
+    let (prefix, rest) = name.split_at_checked(start)?;
+    if let Some((file, suffix)) = rest.strip_prefix('"').and_then(|r| r.split_once('"')) {
+        return (!file.is_empty() && suffix.starts_with(':')).then_some((prefix, file, suffix));
+    }
+    // The colons outside of quotes, from the end.
+    let mut quoted = false;
+    let colons: Vec<usize> = rest
+        .bytes()
+        .enumerate()
+        .filter_map(|(at, b)| {
+            quoted ^= b == b'"';
+            (b == b':' && !quoted).then_some(at)
+        })
+        .collect();
+    let (file, suffix) = rest.split_at_checked(*colons.get(colons.len().checked_sub(selectors)?)?)?;
+    (!file.is_empty()).then_some((prefix, file, suffix))
+}
+
 /// Opens a subdataset named as GDAL names them (`NETCDF:"file.nc":variable`,
 /// `NETCDF:"file.nc":/group/variable`, `HDF5:"file.h5"://group/dataset`, `GPKG:file.gpkg:table`).
 /// `None` when the path is not a subdataset name.
 pub(crate) fn open_subdataset(path: &str) -> Option<Result<RasterDataset>> {
+    #[cfg(feature = "hdf4")]
+    if hdf4::parse_subdataset(path).is_some() {
+        return hdf4::open_lazy(path).map(|raster| raster?.read());
+    }
+    #[cfg(not(any(feature = "hdf4", feature = "gdal")))]
+    if hdf4_name_parts(path).is_some() {
+        return Some(Err(crate::Error::disabled("hdf4")));
+    }
     #[cfg(feature = "netcdf-hdf5")]
     if let Some((file, dataset)) = hdf5::parse_subdataset(path) {
         return Some(crate::vfs::resolve(&file).and_then(|local| {
@@ -544,7 +615,8 @@ pub(crate) fn netcdf_groups_to_bytes(rasters: &[(&str, &RasterDataset)], options
         chunking: co("CHUNKING"),
         group: None,
     };
-    let entries: Vec<(&str, &Raster, Option<f64>)> = rasters.iter().map(|(g, ds)| (*g, &ds.raster, ds.nodata())).collect();
+    let entries: Vec<(&str, &Raster, Option<f64>, Option<i128>)> =
+        rasters.iter().map(|(g, ds)| (*g, &ds.raster, ds.nodata(), ds.integer_nodata())).collect();
     netcdf_write::groups_to_bytes(&entries, &o)
 }
 
@@ -568,15 +640,18 @@ fn netcdf_rasters_of(path: &str) -> Result<Vec<(String, RasterDataset)>> {
     Ok(out)
 }
 
-/// Writes a raster with one of terrio's own drivers, declaring `nodata`, with the format's
-/// compression and creation options when it has a choice. `None` when none of them handles the format.
+/// Writes a raster with one of terrio's own drivers, declaring `nodata` (and optional exact
+/// 64-bit integer nodata when `r` holds 64-bit integers), with the format's compression and
+/// creation options when it has a choice. `None` when none of them handles the format.
 pub(crate) fn write(
     r: &Raster,
     nodata: Option<f64>,
+    integer_nodata: Option<i128>,
     path: &str,
     driver: RasterDriver,
     options: &crate::RasterWriteOptions,
 ) -> Option<Result<()>> {
+    let _ = integer_nodata;
     if let Err(e) = driver.ensure_built() {
         return Some(Err(e));
     }
@@ -590,6 +665,8 @@ pub(crate) fn write(
     let georeferenced = common::georeferenced(&options.creation_options);
     let pam_color_table = if r.bands == 1 && common::pam_supports_color_table(driver, 1) { options.color_table.as_slice() } else { &[] };
     let png_color_table = if r.bands == 1 { options.color_table.as_slice() } else { &[] };
+    // As the pixels hold it, for the writers that compare the two or print both.
+    let held_nodata = nodata.map(|v| crate::cog::nodata_for_data_type(v, r.data_type).unwrap_or(v));
     let result = match driver {
         RasterDriver::ENVI => {
             co.warn_unknown(driver.name());
@@ -711,7 +788,7 @@ pub(crate) fn write(
                 "DIMENSION_NAMES",
             ]);
             co.warn_unknown(driver.name());
-            zarr::write_with(r, nodata, p, compression, &options.creation_options, &options.band_metadata)
+            zarr::write_with_integer_nodata(r, nodata, integer_nodata, p, compression, &options.creation_options, &options.band_metadata)
         }
         #[cfg(feature = "netcdf-hdf5")]
         RasterDriver::NetCDF => {
@@ -728,7 +805,10 @@ pub(crate) fn write(
                 // The file's rasters, then this one in its group: the file written again.
                 (|| {
                     let existing = netcdf_rasters_of(path)?;
-                    let new = RasterDataset::with_driver(r.clone(), RasterDriver::NetCDF, nodata.is_some());
+                    let mut new = RasterDataset::with_driver(r.clone(), RasterDriver::NetCDF, nodata.is_some());
+                    if let Some(int_nd) = crate::dataset::exact_nodata(integer_nodata, nodata) {
+                        new.set_integer_nodata(Some(int_nd));
+                    }
                     let mut all: Vec<(&str, &RasterDataset)> = existing.iter().map(|(g, ds)| (g.as_str(), ds)).collect();
                     all.push((o.group.unwrap_or(""), &new));
                     let bytes = netcdf_groups_to_bytes(&all, options)?;
@@ -738,7 +818,7 @@ pub(crate) fn write(
                     Ok(())
                 })()
             } else {
-                netcdf_write::write(r, nodata, p, &o)
+                netcdf_write::write(r, nodata, integer_nodata, p, &o)
             }
         }
         #[cfg(feature = "sqlite")]
@@ -753,25 +833,26 @@ pub(crate) fn write(
             let ds = RasterDataset::with_driver(r.clone(), driver, nodata.is_some());
             crate::tiles::write_raster(&ds, path, driver, options)
         }
-        // Legacy writers ported from wbraster read the nodata sentinel directly from `r.nodata`.
+        // Legacy writers ported from wbraster. `r.nodata` is only a placeholder when `nodata` is `None`.
         RasterDriver::AIG => {
             co.warn_unknown(driver.name());
-            aig::write(r, path).map_err(Into::into)
+            aig::write(r, held_nodata, path).map_err(Into::into)
         }
         RasterDriver::DTED => {
             co.warn_unknown(driver.name());
-            dted::write(r, path).map_err(Into::into)
+            dted::write(r, held_nodata, path).map_err(Into::into)
         }
         // Formats without a CRS of their own: GDAL's sidecar holds it.
         RasterDriver::PCRaster => {
             co.warn_unknown(driver.name());
-            pcraster::write(r, path).map_err(Into::into).and_then(|()| {
-                common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
+            pcraster::write(r, held_nodata, path).map_err(Into::into).and_then(|()| {
+                let items = pcraster::sidecar_items(&r.metadata);
+                common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &items, &options.band_metadata, pam_color_table)
             })
         }
         RasterDriver::GRASSASCIIGrid => {
             co.warn_unknown(driver.name());
-            grass_ascii::write(r, path).map_err(Into::into).and_then(|()| {
+            grass_ascii::write(r, held_nodata, path).map_err(Into::into).and_then(|()| {
                 common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
             })
         }
@@ -783,6 +864,27 @@ pub(crate) fn write(
 #[cfg(all(test, remote))]
 mod tests {
     use super::*;
+
+    /// The files that [`open_lazy`] does not offer to the drivers of other formats: TIFFs by their first
+    /// bytes, whatever their names.
+    #[test]
+    fn a_tiff_is_told_by_its_first_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let shows = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            shows_tiff(path.to_str().unwrap())
+        };
+        for (name, head) in [("a.tif", b"II*\0"), ("b.img", b"MM\0*"), ("c.jp2", b"II+\0"), ("d.png", b"MM\0+")] {
+            assert!(shows(name, head), "{name}");
+            assert!(shows(name, &[&head[..], &[0; 60]].concat()), "{name}");
+            assert!(open_lazy(dir.path().join(name).to_str().unwrap()).is_none(), "{name}");
+        }
+        for head in [&b"\x89PNG\r\n\x1a\n"[..], b"\xff\xd8\xff\xe0", b"\0\0\0\x0cjP  \r\n\x87\n", b"EHFA_HEADER_TAG\0", b"II*", b""] {
+            assert!(!shows("e.tif", head), "{head:?}");
+        }
+        assert!(!shows_tiff(dir.path().join("missing.tif").to_str().unwrap()));
+    }
 
     /// [`takes_lone_file`] says of a lone file, from its first bytes, what `read_own` does with the
     /// whole of it: it claims exactly the files the predicate takes (reading them, or failing to
@@ -799,6 +901,8 @@ mod tests {
         let contents = [
             ("HDF5", at(0, b"\x89HDF\r\n\x1a\n")),
             ("HDF5 after a user block", at(1024, b"\x89HDF\r\n\x1a\n")),
+            #[cfg(feature = "hdf4")]
+            ("HDF4", at(0, hdf4::SIGNATURE)),
             ("netCDF", at(0, b"CDF\x01")),
             ("GRIB", at(0, b"GRIB\0\0\0\x02")),
             ("GRIB after a header", at(100, b"GRIB\0\0\0\x02")),
@@ -1278,5 +1382,214 @@ mod remote_range_tests {
             assert!(requests.len() <= 1, "{url}: {requests:?}");
             assert!(requests.iter().flatten().all(|r| r == "bytes=0-16383"), "{url}: {requests:?}");
         }
+    }
+}
+
+/// The writers ported from wbraster declare a nodata value only when the dataset has one.
+#[cfg(test)]
+mod legacy_writer_nodata_tests {
+    use crate::formats::RasterDriver;
+    use crate::raster::{DataType, Raster, RasterConfig};
+    use crate::{RasterDataset, RasterWriteOptions};
+
+    /// Writes `values` as `name`, one row (a column for DTED, its cells an arc-second), with
+    /// no nodata value, only the placeholder -9999.
+    fn write(dir: &tempfile::TempDir, name: &str, driver: RasterDriver, data_type: DataType, values: [f64; 2]) {
+        write_nodata(dir, name, driver, data_type, values, -9999.0, false);
+    }
+
+    fn write_nodata(
+        dir: &tempfile::TempDir,
+        name: &str,
+        driver: RasterDriver,
+        data_type: DataType,
+        values: [f64; 2],
+        nodata: f64,
+        declared: bool,
+    ) {
+        let (cols, rows) = if driver == RasterDriver::DTED { (1, 2) } else { (2, 1) };
+        let cell_size = if driver == RasterDriver::DTED { 1.0 / 3600.0 } else { 1.0 };
+        let cfg = RasterConfig { cols, rows, cell_size, nodata, data_type, ..Default::default() };
+        let ds = RasterDataset::with_driver(Raster::from_data(cfg, values.to_vec()).unwrap(), driver, declared);
+        let options = RasterWriteOptions { driver: Some(driver), ..Default::default() };
+        crate::write_raster_dataset(&ds, dir.path().join(name).to_str().unwrap(), &options).unwrap();
+    }
+
+    fn bytes(dir: &tempfile::TempDir, name: &str) -> Vec<u8> {
+        std::fs::read(dir.path().join(name)).unwrap()
+    }
+
+    /// The nodata value and its flag in `hdr.adf`, the two cells, and the minimum in `sta.adf`.
+    fn aig() -> (Vec<u8>, Vec<u8>, f64) {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "hdr.adf", RasterDriver::AIG, DataType::F32, [-9999.0, 1.5]);
+        let min = f64::from_be_bytes(bytes(&dir, "sta.adf")[..8].try_into().unwrap());
+        (bytes(&dir, "hdr.adf")[40..50].to_vec(), bytes(&dir, "w001001.adf")[8..].to_vec(), min)
+    }
+
+    /// The two elevations of the column, south first.
+    fn dted() -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "a.dt1", RasterDriver::DTED, DataType::F32, [-9999.0, 5.0]);
+        bytes(&dir, "a.dt1")[3436..3440].to_vec()
+    }
+
+    /// The header's minimum and the two cells.
+    fn pcraster(data_type: DataType, values: [f64; 2]) -> (Vec<u8>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "a.map", RasterDriver::PCRaster, data_type, values);
+        let map = bytes(&dir, "a.map");
+        (map[68..76].to_vec(), map[256..].to_vec())
+    }
+
+    fn grass() -> String {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "a.txt", RasterDriver::GRASSASCIIGrid, DataType::F32, [-9999.0, 1.5]);
+        String::from_utf8(bytes(&dir, "a.txt")).unwrap()
+    }
+
+    const CELLS_BE: [u8; 8] = [0xC6, 0x1C, 0x3C, 0x00, 0x3F, 0xC0, 0x00, 0x00];
+
+    #[test]
+    fn aig_keeps_an_undeclared_placeholder_as_a_value() {
+        let (header, cells, min) = aig();
+        assert_eq!(header[8..], [0, 0]);
+        assert_eq!((cells.as_slice(), min), (&CELLS_BE[..], -9999.0));
+    }
+
+    /// The placeholder is 0 for unsigned results of operations such as `translate`.
+    #[test]
+    fn a_zero_is_kept_when_it_is_only_the_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, driver) in [
+            ("hdr.adf", RasterDriver::AIG),
+            ("a.dt1", RasterDriver::DTED),
+            ("a.map", RasterDriver::PCRaster),
+            ("a.txt", RasterDriver::GRASSASCIIGrid),
+        ] {
+            write_nodata(&dir, name, driver, DataType::F32, [0.0, 5.0], 0.0, false);
+        }
+        assert_eq!(bytes(&dir, "hdr.adf")[48..50], [0, 0]);
+        assert_eq!(bytes(&dir, "sta.adf")[..8], 0f64.to_be_bytes());
+        assert_eq!(bytes(&dir, "a.dt1")[3436..3440], [0x00, 0x05, 0x00, 0x00]);
+        assert_eq!(bytes(&dir, "a.map")[256..260], [0; 4]);
+        assert!(!String::from_utf8(bytes(&dir, "a.txt")).unwrap().contains("null"));
+    }
+
+    /// Float32 holds -9999.9 as -9999.900390625: the cells and the nodata value still match.
+    #[test]
+    fn a_declared_nodata_value_that_float32_rounds_is_matched() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, driver) in [
+            ("hdr.adf", RasterDriver::AIG),
+            ("a.dt1", RasterDriver::DTED),
+            ("a.map", RasterDriver::PCRaster),
+            ("a.txt", RasterDriver::GRASSASCIIGrid),
+        ] {
+            write_nodata(&dir, name, driver, DataType::F32, [-9999.9, 5.0], -9999.9, true);
+        }
+        assert_eq!(bytes(&dir, "hdr.adf")[40..48], (-9999.900390625f64).to_be_bytes());
+        assert_eq!(bytes(&dir, "hdr.adf")[48..50], [1, 0]);
+        assert_eq!(bytes(&dir, "sta.adf")[..8], 5f64.to_be_bytes());
+        assert_eq!(bytes(&dir, "a.dt1")[3436..3440], [0x00, 0x05, 0xFF, 0xFF]);
+        let map = bytes(&dir, "a.map");
+        assert_eq!((&map[68..72], &map[256..260]), (&5f32.to_le_bytes()[..], &[0xFF; 4][..]));
+        assert!(String::from_utf8(bytes(&dir, "a.txt")).unwrap().ends_with("null: -9999.9\ntype: float\n-9999.9 5\n"));
+    }
+
+    /// Esri Binary Grids hold Float32 cells whatever the raster's type.
+    #[test]
+    fn a_declared_nodata_value_reads_back_as_its_cells() {
+        let fallback = [("TERRIO_WBRASTER_FALLBACK", "YES")];
+        for (name, driver) in [("hdr.adf", RasterDriver::AIG), ("a.map", RasterDriver::PCRaster), ("a.txt", RasterDriver::GRASSASCIIGrid)] {
+            for data_type in [DataType::F32, DataType::F64] {
+                for nodata in [0.1, -9999.0, -9999.9, -3.4028235e38, f64::from(f32::MIN)] {
+                    let dir = tempfile::tempdir().unwrap();
+                    write_nodata(&dir, name, driver, data_type, [nodata, 5.0], nodata, true);
+                    let path = dir.path().join(name);
+                    let ds = crate::config::with_options(&fallback, || crate::open_raster(path.to_str().unwrap()).unwrap());
+                    let label = format!("{} {data_type:?} {nodata}", driver.name());
+                    let (declared, cell) = (ds.nodata().unwrap(), ds.raster.data.get_f64(0));
+                    assert!(declared == cell || declared.is_nan() && cell.is_nan(), "{label}: {declared} and {cell}");
+                    assert_eq!(ds.raster.data.get_f64(1), 5.0, "{label}");
+                }
+            }
+        }
+    }
+
+    /// As GDAL 3.13.3 reads them: a void is -32767, the nodata value.
+    #[test]
+    fn dted_voids_read_back_as_the_nodata_value() {
+        let dir = tempfile::tempdir().unwrap();
+        for void in [-9999.0, f64::NAN] {
+            write_nodata(&dir, "a.dt1", RasterDriver::DTED, DataType::F32, [void, 5.0], -9999.0, true);
+            let ds = crate::open_raster(dir.path().join("a.dt1").to_str().unwrap()).unwrap();
+            assert_eq!(ds.nodata(), Some(-32767.0));
+            assert_eq!([ds.raster.data.get_f64(0), ds.raster.data.get_f64(1)], [-32767.0, 5.0], "{void}");
+            let read = ds.read_window_f64(crate::Window::full(1, 2), &Default::default()).unwrap();
+            assert!(read[0].is_nan() && read[1] == 5.0, "{void}: {read:?}");
+        }
+    }
+
+    #[test]
+    fn a_nodata_value_beyond_float32_is_not_written_as_infinity() {
+        let dir = tempfile::tempdir().unwrap();
+        write_nodata(&dir, "a.txt", RasterDriver::GRASSASCIIGrid, DataType::F32, [f64::INFINITY, 5.0], 1e39, true);
+        let text = String::from_utf8(bytes(&dir, "a.txt")).unwrap();
+        let null = text.lines().find_map(|line| line.strip_prefix("null: ")).unwrap();
+        assert_eq!(null.parse(), Ok(1e39));
+    }
+
+    #[test]
+    fn dted_keeps_an_undeclared_placeholder_as_an_elevation() {
+        assert_eq!(dted(), [0x00, 0x05, 0xA7, 0x0F]);
+    }
+
+    #[test]
+    fn pcraster_keeps_an_undeclared_placeholder_as_a_value() {
+        let (min, cells) = pcraster(DataType::F32, [-9999.0, 1.5]);
+        assert_eq!(cells, [0x00, 0x3C, 0x1C, 0xC6, 0x00, 0x00, 0xC0, 0x3F]);
+        assert_eq!(min[..4], (-9999.0f32).to_le_bytes());
+    }
+
+    #[test]
+    fn pcraster_writes_an_undeclared_nan_as_its_missing_value() {
+        for (data_type, size) in [(DataType::F32, 4), (DataType::F64, 8)] {
+            let (_, cells) = pcraster(data_type, [f64::NAN, 1.5]);
+            assert_eq!(cells[..size], vec![0xFF; size], "{data_type:?}");
+        }
+    }
+
+    const GRASS_HEADER: &str = "north: 1\nsouth: 0\neast: 2\nwest: 0\nrows: 1\ncols: 2\n";
+
+    #[test]
+    fn grass_ascii_has_no_null_line_for_an_undeclared_placeholder() {
+        assert_eq!(grass(), format!("{GRASS_HEADER}type: float\n-9999 1.5\n"));
+    }
+
+    #[test]
+    fn aig_and_grass_ascii_preserve_absent_nodata_on_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = [("TERRIO_WBRASTER_FALLBACK", "YES")];
+        for (name, driver) in [("hdr.adf", RasterDriver::AIG), ("a.txt", RasterDriver::GRASSASCIIGrid)] {
+            write_nodata(&dir, name, driver, DataType::F32, [-9999.0, 5.0], 0.0, false);
+            let path = dir.path().join(name);
+            let ds = crate::config::with_options(&fallback, || crate::open_raster(path.to_str().unwrap()).unwrap());
+            assert_eq!(ds.nodata(), None, "{}", driver.name());
+            let read = ds.read_window_f64(crate::Window::full(2, 1), &Default::default()).unwrap();
+            assert_eq!(read, [-9999.0, 5.0], "{}", driver.name());
+        }
+    }
+
+    #[test]
+    fn legacy_aaigrid_fallback_preserves_absent_nodata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.txt");
+        std::fs::write(&path, "ncols 2\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n-9999 5\n").unwrap();
+        let fallback = [("TERRIO_WBRASTER_FALLBACK", "YES")];
+        let ds = crate::config::with_options(&fallback, || crate::open_raster(path.to_str().unwrap()).unwrap());
+        assert_eq!(ds.nodata(), None);
+        let read = ds.read_window_f64(crate::Window::full(2, 1), &Default::default()).unwrap();
+        assert_eq!(read, [-9999.0, 5.0]);
     }
 }

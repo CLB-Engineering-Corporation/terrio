@@ -109,7 +109,8 @@ pub fn viewshed(ds: &RasterDataset, o: &ViewshedOptions) -> Result<RasterDataset
         return cumulative(ds, o);
     }
     let (grid, output) = single(ds, o)?;
-    build_raster(grid, vec![output], if o.mode == ViewshedMode::Normal { DataType::U8 } else { DataType::F64 }, None, &ds.crs(), |v, _| v)
+    let output_type = if o.mode == ViewshedMode::Normal { DataType::U8 } else { DataType::F64 };
+    Ok(build_raster(grid, vec![output], output_type, None, &ds.crs(), |v, _| v)?.unreferenced_as(ds))
 }
 
 /// Checks the dataset and the options every observer shares, and returns the geotransform.
@@ -406,7 +407,7 @@ fn cumulative(ds: &RasterDataset, o: &ViewshedOptions) -> Result<RasterDataset> 
     let max = sums.iter().copied().max().unwrap_or(0);
     let factor = if max == 0 { 0.0 } else { 255.0 / f64::from(max) };
     let bytes = sums.into_iter().map(|n| (factor * f64::from(n)).floor() as u8).collect();
-    super::build_raster_data(Grid::of(&ds.raster), RasterData::U8(bytes), 1, None, &ds.crs())
+    Ok(super::build_raster_data(Grid::of(&ds.raster), RasterData::U8(bytes), 1, None, &ds.crs())?.unreferenced_as(ds))
 }
 
 /// Adds up the workers' counts. A worker that got its memory ran until no observer was left, so

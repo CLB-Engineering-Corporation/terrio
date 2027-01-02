@@ -467,7 +467,7 @@ Used by:
 
 Used by:
 
-- [zune-core 0.5.4](https://github.com/etemesi254/zune-image)
+- [zune-core 0.5.6](https://github.com/etemesi254/zune-image)
 - [zune-jpeg 0.5.15](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg)
 
 ```text
@@ -1626,9 +1626,9 @@ Used by:
 - [syn 2.0.119](https://github.com/dtolnay/syn)
 - [syn 3.0.10](https://github.com/dtolnay/syn)
 - [thiserror-impl 1.0.69](https://github.com/dtolnay/thiserror)
-- [thiserror-impl 2.0.21](https://github.com/dtolnay/thiserror)
+- [thiserror-impl 2.0.27](https://github.com/dtolnay/thiserror)
 - [thiserror 1.0.69](https://github.com/dtolnay/thiserror)
-- [thiserror 2.0.21](https://github.com/dtolnay/thiserror)
+- [thiserror 2.0.27](https://github.com/dtolnay/thiserror)
 - [unicode-ident 1.0.27](https://github.com/dtolnay/unicode-ident)
 - [wbprojection 0.3.3](https://github.com/jblindsay/whitebox_next_gen)
 
@@ -1827,10 +1827,10 @@ SOFTWARE.
 
 Used by:
 
-- [zrip-core 0.14.7](https://github.com/paddor/zrip)
-- [zrip-decode 0.8.25](https://github.com/paddor/zrip)
-- [zrip-encode 0.10.11](https://github.com/paddor/zrip)
-- [zrip 0.8.35](https://github.com/paddor/zrip)
+- [zrip-core 0.14.8](https://github.com/paddor/zrip)
+- [zrip-decode 0.8.28](https://github.com/paddor/zrip)
+- [zrip-encode 0.10.12](https://github.com/paddor/zrip)
+- [zrip 0.8.38](https://github.com/paddor/zrip)
 
 ```text
 MIT License
@@ -1854,44 +1854,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-```
-
-## MIT License
-
-Used by:
-
-- terrio-crs (terrio's own crate)
-
-```text
-MIT License
-
-Copyright (c) 2026 Qiusheng Wu and Terrio contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
----
-
-terrio ports and adapts code and data from other projects, among them GDAL,
-PROJ and PDAL. The copyright in that code and data remains with its authors.
-NOTICE lists them with their licenses, and LICENSE-THIRD-PARTY.md lists the
-licenses of the Rust crates terrio is built with.
 
 ```
 
@@ -1953,6 +1915,44 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+```
+
+## MIT License
+
+Used by:
+
+- terrio-crs (terrio's own crate)
+
+```text
+MIT License
+
+Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+terrio ports and adapts code and data from other projects, among them GDAL,
+PROJ and PDAL. The copyright in that code and data remains with its authors.
+NOTICE lists them with their licenses, and LICENSE-THIRD-PARTY.md lists the
+licenses of the Rust crates terrio is built with.
 
 ```
 

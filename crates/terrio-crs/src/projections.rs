@@ -65,7 +65,7 @@
 //     src/aasincos.cpp
 //   PROJ 9.9.0:
 //     src/projections/tmerczoned.cpp
-//     (polyhedral.rs names the files of src/projections/polyhedral.cpp)
+//     (polyhedral.rs names the files of src/projections/polyhedral.cpp, spherical.rs its own)
 //   PROJ 5fa31c29f0a806568ed7bc76c1a557604db4a804:
 //     src/projections/moll.cpp
 
@@ -86,6 +86,7 @@ use std::f64::consts::PI;
 
 mod perspective;
 mod polyhedral;
+mod spherical;
 
 /// A map projection's forward and inverse formulas.
 pub(crate) trait Proj: Send + Sync + std::fmt::Debug {
@@ -201,12 +202,17 @@ pub(crate) fn build(name: &str, s: &mut Setup<'_>) -> Result<Option<Box<dyn Proj
         "gall" => Box::new(Gall),
         "gstmerc" => Box::new(Gstmerc::new(s)),
         "fouc_s" => Box::new(FoucS::new(s)?),
-        "mbtfps" => Box::new(Mbtfps::new()),
+        "eck6" => Box::new(GnSinu::new(1.0, 2.570796326794896619231321691)),
+        "mbtfps" => Box::new(GnSinu::new(0.5, 1.785398163397448309615660845)),
         "putp4p" => Box::new(Putp4p { cx: 0.874038744, cy: 3.883251825 }),
         "weren" => Box::new(Putp4p { cx: 1.0, cy: 4.442882938 }),
+        "euler" => Box::new(Sconic::new(s, SconicKind::Euler)?),
+        "murd1" => Box::new(Sconic::new(s, SconicKind::Murd1)?),
         "murd2" => Box::new(Sconic::new(s, SconicKind::Murd2)?),
+        "murd3" => Box::new(Sconic::new(s, SconicKind::Murd3)?),
         "tissot" => Box::new(Sconic::new(s, SconicKind::Tissot)?),
-        _ => return Ok(None),
+        "vitk1" => Box::new(Sconic::new(s, SconicKind::Vitk1)?),
+        _ => return spherical::build(name, s),
     }))
 }
 
@@ -1975,6 +1981,17 @@ impl Vandg {
     fn new(s: &mut Setup<'_>) -> Self {
         Self { r: authalic_radius(s.ell), over: s.p.has("over") }
     }
+
+    /// The longitude at `x`, `r` = x² + y²: Snyder's (29-19), `(r - π² + √t) / 2x`. `t` is
+    /// (π² - r)² + (2πx)², so inside the circle, where PROJ subtracts, the root is taken in the
+    /// form that adds.
+    fn inv_lam(x: f64, r: f64) -> f64 {
+        if x.abs() <= VANDG_TOL {
+            return 0.0;
+        }
+        let root = (PISQ - r).hypot(2.0 * std::f64::consts::PI * x);
+        if r < PISQ { TPISQ * x / (root + PISQ - r) } else { 0.5 * (r - PISQ + root) / x }
+    }
 }
 
 const VANDG_TOL: f64 = 1e-10;
@@ -1983,7 +2000,6 @@ const C2_27: f64 = 0.07407407407407407407;
 const PI4_3: f64 = 4.18879020478639098458;
 const PISQ: f64 = 9.86960440108935861869;
 const TPISQ: f64 = 19.73920880217871723738;
-const HPISQ: f64 = 4.93480220054467930934;
 
 impl Proj for Vandg {
     fn fwd(&self, lam: f64, phi: f64) -> Option<(f64, f64)> {
@@ -1998,23 +2014,30 @@ impl Proj for Vandg {
         } else if lam.abs() <= VANDG_TOL || (p2 - 1.0).abs() < VANDG_TOL {
             (0.0, (PI * (0.5 * p2.asin()).tan()).copysign(phi))
         } else {
-            let sign = if self.over && lam.abs() > PI { -1.0 } else { 1.0 };
-            let al = 0.5 * sign * (PI / lam - lam / PI).abs();
-            let al2 = al * al;
-            let g = (1.0 - p2 * p2).sqrt();
-            let g = g / (p2 + g - 1.0);
-            let g2 = g * g;
-            let p = g * (2.0 / p2 - 1.0);
-            let p2 = p * p;
-            let x = g - p2;
-            let g = p2 + al2;
-            let x = (PI * (al * x + (al2 * x * x - g * (g2 - p2)).sqrt()).abs() / g).copysign(lam);
-            let t = (x / PI).abs();
-            let t = 1.0 - t * (t + 2.0 * al);
-            if t < -VANDG_TOL {
-                return None;
-            }
-            (x, if t < 0.0 { 0.0 } else { t.sqrt() * PI.copysign(phi) })
+            // Snyder's (29-1) to (29-6) with every difference of nearly equal numbers factored out:
+            // PROJ 9.9.1 subtracts them, and is kilometres off within 10 km of the centre.
+            let l = lam.abs();
+            let sign = if self.over && l > PI { -1.0 } else { 1.0 };
+            let a = sign * ((PI - l) * (PI + l)).abs() / (2.0 * PI * l);
+            let v = 1.0 - p2;
+            let c = (v * (1.0 + p2)).sqrt();
+            let w = p2 * (1.0 + c - p2);
+            let g = c * (1.0 + c) / w;
+            let g_1 = v * (1.0 + c) / w; // G - 1
+            let p = g * (2.0 - p2) / p2;
+            let d = 4.0 * g * g * v / (p2 * p2); // P² - G²
+            let k = p * p + a * a;
+            let b = a * (d + g * g_1); // A (P² - G)
+            let r = (b * b + k * d).sqrt();
+            let q = a * a + g;
+            let s = ((a * a + 1.0) * d + (a * g_1).powi(2)).sqrt();
+            // The two circles' intersection: the quadratics' roots, in the form that adds.
+            // (P*Q)² - (A*s)² = k * (A²(2G - 1) + G²) > 0 for all 0 < p2 < 1 and real A
+            // (including +over), so the intersection always exists; the old t < -VANDG_TOL
+            // refusal was only reached through cancellation.
+            let (x, y) =
+                if a >= 0.0 { (d / (r + b), (a * a * (g + g_1) + g * g) / (p * q + a * s)) } else { ((r - b) / k, (p * q - a * s) / k) };
+            ((PI * x).copysign(lam), (PI * y).copysign(phi))
         };
         Some((self.r * x, self.r * y))
     }
@@ -2025,9 +2048,7 @@ impl Proj for Vandg {
         let x2 = x * x;
         let ay = y.abs();
         if ay < VANDG_TOL {
-            let t = x2 * x2 + TPISQ * (x2 + HPISQ);
-            let lam = if x.abs() <= VANDG_TOL { 0.0 } else { 0.5 * (x2 - PISQ + t.sqrt()) / x };
-            return Some((lam, 0.0));
+            return Some((Self::inv_lam(x, x2), 0.0));
         }
         let y2 = y * y;
         let r = x2 + y2;
@@ -2053,9 +2074,7 @@ impl Proj for Vandg {
             d = 2.0 * PI - d;
         }
         let phi = (PI * (m * (d * THIRD + PI4_3).cos() - THIRD * c2)).copysign(y);
-        let t = r2 + TPISQ * (x2 - y2 + HPISQ);
-        let lam = if x.abs() <= VANDG_TOL { 0.0 } else { 0.5 * (r - PISQ + if t <= 0.0 { 0.0 } else { t.sqrt() }) / x };
-        Some((lam, phi))
+        Some((Self::inv_lam(x, r), phi))
     }
 }
 
@@ -4309,15 +4328,19 @@ impl Wintri {
     }
 }
 
+/// Aitoff's forward projection, with atan2 for its precision near the origin.
+fn aitoff_forward(lam: f64, phi: f64) -> (f64, f64) {
+    let (sin_half_lam, cos_half_lam) = (0.5 * lam).sin_cos();
+    let (sin_phi, cos_phi) = phi.sin_cos();
+    // alpha / sin(alpha) is `a`.
+    let sin_alpha = (cos_phi * sin_half_lam).hypot(sin_phi);
+    let a = if sin_alpha == 0.0 { 1.0 } else { sin_alpha.atan2(cos_phi * cos_half_lam) / sin_alpha };
+    (2.0 * cos_phi * sin_half_lam * a, sin_phi * a)
+}
+
 impl Proj for Wintri {
     fn fwd(&self, lam: f64, phi: f64) -> Option<(f64, f64)> {
-        let (sin_half_lam, cos_half_lam) = (0.5 * lam).sin_cos();
-        let (sin_phi, cos_phi) = phi.sin_cos();
-        // Aitoff, with atan2 for its precision near the origin: alpha / sin(alpha) is `a`.
-        let sin_alpha = (cos_phi * sin_half_lam).hypot(sin_phi);
-        let a = if sin_alpha == 0.0 { 1.0 } else { sin_alpha.atan2(cos_phi * cos_half_lam) / sin_alpha };
-        let x = 2.0 * cos_phi * sin_half_lam * a;
-        let y = sin_phi * a;
+        let (x, y) = aitoff_forward(lam, phi);
         Some(((x + lam * self.cosphi1) * 0.5, (y + phi) * 0.5))
     }
 
@@ -4556,32 +4579,32 @@ impl Proj for FoucS {
 }
 
 // ---------------------------------------------------------------------------------------------
-// McBryde-Thomas flat-polar sinusoidal: PROJ's general sinusoidal series with m = 1/2 and
-// n = 1 + π/4 (not `mbt_fps`, a different projection).
+// PROJ's general sinusoidal series (`gn_sinu.cpp`) on the sphere: Eckert VI (m = 1, n = 1 + π/2)
+// and the McBryde-Thomas flat-polar sinusoidal (m = 1/2, n = 1 + π/4; not `mbt_fps`, a different
+// projection).
 
 #[derive(Debug)]
-struct Mbtfps {
+struct GnSinu {
+    m: f64,
+    n: f64,
     cx: f64,
     cy: f64,
 }
 
-const MBTFPS_M: f64 = 0.5;
-const MBTFPS_N: f64 = 1.785398163397448309615660845;
-
-impl Mbtfps {
-    fn new() -> Self {
-        let cy = ((MBTFPS_M + 1.0) / MBTFPS_N).sqrt();
-        Self { cx: cy / (MBTFPS_M + 1.0), cy }
+impl GnSinu {
+    fn new(m: f64, n: f64) -> Self {
+        let cy = ((m + 1.0) / n).sqrt();
+        Self { m, n, cx: cy / (m + 1.0), cy }
     }
 }
 
-impl Proj for Mbtfps {
+impl Proj for GnSinu {
     fn fwd(&self, lam: f64, phi: f64) -> Option<(f64, f64)> {
-        let k = MBTFPS_N * phi.sin();
+        let k = self.n * phi.sin();
         let mut phi = phi;
         let mut converged = false;
         for _ in 0..8 {
-            let v = (MBTFPS_M * phi + phi.sin() - k) / (MBTFPS_M + phi.cos());
+            let v = (self.m * phi + phi.sin() - k) / (self.m + phi.cos());
             phi -= v;
             if v.abs() < 1e-7 {
                 converged = true;
@@ -4591,13 +4614,13 @@ impl Proj for Mbtfps {
         if !converged {
             return None;
         }
-        Some((self.cx * lam * (MBTFPS_M + phi.cos()), self.cy * phi))
+        Some((self.cx * lam * (self.m + phi.cos()), self.cy * phi))
     }
 
     fn inv(&self, x: f64, y: f64) -> Option<(f64, f64)> {
         let y = y / self.cy;
-        let phi = aasin_checked((MBTFPS_M * y + y.sin()) / MBTFPS_N)?;
-        Some((x / (self.cx * (MBTFPS_M + y.cos())), phi))
+        let phi = aasin_checked((self.m * y + y.sin()) / self.n)?;
+        Some((x / (self.cx * (self.m + y.cos())), phi))
     }
 }
 
@@ -4628,13 +4651,17 @@ impl Proj for Putp4p {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Two of PROJ's simple conics (`sconics.cpp`) on `lat_1` and `lat_2`, ported literally: Murdoch
-// II and Tissot (PROJ's Tissot is not the textbook form).
+// PROJ's simple conics (`sconics.cpp`) on `lat_1` and `lat_2`, ported literally: Euler, Murdoch I
+// to III, Tissot (PROJ's is not the textbook form) and Vitkovsky I.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SconicKind {
+    Euler,
+    Murd1,
     Murd2,
+    Murd3,
     Tissot,
+    Vitk1,
 }
 
 #[derive(Debug)]
@@ -4667,6 +4694,16 @@ impl Sconic {
                 let rho_c = cs / sig.tan();
                 (sig.sin() * cs, rho_c, rho_c + (sig - s.phi0).tan())
             }
+            // The others: `n` and the radius of the parallel `sig`, spaced evenly from there.
+            _ => {
+                let (n, rho) = match kind {
+                    SconicKind::Murd1 => (sig.sin(), del.sin() / (del * sig.tan())),
+                    SconicKind::Murd3 => (sig.sin() * del.sin() * del.tan() / (del * del), del / (sig.tan() * del.tan())),
+                    SconicKind::Euler => (sig.sin() * del.sin() / del, 0.5 * del / ((0.5 * del).tan() * sig.tan())),
+                    _ => (del.tan() * sig.sin() / del, del / (del.tan() * sig.tan())),
+                };
+                (n, rho + sig, rho + sig - s.phi0)
+            }
         };
         Ok(Self { kind, n, rho_c, rho_0, sig })
     }
@@ -4676,7 +4713,7 @@ impl Proj for Sconic {
     fn fwd(&self, lam: f64, phi: f64) -> Option<(f64, f64)> {
         let rho = match self.kind {
             SconicKind::Murd2 => self.rho_c + (self.sig - phi).tan(),
-            SconicKind::Tissot => self.rho_c - phi,
+            _ => self.rho_c - phi,
         };
         let lam = lam * self.n;
         Some((rho * lam.sin(), self.rho_0 - rho * lam.cos()))
@@ -4693,7 +4730,7 @@ impl Proj for Sconic {
         let lam = x.atan2(y) / self.n;
         let phi = match self.kind {
             SconicKind::Murd2 => self.sig - (rho - self.rho_c).atan(),
-            SconicKind::Tissot => self.rho_c - rho,
+            _ => self.rho_c - rho,
         };
         Some((lam, phi))
     }

@@ -117,19 +117,29 @@ fn range_header(response: &JsValue) -> Option<String> {
     call(&get(response, "headers"), "get", &["content-range".into()]).ok()?.as_string()
 }
 
+/// Parses a `bytes first-last/total` (or `/*`) `Content-Range` header.
+fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (unit, value) = header.trim().split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (interval, total) = value.trim().split_once('/')?;
+    let (first, last) = interval.split_once('-')?;
+    let total = if total == "*" { None } else { Some(total.parse::<u64>().ok()?) };
+    Some((first.parse::<u64>().ok()?, last.parse::<u64>().ok()?, total))
+}
+
+/// Parses the total length from a well-formed `bytes first-last/total` `Content-Range` header.
+/// Returns `None` when the total is `*` or the interval is invalid.
+fn content_range_total(header: &str) -> Option<u64> {
+    let (first, last, total) = parse_content_range(header)?;
+    let n = total?;
+    (first <= last && last < n).then_some(n)
+}
+
 /// Whether a range header describes exactly the requested bytes without arithmetic overflow.
 fn valid_content_range(header: &str, range: ObjectRange, body_len: u64, expected_total: Option<u64>) -> bool {
-    let parsed = (|| {
-        let (unit, value) = header.trim().split_once(' ')?;
-        if !unit.eq_ignore_ascii_case("bytes") {
-            return None;
-        }
-        let (interval, total) = value.trim().split_once('/')?;
-        let (first, last) = interval.split_once('-')?;
-        let total = if total == "*" { None } else { Some(total.parse::<u64>().ok()?) };
-        Some((first.parse::<u64>().ok()?, last.parse::<u64>().ok()?, total))
-    })();
-    parsed.is_some_and(|(first, last, total)| {
+    parse_content_range(header).is_some_and(|(first, last, total)| {
         total.is_none_or(|n| last < n && expected_total.is_none_or(|expected| n == expected))
             && last.checked_sub(first).and_then(|n| n.checked_add(1)) == Some(body_len)
             && match range {
@@ -257,15 +267,34 @@ impl Fetcher {
         Ok(Fetched { status, total, content_range, data })
     }
 
-    /// The length of the file, from a `HEAD` request's `Content-Length`.
+    /// The length of the file, from a `HEAD` request. It asks for the range `bytes=0-` (the whole
+    /// file), as the `Content-Length` of a plain `HEAD` may be that of the file compressed: `fetch`
+    /// accepts no compression of a range. If the server rejects `Range` on `HEAD` (400, 405, 416
+    /// or 501), it falls back to a plain `HEAD`. On 206, an exposed `Content-Range` total is
+    /// preferred over `Content-Length` (for servers that cap open-ended ranges); when
+    /// `Content-Range` is hidden by CORS, `Content-Length` is used assuming the server did not cap
+    /// `bytes=0-`.
     pub async fn head_len(&self) -> Result<Option<u64>, JsError> {
-        let resp = JsFuture::from(self.request(None, true)?).await.map_err(js_error)?;
-        let status = get(&resp, "status").as_f64().unwrap_or(0.0) as u16;
+        let mut resp = JsFuture::from(self.request_to(&self.url, Some("bytes=0-".into()), true)?).await.map_err(js_error)?;
+        let mut status = get(&resp, "status").as_f64().unwrap_or(0.0) as u16;
+        if matches!(status, 400 | 405 | 416 | 501) {
+            cancel_body(&resp);
+            resp = JsFuture::from(self.request(None, true)?).await.map_err(js_error)?;
+            status = get(&resp, "status").as_f64().unwrap_or(0.0) as u16;
+        }
         if !(200..300).contains(&status) {
+            cancel_body(&resp);
             return Err(JsError::new(&format!("{}: HEAD: HTTP status {status}", self.safe_url())));
         }
-        let len = call(&get(&resp, "headers"), "get", &["content-length".into()])?.as_string();
-        Ok(len.and_then(|l| l.trim().parse().ok()))
+        let len = if status == 206
+            && let Some(range) = range_header(&resp)
+        {
+            content_range_total(&range)
+        } else {
+            call(&get(&resp, "headers"), "get", &["content-length".into()])?.as_string().and_then(|l| l.trim().parse().ok())
+        };
+        cancel_body(&resp);
+        Ok(len)
     }
 
     /// Fetches byte ranges `(offset, length)` into the file, [`MAX_PARALLEL`] requests at a time
@@ -342,11 +371,16 @@ impl Fetcher {
     /// a time ([`in_window`]): `key` at `url/key`. Missing objects (404) are handed over as missing.
     /// With explicit opt-in, metadata probes also accept 403, as anonymous S3 stores can
     /// answer for absent keys. Denied chunks/shards remain errors rather than fill-valued data.
+    /// `repo` and `refs/branch.main/ref.json` are the files an Icechunk repository is known by.
     pub async fn fetch_objects(&self, objects: &SparseObjects, parts: &[(String, ObjectRange)]) -> Result<(), JsError> {
         let url = self.url.split('#').next().unwrap_or(&self.url);
         let (base, query) = url.split_once('?').map_or((url, String::new()), |(b, q)| (b, format!("?{q}")));
         let base = base.trim_end_matches('/');
         let query = query.as_str();
+        // A server ignores what it does not know of a query: `main` would be read.
+        if parts.iter().any(|(key, _)| key == "repo") && has_revision_query(query) {
+            return Err(JsError::new("an Icechunk repository is read at the last commit of its branch 'main': no other can be chosen"));
+        }
         // Once a request fails, the bodies of the others are cancelled, not read: those being
         // read (their readers held here), and those whose responses come after.
         let failed = Cell::new(false);
@@ -381,7 +415,8 @@ impl Fetcher {
                     if status == 404
                         || (status == 403
                             && self.allow_missing_metadata403
-                            && matches!(key.rsplit('/').next(), Some(".zmetadata" | ".zarray" | ".zgroup" | "zarr.json")))
+                            && (matches!(key.rsplit('/').next(), Some(".zmetadata" | ".zarray" | ".zgroup" | "zarr.json"))
+                                || matches!(key.as_str(), "repo" | "refs/branch.main/ref.json")))
                     {
                         objects.insert(key, *range, None);
                         return Ok(());
@@ -984,6 +1019,36 @@ impl Remote {
     }
 }
 
+/// Whether a URL query string selects an Icechunk revision (`branch=`, `tag=` or `snapshot=`),
+/// decoding percent-encoded parameter names so forms such as `%74ag=v1` are caught too.
+fn has_revision_query(query: &str) -> bool {
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    query.split(['?', '&']).any(|param| {
+        let Some((raw, _)) = param.split_once('=') else { return false };
+        let mut decoded = Vec::with_capacity(raw.len());
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+            {
+                decoded.push((hi << 4) | lo);
+                i += 3;
+            } else {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+        matches!(decoded.as_slice(), b"branch" | b"tag" | b"snapshot")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,5 +1078,36 @@ mod tests {
         assert!(!valid_content_range("bytes 0-0/0", ObjectRange::Whole, 1, None));
         let end = format!("bytes {0}-{0}/*", u64::MAX);
         assert!(!valid_content_range(&end, ObjectRange::At(u64::MAX, 1), 1, None));
+    }
+
+    /// Total length extraction from 206 `Content-Range` headers rejects `*` and invalid intervals.
+    #[test]
+    fn content_range_totals_handle_capped_and_unknown_ranges() {
+        assert_eq!(content_range_total("bytes 0-511/1000"), Some(1000));
+        assert_eq!(content_range_total("Bytes 0-999/1000"), Some(1000));
+        assert_eq!(content_range_total("bytes 0-511/*"), None);
+        assert_eq!(content_range_total("bytes 5-4/1000"), None);
+        assert_eq!(content_range_total("bytes 0-1000/1000"), None);
+        assert_eq!(content_range_total("items 0-5/10"), None);
+    }
+
+    /// Plain and percent-encoded Icechunk revision selectors are detected without altering the query.
+    #[test]
+    fn revision_query_detects_plain_and_percent_encoded_selectors() {
+        for q in [
+            "?branch=old",
+            "?tag=v1",
+            "?snapshot=1CECHNKREP0F1RSTCMT0",
+            "?token=a&tag=v1",
+            "?%74ag=v1",
+            "?token=a&%62ranch=old",
+            "?%73napshot=1CECHNKREP0F1RSTCMT0",
+            "?b%72anch=old",
+        ] {
+            assert!(has_revision_query(q), "{q}");
+        }
+        for q in ["", "?token=a", "?mytag=v1", "?tag", "?%ZZ=1"] {
+            assert!(!has_revision_query(q), "{q}");
+        }
     }
 }

@@ -62,15 +62,17 @@ pub(crate) fn wkt_like(s: &str) -> bool {
 
 // ─── Legacy Esri ASCII codec ──────────────────────────────────────────────────
 
-/// Read an Esri ASCII grid from `path` with the legacy `f64` parser.
-pub(crate) fn read(path: &str) -> RasterResult<Raster> {
+/// Read an Esri ASCII grid from `path` with the legacy `f64` parser, returning whether the header
+/// declared a nodata value.
+pub(crate) fn read_with_nodata(path: &str) -> RasterResult<(Raster, bool)> {
     let file = File::open(path)?;
     let reader = BufReader::with_capacity(128 * 1024, file);
-    parse(reader, path)
+    parse_with_nodata(reader, path)
 }
 
-/// Parse an Esri ASCII grid from any `BufRead`.
-pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster> {
+/// Parse an Esri ASCII grid from any `BufRead`, returning whether the header declared a nodata
+/// value.
+pub(crate) fn parse_with_nodata<R: BufRead>(reader: R, source: &str) -> RasterResult<(Raster, bool)> {
     let mut cols: Option<usize> = None;
     let mut rows: Option<usize> = None;
     let mut xll: Option<f64> = None;
@@ -81,6 +83,7 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
     let mut dx: Option<f64> = None;
     let mut dy: Option<f64> = None;
     let mut nodata: f64 = -9999.0;
+    let mut has_nodata = false;
     let mut data: Vec<f64> = Vec::new();
 
     let mut lines = reader.lines();
@@ -95,8 +98,7 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
         if line.is_empty() {
             continue;
         }
-        let first = line.chars().next().unwrap_or(' ');
-        if first.is_ascii_digit() || matches!(first, '-' | '+' | '.') {
+        if is_data_line(line) {
             parse_data_line(line, &mut data)?;
             break;
         }
@@ -123,7 +125,10 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
                 "cellsize" => cell_size = Some(parse_f64(&key, &val)?),
                 "dx" => dx = Some(parse_f64(&key, &val)?),
                 "dy" => dy = Some(parse_f64(&key, &val)?),
-                "nodata_value" | "nodata" => nodata = parse_f64(&key, &val)?,
+                "nodata_value" | "nodata" => {
+                    nodata = parse_f64(&key, &val)?;
+                    has_nodata = true;
+                }
                 _ => {}
             }
         }
@@ -190,11 +195,16 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
         metadata,
         ..Default::default()
     };
-    Raster::from_data(cfg, data)
+    Ok((Raster::from_data(cfg, data)?, has_nodata))
 }
 
-/// Write an Esri ASCII grid to any `Write`.
-pub(crate) fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()> {
+#[cfg(test)]
+pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster> {
+    parse_with_nodata(reader, source).map(|(r, _)| r)
+}
+
+/// Write an Esri ASCII grid to any `Write`, with a `NODATA_value` line when `nodata` is given.
+pub(crate) fn write_to<W: Write>(w: &mut W, raster: &Raster, nodata: Option<f64>) -> RasterResult<()> {
     if raster.bands != 1 {
         return Err(RasterError::UnsupportedDataType("Esri ASCII Grid writer currently supports single-band rasters only".into()));
     }
@@ -208,7 +218,9 @@ pub(crate) fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()>
         writeln!(w, "dx            {}", super::common::format_value(raster.cell_size_x, DataType::F64))?;
         writeln!(w, "dy            {}", super::common::format_value(raster.cell_size_y, DataType::F64))?;
     }
-    writeln!(w, "NODATA_value  {}", super::common::format_value(raster.nodata, DataType::F64))?;
+    if let Some(nodata) = nodata {
+        writeln!(w, "NODATA_value  {}", super::common::format_nodata(nodata, raster.data_type))?;
+    }
 
     for row in 0..raster.rows {
         let slice = raster.row_slice(0, row as isize);
@@ -223,6 +235,20 @@ pub(crate) fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()>
         writeln!(w)?;
     }
     Ok(())
+}
+
+/// Whether `line` is a row of cells, not of the header: it starts as a number does, or is all
+/// numbers, the first `nan` or `inf`.
+fn is_data_line(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.'))
+        || (!line.is_empty() && line.split_ascii_whitespace().all(|token| token.parse::<f64>().is_ok()))
+}
+
+#[cfg(test)]
+fn declares_nodata(grid: &[u8]) -> bool {
+    let header = grid.lines().map_while(Result::ok).take_while(|line| !is_data_line(line));
+    header.filter_map(|line| parse_key_value(&line)).any(|(key, _)| matches!(key.as_str(), "nodata_value" | "nodata"))
 }
 
 /// Parse a `usize` header field, attaching the field name on failure.
@@ -274,10 +300,13 @@ pub(crate) fn read_prj_sidecar(source: &str) -> Option<String> {
     read_bounded_text(Path::new(&prj_path), MAX_PRJ_BYTES)
 }
 
-/// Write a `.prj` sidecar next to `path`, preferring `metadata_key` over `raster.crs.wkt`.
+/// Write a `.prj` sidecar next to `path`: `raster.crs.wkt`, or for a raster without a CRS the text of
+/// the `.prj` it was read with, which the reader keeps in `metadata_key`, if that is not WKT. A WKT
+/// text was the raster's CRS, which has been removed since.
 pub(crate) fn write_prj_sidecar(raster: &Raster, path: &str, metadata_key: &str) -> RasterResult<()> {
-    let prj_text =
-        raster.metadata.iter().find(|(k, _)| k.eq_ignore_ascii_case(metadata_key)).map(|(_, v)| v.as_str()).or(raster.crs.wkt.as_deref());
+    let crs = &raster.crs;
+    let kept = || raster.metadata.iter().find(|(k, _)| k.eq_ignore_ascii_case(metadata_key)).map(|(_, v)| v.as_str());
+    let prj_text = crs.wkt.as_deref().or_else(|| kept().filter(|text| crs.epsg.is_none() && crs.proj4.is_none() && !wkt_like(text)));
 
     if let Some(text) = prj_text {
         let trimmed = text.trim();
@@ -295,6 +324,28 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn a_prj_sidecar_is_the_crs_of_the_raster_not_the_text_it_was_read_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.map").to_string_lossy().into_owned();
+        let cfg = RasterConfig { cols: 1, rows: 1, metadata: vec![("x_prj_text".into(), "Projection UTM".into())], ..Default::default() };
+        let mut raster = Raster::from_data(cfg, vec![1.0]).unwrap();
+        write_prj_sidecar(&raster, &path, "x_prj_text").unwrap();
+        assert_eq!(read_prj_sidecar(&path).as_deref(), Some("Projection UTM"));
+        raster.crs = CrsInfo::from_epsg(32614);
+        write_prj_sidecar(&raster, &path, "x_prj_text").unwrap();
+        assert_eq!(read_prj_sidecar(&path), raster.crs.wkt);
+        // A CRS removed, or replaced by one without WKT, does not come back from the text.
+        let path = dir.path().join("b.map").to_string_lossy().into_owned();
+        raster.metadata[0].1 = raster.crs.wkt.take().unwrap();
+        for (text, epsg) in [(raster.metadata[0].1.clone(), None), ("Projection UTM".into(), Some(4326))] {
+            raster.metadata[0].1 = text;
+            raster.crs = CrsInfo { epsg, ..Default::default() };
+            write_prj_sidecar(&raster, &path, "x_prj_text").unwrap();
+            assert_eq!(read_prj_sidecar(&path), None);
+        }
+    }
+
+    #[test]
     fn non_square_cells_roundtrip_via_dx_dy() {
         let cfg = RasterConfig {
             cols: 2,
@@ -309,13 +360,37 @@ mod tests {
         };
         let r = Raster::from_data(cfg, vec![1e-9, 1.234_567_89, 3.0, 4.0]).unwrap();
         let mut buf = Vec::new();
-        write_to(&mut buf, &r).unwrap();
+        write_to(&mut buf, &r, Some(r.nodata)).unwrap();
         let text = std::str::from_utf8(&buf).unwrap();
         assert!(text.contains("dx") && text.contains("dy"), "{text}");
         let r2 = parse(Cursor::new(buf), "").unwrap();
         assert_eq!((r2.cell_size_x, r2.cell_size_y), (2.0, 5.0));
         assert_eq!(r2.get(0, 0, 0), 1e-9);
         assert_eq!(r2.get(0, 0, 1), 1.234_567_89);
+    }
+
+    #[test]
+    fn a_grid_has_a_nodata_value_only_when_one_is_written() {
+        let cfg = RasterConfig { cols: 2, rows: 1, cell_size: 1.0, nodata: -9999.0, data_type: DataType::F32, ..Default::default() };
+        let r = Raster::from_data(cfg, vec![-9999.0, 1.5]).unwrap();
+        for nodata in [None, Some(-9999.0)] {
+            let mut buf = Vec::new();
+            write_to(&mut buf, &r, nodata).unwrap();
+            assert_eq!(declares_nodata(&buf), nodata.is_some());
+            assert_eq!(String::from_utf8(buf).unwrap().contains("NODATA_value  -9999\n"), nodata.is_some());
+        }
+        assert!(declares_nodata(b"ncols 1\n\nNODATA = 0\n1\n"));
+        assert!(!declares_nodata(b"ncols 1\n  -1\nnodata 0\n"));
+    }
+
+    #[test]
+    fn a_grid_may_start_with_a_cell_that_is_not_finite() {
+        for (first, cell) in [("nan", f64::NAN), ("NaN", f64::NAN), ("inf", f64::INFINITY), ("-inf", f64::NEG_INFINITY)] {
+            let asc = format!("ncols 2\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n{first} 1.5\n");
+            let r = parse(Cursor::new(asc.as_bytes()), "").unwrap();
+            assert_eq!((r.get(0, 0, 0).total_cmp(&cell), r.get(0, 0, 1)), (std::cmp::Ordering::Equal, 1.5), "{first}");
+            assert!(!declares_nodata(asc.as_bytes()));
+        }
     }
 
     #[test]

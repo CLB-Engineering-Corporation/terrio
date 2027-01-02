@@ -78,7 +78,10 @@ impl MdSource {
 pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mount>>) -> Result<crate::multidim::Dataset> {
     use crate::multidim::{ArrayInfo, Dimension, Group, Source};
     let (store, selected) = parse_name(name).unwrap_or_else(|| (name.to_string(), None));
-    let (node, redaction) = open_name(&store, selected.as_deref())?;
+    let (node, at, redaction) = open_name(&store, selected.as_deref())?;
+    if !at.is_empty() {
+        return Err(bad("a multidimensional opening takes the name of an array without positions: select them on the array"));
+    }
     fn unsupported(node: &Node, path: String, reason: Error) -> Result<crate::multidim::UnsupportedArray> {
         let metadata = node.json(".zarray")?.or(node.json("zarr.json")?).unwrap_or(Value::Null);
         let dtype = metadata.get("dtype").or(metadata.get("data_type")).cloned().unwrap_or(Value::Null);
@@ -282,6 +285,19 @@ pub(crate) fn md_open(name: &str, mount: Option<std::sync::Arc<crate::memfs::Mou
             }
         }
     }
+    // Strip format-internal dimension bookkeeping once dimensions are resolved and validated,
+    // including `_ARRAY_DIMENSIONS` copied onto the synthetic root group of a selected/standalone
+    // array (Reference: GDAL 3.13.3 `ZarrV2Array::Load`).
+    fn strip_internal_attributes(group: &mut Group) {
+        crate::multidim::strip_zarr_storage_attributes(&mut group.attributes);
+        for array in &mut group.arrays {
+            crate::multidim::strip_zarr_storage_attributes(&mut array.info.attributes);
+        }
+        for child in &mut group.groups {
+            strip_internal_attributes(child);
+        }
+    }
+    strip_internal_attributes(&mut root);
     Ok(crate::multidim::Dataset { driver: "Zarr".into(), root })
 }
 

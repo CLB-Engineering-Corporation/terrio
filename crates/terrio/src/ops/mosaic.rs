@@ -81,30 +81,29 @@ pub struct MosaicSource<'a> {
 /// mismatched band counts without band selection in ordinary mode, and target extents
 /// intersecting no source, rather than warning and skipping inputs or writing an empty VRT.
 pub fn build_vrt(sources: &[MosaicSource], o: &MosaicOptions, vrt_dir: Option<&Path>) -> Result<VrtDataset> {
-    build_vrt_impl(sources, o, vrt_dir, false)
+    build_vrt_impl(sources, o, vrt_dir, false).map(|(vrt, _)| vrt)
 }
 
-/// [`build_vrt`] of an input aligned to a window it may lie wholly outside (see
-/// [`mosaic_allow_empty`]).
-pub(super) fn build_vrt_allow_empty(sources: &[MosaicSource], o: &MosaicOptions) -> Result<VrtDataset> {
-    build_vrt_impl(sources, o, None, true)
-}
-
-fn build_vrt_impl(sources: &[MosaicSource], o: &MosaicOptions, vrt_dir: Option<&Path>, allow_empty: bool) -> Result<VrtDataset> {
+fn build_vrt_impl(
+    sources: &[MosaicSource],
+    o: &MosaicOptions,
+    vrt_dir: Option<&Path>,
+    allow_empty: bool,
+) -> Result<(VrtDataset, Vec<Vec<usize>>)> {
     let first = sources.first().ok_or_else(|| Error::InvalidArgument("no source rasters".into()))?;
     let srs = first.ds.crs();
     for s in sources {
         if !s.ds.crs().is_unknown() && !srs.is_unknown() && !s.ds.crs().same_as(&srs) {
             return Err(Error::InvalidArgument(format!(
                 "'{}' is in another CRS ({}, not {}): reproject it, or write a raster instead of a VRT",
-                s.path,
+                crate::vsi::redact_diagnostic_location(&s.path),
                 s.ds.crs(),
                 srs
             )));
         }
         let gt = s.ds.geo_transform();
         if gt[2] != 0.0 || gt[4] != 0.0 || gt[5] >= 0.0 {
-            return Err(Error::Unsupported(format!("'{}' is not north-up", s.path)));
+            return Err(Error::Unsupported(format!("'{}' is not north-up", crate::vsi::redact_diagnostic_location(&s.path))));
         }
     }
     // Resolution and extent.
@@ -199,10 +198,12 @@ fn build_vrt_impl(sources: &[MosaicSource], o: &MosaicOptions, vrt_dir: Option<&
         Nodata::PerBand(v) => v.get(b).or(v.last()).copied().flatten(),
     };
     let mut bands: Vec<VrtBand> = Vec::new();
+    let mut source_indices: Vec<Vec<usize>> = if o.separate { Vec::new() } else { vec![Vec::new(); nbands] };
     if !o.separate {
         for b in 0..nbands {
             let src_band = band_list(first.ds)[b];
             let nd = src_nodata(first, b, src_band);
+            let (scale, offset) = shared_scale(sources, &o.bands, b);
             let description = first
                 .ds
                 .band_metadata
@@ -215,16 +216,18 @@ fn build_vrt_impl(sources: &[MosaicSource], o: &MosaicOptions, vrt_dir: Option<&
                 nodata: vrt_nodata(b, nd),
                 description,
                 color_interp: Some(first.ds.band_color_interp(src_band).into()),
+                scale,
+                offset,
                 sources: Vec::new(),
             });
         }
     }
-    for s in sources {
+    for (i, s) in sources.iter().enumerate() {
         let Some((src_rect, dst_rect)) = src_dst_window(s.ds, we, ns, (min_x, min_y, max_x, max_y)) else { continue };
         let (path, relative) = source_path(&s.path, vrt_dir);
         for (k, &b) in band_list(s.ds).iter().enumerate() {
             if b == 0 || b > s.ds.raster.bands {
-                return Err(Error::InvalidArgument(format!("'{}' has no band {b}", s.path)));
+                return Err(Error::InvalidArgument(format!("'{}' has no band {b}", crate::vsi::redact_diagnostic_location(&s.path))));
             }
             let target = if o.separate { bands.len() } else { k };
             let nd = src_nodata(s, target, b);
@@ -249,10 +252,14 @@ fn build_vrt_impl(sources: &[MosaicSource], o: &MosaicOptions, vrt_dir: Option<&
                     nodata: vrt_nodata(target, nd),
                     description,
                     color_interp: Some(s.ds.band_color_interp(b).into()),
+                    scale: s.ds.band_metadata.get(b - 1).and_then(|m| m.scale),
+                    offset: s.ds.band_metadata.get(b - 1).and_then(|m| m.offset),
                     sources: vec![src],
                 });
+                source_indices.push(vec![i]);
             } else {
                 bands[target].sources.push(src);
+                source_indices[target].push(i);
             }
         }
     }
@@ -261,8 +268,57 @@ fn build_vrt_impl(sources: &[MosaicSource], o: &MosaicOptions, vrt_dir: Option<&
     if !allow_empty && bands.iter().all(|b| b.sources.is_empty()) {
         return Err(Error::InvalidArgument("no source rasters intersect the target extent".into()));
     }
-    let srs = (!srs.is_unknown()).then_some(srs);
-    Ok(VrtDataset { width, height, geo_transform: Some([min_x, we, 0.0, max_y, 0.0, ns]), srs, bands })
+    let srs = (!srs.is_unknown()).then_some(srs).or_else(|| o.dst_srs.clone().filter(|s| !s.is_unknown()));
+    Ok((VrtDataset { width, height, geo_transform: Some([min_x, we, 0.0, max_y, 0.0, ns]), srs, bands }, source_indices))
+}
+
+/// A band's scale and offset.
+type BandScale = (Option<f64>, Option<f64>);
+
+/// The scale and offset of band `b` of a mosaic, when its sources agree on them. When they don't,
+/// a warning: the values are copied as they are stored, and mean different things (GDAL 3.13.3's
+/// `gdal raster mosaic` refuses those sources, and `gdalbuildvrt` leaves them out).
+fn shared_scale(sources: &[MosaicSource], bands: &[usize], b: usize) -> BandScale {
+    let of = |s: &MosaicSource| {
+        let band = bands.get(b).copied().unwrap_or(b + 1);
+        s.ds.band_metadata.get(band.wrapping_sub(1)).map_or((None, None), |m| (m.scale, m.offset))
+    };
+    let known = |(scale, offset): BandScale| (scale.unwrap_or(1.0), offset.unwrap_or(0.0));
+    let Some((first, others)) = sources.split_first() else { return (None, None) };
+    let scale = of(first);
+    if others.iter().all(|s| known(of(s)) == known(scale)) {
+        return scale;
+    }
+    crate::warnings::warn(format!("the sources have different scales or offsets in band {}: the mosaic keeps none", b + 1));
+    (None, None)
+}
+
+fn band_scales(vrt: &VrtDataset) -> Vec<BandScale> {
+    vrt.bands.iter().map(|b| (b.scale, b.offset)).collect()
+}
+
+fn set_scales(ds: &mut RasterDataset, scales: &[BandScale]) {
+    if scales.iter().all(|s| *s == (None, None)) {
+        return;
+    }
+    if ds.band_metadata.len() < scales.len() {
+        ds.band_metadata.resize_with(scales.len(), Default::default);
+    }
+    for (m, &(scale, offset)) in ds.band_metadata.iter_mut().zip(scales) {
+        (m.scale, m.offset) = (scale, offset);
+    }
+}
+
+fn set_descriptions(ds: &mut RasterDataset, vrt: &VrtDataset) {
+    if vrt.bands.iter().all(|b| b.description.is_none()) {
+        return;
+    }
+    if ds.band_metadata.len() < vrt.bands.len() {
+        ds.band_metadata.resize_with(vrt.bands.len(), Default::default);
+    }
+    for (m, b) in ds.band_metadata.iter_mut().zip(&vrt.bands) {
+        m.description.clone_from(&b.description);
+    }
 }
 
 /// Where a source falls in the mosaic, after `gdalbuildvrt`'s `GetSrcDstWin()` but without its
@@ -281,9 +337,26 @@ fn src_dst_window(ds: &RasterDataset, we: f64, ns: f64, ext: (f64, f64, f64, f64
     (dst_rect[2] > 0.0 && dst_rect[3] > 0.0).then_some(([0.0, 0.0, w, h], dst_rect))
 }
 
+/// The parts of a source's name. An unquoted Zarr name is the whole store when there is one of that
+/// name, as its driver reads it. Only for sources the caller named, never those a document names: it
+/// looks at local files.
+fn source_parts(path: &str) -> Option<(&str, &str, &str)> {
+    if let Some((prefix, rest)) = path.split_at_checked(5)
+        && prefix.eq_ignore_ascii_case("ZARR:")
+        && matches!(crate::vfs::Location::parse(rest), crate::vfs::Location::Local(p) if crate::vfs::is_existing_zarr_store(&p))
+    {
+        return Some((prefix, rest, ""));
+    }
+    super::vrt::subdataset_parts(path).ok().flatten()
+}
+
 /// The path to write in a VRT, relative to the VRT's directory when inside it.
 pub(crate) fn source_path(path: &str, vrt_dir: Option<&Path>) -> (String, bool) {
     let Some(dir) = vrt_dir else { return (absolute(path), false) };
+    if let Some((prefix, file, suffix)) = source_parts(path) {
+        let (file, relative) = source_path(file, vrt_dir);
+        return (super::vrt::format_subdataset(prefix, &file, suffix), relative);
+    }
     let abs = absolute(path);
     let dir_abs = absolute(&dir.to_string_lossy());
     match Path::new(&abs).strip_prefix(&dir_abs) {
@@ -293,6 +366,10 @@ pub(crate) fn source_path(path: &str, vrt_dir: Option<&Path>) -> (String, bool) 
 }
 
 fn absolute(path: &str) -> String {
+    // The file is what is somewhere, not the name of a subdataset of it.
+    if let Some((prefix, file, suffix)) = source_parts(path) {
+        return super::vrt::format_subdataset(prefix, &absolute(file), suffix);
+    }
     // A URL or a `/vsi` path is no path of the working directory, and would lose a slash of its `//`.
     #[cfg(not(target_family = "wasm"))]
     if !super::vrt::is_non_local_reference(path)
@@ -301,6 +378,33 @@ fn absolute(path: &str) -> String {
         return p.to_string_lossy().into_owned();
     }
     path.to_string()
+}
+
+fn select_source_bands(ds: &RasterDataset, bands: &[usize]) -> Result<RasterDataset> {
+    if bands.iter().any(|&b| b == 0 || b > ds.raster.bands) {
+        return Err(Error::InvalidArgument("a source lacks one of the requested bands".into()));
+    }
+    let n = ds.raster.cols * ds.raster.rows;
+    let data = crate::pixel::map_data!(&ds.raster.data, v => {
+        let mut out = Vec::with_capacity(n * bands.len());
+        for &b in bands {
+            out.extend_from_slice(&v[(b - 1) * n..b * n]);
+        }
+        out
+    });
+    let mut selected = ds.clone();
+    selected.raster.bands = bands.len();
+    selected.raster.data = data;
+    let profile = ds.profile().derive_for_band_subset(bands);
+    if profile.band_nodata.is_empty() && ds.has_nodata {
+        selected.has_nodata = true;
+        selected.raster.nodata = ds.raster.nodata;
+    } else {
+        selected.has_nodata = profile.band_nodata.first().copied().flatten().is_some();
+        selected.raster.nodata = profile.band_nodata.first().copied().flatten().unwrap_or(-9999.0);
+    }
+    profile.apply_to(&mut selected);
+    Ok(selected)
 }
 
 /// Mosaics rasters into one, as `gdal_merge.py` (or `gdalbuildvrt` followed by
@@ -315,12 +419,23 @@ pub fn mosaic(sources: &[MosaicSource], o: &MosaicOptions) -> Result<RasterDatas
         if o.separate {
             return Err(Error::Unsupported("--separate with sources in different CRSs is not supported".into()));
         }
-        let refs: Vec<&RasterDataset> = sources.iter().map(|s| s.ds).collect();
-        return warp(&refs, &reprojecting(o, dst));
+        let wo = reprojecting(o, dst);
+        let selected: Vec<RasterDataset> = if o.bands.is_empty() {
+            Vec::new()
+        } else {
+            sources.iter().map(|s| select_source_bands(s.ds, &o.bands)).collect::<Result<_>>()?
+        };
+        let refs: Vec<&RasterDataset> =
+            if selected.is_empty() { sources.iter().map(|s| s.ds).collect() } else { selected.iter().collect() };
+        let mut out = warp(&refs, &wo)?;
+        super::warp::drop_items(&mut out);
+        let scales: Vec<_> = (0..out.band_count()).map(|b| shared_scale(sources, &o.bands, b)).collect();
+        set_scales(&mut out, &scales);
+        return Ok(out);
     }
-    let vrt = build_vrt(sources, o, None)?;
+    let (vrt, source_indices) = build_vrt_impl(sources, o, None, false)?;
     // Read from the datasets already in memory rather than reopening the files.
-    vrt_from_memory(&vrt, sources)
+    vrt_from_memory(&vrt, &source_indices, sources)
 }
 
 /// The warp of a mosaic whose sources are reprojected (see [`mosaic`]).
@@ -343,8 +458,8 @@ fn reprojecting(o: &MosaicOptions, dst: SpatialRef) -> WarpOptions {
 /// Calc aligns every input to its requested window, including inputs wholly outside it.
 /// Such inputs must retain the VRT's normal nodata/zero fill instead of failing as an empty mosaic.
 pub(super) fn mosaic_allow_empty(sources: &[MosaicSource], o: &MosaicOptions) -> Result<RasterDataset> {
-    let vrt = build_vrt_impl(sources, o, None, true)?;
-    vrt_from_memory(&vrt, sources)
+    let (vrt, source_indices) = build_vrt_impl(sources, o, None, true)?;
+    vrt_from_memory(&vrt, &source_indices, sources)
 }
 
 /// Whether the sources are reprojected: some are in another CRS than the output's.
@@ -372,7 +487,7 @@ pub fn output_survives_a_failed_mosaic(path: &str) -> bool {
 /// source rows each strip uses, each pixel computed as the whole mosaic computes it. Strips are
 /// sized by the output, so a source reduced by a factor `r` is read about `r * r` times as many
 /// values per strip as the strip holds. Resampled sources are streamed only when they are all
-/// GeoTIFFs, whose windows are slices of the whole read; another source (a VRT that resamples
+/// GeoTIFFs or HDF4 datasets, whose windows are slices of the whole read; another source (a VRT that resamples
 /// computes each window on its own) makes them all read whole. Otherwise (when `path` is one of the
 /// sources, or for a resampled mosaic whose output a failed strip write would empty; see
 /// [`output_survives_a_failed_mosaic`]) the sources are read whole. Reprojected sources are warped
@@ -397,7 +512,8 @@ pub fn mosaic_to_path(paths: &[String], o: &MosaicOptions, path: &str, options: 
     let headers: Vec<RasterDataset> = lazy.iter().map(|l| l.header()).collect();
     let sources: Vec<MosaicSource> = paths.iter().zip(&headers).map(|(p, ds)| MosaicSource { path: p.clone(), ds }).collect();
     let overwrites = super::strips::overwrites(path, paths);
-    if reprojected(&sources, o) && !overwrites {
+    // CLB fork: a subset of bands is warped whole, as `mosaic` selects them in memory.
+    if reprojected(&sources, o) && !overwrites && o.bands.is_empty() {
         // Warped a chunk at a time, as `mosaic` warps the sources in memory (full resolution).
         if o.separate {
             return Err(Error::Unsupported("--separate with sources in different CRSs is not supported".into()));
@@ -407,7 +523,12 @@ pub fn mosaic_to_path(paths: &[String], o: &MosaicOptions, path: &str, options: 
             lazy.iter_mut().map(|s| s as &mut (dyn super::warp::WarpSource + Send)).collect();
         // Sources with an alpha band are warped whole, as only the in-memory warp handles it.
         if super::warp::row_warp_supported(&mut readers, &wo)? {
-            return super::warp::warp_sources_to_path(&mut readers, &wo, false, path, options);
+            // With the metadata `mosaic` gives its warp: no items, and the scales the sources share.
+            return super::warp::warp_sources_to_path_with(&mut readers, &wo, false, path, options, |out| {
+                super::warp::drop_items(out);
+                let scales: Vec<_> = (0..out.band_count()).map(|b| shared_scale(&sources, &o.bands, b)).collect();
+                set_scales(out, &scales);
+            });
         }
     }
     let whole = reprojected(&sources, o) || overwrites;
@@ -416,9 +537,11 @@ pub fn mosaic_to_path(paths: &[String], o: &MosaicOptions, path: &str, options: 
     // output a failed strip write would empty (hard-linked, ...) is computed whole first instead.
     if plan.is_none() && !whole && lazy.iter().all(|l| l.windows_are_whole_slices()) && output_survives_a_failed_mosaic(path) {
         // Resampled sources: each strip computed as the whole mosaic computes it.
-        let vrt = build_vrt(&sources, o, None)?;
-        let rows = super::strips::strip_rows(vrt.width, vrt.bands.len(), vrt.bands[0].data_type.size_bytes(), None);
-        return resampled_in_strips(&vrt, &sources, &mut lazy, path, options, rows);
+        let (vrt, source_indices) = build_vrt_impl(&sources, o, None, false)?;
+        // Smaller ones, whose memory is used again, where that decodes little twice.
+        let strip_rows = if lazy.iter().all(|l| l.keeps_blocks()) { super::strips::small_strip_rows } else { super::strips::strip_rows };
+        let rows = strip_rows(vrt.width, vrt.bands.len(), vrt.bands[0].data_type.size_bytes(), None);
+        return resampled_in_strips_impl(&vrt, &source_indices, &sources, &mut lazy, path, options, rows);
     }
     let Some((vrt, copies)) = plan else {
         drop(lazy);
@@ -457,6 +580,21 @@ fn source_read<'a>(
     }
 }
 
+/// [`resampled_in_strips_impl`], of sources that all have different names, found by them.
+#[cfg(test)]
+fn resampled_in_strips(
+    vrt: &VrtDataset,
+    sources: &[MosaicSource],
+    lazy: &mut [crate::LazyRaster],
+    path: &str,
+    options: &crate::RasterWriteOptions,
+    rows: usize,
+) -> Result<()> {
+    let index = |src: &VrtSource| sources.iter().position(|s| absolute(&s.path) == src.filename).unwrap_or(usize::MAX);
+    let source_indices: Vec<Vec<usize>> = vrt.bands.iter().map(|band| band.sources.iter().map(index).collect()).collect();
+    resampled_in_strips_impl(vrt, &source_indices, sources, lazy, path, options, rows)
+}
+
 /// Writes a mosaic of resampled sources in strips of `rows` rows, each pixel computed as
 /// [`vrt_from_memory`] computes it for the whole mosaic ([`SourceRead::read_rows`]), whatever the
 /// strips: each source band is read by the rows a strip needs ([`SourceRead::source_rows`]),
@@ -465,8 +603,9 @@ fn source_read<'a>(
 ///
 /// [`SourceRead::read_rows`]: super::vrt::SourceRead::read_rows
 /// [`SourceRead::source_rows`]: super::vrt::SourceRead::source_rows
-fn resampled_in_strips(
+fn resampled_in_strips_impl(
     vrt: &VrtDataset,
+    source_indices: &[Vec<usize>],
     sources: &[MosaicSource],
     lazy: &mut [crate::LazyRaster],
     path: &str,
@@ -478,15 +617,13 @@ fn resampled_in_strips(
     let grid = Grid { width: w, height: h, geo_transform: vrt.geo_transform.unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]) };
     let mut header = super::raster_header(grid, data_type, nbands, vrt.bands[0].nodata, &vrt.srs.clone().unwrap_or_default())?;
     header.band_nodata = vrt.bands.iter().map(|band| band.nodata).collect();
+    set_scales(&mut header, &band_scales(vrt));
+    set_descriptions(&mut header, vrt);
     // Each band's sources, in drawing order: the band, the source's index and its VRT source.
     let mut draws = Vec::new();
     for (b, band) in vrt.bands.iter().enumerate() {
-        for src in &band.sources {
-            let k = sources
-                .iter()
-                .position(|s| absolute(&s.path) == src.filename)
-                .ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?;
-            draws.push((b, k, src));
+        for (j, src) in band.sources.iter().enumerate() {
+            draws.push((b, source_of(source_indices, sources, b, j)?, src));
         }
     }
     let mut out = super::strips::StripWriter::create(&header, path, options)?;
@@ -549,92 +686,6 @@ fn resampled_in_strips(
     out.finish()
 }
 
-/// The header of the raster [`vrt_from_memory`] reads from a mosaic's VRT (its pixels are not
-/// read).
-pub(crate) fn mosaic_header(vrt: &VrtDataset) -> Result<RasterDataset> {
-    let grid = Grid { width: vrt.width, height: vrt.height, geo_transform: vrt.geo_transform.unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]) };
-    let mut header =
-        super::raster_header(grid, vrt.bands[0].data_type, vrt.bands.len(), vrt.bands[0].nodata, &vrt.srs.clone().unwrap_or_default())?;
-    header.band_nodata = vrt.bands.iter().map(|band| band.nodata).collect();
-    Ok(header)
-}
-
-/// Bands of a mosaic of resampled sources drawn a strip of rows at a time, each pixel as
-/// [`vrt_from_memory`] draws it for the whole mosaic.
-pub(crate) struct Strips<'a> {
-    vrt: &'a VrtDataset,
-    sources: &'a [MosaicSource<'a>],
-    /// The mosaic's bands drawn, from 0.
-    bands: Vec<usize>,
-    /// The sources drawn, in drawing order: the drawn band's position, the source's index, and
-    /// the VRT source.
-    draws: Vec<(usize, usize, &'a VrtSource)>,
-}
-
-/// Source rows read for a strip of [`Strips`]: the draw, the first row, and the pixels.
-pub(crate) type StripRead = (usize, usize, RasterDataset);
-
-impl<'a> Strips<'a> {
-    /// Draws the mosaic `vrt` of `sources` (headers only), its bands `bands` (from 0).
-    pub(crate) fn new(vrt: &'a VrtDataset, sources: &'a [MosaicSource<'a>], bands: &[usize]) -> Result<Self> {
-        let mut draws = Vec::new();
-        for (k, b) in bands.iter().enumerate() {
-            let band = vrt.bands.get(*b).ok_or_else(|| Error::InvalidArgument(format!("the mosaic has no band {}", b + 1)))?;
-            for src in &band.sources {
-                let i = sources
-                    .iter()
-                    .position(|s| absolute(&s.path) == src.filename)
-                    .ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?;
-                draws.push((k, i, src));
-            }
-        }
-        Ok(Self { vrt, sources, bands: bands.to_vec(), draws })
-    }
-
-    /// The read of a source without its pixels.
-    fn geometry(&self, i: usize, src: &VrtSource) -> super::vrt::SourceRead<'static> {
-        source_read(self.sources[i].ds, src, super::BandView::F64(&[]), None, 0)
-    }
-
-    /// Reads the source rows the mosaic rows `rows` need, from `lazy` (the sources, opened).
-    pub(crate) fn read(&self, lazy: &mut [crate::LazyRaster], rows: std::ops::Range<usize>) -> Result<Vec<StripRead>> {
-        let mut reads = Vec::new();
-        for (d, (_, i, src)) in self.draws.iter().enumerate() {
-            let Some(needed) = self.geometry(*i, src).source_rows(self.vrt.width, self.vrt.height, rows.clone()) else { continue };
-            let window = crate::Window::new(0, needed.start, self.sources[*i].ds.raster.cols, needed.len());
-            let read = crate::WindowOptions { bands: vec![src.band], ..Default::default() };
-            reads.push((d, needed.start, lazy[*i].read_window(window, &read)?));
-        }
-        Ok(reads)
-    }
-
-    /// The mosaic rows `rows`, drawn from `reads` ([`Self::read`]): the bands drawn, one after the
-    /// other, in the mosaic's data type.
-    pub(crate) fn draw(&self, reads: &[StripRead], rows: std::ops::Range<usize>) -> Result<RasterData> {
-        let w = self.vrt.width;
-        let n = w * rows.len();
-        let data_type = self.vrt.bands[0].data_type;
-        let mut data = RasterData::new_filled(data_type, n * self.bands.len(), 0.0);
-        for (k, b) in self.bands.iter().enumerate() {
-            crate::pixel::with_data!(&mut data, v => {
-                let fill = super::convert_value(self.vrt.bands[*b].nodata.unwrap_or(0.0), data_type);
-                v[k * n..(k + 1) * n].iter_mut().for_each(|x| *x = fill as _);
-            });
-        }
-        // In the sources' order: later ones on top.
-        for (d, row0, ds) in reads {
-            let (k, i, src) = self.draws[*d];
-            let values = super::BandView::of(&ds.raster, 0);
-            let valid: Option<Vec<bool>> = src.nodata.map(|nd| values.valid(nd));
-            let read = source_read(self.sources[i].ds, src, values, valid.as_deref(), *row0);
-            crate::pixel::with_data!(&mut data, v => {
-                read.read_rows(w, self.vrt.height, rows.clone(), &mut v[k * n..(k + 1) * n], |x| super::convert_value(x, data_type) as _)
-            })?;
-        }
-        Ok(data)
-    }
-}
-
 /// Writes a mosaic whose sources are all copied pixel for pixel, in strips of `rows` rows.
 fn copy_in_strips(
     vrt: &VrtDataset,
@@ -649,6 +700,8 @@ fn copy_in_strips(
     let grid = Grid { width: w, height: h, geo_transform: vrt.geo_transform.unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]) };
     let mut header = super::raster_header(grid, data_type, nbands, vrt.bands[0].nodata, &vrt.srs.clone().unwrap_or_default())?;
     header.band_nodata = vrt.bands.iter().map(|band| band.nodata).collect();
+    set_scales(&mut header, &band_scales(vrt));
+    set_descriptions(&mut header, vrt);
     let mut out = super::strips::StripWriter::create(&header, path, options)?;
     let span = |i: usize| (i * rows, ((i + 1) * rows).min(h));
     super::strips::pipelined(
@@ -715,17 +768,20 @@ struct Copy {
     copy: super::vrt::PlainCopy,
 }
 
+/// Which of `sources` the `j`th source of the VRT's band `b` is.
+fn source_of(source_indices: &[Vec<usize>], sources: &[MosaicSource], b: usize, j: usize) -> Result<usize> {
+    let source = source_indices.get(b).and_then(|band| band.get(j)).copied().filter(|&k| k < sources.len());
+    source.ok_or_else(|| Error::InvalidData(format!("unknown source {j} of band {b}")))
+}
+
 /// The mosaic's VRT, and the copies that fill it in drawing order; `None` when a source is
 /// resampled.
 fn copy_plan(sources: &[MosaicSource], o: &MosaicOptions) -> Result<Option<(VrtDataset, Vec<Copy>)>> {
-    let vrt = build_vrt(sources, o, None)?;
+    let (vrt, source_indices) = build_vrt_impl(sources, o, None, false)?;
     let mut copies = Vec::new();
     for (b, band) in vrt.bands.iter().enumerate() {
-        for src in &band.sources {
-            let source = sources
-                .iter()
-                .position(|s| absolute(&s.path) == src.filename)
-                .ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?;
+        for (j, src) in band.sources.iter().enumerate() {
+            let source = source_of(&source_indices, sources, b, j)?;
             let ds = sources[source].ds;
             let read = super::vrt::SourceRead {
                 values: super::BandView::F64(&[]),
@@ -754,7 +810,7 @@ fn copy_plan(sources: &[MosaicSource], o: &MosaicOptions) -> Result<Option<(VrtD
 }
 
 /// Reads a VRT whose sources are already open.
-fn vrt_from_memory(vrt: &VrtDataset, sources: &[MosaicSource]) -> Result<RasterDataset> {
+fn vrt_from_memory(vrt: &VrtDataset, source_indices: &[Vec<usize>], sources: &[MosaicSource]) -> Result<RasterDataset> {
     let n = vrt.width * vrt.height;
     // The output in its type, the values converted as they are stored.
     let data_type = vrt.bands[0].data_type;
@@ -764,12 +820,8 @@ fn vrt_from_memory(vrt: &VrtDataset, sources: &[MosaicSource]) -> Result<RasterD
             let fill = super::convert_value(band.nodata.unwrap_or(0.0), data_type);
             v[b * n..(b + 1) * n].iter_mut().for_each(|x| *x = fill as _);
         });
-        for src in &band.sources {
-            let ds = sources
-                .iter()
-                .find(|s| absolute(&s.path) == src.filename)
-                .map(|s| s.ds)
-                .ok_or_else(|| Error::InvalidData(format!("unknown source '{}'", src.filename)))?;
+        for (j, src) in band.sources.iter().enumerate() {
+            let ds = sources[source_of(source_indices, sources, b, j)?].ds;
             let values = super::BandView::of(&ds.raster, src.band - 1);
             let valid: Option<Vec<bool>> = src.nodata.map(|nd| values.valid(nd));
             let read = source_read(ds, src, values, valid.as_deref(), 0);
@@ -781,6 +833,8 @@ fn vrt_from_memory(vrt: &VrtDataset, sources: &[MosaicSource]) -> Result<RasterD
     let grid = Grid { width: vrt.width, height: vrt.height, geo_transform: vrt.geo_transform.unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]) };
     let mut ds = super::build_raster_data(grid, out, vrt.bands.len(), vrt.bands[0].nodata, &vrt.srs.clone().unwrap_or_default())?;
     ds.band_nodata = vrt.bands.iter().map(|band| band.nodata).collect();
+    set_scales(&mut ds, &band_scales(vrt));
+    set_descriptions(&mut ds, vrt);
     Ok(ds)
 }
 
@@ -806,6 +860,122 @@ mod tests {
         let mut data = vec![value; 16];
         data[0] = -1.0;
         RasterDataset::new(Raster::from_data(cfg, data).unwrap(), true)
+    }
+
+    /// The file in the name of a subdataset is what a VRT finds from where it is.
+    #[test]
+    fn source_paths_of_subdatasets_are_those_of_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        for (prefix, suffix) in [("NETCDF:", ":v"), ("HDF5:", "://g/v"), ("HDF4_SDS:UNKNOWN:", ":0"), ("ZARR:", ":/v"), ("GPKG:", ":tiles")]
+        {
+            let named = |file: &str| crate::ops::vrt::format_subdataset(prefix, file, suffix);
+            let inside = source_path(&named(&at("a.nc")), Some(dir.path()));
+            assert_eq!(inside, (named("a.nc"), true));
+            let outside = source_path(&named(&at("a.nc")), Some(&dir.path().join("vrts")));
+            assert_eq!(outside, (named(&at("a.nc")), false));
+            assert_eq!(source_path(&named("https://example.com/a.nc"), Some(dir.path())), (named("https://example.com/a.nc"), false));
+        }
+        // Unquoted Zarr names keep their array selector outside the quotes.
+        let remote_zarr = "ZARR:https://host/a.zarr:/v";
+        let expected_remote = r#"ZARR:"https://host/a.zarr":/v"#.to_string();
+        assert_eq!(source_path(remote_zarr, None), (expected_remote.clone(), false));
+        assert_eq!(source_path(remote_zarr, Some(dir.path())), (expected_remote, false));
+        let local_zarr = format!("ZARR:{}:/v", at("a.zarr"));
+        assert_eq!(source_path(&local_zarr, Some(dir.path())), (r#"ZARR:"a.zarr":/v"#.to_string(), true));
+        assert_eq!(source_path(&local_zarr, Some(&dir.path().join("vrts"))), (format!(r#"ZARR:"{}":/v"#, at("a.zarr")), false));
+        // Unquoted HDF5 dataset names preserve colons inside the dataset path.
+        let hdf5_colon = format!("HDF5:{}:/group/ds:1", at("a.h5"));
+        assert_eq!(source_path(&hdf5_colon, None), (format!(r#"HDF5:"{}":/group/ds:1"#, at("a.h5")), false));
+        assert_eq!(source_path(&hdf5_colon, Some(dir.path())), (r#"HDF5:"a.h5":/group/ds:1"#.to_string(), true));
+        for file in ["https://host/a.h5", "/vsicurl/https://host/a.h5"] {
+            let named = source_path(&format!("HDF5:{file}://group/ds:1"), None);
+            assert_eq!(named, (format!(r#"HDF5:"{file}"://group/ds:1"#), false));
+        }
+        for (name, parts) in [
+            ("HDF5:a.h5://group/ds:1", ("HDF5:", "a.h5", "://group/ds:1")),
+            ("HDF5:a.h5://group/ds:/v", ("HDF5:", "a.h5", "://group/ds:/v")),
+            // A store in a folder whose name ends with a colon, by its name alone.
+            ("ZARR:run:/a.zarr", ("ZARR:", "run:/a.zarr", "")),
+            ("ZARR:a.zarr:/v", ("ZARR:", "a.zarr", ":/v")),
+        ] {
+            assert_eq!(crate::ops::vrt::subdataset_parts(name).unwrap(), Some(parts), "{name}");
+            // The HDF5 reader finds the same file and dataset.
+            #[cfg(feature = "netcdf-hdf5")]
+            if parts.0 == "HDF5:" {
+                let read = crate::drivers::hdf5::parse_subdataset(name).unwrap();
+                assert_eq!((read.0.as_str(), read.1.as_str()), (parts.1, &parts.2[1..]), "{name}");
+            }
+        }
+        // A store that is there keeps its whole name, whatever it is called.
+        #[cfg(all(unix, feature = "zarr"))]
+        {
+            let store = dir.path().join("run:").join("cube");
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(store.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+            let name = format!("ZARR:{}", store.display());
+            assert_eq!(source_path(&name, Some(dir.path())), (r#"ZARR:"run:/cube""#.to_string(), true));
+            assert_eq!(source_path(&name, None), (format!(r#"ZARR:"{}""#, store.display()), false));
+        }
+        // A table with a colon keeps its file in quotes.
+        let table = r#"GPKG:"/data/a.gpkg":tiles:2026"#;
+        assert!(source_path(table, None).0.ends_with(r#"a.gpkg":tiles:2026"#));
+        let hdf5_double_slash = format!("HDF5:{}://group/ds:1", at("a.h5"));
+        assert_eq!(source_path(&hdf5_double_slash, None), (format!(r#"HDF5:"{}"://group/ds:1"#, at("a.h5")), false));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn vrt_mosaic_of_gpkg_subdataset_reopens_and_reads_tiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RasterConfig {
+            cols: 4,
+            rows: 4,
+            bands: 1,
+            x_min: 0.0,
+            y_min: 0.0,
+            cell_size: 1.0,
+            cell_size_y: Some(1.0),
+            nodata: 0.0,
+            data_type: DataType::U8,
+            crs: crate::raster::CrsInfo::from_epsg(32610),
+            metadata: vec![],
+        };
+        let values: Vec<f64> = (1..=16).map(|v| (v * 10) as f64).collect();
+        let src_ds = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), false);
+        let gpkg_path = dir.path().join("a.gpkg");
+        std::fs::write(&gpkg_path, crate::drivers::gpkg::to_bytes(&src_ds.raster, None, "tiles", None).unwrap()).unwrap();
+        let subdataset = format!("GPKG:{}:tiles", gpkg_path.display());
+        let expected = crate::open_raster(&subdataset).unwrap();
+        // As GDAL, with the path in quotes too.
+        let quoted = crate::open_raster(&format!("GPKG:\"{}\":tiles", gpkg_path.display())).unwrap();
+        assert_eq!(quoted.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec());
+        let sources = [MosaicSource { path: subdataset, ds: &expected }];
+        let sub = dir.path().join("vrts");
+        std::fs::create_dir(&sub).unwrap();
+        for vrt_path in [dir.path().join("same.vrt"), sub.join("other.vrt")] {
+            let vrt = build_vrt(&sources, &MosaicOptions::default(), vrt_path.parent()).unwrap();
+            std::fs::write(&vrt_path, vrt.to_xml()).unwrap();
+            let reopened = crate::open_raster(vrt_path.to_str().unwrap()).unwrap();
+            assert_eq!(reopened.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec(), "{}", vrt_path.display());
+        }
+    }
+
+    #[test]
+    fn mosaic_keeps_distinct_in_memory_sources_with_equivalent_subdataset_names() {
+        let (a, b) = (tile(0.0, 4.0, 1.0), tile(4.0, 4.0, 2.0));
+        let srcs = [MosaicSource { path: "NETCDF:a.nc:v".into(), ds: &a }, MosaicSource { path: r#"NETCDF:"a.nc":v"#.into(), ds: &b }];
+        let merged = mosaic(&srcs, &MosaicOptions::default()).unwrap();
+        let v = merged.raster.data.to_f64_vec();
+        assert_eq!(&v[..8], &[-1.0, 1.0, 1.0, 1.0, -1.0, 2.0, 2.0, 2.0]);
+
+        let (c, d) = (tile(0.0, 4.0, 3.0), tile(0.0, 4.0, 4.0));
+        let sep_srcs = [MosaicSource { path: "NETCDF:a.nc:v".into(), ds: &c }, MosaicSource { path: r#"NETCDF:"a.nc":v"#.into(), ds: &d }];
+        let separate = mosaic(&sep_srcs, &MosaicOptions { separate: true, ..Default::default() }).unwrap();
+        assert_eq!(separate.band_count(), 2);
+        let sv = separate.raster.data.to_f64_vec();
+        assert_eq!(sv[1], 3.0);
+        assert_eq!(sv[17], 4.0);
     }
 
     #[test]
@@ -1050,6 +1220,36 @@ mod tests {
         }
     }
 
+    /// HDF4 grids whose pixels aren't the mosaic's are resampled, whatever the strips they are streamed
+    /// in, to the whole mosaic's values.
+    #[cfg(feature = "hdf4")]
+    #[test]
+    fn hdf4_grids_are_resampled_in_strips() {
+        let grids = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/hdf4/grids.hdf");
+        let paths = ["yx", "merged a"].map(|field| format!("HDF4_EOS:EOS_GRID:\"{}\":\"MOD Grid\":\"{field}\"", grids.display()));
+        let full: Vec<RasterDataset> = paths.iter().map(|p| crate::open_raster(p).unwrap()).collect();
+        let (x, y) = (full[0].geo_transform()[1], -full[0].geo_transform()[5]);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.tif").to_str().unwrap().to_string();
+        for order in [[0, 1], [1, 0]] {
+            let srcs: Vec<MosaicSource> = order.iter().map(|&i| MosaicSource { path: paths[i].clone(), ds: &full[i] }).collect();
+            let paths: Vec<String> = order.iter().map(|&i| paths[i].clone()).collect();
+            for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Average] {
+                let o = MosaicOptions { resampling, resolution: ResolutionStrategy::User(x * 0.7, y * 1.3), ..Default::default() };
+                assert!(copy_plan(&srcs, &o).unwrap().is_none(), "neither has the mosaic's pixel size");
+                let whole = mosaic(&srcs, &o).unwrap();
+                mosaic_to_path(&paths, &o, &out, &Default::default()).unwrap();
+                assert_eq!(bits(&crate::open_raster(&out).unwrap()), bits(&whole), "{order:?} {resampling:?}");
+                let vrt = build_vrt(&srcs, &o, None).unwrap();
+                for strip in [1, 3, 7] {
+                    let mut lazy: Vec<_> = paths.iter().map(|p| crate::open_raster_lazy(p).unwrap()).collect();
+                    resampled_in_strips(&vrt, &srcs, &mut lazy, &out, &Default::default(), strip).unwrap();
+                    assert_eq!(bits(&crate::open_raster(&out).unwrap()), bits(&whole), "{order:?} {resampling:?} rows {strip}");
+                }
+            }
+        }
+    }
+
     /// A VRT source that downsamples its own raster is read whole: a window of it pads its read by a
     /// fixed margin, which a strong reduction exceeds, so strips of it would lose kernel taps.
     #[test]
@@ -1083,7 +1283,15 @@ mod tests {
             resampling: Resampling::Bilinear,
             properties: Some((1, 40, DataType::F32)),
         };
-        let band = VrtBand { data_type: DataType::F32, nodata: None, description: None, color_interp: None, sources: vec![source] };
+        let band = VrtBand {
+            data_type: DataType::F32,
+            nodata: None,
+            description: None,
+            color_interp: None,
+            scale: None,
+            offset: None,
+            sources: vec![source],
+        };
         VrtDataset { width: 1, height: 4, geo_transform: Some([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]), srs: None, bands: vec![band] }
             .write(&vrt_path)
             .unwrap();
@@ -1547,5 +1755,63 @@ mod tests {
             mosaic_to_path(&[msk.clone(), b.clone()], &mo, &out, &opts).unwrap();
             assert!(std::path::Path::new(&msk).exists(), "{driver:?}: source .msk must not be deleted");
         }
+    }
+
+    #[test]
+    fn preserves_band_descriptions_and_dst_srs_on_unknown_crs_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, x0: f64, res: f64, descs: [&str; 2]| {
+            let grid = Grid { width: 2, height: 2, geo_transform: [x0, res, 0.0, 4.0, 0.0, -res] };
+            let mut ds = super::super::build_raster(
+                grid,
+                vec![vec![1.0; 4], vec![2.0; 4]],
+                crate::DataType::U8,
+                None,
+                &SpatialRef::default(),
+                |x, _| x,
+            )
+            .unwrap();
+            ds.band_metadata =
+                descs.into_iter().map(|d| crate::BandMetadata { description: Some(d.to_string()), ..Default::default() }).collect();
+            let path = dir.path().join(name).to_str().unwrap().to_string();
+            crate::write_raster_dataset(&ds, &path, &Default::default()).unwrap();
+            (path, ds)
+        };
+        let (p1, d1) = make("u1.tif", 0.0, 1.0, ["elev", "slope"]);
+        let (p2, d2) = make("u2.tif", 2.0, 2.0, ["elev2", "aspect"]);
+        let srcs = [MosaicSource { path: p1.clone(), ds: &d1 }, MosaicSource { path: p2.clone(), ds: &d2 }];
+        let utm = SpatialRef::from_epsg(32610).unwrap();
+
+        // Plain copy + unknown source CRS retains `dst_srs` and selected band descriptions.
+        let o_b2 = MosaicOptions { bands: vec![2], dst_srs: Some(utm.clone()), ..Default::default() };
+        let mem_b2 = mosaic(&[MosaicSource { path: p1.clone(), ds: &d1 }], &o_b2).unwrap();
+        assert!(mem_b2.crs().same_as(&utm));
+        assert_eq!(mem_b2.band_metadata[0].description.as_deref(), Some("slope"));
+
+        let out_copy = dir.path().join("copy.tif").to_str().unwrap().to_string();
+        mosaic_to_path(std::slice::from_ref(&p1), &o_b2, &out_copy, &Default::default()).unwrap();
+        let disk_copy = crate::open_raster(&out_copy).unwrap();
+        assert!(disk_copy.crs().same_as(&utm));
+        assert_eq!(disk_copy.band_metadata[0].description.as_deref(), Some("slope"));
+
+        // Resampled + separate retains per-source descriptions and `dst_srs`.
+        let o_sep = MosaicOptions {
+            separate: true,
+            bands: vec![2],
+            resolution: ResolutionStrategy::Highest,
+            dst_srs: Some(utm.clone()),
+            ..Default::default()
+        };
+        let mem_sep = mosaic(&srcs, &o_sep).unwrap();
+        assert!(mem_sep.crs().same_as(&utm));
+        let descs: Vec<_> = mem_sep.band_metadata.iter().map(|m| m.description.as_deref()).collect();
+        assert_eq!(descs, vec![Some("slope"), Some("aspect")]);
+
+        let out_res = dir.path().join("resampled.tif").to_str().unwrap().to_string();
+        mosaic_to_path(&[p1, p2], &o_sep, &out_res, &Default::default()).unwrap();
+        let disk_res = crate::open_raster(&out_res).unwrap();
+        assert!(disk_res.crs().same_as(&utm));
+        let disk_descs: Vec<_> = disk_res.band_metadata.iter().map(|m| m.description.as_deref()).collect();
+        assert_eq!(disk_descs, vec![Some("slope"), Some("aspect")]);
     }
 }

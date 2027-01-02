@@ -24,14 +24,12 @@ to GDAL's `/vsimem/`.
 from __future__ import annotations
 
 import datetime as _dt
-import json
 import os
 import re
 import tempfile
 import warnings
 import zipfile
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
@@ -331,10 +329,24 @@ def _open(
     source: _Source,
     where: str | None = None,
     summarize: bool = False,
+    columns=None,
+    bbox=None,
 ) -> dict:
+    # `read_source` tests the names itself: here, the fields not asked for are not decoded.
+    if columns is not None:
+        columns = [c for c in columns if isinstance(c, str)]
     try:
         return _terrio.pyogrio_read(
-            path, skip_features, max_features, read_geometry, layer, encoding, where, summarize
+            path,
+            skip_features,
+            max_features,
+            read_geometry,
+            layer,
+            encoding,
+            where,
+            summarize,
+            columns,
+            bbox,
         )
     except _terrio_errors.TerrioError as e:
         raise source.refusal(e, path) from None
@@ -349,6 +361,10 @@ _DATETIME = re.compile(
     r"(?:[T ](\d{1,2}):(\d{1,2})(?::(\d{1,2}(?:\.\d*)?))?)?"
     r"\s*(Z|[+-]\d{2}(?::?\d{2})?)?$"
 )
+# Date-times GDAL writes as they are, as terrio's readers give most of them.
+_ISO_DATETIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.(?!000)[0-9]{3})?Z?"
+)
 _TIME = re.compile(r"^(\d{1,2}):(\d{1,2})(?::(\d{1,2}(?:\.\d*)?))?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$")
 
 
@@ -361,6 +377,8 @@ def _seconds(text: str | None) -> tuple[int, int, np.float32]:
 
 def _iso_datetime(text: str) -> str:
     """GDAL's `OGR_F_GetFieldAsISO8601DateTime` of a date-time read from `text`."""
+    if _ISO_DATETIME.fullmatch(text):
+        return text
     m = _DATETIME.match(text.strip())
     if not m:
         return text
@@ -400,99 +418,15 @@ def _time(text: str):
     return _dt.time(int(h), int(mi), whole, ms * 1000)
 
 
-def _list_kind(value) -> tuple[str, str]:
-    """GDAL's `GeoJSONPropertyToFieldType` of an array value: `(type, subtype)`."""
-    json_ = ("OFTString", "OFSTJSON")
-    if not isinstance(value, list) or not value:
-        return json_
-    t, sub = "OFTIntegerList", "OFSTNone"
-    for i, x in enumerate(value):
-        if isinstance(x, bool):
-            if i == 0 or (t == "OFTIntegerList" and sub == "OFSTBoolean"):
-                sub = "OFSTBoolean"
-            else:
-                return json_
-        elif isinstance(x, str):
-            if i == 0 or t == "OFTStringList":
-                t = "OFTStringList"
-            else:
-                return json_
-        elif isinstance(x, float):
-            if sub == "OFSTNone" and (
-                i == 0 or t in ("OFTRealList", "OFTIntegerList", "OFTInteger64List")
-            ):
-                t = "OFTRealList"
-            else:
-                return json_
-        elif isinstance(x, int):
-            if sub == "OFSTNone" and t == "OFTIntegerList":
-                if not _INT32[0] <= x <= _INT32[1]:
-                    t = "OFTInteger64List"
-            elif sub == "OFSTNone" and t in ("OFTInteger64List", "OFTRealList"):
-                pass
-            else:
-                return json_
-        else:
-            return json_
-    return t, sub
-
-
-def _merge_list_kinds(cur: tuple[str, str], new: tuple[str, str], empty: bool) -> tuple[str, str]:
-    """GDAL's `OGRGeoJSONReaderAddOrUpdateField` for list fields."""
-    t, _ = cur
-    nt, _ = new
-    json_ = ("OFTString", "OFSTJSON")
-    if t == "OFTString":
-        return cur
-    if nt == "OFTString":
-        return cur if empty else json_
-    if t == "OFTIntegerList":
-        return new if nt in ("OFTInteger64List", "OFTRealList", "OFTStringList") else cur
-    if t == "OFTInteger64List":
-        return new if nt in ("OFTRealList", "OFTStringList") else cur
-    if t == "OFTRealList":
-        return new if nt == "OFTStringList" else cur
-    return cur
-
-
-_LIST_DTYPES = {"OFTIntegerList": np.int32, "OFTInteger64List": np.int64, "OFTRealList": np.float64}
-
-
-def _json_field(values: list):
-    """A GeoJSON field of JSON text, typed as GDAL types it.
-
-    List types when its arrays make one, else a string field of the JSON subtype.
-    """
-    parsed: list[Any] = []
-    kind = None
-    for v in values:
-        if v is None:
-            parsed.append(None)
-            continue
-        try:
-            p = json.loads(v)
-        except ValueError:
-            p = v
-        parsed.append(p)
-        new = _list_kind(p)
-        empty = isinstance(p, list) and not p
-        kind = new if kind is None else _merge_list_kinds(kind, new, empty)
-    if kind is None or kind[0] == "OFTString":
-        return "OFTString", "OFSTJSON", "object", np.array(values, dtype=object)
-    out = np.empty(len(values), dtype=object)
-    for i, p in enumerate(parsed):
-        if p is None:
-            out[i] = None
-        elif kind[0] == "OFTStringList":
-            out[i] = np.array([str(x) for x in p])
-        else:
-            out[i] = np.array(p, dtype=_LIST_DTYPES[kind[0]])
-    dtype = {
-        "OFTIntegerList": "list(int32)",
-        "OFTInteger64List": "list(int64)",
-        "OFTRealList": "list(float64)",
-    }.get(kind[0], "list(str)")
-    return kind[0], kind[1], dtype, out
+# The fields that hold lists, by the type `_terrio.pyogrio_read` names: OGR type, subtype, dtype.
+_LISTS = {
+    "IntegerList": ("OFTIntegerList", "OFSTNone", "list(int32)"),
+    "BooleanList": ("OFTIntegerList", "OFSTBoolean", "list(int32)"),
+    "Integer64List": ("OFTInteger64List", "OFSTNone", "list(int64)"),
+    "RealList": ("OFTRealList", "OFSTNone", "list(float64)"),
+    "Float32List": ("OFTRealList", "OFSTFloat32", "list(float32)"),
+    "StringList": ("OFTStringList", "OFSTNone", "list(str)"),
+}
 
 
 def _numbers(values: list, dtype) -> np.ndarray:
@@ -505,10 +439,8 @@ def _numbers(values: list, dtype) -> np.ndarray:
 def _field(name: str, ftype: str, width: int, driver: str, values: list):
     """`(ogr_type, ogr_subtype, dtype, array)` of a field read by terrio."""
     if ftype == "Integer":
-        if driver == "ESRI Shapefile":
-            wide = width >= 10
-        else:
-            wide = any(v is not None and not _INT32[0] <= v <= _INT32[1] for v in values)
+        # The readers give a field its file declares as 64-bit a width of 10 or more.
+        wide = width >= 10 or any(v is not None and not _INT32[0] <= v <= _INT32[1] for v in values)
         dtype = "int64" if wide else "int32"
         return (
             ("OFTInteger64" if wide else "OFTInteger"),
@@ -531,7 +463,14 @@ def _field(name: str, ftype: str, width: int, driver: str, values: list):
         out = np.array([None if v is None else _iso_datetime(v) for v in values], dtype=object)
         return "OFTDateTime", "OFSTNone", "datetime64[ms]", out
     if ftype == "Json":
-        return _json_field(values)
+        return "OFTString", "OFSTJSON", "object", np.array(values, dtype=object)
+    if ftype in _LISTS:
+        if ftype == "StringList":
+            # As pyogrio: NumPy makes a float64 array of an empty list.
+            values = [None if v is None else np.array(v) for v in values]
+        lists = np.empty(len(values), dtype=object)
+        lists[:] = values
+        return (*_LISTS[ftype], lists)
     if ftype == "Blob":
         return "OFTBinary", "OFSTNone", "object", np.array(values, dtype=object)
     if (
@@ -559,6 +498,7 @@ def read(
     encoding=None,
     where=None,
     summarize=False,
+    bbox=None,
 ):
     """Pyogrio's `raw.read`, for the arguments terrio supports: `(meta, fids, geometry, fields)`.
 
@@ -566,6 +506,9 @@ def read(
 
     `where` keeps the features an OGR SQL expression matches, before `skip_features` and
     `max_features` are applied, as GDAL's attribute filter.
+
+    `bbox` lets the driver leave out features whose bounding box does not meet it, when it finds
+    features by their boxes. The caller still tests the geometries.
 
     Shapefile paging counts live features, unlike pyogrio/GDAL physical-slot fast seeking
     when DBF records have been deleted. Returned FIDs retain physical slot numbers.
@@ -593,6 +536,7 @@ def read(
             encoding=encoding,
             where=where,
             summarize=summarize,
+            bbox=bbox,
         )
 
 
@@ -607,6 +551,7 @@ def read_source(
     encoding: str | None = None,
     where: str | None = None,
     summarize: bool = False,
+    bbox=None,
 ):
     """`read` of an open `_Source`: the layer `layer` designates, or the first.
 
@@ -616,6 +561,9 @@ def read_source(
     Without `layer`, a dataset of several layers is read whole and its first layer kept, with a
     warning naming the others; with one, the layer is the only one read.
     """
+    if columns is not None:
+        # As pyogrio, one name may be given as a `str`.
+        columns = [columns] if isinstance(columns, str) else list(columns)
     if layer is None:
         path, layer_name = source.path, None
     else:
@@ -634,6 +582,8 @@ def read_source(
         source=source,
         where=where,
         summarize=summarize,
+        columns=columns,
+        bbox=bbox,
     )
     if layer is None:
         names = source.layer_names() if source.shapefiles is not None else raw["layers"]

@@ -30,30 +30,38 @@ no external `libgdal`/`libproj`/`libgeos`/`libhdf5`/`libsqlite3` dependencies), 
 all geospatial algorithms to `crates/terrio` and targeting both native R and WebR/WASM.
 The package focuses on what calling the CLI cannot do: reading lazy windows and overviews
 in-process into R objects, converting between R (`matrix`, `array`, `sf`, `terra`) and
-`terrio`, running in WebR, and a small set of in-memory operations (crop, warp, zonal
-statistics, terrain); batch and file-to-file workflows belong to the CLI.
+`terrio`, running in WebR, and in-process operations on local, remote, or larger-than-memory
+data (crop, warp, zonal statistics, terrain) that read only what they need and write to `dst`
+when the result is large; batch jobs over many files belong to the CLI.
 
-- [ ] Workspace & build hygiene: depend on local `crates/terrio` without mutating tracked
-      `Cargo.lock` files during `R CMD INSTALL`, support `R CMD check`, and accurately
-      document bundled crate licenses in `DESCRIPTION` and `inst/COPYRIGHTS`.
-- [ ] Minimal initial R API (`terrio_*` S3 classes with copy-on-modify semantics and consistent
+- [x] Workspace & build hygiene: depend on local `crates/terrio` without mutating tracked
+      `Cargo.lock` files during `R CMD INSTALL`, support standalone offline tarball staging
+      (`r/tools/vendor.R`), lockfile parity (`r/tools/check-sync.R`) and 3-OS `R CMD check`,
+      and accurately document bundled crate licenses in `DESCRIPTION` and `inst/COPYRIGHTS`.
+- [x] Minimal initial R API (`terrio_*` S3 classes with copy-on-modify semantics and consistent
       extent/bbox coordinate ordering): raster/vector I/O (`tr_raster`, `tr_vector`, `tr_write`,
-      `tr_write_raster`, `tr_write_vector`,
+      `tr_write_raster`, `tr_write_vector`, `tr_open_bytes`, `tr_to_bytes`, `tr_validate_cog`,
       `tr_info`, `tr_list_layers`, `tr_drivers`, `tr_version`, `tr_set_max_threads`,
       `tr_max_threads`), metadata & lazy window/overview reads (`tr_bounds`, `tr_res`, `tr_crs`,
       `tr_assign_crs`, `tr_overviews`, `tr_read_window`, `tr_read`, `dim`, `names`, `as.array`, `as.matrix`,
-      `as.data.frame`), and safe dead-pointer handling across `readRDS()`.
-- [ ] Core spatial operations as thin wrappers over `crates/terrio`: `tr_transform_points`,
-      `tr_warp`, `tr_clip`, `tr_dem`, and `tr_zonal_stats`.
-- [ ] Optional ecosystem bridges (`Suggests:`): S3 generics `as_terrio()`, `as_terra()`
-      (preserving in-memory CRS/name overrides), and `as_sf()`, with numerical conformance
-      tests against `terra`/`sf`/GDAL.
-- [ ] `wk` bridge (`Suggests:`): a `terrio_vect` is a `wk` handleable (`wk::as_wkb()`,
-      `wk::wk_crs()`, `wk::wk_handle()`), and `as_terrio()` reads `wk` vectors.
+      `as.data.frame`), lossless `bit64::integer64` attributes, and safe dead-pointer handling across `readRDS()`.
+- [x] Core spatial operations as thin wrappers over `crates/terrio`: `tr_transform_points`,
+      `tr_to_crs`, `tr_warp` (including GCPs and RPCs), `tr_clip` (including `snap = c("out", "in", "near")`),
+      `tr_clip_vector`, `tr_mosaic`, `tr_sample`, `tr_contour`, `tr_rasterize`, `tr_polygonize`,
+      `tr_fill_nodata`, `tr_interpolate_na`, `tr_dem`, and `tr_zonal_stats`.
+- [x] Multidimensional scientific datasets (`tr_multidim`, `tr_groups`, `tr_arrays`, `tr_isel`,
+      `tr_slice`, `tr_mosaic_multidim`) over Zarr v2/v3, GeoZarr, NetCDF and HDF5 datasets, with
+      `tr_to_zarr_store` writing a numeric Zarr v2 snapshot, remote HTTP(S) and cloud (`s3://`,
+      `gs://`, `az://`) byte-range reads (`tr_network_stats`, `tr_set_path_specific_option`), and
+      PMTiles/MBTiles archives (`open_options`).
+- [x] Optional ecosystem bridges (`Suggests:`): S3 generics `as_terrio()`, `as_terra()`,
+      and `as_sf()`, `wk` geometry handlers (`wk::as_wkb()`, `wk::wk_crs()`, `wk::wk_handle()`),
+      and GeoArrow C Data Stream / IPC exchange (`tr_to_arrow()`, `tr_from_arrow()`,
+      `nanoarrow::as_nanoarrow_array_stream()`), with numerical conformance tests against
+      `terra`/`sf`/GDAL.
 
-The R interface should reflect capabilities available in `terrio` core; additional core
-features (such as GeoArrow/GeoParquet, multidimensional Zarr cubes, and remote range reads)
-can be exposed in follow-up PRs rather than re-implemented on the R side.
+The R interface reflects capabilities available in `terrio` core; additional core operations
+are exposed as thin wrappers over `crates/terrio` rather than re-implemented on the R side.
 
 ## Hyperspectral data I/O (#1414)
 
@@ -120,7 +128,8 @@ and drivers below.
       pixel distance and smoothing, preserving valid source pixels. Done in
       [#239](https://github.com/opengeos/terrio/pull/239), through Rust, CLI/MCP, Python and JavaScript.
 - [x] Interpolate missing pixels from all the valid ones, like rioxarray's `interpolate_na`: nearest,
-      linear and cubic methods, without SciPy (`interpolate-na`, and `.terrio.interpolate_na`).
+      linear and cubic methods, without SciPy (`interpolate-na`, `.terrio.interpolate_na`, and
+      `tr_interpolate_na()` in R).
 - [x] Overview creation progress and cancellation in Rust/Python, and external overview
       add/refresh/delete beside read-only GeoTIFFs (#612, #618). Cancellation preserves
       the source and any existing sidecar.
@@ -261,11 +270,10 @@ Command-group progress:
       Rust, CLI/MCP, Python and JavaScript. Landed in
       [#419](https://github.com/opengeos/terrio/pull/419), with 27 GDAL 3.13.3
       comparisons and measured remote template I/O.
-- [ ] Raster clipping as `gdal raster clip`: bbox, geometry and vector/raster
+- [x] Raster clipping as `gdal raster clip`: bbox, geometry and vector/raster
       templates, `--only-bbox`, `--allow-bbox-outside-source` and `--add-alpha`,
-      with lazy window reads and dataset masks kept, through Rust, CLI/MCP and
-      Python (R crops through the same core window). Done except the JavaScript
-      binding.
+      with lazy window reads and dataset masks kept, through Rust, CLI/MCP,
+      Python and JavaScript (R crops through the same core window).
       39 GDAL 3.13.3 comparisons, with counted known differences.
 
 - [x] Polygon coverage validation: indexed overlap, shared-node and narrow-gap
@@ -376,7 +384,7 @@ Command-group progress:
       GTiff and COG writers support packed unsigned samples, with compatible copies retaining
       stored bit widths, including selected overviews (#711, #860).
 - [x] Vector: Shapefile (with `.prj`, `.cpg` and zipped), FlatGeobuf (with its spatial index),
-      GeoParquet 1.1 (with bounding-box filtering), CSV with point or WKT columns, XLSX as GDAL's
+      GeoParquet 1.1 and 2.0 (with bounding-box filtering), CSV with point or WKT columns, XLSX as GDAL's
       driver reads and writes it.
 - [ ] XLSX layer layout options across Rust, CLI/MCP, Python and JavaScript/WASM,
       and a Rust workbook model beyond GDAL; `Workbook::add_layer` still needs
@@ -501,6 +509,10 @@ Command-group progress:
       `POST` searches and pages (`method=POST`, `next` links with `body`, `merge` and `headers`),
       and Planetary Computer's assets signed with its SAS tokens, mosaics identical to GDAL's
       STACIT on the items pystac-client and `planetary_computer` return.
+    - [x] Items of rasters, as rio-stac creates them, and of point clouds. Done: `terrio stac raster`
+      and `terrio stac pointcloud` (Python's `create_stac_raster` and `create_stac_pointcloud`,
+      JavaScript's `stacItem`) write STAC 1.1 items with statistics, or from the header alone, local or
+      remote, and on request the projection, raster, EO, pointcloud and classification extensions.
     - [x] STACTA (tiled assets). Done: STAC items of the tiled-assets extension read as one raster
       as GDAL's STACTA driver reads them (`item.json`, `STACTA:"item.json":asset:tms`, local or
       remote): the most detailed tile matrix over its limits, the others as overviews (cut to its
@@ -744,8 +756,8 @@ WebAssembly (the `terrio-js` npm package):
       makes small parallel allocations slower.
 - [x] A smaller download: optional formats split out or loaded on demand, and size-optimized builds.
       Done: the package holds a second module, `terrio-js/core`, without GeoParquet and Arrow,
-      netCDF/HDF5, point clouds, JPEG 2000, GRIB, Zarr, AVIF, OSM, CAD and HEC-RAS: 9.67 MB (3.36 MB gzipped, 2.56 MB
-      with Brotli), against 22.10 MB (7.71 MB, 5.67 MB) for the full one, which a page can import when
+      netCDF/HDF5, point clouds, JPEG 2000, GRIB, Zarr, AVIF, OSM, CAD and HEC-RAS: 21.76 MB in 0.15.0 (7.94 MB gzipped, 5.87 MB
+      with Brotli), against 38.96 MB (13.55 MB, 9.83 MB) for the full one, which a page can import when
       it needs those formats; formats left out say which module has them. Both are built with
       whole-program LTO, the codecs optimized for speed and the rest for size, and wasm-opt -Oz:
       both decode GeoTIFFs and write COGs as fast in Node.js, and the full module decodes JPEG 2000.

@@ -29,8 +29,8 @@
 mod virtual_raster;
 pub use virtual_raster::{SUPPLIED_VRT_DEPTH, SuppliedSource, VirtualRaster, open_virtual_raster};
 pub(crate) use virtual_raster::{
-    SourceInventoryScope, open_virtual_raster_with_eager_budget, resolve_reference, source_input_paths, source_primary_input_paths,
-    subdataset_parts,
+    SourceInventoryScope, format_subdataset, open_virtual_raster_with_eager_budget, resolve_reference, source_input_paths,
+    source_primary_input_paths, subdataset_parts,
 };
 pub(crate) use virtual_raster::{declared_band_metadata, declared_dataset_metadata};
 
@@ -82,6 +82,10 @@ pub struct VrtBand {
     pub description: Option<String>,
     /// The color interpretation (`Red`, `Green`, `Blue`, `Alpha`...), when declared.
     pub color_interp: Option<String>,
+    /// The scale from pixel values to physical ones, when declared.
+    pub scale: Option<f64>,
+    /// The offset added to scaled pixel values, when declared.
+    pub offset: Option<f64>,
     /// The sources, drawn in order (later ones on top).
     pub sources: Vec<VrtSource>,
 }
@@ -227,7 +231,10 @@ impl VrtDataset {
             }
             let description = b.child("Description").map(|d| d.text.as_str()).filter(|t| !t.is_empty()).map(str::to_string);
             let color_interp = b.child("ColorInterp").map(|c| c.text.trim().to_string());
-            bands.push(VrtBand { data_type, nodata, description, color_interp, sources });
+            // As the band's metadata reads them.
+            let number = |name: &str| b.child(name).map(|n| n.text.trim()).filter(|t| !t.is_empty()).map(super::dem::atof);
+            let (scale, offset) = (number("Scale"), number("Offset"));
+            bands.push(VrtBand { data_type, nodata, description, color_interp, scale, offset, sources });
         }
         if bands.is_empty() {
             return Err(Error::InvalidData("VRT: no bands".into()));
@@ -254,6 +261,12 @@ impl VrtDataset {
             }
             if let Some(nd) = b.nodata {
                 s += &format!("    <NoDataValue>{}</NoDataValue>\n", fmt_number(nd));
+            }
+            if let Some(offset) = b.offset {
+                s += &format!("    <Offset>{}</Offset>\n", fmt_number(offset));
+            }
+            if let Some(scale) = b.scale {
+                s += &format!("    <Scale>{}</Scale>\n", fmt_number(scale));
             }
             if let Some(ci) = &b.color_interp {
                 s += &format!("    <ColorInterp>{}</ColorInterp>\n", xml::escape(ci));
@@ -313,9 +326,10 @@ impl VrtDataset {
         s
     }
 
-    /// Writes the VRT file.
+    /// Writes the VRT file. An output that is not a local file is refused first.
     #[cfg(fs)]
     pub fn write(&self, path: &str) -> Result<()> {
+        crate::dataset::ensure_local_output(path)?;
         Ok(std::fs::write(path, self.to_xml())?)
     }
 
@@ -343,11 +357,7 @@ impl VrtDataset {
                 v[bi * n..(bi + 1) * n].iter_mut().for_each(|x| *x = fill as _);
             });
             for src in &band.sources {
-                let path = if src.relative_to_vrt || Path::new(&src.filename).is_relative() {
-                    base.join(&src.filename)
-                } else {
-                    PathBuf::from(&src.filename)
-                };
+                let path = resolve_materialize_path(base, &src.filename, src.relative_to_vrt);
                 if !cache.contains_key(&path) {
                     let ds = crate::open_raster(&path.to_string_lossy())?;
                     cached_bytes = ds
@@ -432,7 +442,7 @@ impl VrtDataset {
         }
         let grid =
             Grid { width: self.width, height: self.height, geo_transform: self.geo_transform.unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]) };
-        let mut ds = super::build_raster_data(grid, out, self.bands.len(), nodata, &srs.unwrap_or_default())?;
+        let mut ds = super::build_affine_raster_data(grid, out, self.bands.len(), nodata, &srs.unwrap_or_default())?;
         ds.driver = RasterDriver::VRT;
         ds.geotransform_present = Some(self.geo_transform.is_some());
         Ok(ds)
@@ -444,10 +454,29 @@ pub(super) fn is_non_local_reference(path: &str) -> bool {
     (path.contains("://") && !path.starts_with("file://")) || path.starts_with("/vsi")
 }
 
-/// Rejects characters illegal in XML 1.0 (control characters below 0x20 except tab, LF and CR,
-/// as well as U+FFFE and U+FFFF).
+/// Resolves a VRT source filename for [`VrtDataset::materialize`], keeping subdataset wrappers
+/// around the resolved underlying file path.
+fn resolve_materialize_path(base: &Path, filename: &str, relative_to_vrt: bool) -> PathBuf {
+    if let Ok(Some((prefix, file, suffix))) = subdataset_parts(filename) {
+        let resolved = resolve_materialize_path(base, file, relative_to_vrt);
+        return PathBuf::from(format!("{prefix}\"{}\"{suffix}", resolved.to_string_lossy()));
+    }
+    if !is_non_local_reference(filename) && (relative_to_vrt || Path::new(filename).is_relative()) {
+        base.join(filename)
+    } else {
+        PathBuf::from(filename)
+    }
+}
+
+/// Whether XML 1.0 allows a character: not a control character below 0x20 except tab, LF and CR,
+/// nor U+FFFE and U+FFFF.
+fn is_xml_char(c: char) -> bool {
+    (c >= '\x20' || matches!(c, '\t' | '\n' | '\r')) && !matches!(c, '\u{FFFE}' | '\u{FFFF}')
+}
+
+/// Rejects characters illegal in XML 1.0 ([`is_xml_char`]).
 fn check_xml_text(s: &str, field: &str) -> Result<()> {
-    if s.chars().any(|c| (c < '\x20' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{FFFE}' | '\u{FFFF}')) {
+    if !s.chars().all(is_xml_char) {
         return Err(Error::InvalidArgument(format!("VRT {field} contains an illegal XML 1.0 character")));
     }
     Ok(())
@@ -738,8 +767,10 @@ impl VrtCopySpec {
     }
 
     /// Writes the serialized VRT XML to `dst_path`, resolving relative paths against its parent directory.
+    /// An output that is not a local file is refused first.
     #[cfg(fs)]
     pub fn write(&self, dst_path: &str) -> Result<()> {
+        crate::dataset::ensure_local_output(dst_path)?;
         let vrt_dir = Path::new(dst_path).parent().filter(|p| !p.as_os_str().is_empty()).or(Some(Path::new(".")));
         let xml = self.to_xml(vrt_dir)?;
         Ok(std::fs::write(dst_path, xml)?)
@@ -899,6 +930,78 @@ impl SourceRead<'_> {
         self.read_rows_with_retained(dw, dh, 0..dh, out, retained, f)
     }
 
+    /// Copies or nearest-neighbour samples directly from native slice `src` into `out` without
+    /// converting samples through `f64`, preserving exact 64-bit integer values.
+    pub(crate) fn read_native_nearest<T: Copy + Sync + Send>(&self, src: &[T], dw: usize, dh: usize, out: &mut [T]) -> Result<()> {
+        debug_assert_eq!(self.resampling, Resampling::Nearest);
+        let rows = 0..dh.min(out.len() / dw.max(1));
+        let Some((w, ra, rb)) = self.rows_window(dw, dh, &rows) else { return Ok(()) };
+        let ow = w.out_size.0;
+        let is_valid = |i: usize| self.valid.is_none_or(|m| m[i]);
+        let first = w.out_off.1 + ra - rows.start;
+        let lines = &mut out[first * dw..(first + rb - ra) * dw];
+        let x0 = w.out_off.0;
+        if self.copies(&w) {
+            let [c0, r0, c1, r1] = self.copy_span(&w);
+            let (a, b) = (ra.max(r0), rb.min(r1));
+            if c0 >= c1 || a >= b {
+                return Ok(());
+            }
+            let (sx, sy) = w.req_off;
+            self.check_reach(sx + c0..sx + c1, sy + a..sy + b)?;
+            crate::par::chunks_mut(lines, dw, |k, line| {
+                let r = ra + k;
+                if !(r0..r1).contains(&r) {
+                    return;
+                }
+                let row = self.at(sx + c0, sy + r);
+                for c in c0..c1 {
+                    let i = row + c - c0;
+                    if is_valid(i) {
+                        line[x0 + c] = src[i];
+                    }
+                }
+            });
+            return Ok(());
+        }
+        let [c0, r0, c1, r1] = self.written(&w);
+        let [sx0, sy0, sx1, sy1] = self.cover();
+        if sx1 <= sx0 || sy1 <= sy0 {
+            return Ok(());
+        }
+        let (a, b) = (ra.max(r0), rb.min(r1));
+        if c0 >= c1 || a >= b {
+            return Ok(());
+        }
+        let (fx, fw) = (w.dreq_off.0, w.dreq_size.0);
+        let incx = fw / ow as f64;
+        let mut sxf = 0.5 * incx + fx + NEAREST_EPS;
+        let xs: Vec<usize> = (0..ow)
+            .map(|_| {
+                let sx = sxf.max(sx0 as f64).min((sx1 - 1) as f64) as usize;
+                sxf += incx;
+                sx
+            })
+            .collect();
+        let written = &xs[c0..c1];
+        let cols = written.iter().min().copied().unwrap_or(0)..written.iter().max().map_or(0, |&x| x + 1);
+        self.check_reach(cols, self.nearest_row(&w, a)..self.nearest_row(&w, b - 1) + 1)?;
+        crate::par::chunks_mut(lines, dw, |k, line| {
+            let r = ra + k;
+            if !(r0..r1).contains(&r) {
+                return;
+            }
+            let sy = self.nearest_row(&w, r);
+            for (c, &sx) in xs.iter().enumerate().take(c1).skip(c0) {
+                let i = self.at(sx, sy);
+                if is_valid(i) {
+                    line[x0 + c] = src[i];
+                }
+            }
+        });
+        Ok(())
+    }
+
     /// The source pixel `(x, y)`'s index in `values`.
     #[inline]
     fn at(&self, x: usize, y: usize) -> usize {
@@ -954,15 +1057,42 @@ impl SourceRead<'_> {
         // Rows past `out` are not read.
         let rows = rows.start..rows.end.min(rows.start + out.len() / dw.max(1));
         let Some((w, ra, rb)) = self.rows_window(dw, dh, &rows) else { return Ok(()) };
-        let ow = w.out_size.0;
-        let is_valid = |i: usize| self.valid.is_none_or(|m| m[i]);
         let output_bytes = std::mem::size_of_val(out);
-        // The destination rows the source covers, among those read: window rows `ra..rb`.
         let first = w.out_off.1 + ra - rows.start;
         let lines = &mut out[first * dw..(first + rb - ra) * dw];
-        let x0 = w.out_off.0;
-        if self.copies(&w) {
-            let [c0, r0, c1, r1] = self.copy_span(&w);
+        self.read_planned_rows(&w, ra..rb, (lines, dw, w.out_off.0), output_bytes, retained, f)
+    }
+
+    /// Reads only the planned footprint, keeping the source and destination coordinates of the
+    /// original full-window request for edge decisions and resampling.
+    pub(super) fn read_footprint<T: Send>(
+        &self,
+        window: &Window,
+        out: &mut [T],
+        retained: usize,
+        f: impl Fn(f64) -> T + Sync + Send,
+    ) -> Result<()> {
+        let (width, height) = window.out_size;
+        let output_bytes = std::mem::size_of_val(out);
+        self.read_planned_rows(window, 0..height, (out, width, 0), output_bytes, retained, f)
+    }
+
+    /// Reads only the specified output rows of a plan into a possibly wider destination.
+    fn read_planned_rows<T: Send>(
+        &self,
+        w: &Window,
+        rows: std::ops::Range<usize>,
+        destination: (&mut [T], usize, usize),
+        output_bytes: usize,
+        retained: usize,
+        f: impl Fn(f64) -> T + Sync + Send,
+    ) -> Result<()> {
+        let (ra, rb) = (rows.start, rows.end);
+        let (lines, dw, x0) = destination;
+        let ow = w.out_size.0;
+        let is_valid = |i: usize| self.valid.is_none_or(|m| m[i]);
+        if self.copies(w) {
+            let [c0, r0, c1, r1] = self.copy_span(w);
             let (a, b) = (ra.max(r0), rb.min(r1));
             if c0 >= c1 || a >= b {
                 return Ok(());
@@ -986,7 +1116,7 @@ impl SourceRead<'_> {
             return Ok(());
         }
         // The destination pixels written, relative to the window, and the source pixels read.
-        let [c0, r0, c1, r1] = self.written(&w);
+        let [c0, r0, c1, r1] = self.written(w);
         let [sx0, sy0, sx1, sy1] = self.cover();
         if sx1 <= sx0 || sy1 <= sy0 {
             return Ok(());
@@ -1009,13 +1139,13 @@ impl SourceRead<'_> {
                 .collect();
             let written = &xs[c0..c1];
             let cols = written.iter().min().copied().unwrap_or(0)..written.iter().max().map_or(0, |&x| x + 1);
-            self.check_reach(cols, self.nearest_row(&w, a)..self.nearest_row(&w, b - 1) + 1)?;
+            self.check_reach(cols, self.nearest_row(w, a)..self.nearest_row(w, b - 1) + 1)?;
             crate::par::chunks_mut(lines, dw, |k, line| {
                 let r = ra + k;
                 if !(r0..r1).contains(&r) {
                     return;
                 }
-                let sy = self.nearest_row(&w, r);
+                let sy = self.nearest_row(w, r);
                 for (c, &sx) in xs.iter().enumerate().take(c1).skip(c0) {
                     let i = self.at(sx, sy);
                     if is_valid(i) {
@@ -2290,7 +2420,7 @@ pub(crate) mod xml {
         pub fn to_xml(&self) -> String {
             let attrs = self.attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", escape(v))).collect::<String>();
             let children = self.children.iter().map(Self::to_xml).collect::<String>();
-            let text = if matches!(self.name.as_str(), "SourceFilename" | "SourceDataset") {
+            let text = if matches!(self.name.as_str(), "SourceFilename" | "SourceDataset" | "Description") {
                 escape_filename(&self.text)
             } else {
                 escape(&self.text)
@@ -3089,5 +3219,25 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} reads differ:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn resolve_materialize_path_handles_subdatasets_and_non_local_sources() {
+        let base = std::env::temp_dir();
+        let abs = base.join("grids.hdf");
+        let joined = base.join("sub/data.nc");
+        assert_eq!(
+            resolve_materialize_path(&base, r#"NETCDF:"sub/data.nc":band"#, true),
+            PathBuf::from(format!(r#"NETCDF:"{}":band"#, joined.to_string_lossy())),
+        );
+        assert_eq!(
+            resolve_materialize_path(&base, &format!(r#"HDF4_EOS:EOS_GRID:"{}":grid:field"#, abs.to_string_lossy()), false),
+            PathBuf::from(format!(r#"HDF4_EOS:EOS_GRID:"{}":grid:field"#, abs.to_string_lossy())),
+        );
+        assert_eq!(resolve_materialize_path(&base, "https://example.com/a.tif", true), PathBuf::from("https://example.com/a.tif"),);
+        assert_eq!(
+            resolve_materialize_path(&base, "/vsicurl/https://example.com/a.tif", false),
+            PathBuf::from("/vsicurl/https://example.com/a.tif"),
+        );
     }
 }

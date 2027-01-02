@@ -16,11 +16,18 @@ with rasterio.open("dem_x2.tif", "w", **profile) as dst:
     dst.write(dem.filled() * 2, 1, window=Window(0, 0, 512, 512))
 ```
 
-`from rasterio.x import y` becomes `from terrio.rio.x import y`. Nothing else changes: band
-indexes start at 1, transforms are `affine.Affine` objects, windows are rasterio's (fractional
-offsets and sizes included), reads of datasets with nodata (or an alpha band) give masked arrays,
+`from rasterio.x import y` becomes `from terrio.rio.x import y`. See [Not covered](#not-covered)
+for missing APIs and [Agreement with rasterio](#agreement-with-rasterio) for differences in
+results, including resampling near nodata pixels.
+
+Band indexes start at 1 and transforms are `affine.Affine` objects. Windows support fractional
+offsets and sizes. Reads of datasets with nodata (or an alpha band) give masked arrays,
 and errors are rasterio's (`RasterioIOError`, `CRSError`, `WindowError`...), raised for the same
 misuse.
+
+The API is rasterio's, designed by Sean Gillies and the rasterio contributors; several of
+terrio.rio's algorithms are adapted from rasterio's code (BSD-3-Clause, see
+[Acknowledgements](acknowledgements.md#python-apis)).
 
 It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed with terrio);
 `terrio.rio.plot` uses matplotlib when it is installed.
@@ -73,7 +80,10 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   `transform.xy`/`rowcol` with RPCs, `xy`/`index` with `TransformMethod.rpcs`, and
   `warp.reproject(..., rpcs=...)`, `calculate_default_transform(..., rpcs=...)` and `WarpedVRT`
   (a dataset without a transform is warped by its GCPs, else its RPCs, or by its RPCs with
-  `SRC_METHOD="RPC"`), with the same coordinates and pixels as rasterio.
+  `SRC_METHOD="RPC"`), with the same coordinates and pixels as rasterio. `ALLOW_BALLPARK`,
+  `ONLY_BEST` and `PROMOTE_TO_3D` reach the warp and `calculate_default_transform` too; as in
+  rasterio, an option GDAL does not know is ignored. `COORDINATE_OPERATION` is refused: terrio has no
+  equivalent of it.
 - **Metadata.** Profiles, tags, band descriptions, scales, offsets, units, color interpretation,
   color tables, block shapes, overviews and mask flags are read from the TIFF tags as GDAL reads
   them (`GDAL_METADATA`, `GDAL_NODATA`, `TIFFTAG_*` items, the `IMAGE_STRUCTURE` domain), and from
@@ -84,6 +94,10 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   the innermost `Env` mentioning either name wins over outer environments and process
   variables. Within one scope, the `TERRIO_` name has priority. `None` or a blank scoped value
   unsets the logical option, including values supplied through its other alias.
+- **Worker processes.** A dataset opened for reading can be pickled, which rasterio's cannot: it is
+  sent to another process, such as a worker of a PyTorch `DataLoader`, as its path and open
+  options, and opened again there, with the `Env` of that process. A `WarpedVRT`, a dataset in
+  memory, one being written and a closed dataset are refused.
 - **Writing.** Writers (`w`, `w+`, `r+`) hold their pixels in memory and write the file when
   closed: incremental and windowed writes work in any order. Rasters larger than
   `TERRIO_RIO_IN_MEMORY_LIMIT` bytes (512 MB by default) keep their pixels in a temporary file
@@ -93,6 +107,14 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   that ends, and it holds only the blocks written: blocks never written are nodata (or 0)
   without that value being written to the file when it is created, or read back from it when
   the GeoTIFF is written in rows.
+  Such a GeoTIFF opened in mode `w` does not wait for that: when its windows come from the top
+  down, overlapping or not, each row of blocks is compressed and written once it is complete and a
+  window starts below it, to a file beside the output (`<output>.tmp-<id>`) that takes the
+  output's place when the dataset is closed. Tags, a mask, a color table or overviews can still be
+  set after the pixels. Windows in another order, such as whole bands one after the other or a
+  return to rows already written, use the temporary file as above, and so do `w+` and `r+`, COGs,
+  remote outputs, complex samples, `SPARSE_OK` and `NBITS`. A process killed before the dataset
+  is closed leaves the `.tmp-<id>` file behind.
   `shutil.copy` writes such a GeoTIFF, and a
   COG, from its source as it writes them, a row of a COG's tiles at a time, the COG's overviews
   computed as the rows come, without an unbounded source array or temporary pixel staging file.

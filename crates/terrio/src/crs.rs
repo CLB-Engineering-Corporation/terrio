@@ -576,6 +576,12 @@ impl SpatialRef {
         // CRS (`file_wkt`).
         let wkt = raster_crs_wkt(c).as_deref().and_then(file_wkt);
         let mut s = Self { epsg: c.epsg, wkt, proj4: c.proj4.clone(), esri: None };
+        // An operation is no CRS, whatever is stored beside it.
+        if s.proj4.as_deref().is_some_and(terrio_crs::is_proj_operation)
+            || s.wkt.as_deref().is_some_and(terrio_crs::has_operation_extension)
+        {
+            return s.with_esri();
+        }
         // A WKT with a PROJ4 extension is identified only as a code it converts as (the extension
         // wins over a loose match of its nodes), as `terrio_crs::SpatialRef::from_wkt` does.
         if s.epsg.is_none()
@@ -672,27 +678,12 @@ pub fn escape_nul(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains('\0') { text.replace('\0', "\\u0000").into() } else { text.into() }
 }
 
-/// A raster CRS known only by its EPSG code, as the raster model stores it: the code and the WKT
-/// of terrio's EPSG registry, which GDAL 3.13 writes for the code. Drivers use it in place of
-/// `crate::raster::CrsInfo::from_epsg`, whose generated WKT describes some codes otherwise (MGA zones
-/// without their false northing, US-foot State Plane CRSs in metres, Web Mercator on the
-/// ellipsoid) and drops the EPSG authority and datum names. A code the registry does not know
-/// has no WKT, as with wbraster's constructor. The enabled `wbprojection-fallback` retains codes known only to
-/// wbprojection. Like wbraster 0.2.1's constructor, `proj4` is absent for a code-only CRS.
-pub(crate) fn epsg_crs_info(code: u32) -> crate::raster::CrsInfo {
-    crate::raster::CrsInfo { epsg: Some(code), wkt: SpatialRef::from_epsg(code).ok().and_then(|s| s.wkt), proj4: None }
-}
-
-/// The WKT of a raster CRS: the registry's (see [`epsg_crs_info`]) in place of the WKT
-/// `crate::raster::CrsInfo::from_epsg` generates for its EPSG code, as wbraster's readers and callers
-/// building rasters store it, otherwise the stored WKT (which a file holds) unchanged.
+/// The WKT of a raster CRS, as stored; the registry's when it is that of its EPSG code up to its
+/// first NUL (a tag padded with NULs is still the registry's WKT).
 pub(crate) fn raster_crs_wkt(c: &crate::raster::CrsInfo) -> Option<String> {
-    let (Some(code), Some(wkt)) = (c.epsg, c.wkt.as_deref()) else { return c.wkt.clone() };
-    let Some(registry) = epsg_crs_info(code).wkt else { return c.wkt.clone() };
-    // As a file's text, up to its first NUL (a tag padded with NULs is still the registry's WKT).
-    let wkt = terrio_crs::until_nul(wkt);
-    let same = registry == wkt || crate::crs_fallback::model_epsg_wkt(code).is_some_and(|generated| generated == wkt);
-    if same { Some(registry) } else { c.wkt.clone() }
+    let wkt = c.wkt.as_deref()?;
+    let registry = c.epsg.and_then(|code| crate::raster::CrsInfo::from_epsg(code).wkt);
+    Some(registry.filter(|r| r == terrio_crs::until_nul(wkt)).unwrap_or_else(|| wkt.to_string()))
 }
 
 /// Options of a [`Transformer`].
@@ -818,6 +809,26 @@ impl Transformer {
     pub fn transform(&self, x: f64, y: f64) -> Result<(f64, f64)> {
         self.inner.transform(x, y).map_err(Into::into)
     }
+    /// Transform an x/y coordinate pair, returning `Ok(None)` when the point is outside the
+    /// projection domain (`terrio_crs::Error::Crs`) while propagating strict policy errors
+    /// (`ONLY_BEST=YES`, `ALLOW_BALLPARK=NO`) and I/O errors.
+    pub fn transform_domain(&self, x: f64, y: f64) -> Result<Option<(f64, f64)>> {
+        match self.inner.transform(x, y) {
+            Ok(p) => Ok(Some(p)),
+            Err(terrio_crs::Error::Crs(_)) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+    /// Transform an x/y/z coordinate, returning `Ok(None)` when the point is outside the
+    /// projection domain (`terrio_crs::Error::Crs`) while propagating strict policy errors
+    /// (`ONLY_BEST=YES`, `ALLOW_BALLPARK=NO`) and I/O errors.
+    pub fn transform_3d_domain(&self, x: f64, y: f64, z: f64) -> Result<Option<(f64, f64, f64)>> {
+        match self.inner.transform_3d(x, y, z) {
+            Ok(p) => Ok(Some(p)),
+            Err(terrio_crs::Error::Crs(_)) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
     /// Transform points in place, stopping at the first that fails (see
     /// [`terrio_crs::Transformer::transform_slice`]).
     pub fn transform_slice(&self, xy: &mut [(f64, f64)]) -> Result<()> {
@@ -901,6 +912,15 @@ impl Transformer {
     pub fn transform_bounds_densified(&self, bounds: (f64, f64, f64, f64), densify: usize) -> Result<(f64, f64, f64, f64)> {
         self.inner.transform_bounds_densified(bounds, densify).map_err(Into::into)
     }
+    /// Transform a bounding box while propagating strict operation errors at its edge samples.
+    pub(crate) fn transform_bounds_domain(&self, bounds: (f64, f64, f64, f64), densify: usize) -> Result<Option<(f64, f64, f64, f64)>> {
+        match self.inner.transform_bounds_densified_checked(bounds, densify) {
+            Ok(bounds) => Ok(Some(bounds)),
+            Err(terrio_crs::Error::Crs(_)) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Emit new diagnostics on this thread through Terrio's warning sink.
     pub fn flush_warnings(&self) {
         self.inner.flush_warnings();
@@ -917,6 +937,11 @@ impl Transformer {
     pub(crate) fn suppress_warnings_on_drop(&self) {
         self.inner.suppress_warnings_on_drop();
     }
+    /// Whether the datum transformation may change between samples of a sparse lattice.
+    pub(crate) fn position_dependent_datum_operation(&self) -> bool {
+        self.inner.position_dependent_datum_operation()
+    }
+
     /// Check strict coordinate-operation failures recorded by workers.
     pub fn check_policy(&self) -> Result<()> {
         self.inner.check_policy().map_err(Into::into)
@@ -1326,5 +1351,29 @@ mod vertical_axis_tests {
 
         let projjson_back = SpatialRef::from_projjson(&compound.to_projjson().unwrap()).unwrap();
         assert_vertical_axis(&projjson_back, Some(6358), FT_US, true, "PROJJSON round-trip");
+    }
+
+    #[test]
+    fn transform_domain_propagates_strict_policy_refusals() {
+        use super::{TransformOptions, Transformer};
+
+        // Projection-domain failure yields Ok(None).
+        let merc = Transformer::new(&SpatialRef::from_epsg(4326).unwrap(), &SpatialRef::from_epsg(3857).unwrap()).unwrap();
+        assert_eq!(merc.transform_domain(0.0, 95.0).unwrap(), None);
+        assert_eq!(merc.transform_3d_domain(0.0, 95.0, 10.0).unwrap(), None);
+
+        // Per-point vertical ballpark refusal propagates as Err (outside NAVD88 coverage).
+        let no_ballpark = TransformOptions { allow_ballpark: Some(false), ..Default::default() };
+        let navd88 = SpatialRef::parse("EPSG:4326+5703").unwrap();
+        let wgs84_3d = SpatialRef::from_epsg(4979).unwrap();
+        let v_no_ballpark = Transformer::with_options(&navd88, &wgs84_3d, &no_ballpark).unwrap();
+        let err = v_no_ballpark.transform_3d_domain(0.0, 0.0, 100.0).unwrap_err().to_string();
+        assert!(err.contains("ALLOW_BALLPARK"), "unexpected error: {err}");
+
+        // Per-point vertical ONLY_BEST refusal propagates as Err (outside NAVD88 coverage).
+        let only_best = TransformOptions { only_best: true, ..Default::default() };
+        let v_only_best = Transformer::with_options(&navd88, &wgs84_3d, &only_best).unwrap();
+        let err = v_only_best.transform_3d_domain(0.0, 0.0, 100.0).unwrap_err().to_string();
+        assert!(err.contains("ONLY_BEST"), "unexpected error: {err}");
     }
 }

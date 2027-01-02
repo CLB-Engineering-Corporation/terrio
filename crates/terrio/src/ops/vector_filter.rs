@@ -8,6 +8,7 @@
 //! reprojection, simple SQL, and appending to or overwriting existing outputs.
 
 use crate::crs::{SpatialRef, Transformer};
+use crate::formats::VectorDriver;
 use crate::ops::sql::{Expression, Select, field_index};
 use crate::vector::{Coord, Feature, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result, VectorWriteOptions};
@@ -101,6 +102,16 @@ pub struct VectorTranslateOptions {
     pub geometry_type: Option<GeometryConversion>,
     /// `-explodecollections`: write each part of multi-part geometries as its own feature.
     pub explode_collections: bool,
+    /// Clip the features to this region, after exploding collections and before the geometry
+    /// operation: those outside are left out, and the parts of one keep its `fid` and attributes
+    /// (see [`crate::ops::vector_clip::clip`]).
+    #[cfg(feature = "vector-ops")]
+    pub clip: Option<Box<crate::ops::vector_clip::ClipRegion>>,
+    /// Join the features to those of another layer by location, after exploding collections and
+    /// clipping, and before the geometry operation: a feature is written for each match, with the
+    /// fields of both (see [`crate::ops::spatial_join::spatial_join`]).
+    #[cfg(feature = "vector-ops")]
+    pub join: Option<crate::ops::spatial_join::SpatialJoin>,
     /// A per-feature geometry operation, applied after exploding collections and before the
     /// geometry type conversion and reprojection: `-simplify` and `-segmentize`, or any
     /// [`crate::ops::vector_geom::GeometryOp`]. A simplification that fails leaves the geometry
@@ -120,13 +131,29 @@ pub struct VectorTranslateOptions {
 }
 
 impl VectorTranslateOptions {
+    /// Refuses an input of several `layers` for what takes one.
+    pub(crate) fn check_layers(&self, layers: usize) -> Result<()> {
+        #[cfg(feature = "vector-ops")]
+        if self.join.is_some() && layers > 1 {
+            return Err(Error::InvalidArgument(format!("a spatial join takes one input layer, not {layers} layers: choose one")));
+        }
+        if self.layer_name.is_some() && layers > 1 {
+            return Err(Error::InvalidArgument("a new layer name needs a single input layer: choose one".into()));
+        }
+        Ok(())
+    }
+
     /// Whether translating needs the geometries the reader decodes: `false` when `-nlt NONE`
-    /// drops them and no option uses them first (a spatial filter, exploding collections, a
-    /// geometry operation, a `-sql` statement). A GeoParquet reader then fetches no geometry
+    /// drops them and no option uses them first (a spatial filter, exploding collections, a clip,
+    /// a geometry operation, a `-sql` statement). A GeoParquet reader then fetches no geometry
     /// column chunk. A standalone `-where` clause cannot test the geometry (it refuses
     /// `geometry` unless a field has that name), so one that names `geometry` or does not parse
     /// keeps the geometry read only as a conservative guard.
     pub fn reads_geometry(&self) -> bool {
+        #[cfg(feature = "vector-ops")]
+        if self.clip.is_some() || self.join.is_some() {
+            return true;
+        }
         self.geometry_type != Some(GeometryConversion::NoGeometry)
             || self.spatial_filter.is_some()
             || self.explode_collections
@@ -138,11 +165,38 @@ impl VectorTranslateOptions {
             })
     }
 
+    /// Whether a translated feature keeps the `fid` and the attributes of the one it comes from: not
+    /// with an operation that renumbers the features or adds fields to them, or `-sql`.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn keeps_rows(&self) -> bool {
+        use crate::ops::vector_geom::GeometryOp as O;
+        self.sql.is_none()
+            && match self.geometry_op {
+                Some(O::Singlepart | O::Vertices | O::Validity) => false,
+                None
+                | Some(
+                    O::Simplify { .. }
+                    | O::SimplifyDouglasPeucker { .. }
+                    | O::Segmentize { .. }
+                    | O::ConvexHull
+                    | O::ConcaveHull(_)
+                    | O::SwapXy
+                    | O::SetGeomType(_)
+                    | O::Centroid
+                    | O::MakeValid
+                    | O::Clean { .. }
+                    | O::Buffer { .. },
+                ) => true,
+            }
+    }
+
     /// The `-spat` rectangle for readers of `input` that use it to skip features (GeoPackage's
     /// R-tree, GeoParquet's bounding boxes, a remote shapefile's `.qix`, the BBOX of OAPIF and
     /// WFS requests): when it is in
     /// the layer's CRS (no `-spat_srs` or `-s_srs`) and applies to the layers as read (no
-    /// `-sql`). [`translate`] still filters the features by their geometries.
+    /// `-sql`). [`translate`] still filters the features by their geometries. For a join that leaves
+    /// out the features without a match, the box of the features joined (not with a limit, which counts
+    /// the features without a match).
     pub fn read_filter(&self, input: &str) -> Option<(f64, f64, f64, f64)> {
         use crate::formats::VectorDriver;
         // A shapefile at a URL is read by range requests, with its `.qix` (see
@@ -151,12 +205,17 @@ impl VectorTranslateOptions {
         let remote_shapefile = crate::drivers::vector::shapefile_remote::is_remote_shapefile(input);
         #[cfg(not(remote))]
         let remote_shapefile = false;
-        let indexed = matches!(VectorDriver::for_extension(input), Some(VectorDriver::Parquet | VectorDriver::GPKG))
+        let boxes = matches!(VectorDriver::for_extension(input), Some(VectorDriver::Parquet | VectorDriver::GPKG));
+        let indexed = boxes
             || remote_shapefile
             || crate::drivers::vector::oapif::service_target(input).is_some()
             || crate::drivers::vector::wfs::is_service(input);
         let plain = self.spatial_filter_srs.is_none() && self.src_srs.is_none() && self.sql.is_none();
-        self.spatial_filter.filter(|_| indexed && plain)
+        #[cfg(feature = "vector-ops")]
+        let near = self.join.as_ref().filter(|j| boxes && self.limit.is_none() && j.is_inner()).and_then(|j| j.bounds());
+        #[cfg(not(feature = "vector-ops"))]
+        let near = None;
+        self.spatial_filter.or(near).filter(|_| indexed && plain)
     }
 }
 
@@ -172,9 +231,7 @@ pub fn translate(layers: &[Layer], options: &VectorTranslateOptions) -> Result<V
         }
         None => (layers, None),
     };
-    if options.layer_name.is_some() && inputs.len() > 1 {
-        return Err(Error::InvalidArgument("a new layer name needs a single input layer: choose one".into()));
-    }
+    options.check_layers(inputs.len())?;
     inputs.iter().map(|l| translate_layer(l, l.features.iter().map(Cow::Borrowed), options, sql_limit)).collect()
 }
 
@@ -183,9 +240,7 @@ pub fn translate_owned(layers: Vec<Layer>, options: &VectorTranslateOptions) -> 
     if options.sql.is_some() {
         return translate(&layers, options);
     }
-    if options.layer_name.is_some() && layers.len() > 1 {
-        return Err(Error::InvalidArgument("a new layer name needs a single input layer: choose one".into()));
-    }
+    options.check_layers(layers.len())?;
     layers
         .into_iter()
         .map(|mut l| {
@@ -204,7 +259,15 @@ fn translate_layer<'a>(
     sql_limit: Option<usize>,
 ) -> Result<Layer> {
     let mut t = Translator::with_limit(layer, o, sql_limit)?;
-    t.apply_iter(features)
+    let mut out = t.apply_iter(features)?;
+    // Matches `ops::geometry::singleparts`; `stream::convert` falls back here for `MultiCurve`.
+    if o.geometry_op == Some(crate::ops::vector_geom::GeometryOp::Singlepart)
+        && o.geometry_type.is_none()
+        && layer.geom_type == Some(GeometryType::MultiCurve)
+    {
+        out.geom_type = super::geometry::infer_multicurve_singlepart_type(&out.features);
+    }
+    Ok(out)
 }
 
 /// [`translate`] applied to a layer chunk by chunk, for layers read and written as streams: the
@@ -217,7 +280,17 @@ pub struct Translator {
     spatial: Option<SpatialFilter>,
     limit: Option<usize>,
     taken: usize,
+    next_fid: u64,
+    /// The number of the next feature joined, which the geometry operation may number again. `None` when
+    /// they have that of the row they come from (see [`Self::keep_rows`]).
+    #[cfg(feature = "vector-ops")]
+    next_joined: Option<u64>,
+    /// Whether the features joined have the row of their values (see [`Self::take_joined_columns`]).
+    #[cfg(feature = "vector-ops")]
+    joined_by_row: bool,
     mapping: Option<Vec<usize>>,
+    #[cfg(feature = "vector-ops")]
+    clip: Option<crate::ops::vector_clip::Mask>,
     schema: Layer,
 }
 
@@ -238,6 +311,10 @@ impl Translator {
                 crate::ops::vector_geom::GeometryOp::Simplify { .. }
                     | crate::ops::vector_geom::GeometryOp::ConvexHull
                     | crate::ops::vector_geom::GeometryOp::ConcaveHull(_)
+                    | crate::ops::vector_geom::GeometryOp::MakeValid
+                    | crate::ops::vector_geom::GeometryOp::Clean { .. }
+                    | crate::ops::vector_geom::GeometryOp::Buffer { .. }
+                    | crate::ops::vector_geom::GeometryOp::Validity
             )
         {
             return Err(Error::disabled("vector-ops"));
@@ -259,10 +336,11 @@ impl Translator {
             Some(names) => {
                 let mut idx = Vec::new();
                 for n in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
-                    idx.push(
-                        field_index(&layer.schema, n)
-                            .ok_or_else(|| Error::InvalidArgument(format!("field '{n}' not found in layer '{}'", layer.name)))?,
-                    );
+                    let i = field_index(&layer.schema, n)
+                        .ok_or_else(|| Error::InvalidArgument(format!("field '{n}' not found in layer '{}'", layer.name)))?;
+                    if !idx.contains(&i) {
+                        idx.push(i);
+                    }
                 }
                 Some(idx)
             }
@@ -278,7 +356,36 @@ impl Translator {
         if let Some(op) = &o.geometry_op {
             op.validate()?;
         }
-        let mut t = Self { src, options: o.clone(), filter, spatial, limit, taken: 0, mapping, schema: Layer::new(String::new()) };
+        #[cfg(feature = "vector-ops")]
+        let clip = match &o.clip {
+            Some(region) => {
+                let mut layer = crate::ops::geometry::header(&src, src.geom_type);
+                src_srs.apply_to_layer(&mut layer);
+                Some(crate::ops::vector_clip::region_mask(&layer, region)?)
+            }
+            None => None,
+        };
+        #[cfg(feature = "vector-ops")]
+        if let Some(join) = &o.join {
+            join.check_crs(&src_srs)?;
+        }
+        let mut t = Self {
+            src,
+            options: o.clone(),
+            filter,
+            spatial,
+            limit,
+            taken: 0,
+            next_fid: 1,
+            #[cfg(feature = "vector-ops")]
+            next_joined: Some(1),
+            #[cfg(feature = "vector-ops")]
+            joined_by_row: false,
+            mapping,
+            #[cfg(feature = "vector-ops")]
+            clip,
+            schema: Layer::new(String::new()),
+        };
         t.schema = t.finish(t.empty())?;
         Ok(t)
     }
@@ -294,6 +401,48 @@ impl Translator {
     /// The output layer, without features: its name, fields, geometry type and CRS.
     pub fn schema(&self) -> &Layer {
         &self.schema
+    }
+
+    /// The fields joined, the last of the output.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn joined_fields(&self) -> &[crate::vector::FieldDef] {
+        let fields = self.schema.schema.fields();
+        #[cfg(feature = "vector-ops")]
+        if let Some(join) = &self.options.join {
+            return &fields[fields.len() - join.width()..];
+        }
+        &fields[fields.len()..]
+    }
+
+    /// Leaves the features joined the number of the row they come from, by which the writer finds the
+    /// columns kept.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn keep_rows(&mut self) {
+        #[cfg(feature = "vector-ops")]
+        {
+            self.next_joined = None;
+        }
+    }
+
+    /// The columns of the fields joined, for a writer to take them instead of the features' values, when
+    /// the join has them: the features then have only the number of their row there.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn take_joined_columns(&mut self) -> Option<crate::drivers::vector::geoparquet_stored::StoredColumns> {
+        #[cfg(feature = "vector-ops")]
+        if let Some(columns) = self.options.join.as_ref().and_then(|j| j.columns()) {
+            self.joined_by_row = true;
+            return Some(columns.clone());
+        }
+        None
+    }
+
+    /// The input's field that gives each of the output's but those joined, in order, and the output's
+    /// name. Not for the operations that add fields (see [`VectorTranslateOptions::keeps_rows`]).
+    #[cfg(feature = "parquet")]
+    pub(crate) fn source_fields(&self) -> Vec<(usize, String)> {
+        let fields = self.schema.schema.fields();
+        let fields = fields[..fields.len() - self.joined_fields().len()].iter().enumerate();
+        fields.map(|(i, f)| (self.mapping.as_ref().map_or(i, |m| m[i]), f.name.clone())).collect()
     }
 
     /// Whether the limit has been reached: no further feature will be kept.
@@ -342,36 +491,29 @@ impl Translator {
     }
 
     /// The geometry conversion, reprojection, CRS assignment and renaming of a chunk.
-    fn finish(&self, mut out: Layer) -> Result<Layer> {
+    fn finish(&mut self, mut out: Layer) -> Result<Layer> {
         let o = &self.options;
+        #[cfg(feature = "vector-ops")]
+        if let Some(mask) = &self.clip {
+            if o.explode_collections {
+                out.geom_type = out.geom_type.map(GeometryType::to_single);
+            }
+            out.features = crate::ops::vector_clip::clip_features(&out.features, out.geom_type, mask)?;
+            // The mask strokes curves, so the parts are straight.
+            out.geom_type = out.geom_type.map(GeometryType::to_linear);
+        }
+        #[cfg(feature = "vector-ops")]
+        if let Some(join) = &o.join {
+            let width = out.schema.len();
+            join.extend_schema(&mut out);
+            out.features = join.apply(&out.features, width, self.next_joined.as_mut(), self.joined_by_row)?;
+        }
         if let Some(op) = &o.geometry_op {
-            use crate::ops::vector_geom::GeometryOp;
+            let base_fields = out.schema.len();
+            op.extend_schema(&mut out)?;
             let layer_type = out.geom_type;
             let features = std::mem::take(&mut out.features);
-            out.features.reserve(features.len());
-            for f in features {
-                if let GeometryOp::Simplify { tolerance } = op
-                    && !o.strict_geometry_op
-                {
-                    #[cfg(feature = "vector-ops")]
-                    {
-                        let mut f = f;
-                        if let Some(g) = &f.geometry
-                            && let Ok(simple) = crate::ops::simplify::simplify_preserve_topology(g, *tolerance)
-                        {
-                            f.geometry = Some(simple);
-                        }
-                        out.features.push(f);
-                    }
-                    #[cfg(not(feature = "vector-ops"))]
-                    {
-                        let _ = (f, tolerance);
-                        return Err(Error::disabled("vector-ops"));
-                    }
-                } else {
-                    out.features.extend(op.apply_feature(f, layer_type)?);
-                }
-            }
+            out.features = op.apply_chunk(features, base_fields, &mut self.next_fid, layer_type, o.strict_geometry_op)?;
             out.geom_type = op.layer_type(layer_type);
         }
         if let Some(conv) = o.geometry_type {
@@ -384,11 +526,11 @@ impl Translator {
                 GeometryConversion::To(t) => Some(t),
                 GeometryConversion::Any => None,
                 GeometryConversion::Keep => out.geom_type,
-                GeometryConversion::PromoteToMulti => out.geom_type.map(promote_type),
+                GeometryConversion::PromoteToMulti => out.geom_type.map(GeometryType::to_multi),
                 GeometryConversion::NoGeometry => None,
             };
         } else if o.explode_collections {
-            out.geom_type = out.geom_type.map(single_type);
+            out.geom_type = out.geom_type.map(GeometryType::to_single);
         }
         if let Some(s) = &o.src_srs {
             s.apply_to_layer(&mut out);
@@ -639,28 +781,6 @@ pub fn explode(g: &Geometry) -> Vec<Geometry> {
     }
 }
 
-fn promote_type(t: GeometryType) -> GeometryType {
-    match t {
-        GeometryType::Point => GeometryType::MultiPoint,
-        GeometryType::LineString => GeometryType::MultiLineString,
-        GeometryType::Polygon => GeometryType::MultiPolygon,
-        GeometryType::CircularString | GeometryType::CompoundCurve => GeometryType::MultiCurve,
-        GeometryType::CurvePolygon => GeometryType::MultiSurface,
-        t => t,
-    }
-}
-
-fn single_type(t: GeometryType) -> GeometryType {
-    match t {
-        GeometryType::MultiPoint => GeometryType::Point,
-        GeometryType::MultiLineString => GeometryType::LineString,
-        GeometryType::MultiPolygon => GeometryType::Polygon,
-        GeometryType::MultiCurve => GeometryType::CompoundCurve,
-        GeometryType::MultiSurface => GeometryType::CurvePolygon,
-        t => t,
-    }
-}
-
 /// Converts a geometry as `ogr2ogr -nlt` does (OGR's `forceTo`): conversions that cannot be made
 /// leave the geometry unchanged. [`GeometryConversion::NoGeometry`] is not a conversion of one
 /// geometry: the caller drops the geometries (as [`translate`] does), and this returns `g`
@@ -672,7 +792,7 @@ pub fn convert_geometry(g: Geometry, conv: GeometryConversion) -> Geometry {
         // `translate` removes the geometries before converting: one geometry is left as it is.
         GeometryConversion::NoGeometry => return g,
         GeometryConversion::PromoteToMulti => match g.geom_type() {
-            T::Point | T::LineString | T::Polygon | T::CircularString | T::CompoundCurve | T::CurvePolygon => promote_type(g.geom_type()),
+            T::Point | T::LineString | T::Polygon | T::CircularString | T::CompoundCurve | T::CurvePolygon => g.geom_type().to_multi(),
             _ => return g,
         },
         GeometryConversion::To(t) => t,
@@ -805,6 +925,26 @@ pub(crate) fn check_write_mode(path: &str, options: &VectorWriteOptions, mode: W
     Ok(())
 }
 
+/// Whether an overwrite of `path` writes a new file: these formats hold one layer, so nothing of the
+/// file there is kept, nor read. Only for a file (the one a symbolic link points to) named as its
+/// format, and not `.json`: one that turns out to be a city model is not replaced, so it is read first.
+pub(crate) fn overwrite_replaces_file(path: &str, driver: Option<VectorDriver>) -> bool {
+    let target = std::fs::canonicalize(path).map_or_else(|_| path.into(), |p| p.to_string_lossy().into_owned());
+    let driver = driver.or_else(|| VectorDriver::for_extension(path));
+    let one_layer = match driver {
+        Some(VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq | VectorDriver::CSV | VectorDriver::Parquet) => true,
+        // Its writer renames a new file over the old one also where that changes what the file is: one
+        // with other hard links, say.
+        #[cfg(fs)]
+        Some(VectorDriver::FlatGeobuf) => crate::drivers::gtiff_update::existing_file_survives_a_failed_write(path),
+        _ => false,
+    };
+    one_layer
+        && VectorDriver::for_extension(&target) == driver
+        && crate::formats::extension(&target).as_deref() != Some("json")
+        && crate::vsi::Node::writable_prefix(path).is_none()
+}
+
 /// Writes layers, appending to or overwriting the layers of an existing output as `mode` says.
 ///
 /// One append or overwrite of a file runs at a time: another started meanwhile fails, as it would
@@ -843,6 +983,9 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
         d.ensure_built()?;
     }
     crate::dataset::ensure_vector_options_apply(options, driver)?;
+    if mode == WriteMode::Overwrite && overwrite_replaces_file(path, options.driver) {
+        return crate::write_vector(layers, path, options);
+    }
     #[cfg(feature = "sqlite")]
     if driver == Some(crate::formats::VectorDriver::GPKG) {
         use crate::drivers::vector::gpkg_update::{UpdateMode, update_with_options};
@@ -860,6 +1003,27 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
     // even when its root type occurs after the bounded identification prefix.
     // Reuse this normal update read, without opening or reading the file again.
     check_layer_updates(Some(existing.driver))?;
+    let mut options = options.clone();
+    if mode == WriteMode::Append {
+        // The file's list fields, but those that get values of another type. Nulls and empty lists
+        // alone have no list type.
+        let new = std::mem::take(&mut options.parquet.list_types);
+        let kept = |name: &str, want: crate::ops::vector_schema::OgrType| {
+            layers.iter().all(|l| {
+                let Some(i) = field_index(&l.schema, name) else { return true };
+                let incoming = new.get(&l.schema.fields()[i].name).copied().and_then(normalize_parquet_list_type);
+                incoming == Some(want) || l.features.iter().all(|f| f.attributes.get(i).is_none_or(is_null_or_empty_list))
+            })
+        };
+        options.parquet.list_types = std::mem::take(&mut existing.list_types)
+            .into_values()
+            .flatten()
+            .filter_map(|(name, t)| {
+                let want = normalize_parquet_list_type(t)?;
+                kept(&name, want).then_some((name, want))
+            })
+            .collect();
+    }
     let mut existing = existing.layers;
     for layer in layers {
         match existing.iter_mut().find(|l| l.name == layer.name) {
@@ -882,7 +1046,7 @@ pub fn write_vector_with_mode(layers: &[Layer], path: &str, options: &VectorWrit
         };
         existing = vec![merged];
     }
-    crate::write_vector(&existing, path, options)
+    crate::write_vector(&existing, path, &options)
 }
 
 fn append_features(target: &mut Layer, src: &Layer) {
@@ -895,10 +1059,88 @@ fn append_features(target: &mut Layer, src: &Layer) {
     target.extent = None;
 }
 
+/// The OGR list type a GeoParquet column reads back as, used to compare append compatibility
+/// (`IntegerList(Int16)` writes `list<int16>` and reads back as `IntegerList`).
+pub(crate) fn normalize_parquet_list_type(t: crate::ops::vector_schema::OgrType) -> Option<crate::ops::vector_schema::OgrType> {
+    use crate::ops::vector_schema::{OgrFieldSubType as S, OgrFieldType as T, OgrType};
+    Some(match (t.field_type, t.subtype) {
+        (T::IntegerList, S::Boolean) => OgrType { field_type: T::IntegerList, subtype: S::Boolean },
+        (T::IntegerList, _) => OgrType::new(T::IntegerList),
+        (T::Integer64List, _) => OgrType::new(T::Integer64List),
+        (T::RealList, S::Float32) => OgrType { field_type: T::RealList, subtype: S::Float32 },
+        (T::RealList, _) => OgrType::new(T::RealList),
+        (T::StringList, _) => OgrType::new(T::StringList),
+        _ => return None,
+    })
+}
+
+/// Whether `v` is null or a JSON empty array (`[]`, allowing RFC 8259 whitespace around or inside
+/// the brackets).
+pub(crate) fn is_null_or_empty_list(v: &FieldValue) -> bool {
+    v.is_null() || v.as_str().is_some_and(is_empty_json_array)
+}
+
+fn is_empty_json_array(s: &str) -> bool {
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let trimmed = s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'));
+    trimmed.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).is_some_and(|inner| inner.bytes().all(is_ws))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vector::{FieldDef, FieldType};
+
+    /// A clip beside other options gives the clip of what they make of the layer, before the
+    /// reprojection, each part with the id of its feature.
+    #[cfg(feature = "vector-ops")]
+    #[test]
+    fn a_clip_applies_after_the_other_options() {
+        use crate::ops::vector_clip::{ClipRegion, clip};
+        let region = ClipRegion::bbox([0., 0., 2., 2.], None).unwrap();
+        for ty in [None, Some(GeometryType::MultiPolygon)] {
+            let mut layer = Layer::new("in").with_epsg(4326);
+            layer.geom_type = ty;
+            for name in ["a", "b", "c"] {
+                layer.add_field(FieldDef::new(name, FieldType::Integer));
+            }
+            let wkts = [
+                "MULTIPOLYGON (((0 0,1 0,1 1,0 0)),((1 1,3 1,3 3,1 1)))",
+                "MULTIPOLYGON (((5 5,6 5,6 6,5 5)))",
+                "MULTIPOLYGON (((0.2 -1,1.8 -1,1.8 1,1.2 1,1.2 -0.5,0.8 -0.5,0.8 1,0.2 1,0.2 -1)))",
+            ];
+            for (i, wkt) in wkts.iter().enumerate() {
+                let attributes = (0..3).map(|k| FieldValue::Integer(10 * i as i64 + k)).collect();
+                layer.features.push(Feature { fid: i as u64 + 7, geometry: Some(Geometry::from_wkt(wkt).unwrap()), attributes });
+            }
+            for explode_collections in [false, true] {
+                for select in [None, Some(vec!["c".to_string()])] {
+                    for where_clause in [None, Some("a >= 10".to_string())] {
+                        for dst_srs in [None, Some(SpatialRef::from_epsg(3857).unwrap())] {
+                            let o = VectorTranslateOptions {
+                                explode_collections,
+                                select: select.clone(),
+                                where_clause: where_clause.clone(),
+                                ..Default::default()
+                            };
+                            let others = translate(std::slice::from_ref(&layer), &o).unwrap();
+                            let clipped = clip(&others[0], &region).unwrap();
+                            let to = VectorTranslateOptions { dst_srs: dst_srs.clone(), ..Default::default() };
+                            let expected = translate(&[clipped], &to).unwrap().remove(0);
+                            let with_clip = VectorTranslateOptions { clip: Some(Box::new(region.clone())), dst_srs, ..o.clone() };
+                            let got = translate(std::slice::from_ref(&layer), &with_clip).unwrap().remove(0);
+                            let header = |l: &Layer| format!("{:?} {:?} {:?}", l.geom_type, l.crs, l.schema.fields());
+                            assert_eq!(header(&got), header(&expected), "{o:?}");
+                            let rows =
+                                |l: &Layer| l.features.iter().map(|f| (f.geometry.clone(), f.attributes.clone())).collect::<Vec<_>>();
+                            assert_eq!(rows(&got), rows(&expected), "{o:?}");
+                            assert!(!got.features.is_empty() && got.features.iter().all(|f| [7, 9].contains(&f.fid)), "{o:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(feature = "xlsx")]
     #[test]

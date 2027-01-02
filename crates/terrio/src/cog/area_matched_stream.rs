@@ -139,9 +139,9 @@ impl LazyRaster {
                     header.gcps = t.tags.gcps.clone();
                 }
             }
-            // What [`LazyRaster::read`] gives, as a window of it does.
+            // What [`LazyRaster::read`] gives, without reading pixels.
             Metadata::WholeRead => {
-                let probe = self.read_window(Window::new(0, 0, 1, 1), &WindowOptions::default())?;
+                let probe = self.whole_read_header();
                 header.raster.crs = probe.raster.crs;
                 header.raster.metadata = probe.raster.metadata;
                 header.metadata_domains = probe.metadata_domains;

@@ -33,7 +33,8 @@ POLYGONS = {
 }
 
 
-def make_raster(dtype="int16", bands=2, nodata=-1):
+def make_raster(dtype="int16", bands=2):
+    nodata = 127 if dtype.startswith("u") else -1
     data = np.arange(bands * 6 * 8, dtype=dtype).reshape(bands, 6, 8)
     return data, terrio.Raster.from_array(data, TRANSFORM, crs="EPSG:32610", nodata=nodata)
 
@@ -50,7 +51,7 @@ def test_from_array_properties(dtype):
     assert (r.count, r.height, r.width) == (2, 6, 8)
     assert r.shape == data.shape
     assert r.dtype == dtype
-    assert r.nodata == -1
+    assert r.nodata == (127 if dtype.startswith("u") else -1)
     assert r.crs == "EPSG:32610"
     assert "UTM zone 10N" in r.crs_wkt
     assert r.transform == TRANSFORM
@@ -131,7 +132,7 @@ def test_write_compressed_tiled_and_lazy(tmp_path):
     terrio.write_raster(r, str(path), compress="DEFLATE", tile_size=16)
     lazy = terrio.open_raster(str(path), lazy=True)
     assert lazy.is_lazy
-    assert lazy.nodata == -1 or lazy.nodata is not None
+    assert lazy.nodata == 127
     np.testing.assert_array_equal(lazy.read(2, window=(1, 1, 3, 2)), data[1, 1:3, 1:4])
     assert "lazy" in repr(lazy)
 
@@ -643,6 +644,121 @@ def test_resampled_mosaic_path_equals_the_whole_mosaic(tmp_path, resampling):
     assert out.transform == ref.transform and out.nodata == ref.nodata
 
 
+@pytest.mark.parametrize(
+    ("option", "value", "products"),
+    [
+        ("z", 2.0, {"hillshade"}),
+        ("azimuth", 315.0, {"hillshade"}),
+        ("altitude", 45.0, {"hillshade"}),
+        ("combined", True, {"hillshade"}),
+        ("multidirectional", True, {"hillshade"}),
+        ("igor", True, {"hillshade"}),
+        ("scale", 1.0, {"hillshade", "slope"}),
+        ("percent", True, {"slope"}),
+        ("trigonometric", True, {"aspect"}),
+        ("zero_for_flat", True, {"aspect"}),
+        ("alpha", True, {"color-relief"}),
+        ("exact_color_entry", True, {"color-relief"}),
+        ("nearest_color_entry", True, {"color-relief"}),
+        ("compute_edges", True, {"hillshade", "slope", "aspect", "TRI", "TPI", "roughness"}),
+    ],
+)
+def test_dem_refuses_options_the_product_does_not_use(tmp_path, option, value, products):
+    """An option set for a product that ignores it is an error that names it."""
+    r = terrio.Raster.from_array(
+        np.arange(48, dtype="float32").reshape(6, 8), TRANSFORM, crs="EPSG:32610"
+    )
+    colors = tmp_path / "colors.txt"
+    colors.write_text("0 0 0 255\n50 255 0 0\n")
+    for product in ["hillshade", "slope", "aspect", "TRI", "TPI", "roughness", "color-relief"]:
+        kwargs = {"color_file": str(colors)} if product == "color-relief" else {}
+        if product in products:
+            terrio.dem(r, product, **{option: value}, **kwargs)
+        else:
+            with pytest.raises(terrio.InvalidArgumentError, match=f"{option} applies to"):
+                terrio.dem(r, product, **{option: value}, **kwargs)
+
+
+def test_dem_accepts_default_values_for_every_product(tmp_path):
+    """The signature's own defaults may be passed whatever the product."""
+    r = terrio.Raster.from_array(
+        np.arange(48, dtype="float32").reshape(6, 8), TRANSFORM, crs="EPSG:32610"
+    )
+    defaults = {"z": 1.0, "azimuth": None, "percent": False, "alpha": False}
+    defaults |= {"compute_edges": False, "kernel_version": "3.12"}
+    terrio.dem(r, "TPI", **defaults)
+    colors = tmp_path / "colors.txt"
+    colors.write_text("0 0 0 255\n50 255 0 0\n")
+    terrio.dem(r, "color-relief", color_file=str(colors), **defaults)
+    with pytest.raises(terrio.InvalidArgumentError, match="kernel_version applies to"):
+        terrio.dem(r, "color-relief", color_file=str(colors), kernel_version="3.13")
+    for product in ["aspect", "TRI", "TPI", "roughness"]:
+        with pytest.raises(terrio.UnsupportedError, match="supports slope and standard hillshade"):
+            terrio.dem(r, product, kernel_version="3.13")
+    for product in ["hillshade", "slope"]:
+        terrio.dem(r, product, kernel_version="3.13")
+
+
+def test_warp_refuses_unsupported_warp_options():
+    """`wo` takes the options terrio has, and refuses the others rather than ignore them."""
+    r = terrio.Raster.from_array(np.ones((6, 8), dtype="float32"), TRANSFORM, crs="EPSG:32610")
+    terrio.warp(r, wo={"source_extra": "2", "SAMPLE_STEPS": "all"})
+    for wo, message in [
+        ({"NUM_THREADS": "2"}, "unsupported warp option 'NUM_THREADS'"),
+        ({"SAMPLE_STEPS": "21"}, "SAMPLE_STEPS must be ALL"),
+        ({"CUTLINE_ALL_TOUCHED": "maybe"}, "CUTLINE_ALL_TOUCHED must be YES or NO"),
+        (
+            {"CUTLINE_ALL_TOUCHED": "YES", "cutline_all_touched": "NO"},
+            "duplicate warp option 'CUTLINE_ALL_TOUCHED'",
+        ),
+        ({"SOURCE_EXTRA": "3", "source_extra": "7"}, "duplicate warp option 'SOURCE_EXTRA'"),
+    ]:
+        with pytest.raises(terrio.InvalidArgumentError, match=message):
+            terrio.warp(r, wo=wo)
+
+
+def test_warp_refuses_transformer_options_it_does_not_read():
+    """An unknown key of `to` is an error, like one of `wo`, not a lost safeguard."""
+    r = terrio.Raster.from_array(
+        np.ones((6, 8), dtype="float32"), (0.0, 30.0, 0.0, 180.0, 0.0, -30.0), crs="EPSG:32610"
+    )
+    for name in ["COORDINATE_OPERATION", "NOT_AN_OPTION", "ONLYBEST"]:
+        with pytest.raises(
+            terrio.InvalidArgumentError, match=f"unsupported transformer option '{name}'"
+        ):
+            terrio.warp(r, t_srs="EPSG:4326", to={name: "YES"})
+    for to in [{"only_best": "YES"}, {"ALLOW_BALLPARK": "NO"}, {"RPC_HEIGHT": "10"}, {}]:
+        assert terrio.warp(r, t_srs="EPSG:4326", to=to).read(1).size
+
+
+def test_warp_option_cutline_all_touched_is_the_keyword():
+    """`wo={"CUTLINE_ALL_TOUCHED": ...}` sets what `cutline_all_touched` does."""
+    r = terrio.Raster.from_array(
+        np.ones((6, 8), dtype="float32"), (0.0, 30.0, 0.0, 180.0, 0.0, -30.0), crs="EPSG:32610"
+    )
+    # Touches the pixels around the 2 x 2 whose centres it covers.
+    cutline = "POLYGON ((55 55, 125 55, 125 125, 55 125, 55 55))"
+    centres, touched = (
+        terrio.warp(r, cutline=cutline, dstnodata=0, cutline_all_touched=v).read(1)
+        for v in (False, True)
+    )
+    assert touched.sum() > centres.sum()
+    for value, expected in [("YES", touched), ("NO", centres)]:
+        got = terrio.warp(r, cutline=cutline, dstnodata=0, wo={"CUTLINE_ALL_TOUCHED": value})
+        np.testing.assert_array_equal(got.read(1), expected)
+    with pytest.raises(terrio.InvalidArgumentError, match="contradict"):
+        terrio.warp(r, cutline=cutline, cutline_all_touched=True, wo={"CUTLINE_ALL_TOUCHED": "NO"})
+
+
+def test_rio_reproject_still_ignores_other_warp_options():
+    """`terrio.rio` follows rasterio, which takes any warp option."""
+    from terrio.rio.warp import _warp_extras
+
+    options = {"NUM_THREADS": 2, "SAMPLE_STEPS": 21, "source_extra": 3}
+    assert _warp_extras(options) == {"SOURCE_EXTRA": "3"}
+    assert _warp_extras({"sample_steps": "all"}) == {"SAMPLE_STEPS": "ALL"}
+
+
 def test_dem_path_to_path_is_streamed(tmp_path):
     """A DEM path to an output path is processed a strip of rows at a time, with the values of
     the computation in memory, and returned opened lazily from the output."""
@@ -739,9 +855,7 @@ def test_calc_paths_to_path_are_streamed(tmp_path, extent):
     terrio.Raster.from_array(b, tb, crs="EPSG:32610", nodata=-1).write(pb)
     expr = "where(A > B, A * 2, B) + (B % 3)"
     ref = terrio.calc(expr, A=terrio.open_raster(pa), B=terrio.open_raster(pb), extent=extent)
-    out = terrio.calc(
-        expr, str(tmp_path / f"c_{extent}.tif"), A=pa, B=pb, extent=extent, max_memory_mib=0.5
-    )
+    out = terrio.calc(expr, str(tmp_path / f"c_{extent}.tif"), A=pa, B=pb, extent=extent)
     assert out.is_lazy
     x, y = np.asarray(out.read()), np.asarray(ref.read())
     assert x.dtype == y.dtype and x.shape == y.shape and x.tobytes() == y.tobytes()
@@ -751,8 +865,6 @@ def test_calc_paths_to_path_are_streamed(tmp_path, extent):
         expr, str(tmp_path / "p.tif"), A=tmp_path / "a.tif", B=tmp_path / "b.tif", extent=extent
     )
     assert out.is_lazy and np.asarray(out.read()).tobytes() == y.tobytes()
-    with pytest.raises(terrio.InvalidArgumentError):
-        terrio.calc(expr, A=terrio.open_raster(pa), B=pb, max_memory_mib=1)
 
 
 def test_calc_numpy_typing():

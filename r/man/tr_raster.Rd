@@ -10,7 +10,7 @@ tr_raster(
   lazy = TRUE,
   ext = NULL,
   crs = "",
-  nodata = NA_real_,
+  nodata = NULL,
   names = NULL,
   datatype = "float64",
   name = "memory.tif"
@@ -18,14 +18,15 @@ tr_raster(
 }
 \arguments{
 \item{x}{A file path, remote URL (on native builds with the \code{remote}
-feature enabled), \code{raw} byte vector, numeric \code{matrix},
-3D numeric \code{array} (\code{c(nrow, ncol, nlyr)}), or \code{SpatRaster}.}
+feature enabled), \code{raw} byte vector, numeric \code{matrix}, 3D numeric \code{array}
+(\code{c(nrow, ncol, nlyr)}), or \code{SpatRaster}.}
 
 \item{...}{Additional arguments passed to methods.}
 
 \item{lazy}{Logical; when \code{TRUE} (default), opens window-capable formats
 lazily without decoding full pixel arrays into memory, and reads other
-formats whole. An error opening the file is reported, not retried.}
+formats whole. When \code{FALSE}, the pixels and their mask are read when opening.
+An error opening the file is reported, not retried.}
 
 \item{ext}{Extent when constructing from a \code{matrix} or \code{array}: a named numeric
 \code{c(xmin = , ymin = , xmax = , ymax = )} (in any order), \code{terra::ext()},
@@ -36,7 +37,14 @@ Defaults to \code{c(xmin = 0, ymin = 0, xmax = ncol, ymax = nrow)}.}
 PROJJSON) when constructing from a \code{matrix} or \code{array}. \code{ext}, \code{crs},
 \code{nodata}, \code{names} and \code{datatype} are an error for a file, URL or bytes.}
 
-\item{nodata}{Optional numeric nodata sentinel value.}
+\item{nodata}{Nodata value of a \code{matrix} or \code{array} raster: a single number,
+which may be \code{NaN}. By default (\code{NULL}, or \code{NA}), a raster has one only when
+cells are missing (\code{NA} or \code{NaN}): \code{NaN} in a float type, the largest value
+of an unsigned integer type and the lowest of a signed one (2^53 and -2^53
+for 64 bits), or an error if a cell has that value. A value that \code{datatype}
+cannot hold (\code{-9999} for \code{"uint8"}) gives a warning and is not used, which is
+an error when cells are missing. For \code{"float32"} the nearest float32 is used,
+as that is what the cells hold: \code{0.1} becomes \code{0.10000000149011612}.}
 
 \item{names}{Optional character vector of band names.}
 
@@ -51,6 +59,9 @@ vector.}
 An object of class \code{"terrio_rast"}. \code{dim()} of it is
 \code{c(rows, cols, bands)}, the shape of the array from \code{\link[=tr_read]{tr_read()}};
 \code{print()} and \code{tr_info()$size} give width x height, as GDAL does.
+Single-index \code{r[i]} (and \code{r[[i]]} or \code{r$band}) selects bands as a
+\code{terrio_rast}, not cells; use \code{r[rows, cols, bands]} or \code{\link[=tr_read]{tr_read()}} to
+slice rows/columns or extract pixel values.
 Saving a URL-backed raster with \code{saveRDS()} stores the source URL verbatim
 (including any query-string credentials) so \code{readRDS()} can reopen it.
 }

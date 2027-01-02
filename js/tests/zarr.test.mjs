@@ -3,13 +3,20 @@
 // then run `node --test js/tests/zarr.test.mjs` (TERRIO_JS_ZARR_PKG names another build).
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-const zarr = createRequire(import.meta.url)(process.env.TERRIO_JS_ZARR_PKG ?? "../pkg-node/zarr/terrio.js");
+const require = createRequire(import.meta.url);
+const pkg = require.resolve(process.env.TERRIO_JS_ZARR_PKG ?? "../pkg-node/zarr/terrio.js");
+const zarr = require(pkg);
+
+test("terrio-js/zarr leaves the CRS engine out", () => {
+  // A name of the EPSG database, 5 MB that one call of the engine links into the module.
+  assert.ok(!readFileSync(pkg.replace(/\.js$/, "_bg.wasm")).includes("Kertau"));
+});
 
 /// A Zarr v3 store of one array `a`, 2 x 64 x 64 uint16 in chunks of 1 x 32 x 32, value
 /// `b * 10000 + row * 100 + col`, with a CRS code and a transform.
@@ -101,6 +108,126 @@ test("terrio-js/zarr opens an array and reads windows of bands", async () => {
     await assert.rejects(a.read({ windwo: [0, 0, 8, 8] }), /unknown option `windwo`/);
     await assert.rejects(a.read("x"), /must be an object/);
     await assert.rejects(a.read({ window: [60, 60, 8, 8] }));
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("terrio-js/zarr gives the dimensions and their coordinates", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "terrio-zarr-"));
+  writeStore(dir);
+  // The dates of the bands, in the group of the array.
+  const attributes = { units: "seconds since 1970-01-01", calendar: "proleptic_gregorian" };
+  const times = [1766707200n, 1766728800n];
+  mkdirSync(join(dir, "s.zarr", "band", "c"), { recursive: true });
+  writeFileSync(join(dir, "s.zarr", "band", "zarr.json"), JSON.stringify({
+    zarr_format: 3, node_type: "array", shape: [2], data_type: "int64", fill_value: 0, attributes,
+    chunk_grid: { name: "regular", configuration: { chunk_shape: [2] } }, chunk_key_encoding: { name: "default" },
+    dimension_names: ["band"], codecs: [{ name: "bytes", configuration: { endian: "little" } }],
+  }));
+  writeFileSync(join(dir, "s.zarr", "band", "c", "0"), new Uint8Array(new BigInt64Array(times).buffer));
+  const server = await serve(dir);
+  try {
+    for (const array of ["a", "a:1"]) {
+      const a = await zarr.openZarr(server.url + "s.zarr", { array });
+      assert.deepEqual(a.dimensions, [{ name: "band", size: 2 }, { name: "y", size: 64 }, { name: "x", size: 64 }]);
+      const dates = await a.coordinates("band");
+      assert.ok(dates.values instanceof Float64Array);
+      assert.deepEqual([...dates.values], times.map(Number));
+      assert.deepEqual(dates.attributes, attributes);
+      assert.equal(new Date(dates.values[1] * 1000).toISOString(), "2025-12-26T06:00:00.000Z");
+      // Kept once read, and none for a dimension without such an array.
+      const before = server.stats.requests;
+      assert.deepEqual([...(await a.coordinates("band")).values], times.map(Number));
+      assert.equal(server.stats.requests, before);
+      assert.equal(await a.coordinates("y"), undefined);
+      await assert.rejects(a.coordinates("time"), /no dimension 'time'/);
+    }
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("terrio-js/zarr reads the levels of a multiscales layout", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "terrio-zarr-"));
+  writeStore(dir);
+  const store = join(dir, "s.zarr");
+  const metadata = JSON.parse(readFileSync(join(store, "a", "zarr.json")));
+  // Two levels, the values of the first pixel of each block of 2 x 2 and 4 x 4.
+  for (const [name, n] of [["half", 32], ["quarter", 16]]) {
+    const step = 64 / n;
+    const level = { ...metadata, shape: [2, n, n], chunk_grid: { name: "regular", configuration: { chunk_shape: [1, n, n] } } };
+    level.attributes = { "spatial:transform": [10 * step, 0, 500000, 0, -10 * step, 4600000] };
+    for (let b = 0; b < 2; b++) {
+      mkdirSync(join(store, name, "c", `${b}`, "0"), { recursive: true });
+      const pixels = Uint16Array.from({ length: n * n }, (_, i) => value(b, Math.floor(i / n) * step, (i % n) * step));
+      writeFileSync(join(store, name, "c", `${b}`, "0", "0"), new Uint8Array(pixels.buffer));
+    }
+    writeFileSync(join(store, name, "zarr.json"), JSON.stringify(level));
+  }
+  const layout = ["a", "quarter", "half"].map((asset) => ({ asset }));
+  writeFileSync(join(store, "zarr.json"), JSON.stringify({ zarr_format: 3, node_type: "group", attributes: { multiscales: { layout } } }));
+  const server = await serve(dir);
+  try {
+    for (const array of ["a", "a:1", undefined]) {
+      const a = await zarr.openZarr(server.url + "s.zarr", { array });
+      const first = array === "a:1" ? 1 : 0;
+      assert.deepEqual([a.width, a.height, a.overviews], [64, 64, [[32, 32], [16, 16]]]);
+      const before = server.stats.requests;
+      const all = await a.read({ overview: 1 });
+      assert.equal(all.length, a.count);
+      assert.ok(all.every((band) => band.length === 16 * 16));
+      all.forEach((band, b) => assert.ok(band.every((v, i) => v === value(first + b, Math.floor(i / 16) * 4, (i % 16) * 4))));
+      assert.equal(server.stats.requests - before, a.count); // a chunk per band
+      const [w] = await a.read({ window: [30, 3, 2, 1], bands: [1], overview: 0 });
+      assert.deepEqual(Array.from(w), [value(first, 6, 60), value(first, 6, 62)]);
+      const [full] = await a.read({ window: [63, 63, 1, 1], bands: [1] });
+      assert.deepEqual(Array.from(full), [value(first, 63, 63)]);
+      await assert.rejects(a.read({ overview: 2 }), /no overview 2/);
+      await assert.rejects(a.read({ overview: -1 }), /`overview` must be a non-negative integer/);
+      await assert.rejects(a.read({ window: [0, 0, 17, 1], overview: 1 }));
+    }
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("terrio-js/zarr reads an Icechunk repository", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "terrio-zarr-"));
+  const data = new URL("../../crates/terrio/tests/data/icechunk/", import.meta.url);
+  for (const version of ["v1", "v2"]) {
+    cpSync(new URL(version, data), join(dir, `${version}.icechunk`), { recursive: true });
+    cpSync(new URL(version, data), join(dir, version), { recursive: true });
+  }
+  cpSync(new URL("virtual", data), join(dir, "virtual.icechunk"), { recursive: true });
+  const server = await serve(dir);
+  try {
+    // The pixels of the last commit: the chunk (1, 1) is missing, and has the fill value.
+    const pixel = (r, c) => (r >> 5 === 1 && c >> 5 === 1 ? 7 : (r * 7919 + c * c * 31) % 65521);
+    for (const store of ["v1.icechunk", "v2.icechunk", "v1", "v2"]) {
+      const a = await zarr.openZarr(server.url + store, { array: "dem" });
+      assert.deepEqual([a.width, a.height, a.count], [70, 80, 1], store);
+      const [all] = await a.read();
+      assert.ok(all.every((v, i) => v === pixel(Math.floor(i / 70), i % 70)), store);
+      const before = server.stats.requests;
+      const b = await zarr.openZarr(server.url + store, { array: "dem" });
+      const opened = server.stats.requests;
+      const [w] = await b.read({ window: [2, 3, 4, 2] });
+      assert.deepEqual(Array.from(w), [3, 4].flatMap((r) => [2, 3, 4, 5].map((c) => pixel(r, c))));
+      // The chunk and the manifest that lists it.
+      assert.ok(server.stats.requests - opened <= 2, `${store}: ${opened - before} and ${server.stats.requests - opened} requests`);
+      await assert.rejects(zarr.openZarr(server.url + store, { array: "absent" }));
+    }
+    for (const revision of ["branch=old", "tag=v1", "snapshot=1CECHNKREP0F1RSTCMT0", "token=a&tag=v1", "%74ag=v1", "token=a&%62ranch=old"]) {
+      await assert.rejects(zarr.openZarr(`${server.url}v2.icechunk?${revision}`, { array: "dem" }), /last commit of its branch 'main'/);
+    }
+    await assert.rejects(zarr.openZarr(server.url + "none.icechunk", { array: "dem" }), /no Zarr metadata/);
+    // Chunks that are parts of files outside the repository.
+    const web = await zarr.openZarr(server.url + "virtual.icechunk", { array: "web" });
+    await assert.rejects(web.read(), /a chunk is in '[^']+', outside the repository, which this build does not read/);
   } finally {
     server.close();
     rmSync(dir, { recursive: true });

@@ -29,6 +29,17 @@ fn failed_shapefile_conversion_removes_only_normalized_components() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn failed_stream_conversion_does_not_unlink_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("stdout.geojson");
+    std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+    let result = remove_on_error(link.to_str().unwrap(), VectorDriver::GeoJSON, Err(Error::InvalidData("broken pipe".into())));
+    assert!(result.is_err());
+    assert!(std::fs::symlink_metadata(&link).is_ok(), "symlink must not be unlinked on write failure");
+}
+
 #[test]
 fn abandoned_flatgeobuf_stream_keeps_the_previous_destination() {
     // `convert` drops the writer without finishing it when reading or writing fails.
@@ -69,8 +80,15 @@ fn range_source_stops_decoding_batches_at_its_limit() {
         let calls = Arc::new(AtomicUsize::new(0));
         let rows = sample(10).features.into_iter().map(|feature| vec![feature]).collect();
         let inner = CountedSource { batches: rows, calls: calls.clone() };
-        let mut source =
-            RangedSource { inner: Box::new(inner), initial_skip: skip, initial_remaining: Some(limit), skip, remaining: Some(limit) };
+        let mut source = RangedSource {
+            inner: Box::new(inner),
+            initial_skip: skip,
+            initial_remaining: Some(limit),
+            skip,
+            remaining: Some(limit),
+            #[cfg(feature = "parquet")]
+            stored: None,
+        };
         let mut actual = Vec::new();
         while let Some(batch) = source.next_batch().unwrap() {
             actual.extend(batch);
@@ -306,6 +324,86 @@ fn converts_as_streams_like_whole_conversions() {
         assert_eq!(a.features.len(), 150, "{ext}");
         same_content(&a, &b);
     }
+}
+
+/// An overwrite of a file of one layer writes what a new file would hold, a chunk at a time, whatever
+/// is there: the same layer, another one, a damaged file or nothing. A failure leaves the file as it was.
+#[test]
+fn overwrites_of_files_of_one_layer_stream_as_new_files() {
+    use crate::ops::vector_filter::{WriteMode, write_vector_with_mode};
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let src = path("src.gpkg");
+    crate::write_vector(&[sample(300)], &src, &Default::default()).unwrap();
+    let overwrite = ConvertOptions { chunk_size: 16, mode: WriteMode::Overwrite, ..Default::default() };
+    let create = ConvertOptions { mode: WriteMode::Create, ..overwrite.clone() };
+    for ext in ["parquet", "fgb", "geojson", "geojsonl", "csv"] {
+        // The layer of some formats is named after the file.
+        std::fs::create_dir(path(ext)).unwrap();
+        let (new, out) = (path(&format!("{ext}/out.{ext}")), path(&format!("out.{ext}")));
+        convert(&src, &new, &create).unwrap();
+        let expected = std::fs::read(&new).unwrap();
+        let mut other = sample(3);
+        other.name = "other".into();
+        for existing in ["same", "other", "damaged", "none"] {
+            let before = |path: &str| match existing {
+                "same" => crate::write_vector(&[sample(5)], path, &Default::default()).unwrap(),
+                "other" => crate::write_vector(&[other.clone()], path, &Default::default()).unwrap(),
+                "damaged" => std::fs::write(path, "not a file of this format").unwrap(),
+                _ => std::fs::remove_file(path).unwrap(),
+            };
+            before(&out);
+            assert!(can_convert_stream(&src, &out, &overwrite), "{ext}");
+            convert(&src, &out, &overwrite).unwrap();
+            assert!(std::fs::read(&out).unwrap() == expected, "{ext} over {existing}");
+            // Layers in memory too.
+            before(&out);
+            write_vector_with_mode(&[sample(7)], &out, &Default::default(), WriteMode::Overwrite).unwrap();
+            assert_eq!(crate::open_vector(&out, &Default::default()).unwrap().layers[0].features.len(), 7, "{ext} over {existing}");
+        }
+        let before = std::fs::read(&out).unwrap();
+        let held = crate::update_lock::UpdateLock::beside(&out).unwrap();
+        assert!(convert(&src, &out, &overwrite).unwrap_err().to_string().contains("is being updated by another"), "{ext}");
+        drop(held);
+        let bad = path("bad.geojsonl");
+        std::fs::write(&bad, [r#"{"type":"Feature","geometry":null,"properties":{"a":1}}"#, "{"].join("\n")).unwrap();
+        convert(&bad, &out, &overwrite).unwrap_err();
+        assert!(std::fs::read(&out).unwrap() == before, "{ext}");
+        assert!(!can_convert_stream(&src, &out, &ConvertOptions { mode: WriteMode::Append, ..create.clone() }), "{ext}");
+    }
+    // A file with another name (a hard link) keeps it, and a link is judged by the file it points to.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for ext in ["parquet", "fgb", "geojson", "geojsonl", "csv"] {
+            let (out, link) = (path(&format!("out.{ext}")), path(&format!("link.{ext}")));
+            std::fs::hard_link(&out, &link).unwrap();
+            crate::write_vector(&[sample(5)], &out, &Default::default()).unwrap();
+            assert_eq!(std::fs::metadata(&out).unwrap().nlink(), 2, "{ext}");
+            convert(&src, &out, &overwrite).unwrap();
+            assert_eq!(std::fs::metadata(&out).unwrap().nlink(), 2, "{ext}");
+            assert_eq!(crate::open_vector(&link, &Default::default()).unwrap().layers[0].features.len(), 300, "{ext}");
+        }
+        let model = r#"{"type":"CityJSON","version":"2.0","CityObjects":{},"vertices":[]}"#;
+        std::fs::write(path("model.city.json"), model).unwrap();
+        std::os::unix::fs::symlink("model.city.json", path("model.geojson")).unwrap();
+        assert!(convert(&src, &path("model.geojson"), &overwrite).unwrap_err().to_string().contains("CityJSON"));
+        write_vector_with_mode(&[sample(7)], &path("model.geojson"), &Default::default(), WriteMode::Overwrite).unwrap_err();
+        assert_eq!(std::fs::read_to_string(path("model.city.json")).unwrap(), model);
+    }
+    // What a GeoPackage or a `.json` file holds is looked at first.
+    for name in ["out.gpkg", "out.json", "out.pmtiles"] {
+        assert!(!can_convert_stream(&src, &path(name), &overwrite), "{name}");
+    }
+    let out = path("two.gpkg");
+    let mut other = sample(3);
+    other.name = "other".into();
+    crate::write_vector(&[sample(5), other], &out, &Default::default()).unwrap();
+    convert(&src, &out, &overwrite).unwrap();
+    let layers = crate::open_vector(&out, &Default::default()).unwrap().layers;
+    let mut sizes: Vec<_> = layers.iter().map(|l| (l.name.as_str(), l.features.len())).collect();
+    sizes.sort();
+    assert_eq!(sizes, [("other", 3), (sample(1).name.as_str(), 300)]);
 }
 
 /// A conversion of GeoParquet with `-select` reads only the selected columns, and writes what a
@@ -1074,6 +1172,59 @@ fn chunks_written_ahead_are_written_in_order() {
     assert!(std::panic::catch_unwind(|| write_ahead(read, |_| Ok(()))).is_err());
     let write = |_: Layer| -> Result<()> { panic!("write") };
     assert!(std::panic::catch_unwind(|| write_ahead(chunks(1000, None), write)).is_err());
+}
+
+/// The thread that writes the row groups of a GeoParquet file and the one that reads an OpenStreetMap
+/// PBF file ahead take the caller's thread limit and options, with a limit of 1 as well (the file is
+/// complete: nothing waits for another thread of the pool).
+#[test]
+fn row_group_and_osm_reader_threads_take_the_callers_thread_limit() {
+    let seen = |marker: &str| {
+        let helpers = crate::par::HELPERS.lock().unwrap();
+        helpers.iter().filter(|(option, _)| option.as_deref() == Some(marker)).map(|(_, limit)| *limit).collect::<Vec<_>>()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut layer = Layer::new("t").with_epsg(4326);
+    layer.add_field(FieldDef::new("name", FieldType::Text));
+    for k in 0..300 {
+        layer.push(Feature { fid: k, geometry: Some(Geometry::point(k as f64, 0.0)), attributes: vec![FieldValue::Text(format!("f{k}"))] });
+    }
+    for limit in [1, 2] {
+        let marker = format!("parquet-{limit}");
+        let path = dir.path().join(format!("{limit}.parquet")).to_string_lossy().into_owned();
+        crate::config::with_options(&[("TERRIO_TEST_HELPER", marker.as_str())], || {
+            crate::par::with_thread_limit(limit, || {
+                let mut w = FeatureWriter::create(&path, &layer, None, &Default::default()).unwrap();
+                for c in layer.features.chunks(100) {
+                    let mut chunk = schema_of(&layer);
+                    chunk.features = c.to_vec();
+                    w.write_owned(chunk).unwrap();
+                }
+                w.finish().unwrap();
+            })
+        });
+        assert_eq!(seen(&marker), vec![Some(limit)]);
+        assert_eq!(crate::open_vector(&path, &Default::default()).unwrap().layers[0].len(), 300);
+    }
+
+    #[cfg(all(feature = "osm", not(target_family = "wasm")))]
+    for limit in [1, 2] {
+        let marker = format!("osm-{limit}");
+        // The file is not there: the thread ends with an error, after it took what the caller had.
+        let mut source = OsmSource {
+            path: dir.path().join("none.osm.pbf").to_string_lossy().into_owned(),
+            layer: 1,
+            state: OsmState::Idle,
+            batch: 10,
+            pending: Vec::new().into_iter(),
+            sent: false,
+            cancel: std::sync::Arc::default(),
+        };
+        crate::config::with_options(&[("TERRIO_TEST_HELPER", marker.as_str())], || {
+            crate::par::with_thread_limit(limit, || assert!(source.next_batch().is_err()))
+        });
+        assert_eq!(seen(&marker), vec![Some(limit)]);
+    }
 }
 
 /// GeoParquet row groups (of 65,536 rows) are those of the whole-layer writer whatever the size of
@@ -1987,8 +2138,7 @@ fn remote_geopackage_scan_delivers_the_rows_before_a_failing_page() {
 /// Zeroes every `YYYY-MM-DDTHH:MM:SS.000Z` in `bytes`, such as a GeoPackage's `last_change`, and
 /// counts them. The text keeps its length, so the files' layouts still compare byte for byte. The
 /// shape is what `geopackage::now` writes: whole seconds, `.000Z`.
-#[cfg(all(remote, feature = "flatgeobuf"))]
-fn blank_timestamps(bytes: &mut [u8]) -> usize {
+pub(crate) fn blank_timestamps(bytes: &mut [u8]) -> usize {
     const SHAPE: &[u8; 24] = b"dddd-dd-ddTdd:dd:dd.000Z";
     let fits = |w: &[u8]| w.iter().zip(SHAPE).all(|(b, s)| if *s == b'd' { b.is_ascii_digit() } else { b == s });
     let (mut i, mut found) = (0, 0);
@@ -3120,20 +3270,18 @@ fn sql_on_a_geopackage_matches_the_query_on_the_whole_layer() {
         assert_eq!(rows(&crate::ops::sql::query_path(&local, statement, &options).unwrap()), rows(&expected));
     }
     // The other table's root page broken: the query reads only its own table, where the whole
-    // read of every layer fails (without GDAL, which opens the file).
+    // read of every layer fails (including with GDAL, which reports the read failure on `other`).
     let (root, _) = sqlite::FileDb::open(&local).unwrap().table_root("other").unwrap();
     let page = u16::from_be_bytes([bytes[16], bytes[17]]) as usize;
     let mut broken = bytes.clone();
     broken[(root as usize - 1) * page..root as usize * page].fill(0xff);
     let broken_path = dir.path().join("broken.gpkg").to_string_lossy().into_owned();
     std::fs::write(&broken_path, broken).unwrap();
-    #[cfg(not(feature = "gdal"))]
     assert!(crate::open_vector(&broken_path, &Default::default()).is_err());
     let statement = "SELECT * FROM t WHERE id < 7";
     let got = crate::ops::sql::query_path(&broken_path, statement, &Default::default()).unwrap();
     assert_eq!(rows(&got), rows(&crate::ops::sql::query(&whole, statement).unwrap()));
-    // With a write-ahead log or a hot journal beside it, the query fails as the whole read does
-    // (or succeeds as it does, with GDAL to fall back on).
+    // With a write-ahead log or a hot journal beside it, the query fails as the whole read does.
     let journal = {
         let mut j = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7, 0, 0, 0, 0, 0, 0, 0, 0];
         j.extend([(bytes.len() / page) as u32, 512, page as u32].iter().flat_map(|v| v.to_be_bytes()));
@@ -3142,10 +3290,12 @@ fn sql_on_a_geopackage_matches_the_query_on_the_whole_layer() {
     };
     for (suffix, sidecar) in [("-wal", b"frames".to_vec()), ("-journal", journal)] {
         let path = format!("{broken_path}{suffix}");
-        std::fs::write(&path, sidecar).unwrap();
+        std::fs::write(&path, &sidecar).unwrap();
         let whole = crate::open_vector(&broken_path, &Default::default()).map(drop).map_err(|e| e.to_string());
+        // GDAL's SQLite, opening the file, may have recovered and removed the sidecar; restore it
+        // so `query_path` sees the same state.
+        std::fs::write(&path, &sidecar).unwrap();
         let got = crate::ops::sql::query_path(&broken_path, statement, &Default::default()).map(drop).map_err(|e| e.to_string());
-        #[cfg(not(feature = "gdal"))]
         assert!(whole.is_err(), "{suffix}");
         assert_eq!(got, whole, "{suffix}");
         // GDAL's SQLite, opening the file, may have recovered and removed it.
@@ -3771,4 +3921,104 @@ fn remote_layer_is_chosen_by_name_whatever_the_urls_query() {
         }
     }
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[cfg(all(feature = "flatgeobuf", feature = "parquet"))]
+#[test]
+fn fgb_direct_arrow_handles_zero_batch_bytes_and_io_error_prefix() {
+    use std::io::{Cursor, ErrorKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pts.fgb").to_string_lossy().into_owned();
+    let mut layer = Layer::new("pts");
+    layer.geom_type = Some(crate::vector::GeometryType::Point);
+    layer.add_field(FieldDef::new("id", FieldType::Integer));
+    for i in 0..25 {
+        layer.push(Feature { fid: i as u64, geometry: Some(Geometry::point(i as f64, 0.0)), attributes: vec![FieldValue::Integer(i)] });
+    }
+    let bytes =
+        fgb::to_bytes(&layer, &crate::drivers::vector::flatgeobuf::FlatGeobufOptions { spatial_index: false, ..Default::default() })
+            .unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+
+    // `batch_bytes == 0` must clamp the piece size to at least 1 byte instead of ending early,
+    // and `batch_size == 1` slices decoded pieces into single-row batches.
+    let mut reader = open_layers(&path, &Default::default(), 1).unwrap().remove(0);
+    reader.set_chunk_bytes(0);
+    let options = crate::arrow::ArrowWriteOptions { batch_size: 1, ..Default::default() };
+    let mut stream = ArrowStream::new(reader, None, &options).unwrap();
+    let mut rows = 0;
+    while let Some(batch) = stream.next_batch().unwrap() {
+        assert_eq!(batch.num_rows(), 1);
+        rows += 1;
+    }
+    assert_eq!(rows, 25);
+
+    // An I/O error mid-piece still delivers complete features already read, then fails once and
+    // does not emit a spurious empty batch on subsequent polls.
+    struct FailAfter {
+        inner: Cursor<Vec<u8>>,
+        limit: usize,
+    }
+    impl Read for FailAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let pos = self.inner.position() as usize;
+            if pos >= self.limit {
+                return Err(std::io::Error::new(ErrorKind::ConnectionReset, "simulated reset"));
+            }
+            let max = (self.limit - pos).min(buf.len());
+            self.inner.read(&mut buf[..max])
+        }
+    }
+    let header_end = fgb::header_len(&bytes).unwrap();
+    let data = bytes[header_end..].to_vec();
+    let (_, header) = fgb::parse_header(&bytes).unwrap();
+    // Allow at least 5 complete features before failing mid-feature.
+    let mut off = 0usize;
+    for _ in 0..5 {
+        let len = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+        off += 4 + len;
+    }
+    let reader = FailAfter { inner: Cursor::new(data), limit: off + 2 };
+    let source = FgbSource::new(&path, BufReader::with_capacity(64, Box::new(reader) as Box<dyn Read + Send>), header, 2, None);
+    let mut stream = ArrowStream::new(
+        FeatureReader::new(layer, Box::new(source)),
+        None,
+        &crate::arrow::ArrowWriteOptions { batch_size: 2, ..Default::default() },
+    )
+    .unwrap();
+    let mut delivered = 0;
+    let err = loop {
+        match stream.next_batch() {
+            Ok(Some(batch)) => delivered += batch.num_rows(),
+            Ok(None) => panic!("expected I/O error after {delivered} rows"),
+            Err(e) => break e.to_string(),
+        }
+    };
+    assert_eq!(delivered, 5);
+    assert!(err.contains("simulated reset"), "{err}");
+    assert!(stream.next_batch().unwrap().is_none());
+}
+
+#[cfg(feature = "parquet")]
+#[test]
+fn geoparquet_reopen_preserves_selected_fields_and_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sel.parquet").to_string_lossy().into_owned();
+    crate::write_vector(&[sample(20)], &path, &Default::default()).unwrap();
+
+    let reader = open_layers(&path, &Default::default(), 8).unwrap().remove(0).select_fields(&["name".into(), "i".into()], 8).unwrap();
+    let reopened = reader.reopen().unwrap().unwrap();
+    assert_eq!(reopened.layer().schema.len(), 2);
+
+    let profile = reader.profile(8, || unreachable!("ParquetSource::reopen should avoid fallback")).unwrap();
+    let original = reader.read_all().unwrap();
+    let again = reopened.read_all().unwrap();
+    assert_eq!(original.features.len(), 20);
+    assert_eq!(again.features.len(), 20);
+    for (a, b) in original.features.iter().zip(&again.features) {
+        assert_eq!(a.attributes.len(), 2);
+        assert_eq!(a.attributes, b.attributes);
+    }
+    assert_eq!(profile, LayerProfile::of(&original));
 }

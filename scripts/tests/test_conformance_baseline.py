@@ -11,6 +11,13 @@ import conformance
 import select_conformance_suites as selector
 
 
+class ConformanceReportTests(unittest.TestCase):
+    def test_summary_preserves_underscores_in_heading_links(self):
+        suite = conformance.Suite("iau", "IAU_2015 planetary CRSs", "GDAL/PROJ", "")
+        report = conformance.markdown([suite], None, [])
+        self.assertIn("[IAU_2015 planetary CRSs](#iau_2015-planetary-crss)", report)
+
+
 class ConformanceBaselineTests(unittest.TestCase):
     def sample_baseline(self):
         return {
@@ -236,6 +243,8 @@ class PrSuiteSelectorTests(unittest.TestCase):
         self.assertIn("compound-crs", selector.select_suites(["scripts/compare_compound_crs_with_gdal.py"]))
         self.assertIn("analysis-output", selector.select_suites(["scripts/compare_raster_analysis_with_gdal.py"]))
         self.assertIn("ops", selector.select_suites(["scripts/compare_ops_with_gdal.py"]))
+        self.assertIn("arrow", selector.select_suites(["crates/terrio/src/arrow.rs"]))
+        self.assertIn("arrow", selector.select_suites(["scripts/compare_arrow_with_gdal.py"]))
         self.assertEqual(
             selector.select_suites(["scripts/compare_with_gdal.py"]),
             ["summaries", "subdatasets", "vector-roundtrip"],
