@@ -52,20 +52,27 @@ their earlier state, so the contract still holds.
 
 - **Zstandard is zrip only** (PR #55, 2026-12-09), as upstream, but levels above 4 (GDAL's default
   9 among them) are written at zrip level 3, not upstream's 4 (commit `430f7c39`: zrip's level 4 is
-  1.8-3.5x slower and larger on continuous rasters), unless a `libzstd*` feature is enabled; an
+  1.8-3.5x slower and larger on continuous rasters), unless the `libzstd` feature is enabled; an
   explicit level 1 to 4 is honored. fast-map writes LZW and fim-commander's Rust code
   writes DEFLATE, so neither is affected. ras2cng's level-9 terrain COGs would be ~2-4% larger (and
   categorical rasters up to 2x larger) if its wheels were ever built from this fork; build those
-  wheels with `libzstd-geotiff` if size matters.
+  wheels with `libzstd` if size matters. (The fork's per-format `libzstd-geotiff`, `libzstd-ept`
+  and `libzstd-geoparquet` features were removed on 2027-01-01 for upstream's single `libzstd`.)
 - **Known pin-bump hazard for fim-commander:** moving from `76e20d75` to current fork main fails in
   fim-stage-axis `build.rs` (`Cargo.lock: "hdf5-reader" names 2 packages`), unrelated to the features
   above. Plan for it before bumping.
 
 ## Fork-only features without a current consumer
 
-Kept, but free to align with upstream after a consumer check: `RasterWriteOptions` fields
-`max_threads`, `spool_dir`, `compression_level`, `cancel` (upstream: creation options,
-`TERRIO_TMPDIR`, `with_thread_limit`); `NearestWarpPlan` (queued upstream, feature 5); AVX2/AVX-512
-overview 2x2 average (queued, feature 7); `write_rows_slice`. The full classification of every
+Kept, but free to align with upstream after a consumer check: AVX2/AVX-512 overview 2x2 average
+(queued, feature 7). (`NearestWarpPlan` is now upstream's; `write_rows_slice` is used by TauDEM-fast.)
+
+Removed on 2027-01-01 after a nine-repository consumer search on 2026-12-31 found no user:
+`proximity --method exact` / `ProximityMethod`; `BilinearWarpPlan`, `CubicWarpPlan`,
+`ResampleWarpOptions`; the `RasterWriteOptions` fields `max_threads`, `spool_dir`,
+`compression_level`, `cancel` (use creation options such as `ZLEVEL`/`ZSTD_LEVEL`, `TERRIO_TMPDIR`,
+`par::with_thread_limit`); `sample --lazy` with `--status-suffix`, `--strict-transform-errors`,
+`--sample-window-size` and the lazy sampling Rust API (`sample_lazy`, `sample_points`); the
+`libzstd-geotiff`, `libzstd-ept` and `libzstd-geoparquet` features. See the CHANGELOG. The full classification of every
 fork-only commit, with upstream PR numbers, is in [FORK_AUDIT_2026-12-08.md](FORK_AUDIT_2026-12-08.md);
 the upstream submission order is in [UPSTREAM_PR_QUEUE.md](UPSTREAM_PR_QUEUE.md).

@@ -343,32 +343,10 @@ pub struct SampleArgs {
     decimal_places: Option<u8>,
 }
 
-#[derive(clap::Args)]
-pub struct PointSampleArgs {
-    #[command(flatten)]
-    sources: SampleArgs,
-    /// Read full-resolution point windows instead of loading rasters into memory.
-    #[arg(long)]
-    lazy: bool,
-    /// Add a text status field per sample, named SAMPLE_FIELD + suffix. Requires --lazy.
-    #[arg(long, requires = "lazy", value_name = "SUFFIX")]
-    status_suffix: Option<String>,
-    /// Fail if any point cannot be transformed into a raster CRS. Requires --lazy.
-    #[arg(long, requires = "lazy")]
-    strict_transform_errors: bool,
-    /// Maximum returned window width and height. Decoder chunks have separate limits.
-    #[arg(long, requires = "lazy", default_value = "512")]
-    sample_window_size: usize,
-}
-
-pub fn sample(args: PointSampleArgs) -> Result<()> {
-    if args.sources.rasters.is_empty() {
+pub fn sample(a: SampleArgs) -> Result<()> {
+    if a.rasters.is_empty() {
         return Err(Error::InvalidArgument("give at least one --raster".into()));
     }
-    if args.lazy {
-        return sample_lazy(args);
-    }
-    let a = args.sources;
     let options =
         SampleOptions { dst_srs: a.t_srs.as_deref().map(terrio::crs::SpatialRef::parse).transpose()?, decimal_places: a.decimal_places };
     let (rasters, prefixes) = sample_sources(&a)?;
@@ -381,37 +359,6 @@ pub fn sample(args: PointSampleArgs) -> Result<()> {
     }
     let layers =
         a.input.open()?.iter().map(|l| terrio::ops::sample::sample_with_options(l, &inputs, &options)).collect::<Result<Vec<_>>>()?;
-    a.output.write(layers)
-}
-
-fn sample_lazy(args: PointSampleArgs) -> Result<()> {
-    use terrio::ops::sample::{LazySampleInput, LazySampleOptions};
-    let a = args.sources;
-    let paths = super::expand_file_lists(&a.rasters)?;
-    let prefixes = sample_prefixes(&a.prefixes, &paths)?;
-    let mut rasters = paths.iter().map(|p| super::quiet(|| terrio::open_raster_lazy(p))).collect::<Result<Vec<_>>>()?;
-    let options = LazySampleOptions {
-        output: SampleOptions { decimal_places: a.decimal_places, dst_srs: None },
-        status_suffix: args.status_suffix,
-        strict_transform_errors: args.strict_transform_errors,
-        window_size: args.sample_window_size,
-    };
-    // As the eager path: band 1 unless bands are selected.
-    let bands = if a.bands.is_empty() { vec![1] } else { a.bands.clone() };
-    let mut layers = Vec::new();
-    for mut layer in a.input.open()? {
-        for (raster, prefix) in rasters.iter_mut().zip(&prefixes) {
-            for &band in &bands {
-                let mut inputs = [LazySampleInput { field_name: format!("{prefix}_b{band}"), raster, band }];
-                layer = terrio::ops::sample::sample_lazy_owned(layer, &mut inputs, &options)?;
-            }
-        }
-        // Output reprojection must not change the pixels selected in later rasters.
-        if let Some(crs) = &a.t_srs {
-            layer = terrio::vector::reproject_layer_with_options(layer, &terrio::crs::SpatialRef::parse(crs)?, &Default::default())?;
-        }
-        layers.push(layer);
-    }
     a.output.write(layers)
 }
 

@@ -9274,7 +9274,7 @@ mod tests {
                     z.write_all(&stored).unwrap();
                     z.finish().unwrap()
                 } else {
-                    crate::zstandard::geotiff::compress(&stored, 9).unwrap()
+                    crate::zstandard::compress(&stored, 9).unwrap()
                 });
             }
             // A classic little-endian TIFF: the directory, the arrays it points to, then the strips.

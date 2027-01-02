@@ -550,7 +550,6 @@ raster, a band and an output field. It transforms points into each raster's CRS 
 retains their original geometries, and records missing samples as nulls.
 `sample_with_options` additionally accepts `SampleOptions { dst_srs, decimal_places }` to
 reproject output geometries after sampling and round only newly sampled numeric fields.
-For bounded windows and inspectable missing-value statuses, see [Bounded point sampling](#bounded-point-sampling).
 `sample` keeps its existing behavior. These operations are
 available in the core crate, including WebAssembly builds, without additional features.
 
@@ -649,38 +648,6 @@ let utm = warp::warp(&[&dem], &o)?;
 let o = translate::TranslateOptions { src_win: Some((0.0, 0.0, 512.0, 512.0)), ..Default::default() };
 let corner = translate::translate(&utm, &o)?;
 ```
-
-### Bounded point sampling
-
-`ops::sample::sample_lazy` accepts mutable `LazyRaster` handles and samples the containing
-full-resolution pixel. It groups points by native blocks capped to `window_size` in each
-axis (512 by default), releases each returned window, and restores original point order,
-IDs, attributes and geometry. Rotated and south-up affine grids are supported. Right and
-bottom edges lie outside the grid. Point coordinates use traditional GIS XY axis order.
-
-```rust,no_run
-use terrio::ops::sample::{sample_lazy, LazySampleInput, LazySampleOptions};
-let sites = terrio::open_vector("sites.gpkg", &Default::default())?;
-let mut raster = terrio::open_raster_lazy("elevation.tif")?;
-let mut inputs = [LazySampleInput { field_name: "elevation".into(), raster: &mut raster, band: 1 }];
-let options = LazySampleOptions { status_suffix: Some("_status".into()), ..Default::default() };
-let sampled = sample_lazy(&sites.layers[0], &mut inputs, &options)?;
-# Ok::<(), terrio::Error>(())
-```
-
-The optional status field distinguishes `valid`, `nodata` (also masks and non-finite pixels),
-`outside`, `transform-error` and `no-geometry`. Status names append the suffix to the final
-sample field name; both names resolve collisions with `_2`, `_3`, etc. Missing values remain
-null. `strict_transform_errors` makes a per-point projection error fatal; CRS construction,
-decoder and mask I/O errors always fail. Per-band nodata comparisons use the band's precision.
-Output rounding and reprojection are configured through `LazySampleOptions::output` and occur
-after sampling. The existing eager `sample` and `SampleOptions` APIs retain their behavior.
-
-Returned pixel windows have bounded dimensions; point indexing/output memory grows with the
-number of points. Source decoders may allocate a whole tile or strip, subject to their own
-limits, and network/driver caches are separate. Blocks larger than the configured window cap
-can be decoded repeatedly. Formats without a lazy reader may materialize pixels when opened.
-
 
 ### Pansharpening
 
@@ -880,73 +847,6 @@ errors, warnings and unsupported checks. It serializes validity/completeness as
 `valid`/`complete`. The `sqlite` feature is required. See the
 [supported checks and limitations](cli.md#geopackage-validation).
 
-## Native point sample columns
-
-`ops::sample::sample_points` samples a coordinate slice into nullable Float64 values
-and `SampleStatus` columns. It does not construct features, copy attributes or
-convert through GeoJSON. Retain the input IDs and XY columns and append the results
-in their original order. `sample_lazy_owned` adds sample fields to an owned layer;
-`sample_lazy` remains the compatible borrowed wrapper.
-
-```rust
-# fn example() -> terrio::Result<()> {
-use terrio::ops::sample::{PointSampleOptions, sample_points};
-let mut raster = terrio::open_raster_lazy("terrain.tif")?;
-let src = terrio::crs::SpatialRef::parse("EPSG:4326")?;
-let options = PointSampleOptions { strict_transform_errors: true, ..Default::default() };
-let xy = [Some((-91.0, 40.0)), None];
-let result = sample_points(&mut raster, 1, &src, &xy, &options)?;
-assert_eq!(result.statuses.len(), xy.len());
-# Ok(())
-# }
-```
-
-The containing full-resolution pixel is selected by the inverse affine transform
-and floor, with traditional GIS XY axis order. Right and bottom grid edges are
-outside. A valid sample is finite, differs from nodata in the band's own type,
-and has a nonzero explicit internal/external mask where present. Zero is valid.
-Statuses also distinguish outside, failed transforms and absent coordinates.
-Read errors are fatal; strict mode also makes each transform error fatal.
-The default `NodataComparison::GdalMask` preserves the lazy API's GDAL mask-band
-relative tolerance. Select `NodataComparison::Exact` when a consumer requires exact
-sentinel equality (Float32 metadata is cast to Float32 first). This can retain
-finite values adjacent to the sentinel that GDAL's tolerance invalidates, including
-its extreme-Float32 overflow cases. Both policies combine nodata with explicit
-masks and finite checks; an explicit mask does not override a nodata sentinel.
-Values are unscaled raster values: applications choose their own units and policy.
-Integers above 2^53 can lose precision in the Float64 sample representation.
-
-Pass bounded slices (for example 8192 points) and retain the open raster between
-calls. The sample index and result are O(batch rows); one returned window is held
-at a time, up to `window_size` in each dimension. Codecs can decode larger native
-chunks, and input inventories and driver caches have separate budgets. The decoded
-GeoTIFF cache (`terrio::block_cache`) can reuse tiles across batches; zero disables
-it. A batch grouped once per native tile may gain little from caching. The Deflate
-fast path excludes floating-point predictor 3. Neither HTTP connection pooling nor
-HTTP prefetch batching speeds up a local file by itself.
-
-A runnable Arrow IPC example retains normal attributes and WKB geometry, adds
-UInt64 `sample_fid`, nullable Float64 `sample_value` and text `sample_status`, and
-writes bounded record batches:
-
-```sh
-cargo run --release -p terrio --example sample_columns -- sites.fgb terrain.tif sampled.arrow 8192
-```
-
-The example still opens the complete vector inventory in memory, requires one
-layer, refuses field collisions/overwrites, and leaves a partial file on error.
-Production consumers should stage output and publish only after successful close
-and their identity checks. A streaming inventory can call `sample_points` directly
-on each batch without retaining a Layer.
-
-For direct Parquet, construct Arrow arrays from `values` and the status labels,
-append the caller's original ID/XY arrays, then write bounded record batches with
-`parquet::arrow::ArrowWriter`. The caller owns the schema, footer metadata, source
-identity, unit conversion and publication contract. Generic vector/GeoParquet
-output is not a substitute for an application's geometryless analytical table.
-No event identity, valuation, or application-specific row schema belongs in the
-sampling API. Existing `terrio sample --lazy` also writes normal vector formats,
-including GeoParquet, and retains its options and eager default.
 ## GeoPackage stored tables
 
 ```rust
@@ -1020,11 +920,8 @@ features:
 | `ndarray` | off | Raster pixels as `ndarray` arrays, without copying them: views, owned transfers and the masks of lazy reads, with the crate re-exported as `terrio::ndarray`; floating-point windows as owned arrays, bands first or last. See [ndarray](#ndarray). |
 | `cad` | on | DWG and DXF, read and written, through acadrust. See [CAD drawings](formats.md#cad-drawings-dwg-and-dxf). |
 | `drivers` | on | Every driver above that is on by default: the default features but `remote` (CLB fork). |
-| `libzstd-geotiff` | off | GeoTIFF/COG Zstandard (ZSTD and LERC_ZSTD chunks written, ZSTD chunks read) through the zstd C library, natively: levels above 4, which the default `zrip` writes at level 3. Needs a C compiler. |
-| `libzstd-ept` | off | EPT tiles' Zstandard through the zstd C library, natively. |
-| `libzstd-geoparquet` | off | The Zstandard of the GeoParquet pages terrio compresses and decompresses itself through the zstd C library, natively: then the same bytes as `parquet-zstd`'s. |
-| `libzstd` | off | `libzstd-geotiff`, `libzstd-ept` and `libzstd-geoparquet`: every Zstandard path but Zarr's through the zstd C library; GeoParquet `COMPRESSION=ZSTD` then also goes through parquet's own codec (as upstream). |
-| `parquet-zstd` | off | ZSTD GeoParquet pages written by the `parquet` crate's own codec, the zstd C library. Without it terrio compresses the pages in pure Rust (or with `libzstd-geoparquet`), to the same pages. |
+| `libzstd` | off | Zstandard (GeoTIFF/COG chunks, EPT tiles) through the zstd C library, natively: levels above 4, which the default `zrip` writes at level 3; GeoParquet `COMPRESSION=ZSTD` then goes through parquet's own codec (as upstream). Needs a C compiler. |
+| `parquet-zstd` | off | ZSTD GeoParquet pages written by the `parquet` crate's own codec, the zstd C library. Without it terrio compresses the pages in pure Rust, to the same pages. |
 | `ring-fallback` | off | HTTPS with `ring` (needs a C compiler) on x86-64 and AArch64 CPUs without the features `rustls-graviola` needs; without it, HTTPS on such a CPU fails naming them. See [the architecture notes](architecture.md). Implies `remote`. On by default in the CLB fork's `terrio-cli` and Python package. |
 
 The drivers stay in the API whatever the features (`formats::RasterDriver`,
@@ -1079,7 +976,7 @@ Elsewhere than Linux it is the system allocator. Programs that read JPEG 2000 in
 
 The library builds for `wasm32-unknown-unknown`, with any features; network access and
 temporary files are native only. No C compiler is needed: Zstandard is pure Rust (the
-opt-in `libzstd-*` features apply to native builds only). JPEG 2000 (the `jp2` feature) works there too, with two settings in the program that is built: the global
+opt-in `libzstd` feature applies to native builds only). JPEG 2000 (the `jp2` feature) works there too, with two settings in the program that is built: the global
 allocator `terrio::NullSafeAllocator` (the OpenJPEG port releases null pointers, which the
 WebAssembly allocator does not tolerate), and the link flag `-C link-arg=--allow-undefined` for
 `wasm32-unknown-unknown`, as in the repository's `.cargo/config.toml` (the port is built as a C

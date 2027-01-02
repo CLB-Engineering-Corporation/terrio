@@ -12,10 +12,10 @@ const EXPECTED_SCHEMA_VERSION: &str = "0.1.67";
 
 /// Digest of the canonical catalog for the current `schema_version`.
 ///
-/// CLB fork: the fork's commands have options upstream's do not (`sample --lazy`,
-/// `dem shaded-relief`, `proximity --method` among them), so this is the
-/// digest of the fork's catalog at upstream's schema version, which is left as upstream numbers it.
-const CATALOG_SHA256: &str = "9253bc156ea18195b3a2629db773d809a2e8c79e1b94f544a46a5ffa8d71b8e7";
+/// CLB fork: the fork's commands have options upstream's do not (`dem shaded-relief` among them),
+/// so this is the digest of the fork's catalog at upstream's schema version, which is left as
+/// upstream numbers it.
+const CATALOG_SHA256: &str = "4ce5ad7fd42c5094d9797870858fa4af7922a91e3641151161970fd33bf6d725";
 
 /// Rebuilds every object with its keys sorted, so the digest does not depend on whether
 /// `serde_json`'s `preserve_order` feature is enabled by the crates built alongside this one.

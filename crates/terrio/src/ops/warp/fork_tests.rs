@@ -110,7 +110,7 @@ fn fast_bilinear_and_cubic_warps_keep_every_bit() {
                     assert_eq!(value_bits(&plain.raster.data), value_bits(&fast.raster.data), "{what}");
                     assert_eq!(plain.geo_transform(), fast.geo_transform(), "{what}");
                     if zoom == 1.0 && resampling == Resampling::Cubic {
-                        let serial = crate::par::with_max_threads(Some(1), || warp(&[src], &o)).unwrap();
+                        let serial = crate::par::with_thread_limit(1, || warp(&[src], &o)).unwrap();
                         assert_eq!(value_bits(&serial.raster.data), value_bits(&fast.raster.data), "{what}, one thread");
                     }
                     checked += plain.raster.data.len();

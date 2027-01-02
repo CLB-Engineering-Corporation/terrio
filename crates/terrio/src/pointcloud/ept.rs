@@ -447,8 +447,7 @@ impl EptReader {
                             key.name()
                         )));
                     }
-                    crate::zstandard::ept::decompress(&bytes, limit)
-                        .map_err(|e| Error::InvalidData(format!("EPT node {}: {e}", key.name())))?
+                    crate::zstandard::decompress(&bytes, limit).map_err(|e| Error::InvalidData(format!("EPT node {}: {e}", key.name())))?
                 } else {
                     bytes
                 };

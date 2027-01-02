@@ -3813,26 +3813,6 @@ ordinary lazy info opens. Raster index construction never called the pixel sourc
 its panic-on-read unit fixture. These observations apply to lazy-capable readers;
 formats whose reader lacks a metadata-only path may materialize the input.
 
-## Lazy point sampling
-
-The `sample` conformance suite compares the eager and lazy CLI paths on the public
-`cog.tif` fixture, then lazy sampling on rotated subsets with internal and external
-explicit masks. GDAL supplies coordinate transformations, inverse affine transforms,
-mask bands and full-resolution reference values. Values, nulls, status strings,
-attributes, order and XY are compared exactly.
-
-```sh
-python scripts/conformance.py ../terrio-data --only sample --strict
-cargo test -p terrio --lib lazy_tests
-cargo test -p terrio --test processing
-cargo test -p terrio-cli --test processing
-```
-
-The bounded-source unit fixture describes 100 million pixels without allocating their
-buffer. Interleaved and repeated points occupy two native 4 by 2 blocks: two reads return
-16 pixels total, at full resolution, and the output retains input order. This verifies
-window grouping and returned-buffer bounds, independently of codec chunk and cache limits.
-
 ## Palette validation
 
 A local HTTP range test of Python masked-raster writes (512 × 512 RGB COG,
@@ -4722,25 +4702,6 @@ contains nine independent GDAL 3.13 MEM overview references (odd/even dimensions
 opaque/binary/partial alpha). AVERAGE weights fractional source-pixel overlap and
 uses nonzero alpha as validity, rather than alpha magnitude as density. This is
 overview behavior; source-alpha density during reprojection is a separate concern.
-
-### Native point sample columns
-
-Build the `sample_columns` example to compare the coordinate-only Rust API and
-bounded Arrow output with GDAL, in addition to the existing lazy CLI comparisons:
-
-```sh
-cargo build --release -p terrio-cli --bin terrio
-cargo build --release -p terrio --example sample_columns
-python scripts/conformance.py ../terrio-data --terrio target/release/terrio --only sample --strict
-```
-
-With `pyarrow` installed and the example beside that CLI under `examples/`, the
-sample suite adds five native column checks on the public COG and derived rotated
-internal/external masks. It checks every ordered value/status, ID, original field
-and geometry coordinate, and caps Arrow batches at 37 rows. Without the example or
-PyArrow it runs the original four CLI comparisons only. The corpus is limited to
-the supplied public fixture; frozen mechanics regressions cover valid zero, exact
-grid edges, Float32 nodata precision, finite checks and transform/read failures.
 
 ### Cumulative viewshed
 

@@ -2666,24 +2666,6 @@ pub struct RasterWriteOptions {
     /// does not keep the source's blocks (a resized output, or a window that does not start on a
     /// block) and takes an overview level's blocks when `-ovr` reads that level alone.
     pub source_block_size: Option<(usize, usize)>,
-    /// Compression level for GeoTIFF and COG writers: `1..=9` for `DEFLATE`/`LERC_DEFLATE`
-    /// (maps to `ZLEVEL`) and `1..=22` for `ZSTD`/`LERC_ZSTD` (maps to `ZSTD_LEVEL`); refused
-    /// for other compressions. Explicit `ZLEVEL`, `ZSTD_LEVEL`, or `LEVEL` entries in
-    /// [`Self::creation_options`] take precedence when present; both are validated.
-    pub compression_level: Option<i32>,
-    /// Directory for a streaming COG writer's temporary chunk spools, overriding the default
-    /// output directory and `TERRIO_TMPDIR`/`CPL_TMPDIR` per writer instance without mutating
-    /// process-global state. Must refer to an existing directory (otherwise returns [`Error::Io`]).
-    pub spool_dir: Option<std::path::PathBuf>,
-    /// Upper bound on worker threads for tile-row compression and overview generation for this
-    /// write. `None` uses terrio's default pool; `Some(1)` runs strictly serially on the calling
-    /// thread; `Some(n)` bounds parallelism to at most `n` threads without altering the shared
-    /// pool; `Some(0)` is refused with [`Error::InvalidArgument`].
-    pub max_threads: Option<usize>,
-    /// Optional cooperative cancellation flag. When set to `true`, GeoTIFF and COG writes abort
-    /// with [`Error::Cancelled`] before or between tile rows, overview levels, and COG spool
-    /// finalization without publishing a partial output file.
-    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Keep an existing `{path}.msk`, `{path}.ovr` or `{path}.msk.ovr` sidecar when overwriting a
     /// local GeoTIFF or COG.
     ///
@@ -3188,12 +3170,6 @@ fn write_raster_with_nodata(
     options: &RasterWriteOptions,
 ) -> Result<Option<OverviewReport>> {
     let WriteNodata { float: nodata, integer: integer_nodata, bands: band_nodata, sidecar, sidecar_integer } = nodata;
-    if options.max_threads == Some(0) {
-        return Err(Error::InvalidArgument("max_threads must be at least 1".into()));
-    }
-    if options.cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
-        return Err(Error::Cancelled);
-    }
     let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
     // Object stores take Zarr stores, object by object, and GeoTIFFs, each sent whole.
     let to_stores = matches!(driver, Some(RasterDriver::Zarr | RasterDriver::GTiff | RasterDriver::Cog));
