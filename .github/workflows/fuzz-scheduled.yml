@@ -44,7 +44,6 @@ jobs:
           - hecras
           - osm
           - raster_headers
-          - simd_overview_diff
           - codec_roundtrip_diff
     steps:
       - uses: actions/checkout@v7
@@ -114,7 +113,7 @@ jobs:
           if-no-files-found: ignore
 
   miri:
-    name: Miri (par, overview_kernel scalar)
+    name: Miri (par)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -138,15 +137,3 @@ jobs:
           cargo +nightly miri test -p terrio --lib -- \
             --exact \
             par::tests::initialized_range_keeps_order_and_serial_scratch
-      - name: Run Miri on ops::overview_kernel scalar fallback tests
-        env:
-          # Under Miri, std::arch::is_x86_feature_detected! is false so all overview_kernel
-          # tests exercise the pure scalar fallback paths; direct AVX2/AVX-512F intrinsic
-          # tests are skipped.
-          MIRIFLAGS: "-Zmiri-disable-isolation"
-        run: |
-          set -euo pipefail
-          cargo +nightly miri test -p terrio --lib \
-            ops::overview_kernel::tests:: -- \
-            --skip simd_direct_avx2_and_avx512f_match_scalar_bit_for_bit \
-            --skip parallel_mode_matches_individual_rows_on_uneven_grids

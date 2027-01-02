@@ -28,7 +28,8 @@ already has.
 2. **Warp and mosaic:** NearestWarpPlan (port/5-nearest-warp-plan), resampled mosaic strips,
    several-source warp to path, warped tiles
 3. **Faster decoding and overviews:** LZW encoder jump tables, decode scratch reuse (measure against
-   #1354/#1368 first), overview avg2x2 SIMD (port/7-overview-avg2x2-simd), tile overview resampling and
+   #1354/#1368 first), overview avg2x2 SIMD (port/7-overview-avg2x2-simd; dropped from the fork on
+   2027-01-02, gains 4-15%), tile overview resampling and
    GDAL fractional AVERAGE, plus SIMD TIFF predictors (report C: kernels 11-18x, byte-identical on 26
    end-to-end workloads; ship AVX2, AVX-512 only where a kernel measures faster)
 4. **COG writer:** BIGTIFF=YES/NO/IF_NEEDED/IF_SAFER, integer overview factors, borrowed-slice writes and

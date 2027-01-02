@@ -5,6 +5,19 @@
 Changes of the CLB fork (CLB-Engineering-Corporation/terrio) on top of upstream 0.16.1 and the
 commits after it up to cf5a0a06 (synced 2026-12-31). Upstream's own entries are below, unchanged.
 
+- The fork's last two AVX2 kernel sets removed (CLB fork, 2027-01-02): `translate`'s typed-slice
+  conversion and scaling kernels in `ops/mod.rs` (with the parallel `-scale` min/max and
+  `TERRIO_NO_SIMD_CONVERT`), and the AVX2/AVX-512F 2x2 AVERAGE kernels of `ops/overview_kernel.rs`
+  (`terrio overviews` / `add_overviews` only; COG and GeoTIFF overviews use upstream's
+  `gdal_overview`). `ops/translate.rs` and `ops/overview_kernel.rs` are upstream's again, and
+  `ops/mod.rs` differs from upstream only by `derived_header`. Measured on 2027-01-01 with
+  byte-identical outputs: the conversion kernels gained 16% on one case (a large uncompressed
+  UInt16 to Float32 translate), 3% with DEFLATE and noise elsewhere; the overview kernels gained
+  4% (Float32), 9% (Byte) and 14.8% (UInt16). The owner judged this not worth 63 `unsafe` sites
+  and the divergence: `unsafe` in compiled code (`scripts/check_unsafe.py`) goes from 275 sites
+  in 31 files to 212 in 29. Also removed are
+  `examples/translate_bench.rs`, `examples/verify_overview_u8.rs`, the `simd_overview_diff` fuzz
+  target, the Miri run of the overview kernels and their `check_asm_gate.py` groups.
 - Unused fork features removed (CLB fork, 2027-01-01). No CLB consumer used them: nine
   repositories were searched on 2026-12-31. The affected code is upstream's again.
   - `proximity --method exact`, `ProximityMethod` and Python/JS `proximity(method=)`, with

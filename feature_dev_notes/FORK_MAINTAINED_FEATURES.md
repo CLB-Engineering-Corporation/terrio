@@ -64,8 +64,11 @@ their earlier state, so the contract still holds.
 
 ## Fork-only features without a current consumer
 
-Kept, but free to align with upstream after a consumer check: AVX2/AVX-512 overview 2x2 average
-(queued, feature 7). (`NearestWarpPlan` is now upstream's; `write_rows_slice` is used by TauDEM-fast.)
+(`NearestWarpPlan` is now upstream's; `write_rows_slice` is used by TauDEM-fast.)
+
+Removed on 2027-01-02 after measurement (gains of 3-16%, byte-identical, judged not worth their 63
+`unsafe` sites): the AVX2/AVX-512F overview 2x2 AVERAGE kernels of `ops/overview_kernel.rs` and the
+AVX2 conversion/scaling kernels of `translate` in `ops/mod.rs`. See the CHANGELOG.
 
 Removed on 2027-01-01 after a nine-repository consumer search on 2026-12-31 found no user:
 `proximity --method exact` / `ProximityMethod`; `BilinearWarpPlan`, `CubicWarpPlan`,

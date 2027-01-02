@@ -122,11 +122,6 @@ count = 1
 origin = "added"
 reason = "avx2_rows!: a row loop's AVX2 copy called after is_x86_feature_detected!; the macro gives four row loops of ops/dem.rs and ops/neighbors.rs"
 
-[files."crates/terrio/src/ops/overview_kernel.rs"]
-count = 16
-origin = "added"
-reason = "Runtime-dispatched x86-64 AVX2/AVX-512F 2x2 AVERAGE reduction: 4 fixed-array unaligned load/store helpers ([f64; 4] and [f64; 8]) and 12 runtime feature-checked dispatch calls guarded by is_x86_feature_detected! (the CLB fork's u8/u16 and masked AVX2 paths, present in the fork before the 2026-12-19 upstream sync)"
-
 [files."crates/terrio/src/drivers/webp/decode/frame.rs"]
 count = 1
 origin = "added"
@@ -151,11 +146,6 @@ reason = "Runtime-dispatched SSE2, AVX2 and NEON baseline JPEG encoder kernels (
 count = 5
 origin = "added"
 reason = "copy_earlier, the TIFF LZW decoder's 16-byte string copy by raw pointer without per-code bounds checks, and its two calls: ROOM bytes of output are kept past the write position (more than the longest string, 4096 bytes, and a 16-byte copy past it), and each table entry's string ends at or before the write position (an entry is at most the previous string plus one byte); debug assertions check both and tests compare every stream with weezl. And the call of the SSE2 sums of the floating-point predictor, safe code, on x86-64, of which SSE2 is part"
-
-[files."crates/terrio/src/ops/mod.rs"]
-count = 47
-origin = "added"
-reason = "The CLB fork's AVX2 per-data-type value conversion and clamping kernels (f64/f32 slices converted in place to an output type's range): target_feature functions and their calls after avx2_convert_enabled() verified AVX2 support, and 4-lane unaligned loads and stores guarded by i + 4 <= len; present in the fork before the 2026-12-19 upstream sync (fork PR #78 replaced the in-place f32 NaN-quieting AVX2 loop with a scalar quiet bit)"
 
 [files."crates/terrio/src/cog.rs"]
 count = 7
