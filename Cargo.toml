@@ -16,7 +16,7 @@ authors = ["Qiusheng Wu <giswqs@gmail.com>"]
 memmap2 = "0.9"
 # Every driver, without remote inputs: the members that link them say so (`remote`, a default
 # feature of terrio, terrio-cli and the Python package), so `--no-default-features` builds them
-# without C. The zstd C library is opt-in (`libzstd-*`, `parquet-zstd`). `json-order` as upstream's
+# without C. The zstd C library is opt-in (`libzstd`, `parquet-zstd`). `json-order` as upstream's
 # default features have it: JSON keys in file order.
 terrio = { path = "crates/terrio", version = "0.16.1", default-features = false, features = ["drivers", "json-order"] }
 terrio-crs = { path = "crates/terrio-crs", version = "0.6.1", default-features = false }

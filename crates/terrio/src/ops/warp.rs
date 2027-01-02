@@ -57,7 +57,7 @@ mod lookup;
 mod reach;
 pub mod window;
 
-pub use lookup::{BilinearWarpPlan, CubicWarpPlan, NearestWarpOptions, NearestWarpPlan, ResampleWarpOptions};
+pub use lookup::{NearestWarpOptions, NearestWarpPlan};
 
 /// Source or destination alpha band selection for [`WarpOptions`].
 ///

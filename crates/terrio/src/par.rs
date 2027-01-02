@@ -638,19 +638,6 @@ pub fn with_thread_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Runs `f` with this thread's `par::` calls bounded to at most `max_threads` worker threads,
-/// without altering terrio's shared thread pool: the fork's per-call form of
-/// [`with_thread_limit`], on which it is built. `Some(1)` (or `Some(0)`) runs this thread's
-/// parallel work serially on the calling thread; `None` keeps the enclosing bound (or the pool's
-/// default). Nested bounds compose by their minimum and the previous one is restored on return
-/// or unwind, as for [`with_thread_limit`].
-pub(crate) fn with_max_threads<R>(max_threads: Option<usize>, f: impl FnOnce() -> R) -> R {
-    match max_threads {
-        Some(limit) => with_thread_limit(limit, f),
-        None => f(),
-    }
-}
-
 /// Returns the active scoped thread limit on the calling thread, if any.
 #[inline]
 pub(crate) fn scoped_thread_limit() -> Option<usize> {
@@ -3113,46 +3100,5 @@ mod tests {
             other.join().unwrap();
             observed.into_iter().all(|(t, scoped)| t == 4 && scoped.is_none())
         });
-    }
-
-    #[test]
-    fn with_max_threads_one_runs_strictly_on_calling_thread_and_preserves_order() {
-        let caller = std::thread::current().id();
-        with_max_threads(Some(1), || {
-            assert_eq!(threads(), 1);
-            let mapped = map_range_coarse(64, |i| {
-                assert_eq!(std::thread::current().id(), caller);
-                i * 3
-            });
-            assert_eq!(mapped, (0..64).map(|i| i * 3).collect::<Vec<_>>());
-            let inited = map_range_init_coarse(
-                64,
-                || 0usize,
-                |s, i| {
-                    assert_eq!(std::thread::current().id(), caller);
-                    *s += 1;
-                    (i, *s)
-                },
-            );
-            assert_eq!(inited, (0..64).map(|i| (i, i + 1)).collect::<Vec<_>>());
-            let mut buf = vec![0usize; 64];
-            chunks_mut_coarse(&mut buf, 4, |idx, chunk| {
-                assert_eq!(std::thread::current().id(), caller);
-                chunk.fill(idx + 1);
-            });
-            assert_eq!(buf, (0..64).map(|i| i / 4 + 1).collect::<Vec<_>>());
-        });
-        // Bounded parallelism (> 1) keeps exact input order and restores the bound afterwards.
-        with_max_threads(Some(2), || {
-            assert!(threads() <= 2);
-            let mapped = map_range_init_coarse(100, || 7usize, |s, i| i + *s);
-            assert_eq!(mapped, (0..100).map(|i| i + 7).collect::<Vec<_>>());
-            let mut buf = vec![0usize; 37];
-            chunks_mut_coarse(&mut buf, 5, |idx, chunk| chunk.fill(idx));
-            assert_eq!(buf, (0..37).map(|i| i / 5).collect::<Vec<_>>());
-        });
-        // `None` keeps the enclosing bound.
-        with_max_threads(Some(3), || with_max_threads(None, || assert_eq!(scoped_thread_limit(), Some(3))));
-        assert_eq!(scoped_thread_limit(), None);
     }
 }

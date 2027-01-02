@@ -117,7 +117,7 @@ Bundled EPSG/ESRI/datum tables use `zrip` on native and WASM targets. Removing
 the separate native table decoder removes the standalone crate's direct
 `zstd` 0.14 dependency. Zstandard TIFF grids use the Zstd 0.13 backend through the optional
 `libzstd` feature, off by default; without it the crate has no C dependency.
-Full Terrio retains its own Zstd dependency for its formats, behind its `libzstd-*` features
+Full Terrio retains its own Zstd dependency for its formats, behind its `libzstd` feature
 (all opt-in), and does not enable this crate's: within Terrio, Zstandard TIFF grids are not read.
 
 TIFF grids support Float32/Float64 and Int16/UInt16/Int32/UInt32 samples. Dropping

@@ -137,8 +137,7 @@ jobs:
           set -euo pipefail
           cargo +nightly miri test -p terrio --lib -- \
             --exact \
-            par::tests::initialized_range_keeps_order_and_serial_scratch \
-            par::tests::with_max_threads_one_runs_strictly_on_calling_thread_and_preserves_order
+            par::tests::initialized_range_keeps_order_and_serial_scratch
       - name: Run Miri on ops::overview_kernel scalar fallback tests
         env:
           # Under Miri, std::arch::is_x86_feature_detected! is false so all overview_kernel

@@ -5,6 +5,23 @@
 Changes of the CLB fork (CLB-Engineering-Corporation/terrio) on top of upstream 0.16.1 and the
 commits after it up to cf5a0a06 (synced 2026-12-31). Upstream's own entries are below, unchanged.
 
+- Unused fork features removed (CLB fork, 2027-01-01). No CLB consumer used them: nine
+  repositories were searched on 2026-12-31. The affected code is upstream's again.
+  - `proximity --method exact`, `ProximityMethod` and Python/JS `proximity(method=)`, with
+    `examples/proximity_bench.rs`: proximity is upstream's GDAL two-pass algorithm only.
+  - `BilinearWarpPlan`, `CubicWarpPlan` and `ResampleWarpOptions`, with
+    `examples/warp_plan_bench.rs`. `NearestWarpPlan` is kept, as upstream has it.
+  - The `RasterWriteOptions` fields `max_threads`, `spool_dir`, `compression_level` and `cancel`,
+    with their GeoTIFF/COG writer plumbing. Use upstream's mechanisms instead: creation options
+    (`ZLEVEL`, `ZSTD_LEVEL`, `LEVEL`), `TERRIO_TMPDIR`/`CPL_TMPDIR` and `par::with_thread_limit`.
+  - `sample --lazy` with `--status-suffix`, `--strict-transform-errors` and
+    `--sample-window-size`, and the lazy sampling Rust API (`sample_lazy`, `sample_lazy_owned`,
+    `sample_points`, `LazySampleInput`, `LazySampleOptions`, `PointSampleOptions`,
+    `SampleStatus`, `SampleColumn`, `NodataComparison`). Also removed are
+    `examples/sample_columns.rs` and the `sample` conformance suite.
+  - The cargo features `libzstd-geotiff`, `libzstd-ept` and `libzstd-geoparquet`: upstream's
+    single `libzstd` feature replaces them. `zstandard.rs` is upstream's, except that `zrip` keeps
+    the fork's level mapping (0 and levels above 4 write level 3).
 - Upstream sync to 0.16.1 (CLB fork, 2026-12-31). Fork code that upstream now has is dropped for
   upstream's: fractional zonal coverage (the fork's work, merged upstream as #2297) and `terrio
   calc`'s strips (upstream's `calc_to_path`, #2258). The fork's `calc_to_path` signature,

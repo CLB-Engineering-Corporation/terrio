@@ -4,51 +4,17 @@
 
 use std::io::{Error, ErrorKind, Read, Result};
 
-// CLB fork: each format's Zstandard takes the C library with its own feature (`libzstd-geotiff`,
-// `libzstd-ept`, `libzstd-geoparquet`; `libzstd` turns on all three), `zrip` otherwise.
-/// The `cfg` of a format's Zstandard: the C library with `$feature` natively, `zrip` otherwise.
-macro_rules! zstd_for {
-    ($(#[$m:meta])* $name:ident, $feature:literal, $($item:ident),+) => {
-        $(#[$m])*
-        pub(crate) mod $name {
-            #[cfg(all(feature = $feature, not(target_family = "wasm")))]
-            #[allow(unused_imports)]
-            pub(crate) use super::libzstd::{$($item),+};
-            #[cfg(not(all(feature = $feature, not(target_family = "wasm"))))]
-            #[allow(unused_imports)]
-            pub(crate) use super::pure::{$($item),+};
-        }
-    };
-}
-
-zstd_for!(
-    /// GeoTIFF/COG chunks: `frames` reads ZSTD chunks, `compress` writes ZSTD and LERC_ZSTD ones.
-    geotiff,
-    "libzstd-geotiff",
-    compress,
-    frames,
-    frames_into
-);
-zstd_for!(
-    /// EPT tiles.
-    ept,
-    "libzstd-ept",
-    compress,
-    decompress
-);
-zstd_for!(
-    /// The GeoParquet pages terrio compresses and decompresses itself.
-    geoparquet,
-    "libzstd-geoparquet",
-    compress,
-    decompress
-);
-
-// Upstream's names: GeoTIFF's `compress` and `frames`, EPT's `decompress`.
-#[allow(unused_imports)]
-pub(crate) use ept::decompress;
-#[allow(unused_imports)]
-pub(crate) use geotiff::{compress, frames, frames_into};
+// `decompress` reads EPT tiles (the `pointcloud` feature), `frames` ZSTD GeoTIFF chunks.
+#[cfg(all(feature = "libzstd", not(target_family = "wasm")))]
+#[cfg_attr(not(feature = "pointcloud"), allow(unused_imports))]
+pub(crate) use libzstd::{compress, decompress};
+#[cfg(all(feature = "libzstd", not(target_family = "wasm")))]
+pub(crate) use libzstd::{frames, frames_into};
+#[cfg(not(all(feature = "libzstd", not(target_family = "wasm"))))]
+#[cfg_attr(not(feature = "pointcloud"), allow(unused_imports))]
+pub(crate) use pure::{compress, decompress};
+#[cfg(not(all(feature = "libzstd", not(target_family = "wasm"))))]
+pub(crate) use pure::{frames, frames_into};
 
 /// The output limit of a `zrip` streaming decoder read for its first `max` bytes at most: one
 /// block more, since the block holding the last byte read is decoded whole. The decoder reserves
@@ -77,9 +43,7 @@ fn fill(r: &mut impl Read, out: &mut [u8]) -> Result<usize> {
     Ok(n)
 }
 
-#[cfg(all(any(feature = "libzstd-geotiff", feature = "libzstd-ept", feature = "libzstd-geoparquet"), not(target_family = "wasm")))]
-// Each item is used by the formats whose feature is on.
-#[allow(dead_code)]
+#[cfg(all(feature = "libzstd", not(target_family = "wasm")))]
 mod libzstd {
     use super::*;
 
@@ -90,6 +54,7 @@ mod libzstd {
 
     /// Decompresses every frame of `data`, to at most `limit` bytes (more is an error, rather
     /// than an allocation of whatever a small stream expands to).
+    #[cfg_attr(not(feature = "pointcloud"), allow(dead_code))]
     pub(crate) fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         zstd::stream::read::Decoder::with_buffer(data)?.take((limit as u64).saturating_add(1)).read_to_end(&mut out)?;
@@ -114,7 +79,7 @@ mod libzstd {
 }
 
 /// `zrip`, used without `libzstd`, and in WebAssembly.
-#[allow(dead_code)]
+#[cfg_attr(all(feature = "libzstd", not(target_family = "wasm")), allow(dead_code))]
 pub(crate) mod pure {
     use super::*;
     use zrip::DecompressError;
@@ -129,6 +94,7 @@ pub(crate) mod pure {
     }
 
     /// Decompresses every frame of `data`, to at most `limit` bytes (more is an error).
+    #[cfg_attr(not(feature = "pointcloud"), allow(dead_code))]
     pub(crate) fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
         zrip::decompress_with_limit(data, limit).map_err(|e| match e {
             DecompressError::OutputTooSmall => too_long(limit),
