@@ -604,35 +604,6 @@ def build_kernel_specs() -> list[KernelGroupSpec]:
             and _has_seq(s.tokens, "ops", "dem"),
         ),
         KernelGroupSpec(
-            name="ops::overview_kernel::row_scalar",
-            crate="terrio",
-            description="Overview scalar resampling path (`row_scalar`, `scalar_*`)",
-            require_nonzero=True,
-            matcher=lambda s: _is_own_crate_func(s, "terrio")
-            and _has_seq(s.tokens, "ops", "overview_kernel")
-            and any(
-                t == "row_scalar" or t.startswith("scalar_") for t in s.tokens
-            ),
-        ),
-        KernelGroupSpec(
-            name="ops::overview_kernel::avx2_avg2x2",
-            crate="terrio",
-            description="Overview explicit AVX2 2x2 average kernels (`avx2_avg2x2_*`)",
-            require_nonzero=True,
-            matcher=lambda s: _is_own_crate_func(s, "terrio")
-            and _has_seq(s.tokens, "ops", "overview_kernel")
-            and any(t.startswith("avx2_avg2x2") for t in s.tokens),
-        ),
-        KernelGroupSpec(
-            name="ops::overview_kernel::avx512f_avg2x2",
-            crate="terrio",
-            description="Overview explicit AVX-512F 2x2 average kernels (`avx512f_avg2x2_*`)",
-            require_nonzero=True,
-            matcher=lambda s: _is_own_crate_func(s, "terrio")
-            and _has_seq(s.tokens, "ops", "overview_kernel")
-            and any(t.startswith("avx512f_avg2x2") for t in s.tokens),
-        ),
-        KernelGroupSpec(
             name="ops::mod::convert_value_and_warp_round",
             crate="terrio",
             description="`ops::convert_value` & `ops::warp_round` (may inline into callers; callers audited below)",

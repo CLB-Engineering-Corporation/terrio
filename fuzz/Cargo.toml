@@ -72,13 +72,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "simd_overview_diff"
-path = "fuzz_targets/simd_overview_diff.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "codec_roundtrip_diff"
 path = "fuzz_targets/codec_roundtrip_diff.rs"
 test = false
